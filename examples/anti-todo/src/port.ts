@@ -1,13 +1,16 @@
 /**
- * Core invariant: Typed domain port for Iteration 0a scenarios (R3, R5, W0, W1, W2)
- * using plain readonly interfaces and kernel discriminated-union outcomes, designed
- * to be extended without breaking changes in Iteration 0b and shared across all 4
- * Rosetta baselines in Iteration 5.
+ * Core invariant: Complete typed 12-scenario domain port (`R1–R5`, `W0–W6`) shared
+ * identically by the raw-PG 18 SQL oracles and all Iteration 5 Rosetta baselines,
+ * using plain readonly interfaces, canonical `PgInstant`, lossless `bigint`, and
+ * exact fixed-4 half-even rounding.
  */
 
 import type { PgInstant, ReadResult, RoundTripMetrics, TransitionResult } from "@pgcanon/kernel";
+import { PgCanonInvariantError } from "@pgcanon/kernel";
 
 export type TenantRole = "owner" | "member" | "viewer";
+export type AccountType = "asset" | "liability" | "equity" | "revenue" | "expense";
+export type ProposalStatus = "draft" | "sent" | "approved";
 
 export interface OracleHookContext {
   getBackendPid(): Promise<number>;
@@ -25,6 +28,175 @@ export interface OracleCallOptions {
 
 export interface WithMetrics {
   readonly metrics: RoundTripMetrics;
+}
+
+/**
+ * Exact fixed-4 half-even rounding of `(qtyFixed4 * unitPriceMinor) / 10_000`
+ * in pure bigint arithmetic (zero IEEE-754 floating-point drift).
+ */
+export function roundLineTotalMinor(qtyFixed4: bigint, unitPriceMinor: bigint): bigint {
+  if (qtyFixed4 <= 0n || unitPriceMinor < 0n) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LINE_MATH",
+      `qtyFixed4 must be > 0 and unitPriceMinor >= 0 (got ${qtyFixed4}, ${unitPriceMinor})`,
+    );
+  }
+  const SCALE = 10_000n;
+  const HALF = 5_000n;
+  const product = qtyFixed4 * unitPriceMinor;
+  const quotient = product / SCALE;
+  const remainder = product % SCALE;
+  if (remainder > HALF) {
+    return quotient + 1n;
+  }
+  if (remainder < HALF) {
+    return quotient;
+  }
+  // Exact tie (0.5): round to even.
+  return quotient % 2n === 0n ? quotient : quotient + 1n;
+}
+
+// ---------------------------------------------------------------------------
+// R1 — Proposal Detail with Sibling has-many Branches, Aggregate & Codecs
+// ---------------------------------------------------------------------------
+export interface ProposalLineView {
+  readonly id: string;
+  readonly position: number;
+  readonly description: string;
+  readonly qtyFixed4: bigint;
+  readonly unitPriceMinor: bigint;
+  readonly lineTotalMinor: bigint;
+  readonly internalCostMinor: bigint | null;
+  readonly marginNotes: string | null;
+  readonly createdAt: PgInstant;
+}
+
+export interface CreditAdjustmentView {
+  readonly id: string;
+  readonly amountMinor: bigint;
+  readonly reason: string;
+  readonly supersedesId: string | null;
+  readonly createdAt: PgInstant;
+  readonly exportBatch: {
+    readonly batchId: string;
+    readonly batchCode: string;
+    readonly sealedAt: PgInstant | null;
+  } | null;
+}
+
+export interface ProposalDetailView {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly customerCode: string;
+  readonly title: string;
+  readonly notes: string | null;
+  readonly status: ProposalStatus;
+  readonly version: number;
+  readonly totalMinor: bigint;
+  readonly creditedMinor: bigint;
+  readonly activeCreditsSumMinor: bigint;
+  readonly createdAt: PgInstant;
+  readonly updatedAt: PgInstant;
+  readonly lines: readonly ProposalLineView[];
+  readonly creditAdjustments: readonly CreditAdjustmentView[];
+}
+
+export interface ProposalDetailWire {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly customerCode: string;
+  readonly title: string;
+  readonly notes: string | null;
+  readonly status: ProposalStatus;
+  readonly version: number;
+  readonly totalMinor: string;
+  readonly creditedMinor: string;
+  readonly activeCreditsSumMinor: string;
+  readonly createdAt: PgInstant;
+  readonly updatedAt: PgInstant;
+  readonly lines: readonly {
+    readonly id: string;
+    readonly position: number;
+    readonly description: string;
+    readonly qtyFixed4: string;
+    readonly unitPriceMinor: string;
+    readonly lineTotalMinor: string;
+    readonly internalCostMinor: string | null;
+    readonly marginNotes: string | null;
+    readonly createdAt: PgInstant;
+  }[];
+  readonly creditAdjustments: readonly {
+    readonly id: string;
+    readonly amountMinor: string;
+    readonly reason: string;
+    readonly supersedesId: string | null;
+    readonly createdAt: PgInstant;
+    readonly exportBatch: {
+      readonly batchId: string;
+      readonly batchCode: string;
+      readonly sealedAt: PgInstant | null;
+    } | null;
+  }[];
+}
+
+export function proposalDetailToWire(detail: ProposalDetailView): ProposalDetailWire {
+  return {
+    id: detail.id,
+    tenantId: detail.tenantId,
+    customerCode: detail.customerCode,
+    title: detail.title,
+    notes: detail.notes,
+    status: detail.status,
+    version: detail.version,
+    totalMinor: detail.totalMinor.toString(),
+    creditedMinor: detail.creditedMinor.toString(),
+    activeCreditsSumMinor: detail.activeCreditsSumMinor.toString(),
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+    lines: detail.lines.map((line) => ({
+      id: line.id,
+      position: line.position,
+      description: line.description,
+      qtyFixed4: line.qtyFixed4.toString(),
+      unitPriceMinor: line.unitPriceMinor.toString(),
+      lineTotalMinor: line.lineTotalMinor.toString(),
+      internalCostMinor: line.internalCostMinor === null ? null : line.internalCostMinor.toString(),
+      marginNotes: line.marginNotes,
+      createdAt: line.createdAt,
+    })),
+    creditAdjustments: detail.creditAdjustments.map((adj) => ({
+      id: adj.id,
+      amountMinor: adj.amountMinor.toString(),
+      reason: adj.reason,
+      supersedesId: adj.supersedesId,
+      createdAt: adj.createdAt,
+      exportBatch: adj.exportBatch,
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// R2 — Customer-Safe Proposal View (visibleTo + Verified Share Token)
+// ---------------------------------------------------------------------------
+export interface SharedProposalLineView {
+  readonly id: string;
+  readonly position: number;
+  readonly description: string;
+  readonly qtyFixed4: bigint;
+  readonly unitPriceMinor: bigint;
+  readonly lineTotalMinor: bigint;
+}
+
+export interface SharedProposalView {
+  readonly id: string;
+  readonly customerCode: string;
+  readonly title: string;
+  readonly notes: string | null;
+  readonly status: ProposalStatus;
+  readonly totalMinor: bigint;
+  readonly creditedMinor: bigint;
+  readonly updatedAt: PgInstant;
+  readonly lines: readonly SharedProposalLineView[];
 }
 
 // ---------------------------------------------------------------------------
@@ -53,6 +225,49 @@ export interface UserWorkspacesView {
   };
   readonly workspaces: readonly UserWorkspaceItem[];
   readonly pendingInvitations: readonly PendingInvitationItem[];
+}
+
+// ---------------------------------------------------------------------------
+// R4 — Dynamic Ledger Explorer (Soft-Archive, search_owner & Microsecond Keyset)
+// ---------------------------------------------------------------------------
+export interface LedgerKeysetCursor {
+  readonly createdAt: PgInstant;
+  readonly id: string;
+}
+
+export interface LedgerAccountView {
+  readonly id: string;
+  readonly code: string;
+  readonly name: string;
+  readonly type: AccountType;
+  readonly currency: string;
+  readonly archivedAt: PgInstant | null;
+}
+
+export interface LedgerEntryView {
+  readonly id: string;
+  readonly accountId: string;
+  readonly accountCode: string;
+  readonly accountName: string;
+  readonly accountArchivedAt: PgInstant | null;
+  readonly amountMinor: bigint;
+  readonly currency: string;
+}
+
+export interface LedgerTransactionView {
+  readonly id: string;
+  readonly description: string;
+  readonly externalRef: string | null;
+  readonly entryCount: number;
+  readonly reversesTxId: string | null;
+  readonly createdAt: PgInstant;
+  readonly entries: readonly LedgerEntryView[];
+}
+
+export interface LedgerExplorerView {
+  readonly accounts: readonly LedgerAccountView[];
+  readonly transactions: readonly LedgerTransactionView[];
+  readonly nextCursor: LedgerKeysetCursor | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,15 +367,119 @@ export interface CreatedInvitationValue {
 }
 
 // ---------------------------------------------------------------------------
-// Iteration 0a Scenario Port
+// W3 — Post Double-Entry Ledger Transaction + Advisory Idempotency
+// ---------------------------------------------------------------------------
+export type LedgerScope =
+  | { readonly kind: "tenant"; readonly tenantId: string; readonly userId: string }
+  | {
+      readonly kind: "system";
+      readonly tenantId: string;
+      readonly actor: string;
+      readonly reason: string;
+    };
+
+export interface LedgerLegInput {
+  readonly accountId: string;
+  readonly amountMinor: bigint;
+  readonly currency: string;
+}
+
+export type PostLedgerGuard =
+  "accountNotFound" | "accountArchived" | "currencyMismatch" | "unbalanced" | "minLegs";
+
+export type PostLedgerConstraint =
+  | "DuplicateExternalRef"
+  | "AlreadyReversed"
+  | "CurrencyMismatch"
+  | "AccountArchived"
+  | "Unbalanced";
+
+export interface PostedLedgerTransactionValue {
+  readonly transactionId: string;
+  readonly tenantId: string;
+  readonly description: string;
+  readonly externalRef: string | null;
+  readonly entryCount: number;
+  readonly totalDebitMinor: bigint;
+  readonly createdAt: PgInstant;
+}
+
+// ---------------------------------------------------------------------------
+// W4 — Issue Capped Credit Adjustment on Proposal (draft | sent)
+// ---------------------------------------------------------------------------
+export type CreditGuard =
+  "proposalNotCreditable" | "exceedsProposalTotal" | "supersedesNotFound" | "alreadySuperseded";
+
+export type CreditConstraint = "CreditExceedsTotal" | "AlreadySuperseded" | "ProposalNotCreditable";
+
+export interface CreditAvailability {
+  readonly allowed: boolean;
+  readonly remainingCreditMinor: bigint;
+  readonly reason?: "NotFound" | "Forbidden" | "proposalNotCreditable" | "noRemainingCredit";
+}
+
+export interface IssuedCreditAdjustmentValue {
+  readonly adjustmentId: string;
+  readonly tenantId: string;
+  readonly proposalId: string;
+  readonly amountMinor: bigint;
+  readonly creditedMinorAfter: bigint;
+  readonly supersedesId: string | null;
+  readonly createdAt: PgInstant;
+}
+
+// ---------------------------------------------------------------------------
+// W5 — Seal Export Batch & Emit Outbox (Bulk unnest Transition)
+// ---------------------------------------------------------------------------
+export type SealBatchGuard = "nothingToSeal";
+export type SealBatchConstraint = "DuplicateBatchCode" | "AlreadyExported";
+
+export interface SealedExportBatchValue {
+  readonly batchId: string;
+  readonly tenantId: string;
+  readonly batchCode: string;
+  readonly itemCount: number;
+  readonly totalAmountMinor: bigint;
+  readonly sealedAt: PgInstant;
+}
+
+// ---------------------------------------------------------------------------
+// W6 — Edit Draft Proposal & Reconcile Line Items (OCC + Scoped PG 18 MERGE)
+// ---------------------------------------------------------------------------
+export type EditProposalGuard = "proposalNotDraft" | "belowCreditedAmount";
+export type EditProposalConstraint = "BelowCreditedAmount" | "ProposalFrozen";
+
+export interface ProposalLinePatchInput {
+  readonly id?: string;
+  readonly position: number;
+  readonly description: string;
+  readonly qtyFixed4: bigint;
+  readonly unitPriceMinor: bigint;
+  readonly internalCostMinor?: bigint | null;
+  readonly marginNotes?: string | null;
+}
+
+export interface EditedProposalValue {
+  readonly proposalId: string;
+  readonly tenantId: string;
+  readonly customerCode: string;
+  readonly title: string;
+  readonly notes: string | null;
+  readonly version: number;
+  readonly totalMinor: bigint;
+  readonly creditedMinor: bigint;
+  readonly lineCount: number;
+  readonly updatedAt: PgInstant;
+}
+
+// ---------------------------------------------------------------------------
+// Iteration 0a Subset & Complete 12-Scenario Port
 // ---------------------------------------------------------------------------
 export interface AntiTodoPort0a {
-  // R3
   listUserWorkspaces(input: {
     readonly userId: string;
   }): Promise<ReadResult<UserWorkspacesView> & WithMetrics>;
 
-  // R5
   listRecentWebhooks(input: {
     readonly actor: string;
     readonly provider?: string;
@@ -199,14 +518,12 @@ export interface AntiTodoPort0a {
     readonly batchLimit?: number;
   }): Promise<ReadResult<{ readonly deletedCount: number }> & WithMetrics>;
 
-  // W0
   createTenant(input: {
     readonly userId: string;
     readonly name: string;
     readonly tenantId?: string;
   }): Promise<TransitionResult<CreatedTenantValue, never, "DuplicateTenantId"> & WithMetrics>;
 
-  // W1
   canChangeMemberRole(input: {
     readonly tenantId: string;
     readonly actorUserId: string;
@@ -239,7 +556,6 @@ export interface AntiTodoPort0a {
       WithMetrics
   >;
 
-  // W2
   createInvitation(input: {
     readonly tenantId: string;
     readonly actorUserId: string;
@@ -269,5 +585,104 @@ export interface AntiTodoPort0a {
   ): Promise<
     TransitionResult<AcceptedInvitationValue, InvitationAcceptGuard, InvitationAcceptConstraint> &
       WithMetrics
+  >;
+}
+
+export interface AntiTodoPort extends AntiTodoPort0a {
+  // R1
+  getProposalDetail(input: {
+    readonly tenantId: string;
+    readonly userId: string;
+    readonly proposalId: string;
+    readonly strategy?: "lateral" | "batched";
+  }): Promise<ReadResult<ProposalDetailView> & WithMetrics>;
+
+  // R2
+  getSharedProposal(input: {
+    readonly token: string;
+  }): Promise<ReadResult<SharedProposalView> & WithMetrics>;
+
+  // R4
+  exploreLedger(input: {
+    readonly tenantId: string;
+    readonly userId: string;
+    readonly searchQuery?: string;
+    readonly accountId?: string;
+    readonly currency?: string;
+    readonly includeArchivedAccounts?: boolean;
+    readonly limit: number;
+    readonly cursor?: LedgerKeysetCursor;
+  }): Promise<ReadResult<LedgerExplorerView> & WithMetrics>;
+
+  // W3
+  postLedgerTransaction(
+    input: {
+      readonly scope: LedgerScope;
+      readonly description: string;
+      readonly externalRef?: string | null;
+      readonly reversesTxId?: string | null;
+      readonly legs: readonly LedgerLegInput[];
+      readonly idempotencyKey?: string;
+      readonly idempotencyScope?: "principal" | "shared";
+    },
+    opts?: OracleCallOptions,
+  ): Promise<
+    TransitionResult<PostedLedgerTransactionValue, PostLedgerGuard, PostLedgerConstraint> &
+      WithMetrics
+  >;
+
+  // W4
+  canIssueCreditAdjustment(input: {
+    readonly tenantId: string;
+    readonly userId: string;
+    readonly proposalId: string;
+  }): Promise<ReadResult<CreditAvailability> & WithMetrics>;
+
+  issueCreditAdjustment(
+    input: {
+      readonly tenantId: string;
+      readonly userId: string;
+      readonly proposalId: string;
+      readonly amountMinor: bigint;
+      readonly reason: string;
+      readonly supersedesId?: string | null;
+      readonly idempotencyKey?: string;
+      readonly idempotencyScope?: "principal" | "shared";
+    },
+    opts?: OracleCallOptions,
+  ): Promise<
+    TransitionResult<IssuedCreditAdjustmentValue, CreditGuard, CreditConstraint> & WithMetrics
+  >;
+
+  // W5
+  sealExportBatch(
+    input: {
+      readonly tenantId: string;
+      readonly userId: string;
+      readonly batchCode: string;
+      readonly idempotencyKey?: string;
+      readonly idempotencyScope?: "principal" | "shared";
+    },
+    opts?: OracleCallOptions,
+  ): Promise<
+    TransitionResult<SealedExportBatchValue, SealBatchGuard, SealBatchConstraint> & WithMetrics
+  >;
+
+  // W6
+  editDraftProposal(
+    input: {
+      readonly tenantId: string;
+      readonly userId: string;
+      readonly proposalId: string;
+      readonly expectedVersion: number;
+      readonly customerCode?: string;
+      readonly title?: string;
+      readonly notes?: string | null;
+      readonly lines?: readonly ProposalLinePatchInput[];
+      readonly reconcileMode?: "merge" | "three-step";
+    },
+    opts?: OracleCallOptions,
+  ): Promise<
+    TransitionResult<EditedProposalValue, EditProposalGuard, EditProposalConstraint> & WithMetrics
   >;
 }

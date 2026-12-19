@@ -8,6 +8,12 @@ export {
   waitUntilBlockedBy,
 } from "./concurrency.js";
 export type {
+  PgBouncerHandle,
+  PgBouncerUserEntry,
+  StartPgBouncerOptions,
+} from "./pgbouncer.js";
+export { findPgBouncerBinary, startPgBouncer } from "./pgbouncer.js";
+export type {
   ClonedDatabaseHandle,
   PrepareTemplateOptions,
   SqlMigrationStep,

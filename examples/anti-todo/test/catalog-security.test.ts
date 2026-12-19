@@ -20,6 +20,15 @@ const EXPECTED_TABLES = [
   "system_access_log",
   "outbox_messages",
   "webhook_events",
+  "ledger_accounts",
+  "ledger_transactions",
+  "ledger_entries",
+  "command_receipts",
+  "proposals",
+  "proposal_lines",
+  "export_batches",
+  "credit_adjustments",
+  "export_batch_items",
 ] as const;
 
 const RLS_TABLES = [
@@ -30,6 +39,15 @@ const RLS_TABLES = [
   "system_access_log",
   "outbox_messages",
   "webhook_events",
+  "ledger_accounts",
+  "ledger_transactions",
+  "ledger_entries",
+  "command_receipts",
+  "proposals",
+  "proposal_lines",
+  "export_batches",
+  "credit_adjustments",
+  "export_batch_items",
 ] as const;
 
 describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
@@ -189,7 +207,9 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
     );
     expect(definers.rows.length).toBeGreaterThanOrEqual(10);
     for (const fn of definers.rows) {
-      expect(["invariant_owner", "audit_writer", "retention_owner"]).toContain(fn.owner);
+      expect(["invariant_owner", "audit_writer", "retention_owner", "search_owner"]).toContain(
+        fn.owner,
+      );
       expect(fn.proconfig).toContain("search_path=pg_catalog, app, pg_temp");
     }
 
@@ -255,8 +275,10 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       readonly web_app_create: string;
       readonly worker_app_create: string;
       readonly web_owner_count_upd: string;
+      readonly web_credited_minor_upd: string;
       readonly worker_audit_ins: string;
       readonly web_outbox_sel: string;
+      readonly search_proposals_sel: string;
     }>(
       `SELECT
          pg_catalog.has_schema_privilege('app_web', 'public', 'CREATE')::text AS web_pub_create,
@@ -264,8 +286,10 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
          pg_catalog.has_schema_privilege('app_web', 'app', 'CREATE')::text AS web_app_create,
          pg_catalog.has_schema_privilege('app_worker', 'app', 'CREATE')::text AS worker_app_create,
          pg_catalog.has_column_privilege('app_web', 'public.tenants', 'owner_count', 'UPDATE')::text AS web_owner_count_upd,
+         pg_catalog.has_column_privilege('app_web', 'public.proposals', 'credited_minor', 'UPDATE')::text AS web_credited_minor_upd,
          pg_catalog.has_table_privilege('app_worker', 'public.system_access_log', 'INSERT')::text AS worker_audit_ins,
-         pg_catalog.has_table_privilege('app_web', 'public.outbox_messages', 'SELECT')::text AS web_outbox_sel`,
+         pg_catalog.has_table_privilege('app_web', 'public.outbox_messages', 'SELECT')::text AS web_outbox_sel,
+         pg_catalog.has_table_privilege('search_owner', 'public.proposals', 'SELECT')::text AS search_proposals_sel`,
     );
     expect(badPrivs.rows[0]).toEqual({
       web_pub_create: "false",
@@ -273,9 +297,34 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       web_app_create: "false",
       worker_app_create: "false",
       web_owner_count_upd: "false",
+      web_credited_minor_upd: "false",
       worker_audit_ins: "false",
       web_outbox_sel: "false",
+      search_proposals_sel: "false",
     });
+
+    // Verify proposal_credit_summary view has security_invoker=true in pg_class.reloptions.
+    const viewCheck = await ctx.admin.query<{
+      readonly relname: string;
+      readonly reloptions: string | null;
+      readonly owner: string;
+    }>(
+      `SELECT c.relname,
+              pg_catalog.array_to_string(c.reloptions, ',') AS reloptions,
+              r.rolname AS owner
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+        WHERE n.nspname = 'public'
+          AND c.relkind = 'v'`,
+    );
+    expect(viewCheck.rows).toEqual([
+      {
+        relname: "proposal_credit_summary",
+        reloptions: "security_invoker=true",
+        owner: "migrator",
+      },
+    ]);
 
     // 6. All user triggers enabled ('O' or 'A') and zero pg_parameter_acl escalations.
     const disabledTriggers = await ctx.admin.query<{ readonly tgname: string }>(

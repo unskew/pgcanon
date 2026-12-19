@@ -35,6 +35,7 @@ export interface TxContext {
 export interface TxOptions {
   readonly operation: string;
   readonly accessMode: "READ ONLY" | "READ WRITE";
+  readonly isolationLevel?: "READ COMMITTED" | "REPEATABLE READ";
   readonly rollbackOnly?: boolean;
   readonly lockTimeoutMs?: number;
 }
@@ -108,9 +109,10 @@ export async function runReadTx<TValue>(
   };
 
   try {
+    const isolation = options.isolationLevel ?? "READ COMMITTED";
     envelopeRoundTrips += 1;
     await conn.query(
-      `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${options.accessMode}`,
+      `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL ${isolation} ${options.accessMode}`,
     );
     txOpen = true;
 
@@ -195,9 +197,10 @@ export async function runWriteTx<TValue, TGuard extends string, TConstraint exte
   };
 
   try {
+    const isolation = options.isolationLevel ?? "READ COMMITTED";
     envelopeRoundTrips += 1;
     await conn.query(
-      `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${options.accessMode}`,
+      `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL ${isolation} ${options.accessMode}`,
     );
     txOpen = true;
 

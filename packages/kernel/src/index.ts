@@ -1,3 +1,9 @@
+export {
+  assertCanonicalPgInstant,
+  CANONICAL_FINGERPRINT_VERSION,
+  canonicalJsonStringify,
+  parsePgBigInt,
+} from "./canonical-json.js";
 export type {
   PgConnection,
   PgDriver,

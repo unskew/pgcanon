@@ -103,9 +103,15 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   return {
     async connect(): Promise<PgLeasedConnection> {
       const client = await pool.connect();
-      // Swallow asynchronous backend-termination errors (e.g. 25P03/25P04 FATAL)
-      // because the active query promise surfaces them directly to the caller.
-      const onClientError = (): void => {};
+      // Capture asynchronous backend-termination errors (e.g. PG 18 25P03/25P04 FATAL
+      // timeouts arriving while idle between queries) so the next query surfaces the
+      // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
+      let asyncFatalError: Error | undefined;
+      const onClientError = (err: Error): void => {
+        if (asyncFatalError === undefined) {
+          asyncFatalError = err;
+        }
+      };
       client.on("error", onClientError);
 
       let released = false;
@@ -120,12 +126,22 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
               "Attempted to execute SQL on an already released PgLeasedConnection.",
             );
           }
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
           assertNoUndefinedParams(params, sql);
-          const result = await client.query(sql, params === undefined ? undefined : [...params]);
-          return {
-            rows: result.rows as readonly TRow[],
-            rowCount: result.rowCount,
-          };
+          try {
+            const result = await client.query(sql, params === undefined ? undefined : [...params]);
+            return {
+              rows: result.rows as readonly TRow[],
+              rowCount: result.rowCount,
+            };
+          } catch (error) {
+            if (asyncFatalError !== undefined) {
+              throw asyncFatalError;
+            }
+            throw error;
+          }
         },
         release(destroy = false): void {
           if (released) {

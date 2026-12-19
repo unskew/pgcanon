@@ -9,8 +9,8 @@ import { createPgDriver } from "@pgcanon/kernel";
 import type { ClonedDatabaseHandle } from "@pgcanon/kernel/testing";
 import { cloneTemplateDatabase } from "@pgcanon/kernel/testing";
 import { inject } from "vitest";
-import type { AntiTodoPort0a } from "../src/index.js";
-import { createRawPgOracle0a } from "../src/index.js";
+import type { AntiTodoPort } from "../src/index.js";
+import { createRawPgOracle } from "../src/index.js";
 
 let cloneCounter = 0;
 
@@ -22,7 +22,7 @@ export interface TestDbContext {
   readonly worker: PgDriver;
   readonly migrator: PgDriver;
   readonly admin: PgDriver;
-  readonly oracle: AntiTodoPort0a;
+  readonly oracle: AntiTodoPort;
   readonly clone: ClonedDatabaseHandle;
   cleanup(): Promise<void>;
 }
@@ -67,7 +67,7 @@ export async function openTestDatabase(label: string): Promise<TestDbContext> {
     applicationName: "pgcanon_test_admin",
   });
 
-  const oracle = createRawPgOracle0a({ web, worker });
+  const oracle = createRawPgOracle({ web, worker });
 
   return {
     dbName: clone.dbName,

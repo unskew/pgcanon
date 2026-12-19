@@ -1,0 +1,210 @@
+/**
+ * Core invariant: Runs a real transaction-mode PgBouncer instance (`pool_mode = transaction`)
+ * against an isolated cloned PG 18 test database on an ephemeral loopback port,
+ * ensuring GUC non-leakage and PG 18 FATAL timeout surfacing are verified end-to-end.
+ */
+
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPgDriver } from "../driver.js";
+import { PgCanonInvariantError } from "../errors.js";
+
+export interface PgBouncerUserEntry {
+  readonly username: string;
+  readonly password: string;
+}
+
+export interface StartPgBouncerOptions {
+  readonly targetHost: string;
+  readonly targetPort: number;
+  readonly database: string;
+  readonly users: readonly PgBouncerUserEntry[];
+  readonly defaultPoolSize?: number;
+}
+
+export interface PgBouncerHandle {
+  readonly host: string;
+  readonly port: number;
+  readonly database: string;
+  urlFor(role: string, password: string): string;
+  stop(): Promise<void>;
+}
+
+export function findPgBouncerBinary(): string | undefined {
+  const candidates = [
+    process.env["PGCANON_PGBOUNCER_BIN"],
+    "/opt/homebrew/opt/pgbouncer/bin/pgbouncer",
+    "/opt/homebrew/bin/pgbouncer",
+    "/usr/local/bin/pgbouncer",
+    "/usr/sbin/pgbouncer",
+    "/usr/bin/pgbouncer",
+  ].filter((v): v is string => v !== undefined && v !== "");
+
+  for (const bin of candidates) {
+    if (existsSync(bin)) {
+      return bin;
+    }
+  }
+  return undefined;
+}
+
+async function reserveLoopbackPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const server = createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (addr === null || typeof addr === "string") {
+        server.close();
+        reject(new Error("Failed to reserve ephemeral port for PgBouncer"));
+        return;
+      }
+      const { port } = addr;
+      server.close((err) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve(port);
+        }
+      });
+    });
+  });
+}
+
+function escapeIniString(value: string): string {
+  return value.replaceAll('"', '""');
+}
+
+export async function startPgBouncer(options: StartPgBouncerOptions): Promise<PgBouncerHandle> {
+  const bin = findPgBouncerBinary();
+  if (bin === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_PGBOUNCER_MISSING",
+      "PgBouncer binary not found; install pgbouncer or set PGCANON_PGBOUNCER_BIN",
+    );
+  }
+
+  const workDir = await mkdtemp(join(tmpdir(), "pgcanon-pgbouncer-"));
+  const port = await reserveLoopbackPort();
+  const userlistPath = join(workDir, "userlist.txt");
+  const iniPath = join(workDir, "pgbouncer.ini");
+  const logPath = join(workDir, "pgbouncer.log");
+
+  const userlist = options.users
+    .map((u) => `"${escapeIniString(u.username)}" "${escapeIniString(u.password)}"`)
+    .join("\n");
+
+  const ini = [
+    "[databases]",
+    `${options.database} = host=${options.targetHost} port=${options.targetPort} dbname=${options.database}`,
+    "",
+    "[pgbouncer]",
+    "listen_addr = 127.0.0.1",
+    `listen_port = ${port}`,
+    `unix_socket_dir = ${workDir}`,
+    "auth_type = plain",
+    `auth_file = ${userlistPath}`,
+    "pool_mode = transaction",
+    `default_pool_size = ${options.defaultPoolSize ?? 4}`,
+    "max_client_conn = 50",
+    "ignore_startup_parameters = extra_float_digits,application_name",
+    `logfile = ${logPath}`,
+    "pidfile = ",
+    "",
+  ].join("\n");
+
+  await writeFile(userlistPath, `${userlist}\n`, "utf8");
+  await writeFile(iniPath, ini, "utf8");
+
+  let proc: ChildProcess | undefined;
+  let stopped = false;
+
+  const stop = async (): Promise<void> => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    if (proc !== undefined && proc.exitCode === null) {
+      proc.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          proc?.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        proc?.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  try {
+    proc = spawn(bin, [iniPath], { stdio: "ignore" });
+    const firstUser = options.users[0];
+    if (firstUser === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_PGBOUNCER_NO_USERS",
+        "At least one user is required",
+      );
+    }
+
+    const urlFor = (role: string, password: string): string =>
+      `postgres://${encodeURIComponent(role)}:${encodeURIComponent(password)}@127.0.0.1:${port}/${encodeURIComponent(options.database)}`;
+
+    // Poll until PgBouncer accepts a real SQL query through transaction pooling.
+    const probeUrl = urlFor(firstUser.username, firstUser.password);
+    const deadline = Date.now() + 5_000;
+    let ready = false;
+    let lastError: unknown;
+
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        throw new PgCanonInvariantError(
+          "PGCANON_PGBOUNCER_EXITED",
+          `PgBouncer exited prematurely with code ${proc.exitCode}`,
+        );
+      }
+      const probeDriver = createPgDriver({
+        connectionString: probeUrl,
+        max: 1,
+        connectionTimeoutMillis: 500,
+      });
+      try {
+        await probeDriver.query("SELECT 1");
+        ready = true;
+        break;
+      } catch (err) {
+        lastError = err;
+        await new Promise<void>((r) => setTimeout(r, 40));
+      } finally {
+        await probeDriver.close().catch(() => {});
+      }
+    }
+
+    if (!ready) {
+      throw new PgCanonInvariantError(
+        "PGCANON_PGBOUNCER_TIMEOUT",
+        `Timed out waiting for PgBouncer on 127.0.0.1:${port}: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+        { cause: lastError },
+      );
+    }
+
+    return {
+      host: "127.0.0.1",
+      port,
+      database: options.database,
+      urlFor,
+      stop,
+    };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}

@@ -1,7 +1,7 @@
 /**
  * Core invariant: Vitest globalSetup boots (or connects to) PostgreSQL 18+,
- * builds one migrated template database per test run (`STRATEGY FILE_COPY` source),
- * exposes coordinates to test workers, and tears down cleanly on exit.
+ * builds one migrated template database covering all 17 Iteration 0a/0b tables
+ * (`0001`–`0004`), exposes coordinates to test workers, and tears down cleanly.
  */
 
 import { readFile } from "node:fs/promises";
@@ -29,11 +29,13 @@ const SQL_DIR = resolve(THIS_DIR, "../sql");
 export default async function globalSetup(project: TestProject): Promise<() => Promise<void>> {
   const cluster = await ensurePg18Cluster();
   try {
-    const templateName = `pgcanon_tpl_0a_${process.pid}`;
+    const templateName = `pgcanon_tpl_0b_${process.pid}`;
 
-    const [sql0001, sql0002] = await Promise.all([
+    const [sql0001, sql0002, sql0003, sql0004] = await Promise.all([
       readFile(resolve(SQL_DIR, "0001_roles_and_helpers.sql"), "utf8"),
       readFile(resolve(SQL_DIR, "0002_tenancy_and_system.sql"), "utf8"),
+      readFile(resolve(SQL_DIR, "0003_ledger_and_receipts.sql"), "utf8"),
+      readFile(resolve(SQL_DIR, "0004_proposals_and_credits.sql"), "utf8"),
     ]);
 
     const template = await prepareTemplateDatabase({
@@ -44,6 +46,8 @@ export default async function globalSetup(project: TestProject): Promise<() => P
       migrations: [
         { name: "0001_roles_and_helpers.sql", sql: sql0001, runAs: "admin" },
         { name: "0002_tenancy_and_system.sql", sql: sql0002, runAs: "admin" },
+        { name: "0003_ledger_and_receipts.sql", sql: sql0003, runAs: "admin" },
+        { name: "0004_proposals_and_credits.sql", sql: sql0004, runAs: "admin" },
       ],
     });
 
