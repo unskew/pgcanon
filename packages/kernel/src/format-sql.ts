@@ -11,6 +11,7 @@ import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { assertValidCodec } from "./codecs.js";
 import { assertNever, PgCanonInvariantError } from "./errors.js";
 import type { AnyScope } from "./scopes.js";
+import { assertSafeSqlFragment } from "./sql-fragment-check.js";
 import type { Graph } from "./types/graph-types.js";
 
 const UTF8 = new TextEncoder();
@@ -347,6 +348,7 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
           sql += formatExpr(interp, ctx, "predicate");
         }
       }
+      assertSafeSqlFragment(sql);
       return `(${sql.trim()})`;
     }
 

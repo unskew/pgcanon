@@ -19,6 +19,7 @@ import type {
   EffectNode,
   IdempotencyDescriptor,
   LockSpec,
+  SqlTraceEvent,
   Transition,
   TransitionContext,
 } from "./types/transition-types.js";
@@ -177,6 +178,7 @@ export async function executeLocksOnConn(
   scope: AnyScope,
   runtime: ScopeRuntimeContext,
   onBodyQuery: () => void,
+  onTrace?: (event: SqlTraceEvent) => void,
 ): Promise<
   | {
       readonly ok: true;
@@ -187,6 +189,13 @@ export async function executeLocksOnConn(
   const lockedRows: (readonly Readonly<Record<string, string | null>>[])[] = [];
   for (const lock of orderedLocks) {
     const stmt = compileLockStatement(transition.graph, lock, scope, runtime, transition.name);
+    onTrace?.({
+      operation: transition.name,
+      label: stmt.label,
+      sql: stmt.sql,
+      redactedParams: stmt.redactedParams,
+      phase: "body",
+    });
     onBodyQuery();
     const res = await conn.query<Readonly<Record<string, string | null>>>(stmt.sql, stmt.params);
     if (lock.kind === "scopeLock") {
@@ -217,6 +226,7 @@ export async function executeTransitionBody<
   lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[],
   mode: "apply" | "preview",
   onBodyQuery: () => void,
+  onTrace?: (event: SqlTraceEvent) => void,
 ): Promise<
   | { readonly kind: "applied"; readonly value: TValue }
   | { readonly kind: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> }
@@ -233,6 +243,13 @@ export async function executeTransitionBody<
     );
     let lastRows: readonly Readonly<Record<string, string | null>>[] = [];
     for (const q of queries) {
+      onTrace?.({
+        operation: transition.name,
+        label: q.label,
+        sql: q.sql,
+        redactedParams: q.redactedParams,
+        phase: "body",
+      });
       onBodyQuery();
       const res = await conn.query<Readonly<Record<string, string | null>>>(q.sql, q.params);
       lastRows = res.rows;
@@ -270,6 +287,13 @@ export async function executeTransitionBody<
         finalSelectSql,
         finalParams,
       );
+      onTrace?.({
+        operation: transition.name,
+        label: compiled.label,
+        sql: compiled.sql,
+        redactedParams: compiled.redactedParams,
+        phase: "body",
+      });
       onBodyQuery();
       const res = await conn.query<Readonly<Record<string, string | null>>>(
         compiled.sql,
@@ -382,11 +406,16 @@ export async function executeTransitionBody<
     return params.add(val, pgType, false);
   });
   const selectSql = spec.selectColumns.map((c) => `${c.sqlExpr} AS "${c.alias}"`).join(", ");
+  const rpcSql = `/* pgcanon:op=${transition.name} */\nSELECT ${selectSql}\n  FROM ${fnName}(${argPlaceholders.join(", ")})`;
+  onTrace?.({
+    operation: transition.name,
+    label: transition.name,
+    sql: rpcSql,
+    redactedParams: params.redactedParams,
+    phase: "body",
+  });
   onBodyQuery();
-  const res = await conn.query<Readonly<Record<string, string | null>>>(
-    `/* pgcanon:op=${transition.name} */\nSELECT ${selectSql}\n  FROM ${fnName}(${argPlaceholders.join(", ")})`,
-    params.params,
-  );
+  const res = await conn.query<Readonly<Record<string, string | null>>>(rpcSql, params.params);
   const row = res.rows[0];
   if (row === undefined) {
     return { kind: "rejected", reason: { kind: "NotFound" } };

@@ -43,6 +43,7 @@ export interface ReadTraceEvent {
   readonly label: string;
   readonly sql: string;
   readonly redactedParams: readonly unknown[];
+  readonly phase?: "envelope" | "body" | undefined;
 }
 
 export interface RunReadOptions {
@@ -51,6 +52,8 @@ export interface RunReadOptions {
   readonly minLsn?: string | undefined;
   /** Maximum automatic retries on `40001` read recovery / serialization conflicts (default 2). */
   readonly maxRetries?: number | undefined;
+  /** When set (`string` or `true` -> `pgcanon:<op>`), issues transaction-local `SET LOCAL application_name`. */
+  readonly applicationName?: string | boolean | undefined;
   /** Optional hook receiving redacted SQL query traces (`sensitive: true` values replaced). */
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
@@ -114,22 +117,52 @@ function assertNotSecurityBreach(error: unknown): void {
   }
 }
 
+export async function applyLocalApplicationName(
+  conn: PgConnection,
+  operation: string,
+  applicationName: string | boolean | undefined,
+  onEnvelopeQuery: () => void,
+  onTrace?: (event: ReadTraceEvent) => void,
+): Promise<void> {
+  if (applicationName === undefined || applicationName === false) return;
+  const resolved = (applicationName === true ? `pgcanon:${operation}` : applicationName).slice(
+    0,
+    63,
+  );
+  const sql = `/* pgcanon:op=${operation}.application_name */ SELECT pg_catalog.set_config('application_name', $1::text, true)`;
+  onTrace?.({
+    operation,
+    label: `${operation}.application_name`,
+    sql,
+    redactedParams: [resolved],
+    phase: "envelope",
+  });
+  onEnvelopeQuery();
+  await conn.query(sql, [resolved]);
+}
+
 export async function enterScopeOnConn(
   conn: PgConnection,
   scope: AnyScope,
   operation: string,
+  onTrace?: (event: ReadTraceEvent) => void,
 ): Promise<ScopeEntryResult | null> {
   switch (scope.kind) {
     case "user": {
+      const sql = `/* pgcanon:op=${operation}.enter_user */
+         SELECT now_utc, user_id::text AS user_id
+           FROM app.enter_user($1::uuid)`;
+      onTrace?.({
+        operation,
+        label: `${operation}.enter_user`,
+        sql,
+        redactedParams: [scope.userId],
+        phase: "envelope",
+      });
       const res = await conn.query<{
         readonly now_utc: string;
         readonly user_id: string;
-      }>(
-        `/* pgcanon:op=${operation}.enter_user */
-         SELECT now_utc, user_id::text AS user_id
-           FROM app.enter_user($1::uuid)`,
-        [scope.userId],
-      );
+      }>(sql, [scope.userId]);
       const row = res.rows[0];
       if (row === undefined) return null;
       return {
@@ -139,15 +172,20 @@ export async function enterScopeOnConn(
     }
 
     case "tenant": {
+      const sql = `/* pgcanon:op=${operation}.enter_tenant_user */
+         SELECT now_utc, actor_role
+           FROM app.enter_tenant_user($1::uuid, $2::uuid, $3::text[])`;
+      onTrace?.({
+        operation,
+        label: `${operation}.enter_tenant_user`,
+        sql,
+        redactedParams: [scope.tenantId, scope.userId, scope.requiredRoles ?? null],
+        phase: "envelope",
+      });
       const res = await conn.query<{
         readonly now_utc: string;
         readonly actor_role: string;
-      }>(
-        `/* pgcanon:op=${operation}.enter_tenant_user */
-         SELECT now_utc, actor_role
-           FROM app.enter_tenant_user($1::uuid, $2::uuid, $3::text[])`,
-        [scope.tenantId, scope.userId, scope.requiredRoles ?? null],
-      );
+      }>(sql, [scope.tenantId, scope.userId, scope.requiredRoles ?? null]);
       const row = res.rows[0];
       if (row === undefined) return null;
       return {
@@ -158,16 +196,21 @@ export async function enterScopeOnConn(
     }
 
     case "share": {
+      const sql = `/* pgcanon:op=${operation}.enter_share_token */
+         SELECT now_utc, tenant_id::text AS tenant_id, proposal_id::text AS proposal_id
+           FROM app.enter_share_token($1::text)`;
+      onTrace?.({
+        operation,
+        label: `${operation}.enter_share_token`,
+        sql,
+        redactedParams: ["[REDACTED]"],
+        phase: "envelope",
+      });
       const res = await conn.query<{
         readonly now_utc: string;
         readonly tenant_id: string;
         readonly proposal_id: string;
-      }>(
-        `/* pgcanon:op=${operation}.enter_share_token */
-         SELECT now_utc, tenant_id::text AS tenant_id, proposal_id::text AS proposal_id
-           FROM app.enter_share_token($1::text)`,
-        [scope.token],
-      );
+      }>(sql, [scope.token]);
       const row = res.rows[0];
       if (row === undefined) return null;
       return {
@@ -177,16 +220,21 @@ export async function enterScopeOnConn(
     }
 
     case "invite": {
+      const sql = `/* pgcanon:op=${operation}.enter_invitation */
+         SELECT now_utc, tenant_id::text AS tenant_id, invitation_id::text AS invitation_id
+           FROM app.enter_invitation($1::uuid, $2::text)`;
+      onTrace?.({
+        operation,
+        label: `${operation}.enter_invitation`,
+        sql,
+        redactedParams: [scope.userId, "[REDACTED]"],
+        phase: "envelope",
+      });
       const res = await conn.query<{
         readonly now_utc: string;
         readonly tenant_id: string;
         readonly invitation_id: string;
-      }>(
-        `/* pgcanon:op=${operation}.enter_invitation */
-         SELECT now_utc, tenant_id::text AS tenant_id, invitation_id::text AS invitation_id
-           FROM app.enter_invitation($1::uuid, $2::text)`,
-        [scope.userId, scope.token],
-      );
+      }>(sql, [scope.userId, scope.token]);
       const row = res.rows[0];
       if (row === undefined) return null;
       return {
@@ -331,6 +379,8 @@ async function runWithReadRetries<TValue>(
     readonly operation: string;
     readonly isolationLevel: "READ COMMITTED" | "REPEATABLE READ";
     readonly maxRetries: number;
+    readonly applicationName?: string | boolean | undefined;
+    readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
   },
   body: (
     conn: PgConnection,
@@ -353,8 +403,18 @@ async function runWithReadRetries<TValue>(
       );
       txOpen = true;
 
+      await applyLocalApplicationName(
+        conn,
+        config.operation,
+        config.applicationName,
+        () => {
+          envelopeRoundTrips += 1;
+        },
+        config.onTrace,
+      );
+
       envelopeRoundTrips += 1;
-      const entry = await enterScopeOnConn(conn, scope, config.operation);
+      const entry = await enterScopeOnConn(conn, scope, config.operation, config.onTrace);
       if (entry === null) {
         envelopeRoundTrips += 1;
         await conn.query("ROLLBACK");
@@ -472,6 +532,8 @@ export async function run<TParams, TOutput, TWire, TCard extends ProjectionCardi
       operation: projection.name,
       isolationLevel,
       maxRetries: options?.maxRetries ?? 2,
+      applicationName: options?.applicationName,
+      onTrace: options?.onTrace,
     },
     async (conn, entry, onBodyQuery) => {
       const plan = projection.compile(validScope, validatedParams, {
@@ -543,6 +605,8 @@ export async function runAll<TEntries extends RunAllEntries>(
       operation,
       isolationLevel: "REPEATABLE READ",
       maxRetries: options?.maxRetries ?? 2,
+      applicationName: options?.applicationName,
+      onTrace: options?.onTrace,
     },
     async (conn, entry, onBodyQuery) => {
       const result: Record<string, unknown> = {};

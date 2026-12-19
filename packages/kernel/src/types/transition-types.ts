@@ -151,12 +151,24 @@ export interface TransitionTestHooks {
   readonly beforeCommit?: (ctx: TransitionTestHookContext) => Promise<void>;
 }
 
+export interface SqlTraceEvent {
+  readonly operation: string;
+  readonly label: string;
+  readonly sql: string;
+  readonly redactedParams: readonly unknown[];
+  readonly phase?: "envelope" | "body" | undefined;
+}
+
 export interface TransitionRunOptions {
   /** Maximum automatic retries on `40001` / `40P01` (default 2; pass 0 for concurrency tests). */
   readonly maxRetries?: number;
   readonly lockTimeoutMs?: number;
   /** When true, reads `pg_current_wal_lsn()::text` on commit and returns `commitLsn`. */
   readonly includeCommitLsn?: boolean;
+  /** When set (`string` or `true` -> `pgcanon:<op>`), issues transaction-local `SET LOCAL application_name`. */
+  readonly applicationName?: string | boolean;
+  /** Optional hook receiving redacted SQL query traces (`sensitive: true` values replaced with `[REDACTED]`). */
+  readonly onTrace?: (event: SqlTraceEvent) => void;
   readonly testHooks?: TransitionTestHooks;
 }
 

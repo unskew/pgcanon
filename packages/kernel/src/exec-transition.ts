@@ -8,7 +8,7 @@
 import { planLockOrder } from "./compile-write.js";
 import type { PgDriver, PgLeasedConnection } from "./driver.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn, type ScopeEntryResult } from "./exec-read.js";
+import { applyLocalApplicationName, enterScopeOnConn, type ScopeEntryResult } from "./exec-read.js";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
@@ -113,12 +113,21 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         ]);
       }
 
+      await applyLocalApplicationName(
+        conn,
+        transition.name,
+        options?.applicationName,
+        onEnvelope,
+        options?.onTrace,
+      );
+
       // Phase 3: Scope entry returning DB canonical `nowUtc`.
       onEnvelope();
       const entry: ScopeEntryResult | null = await enterScopeOnConn(
         conn,
         effectiveScope,
         transition.name,
+        options?.onTrace,
       );
       if (entry === null) {
         onEnvelope();
@@ -220,6 +229,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           effectiveScope,
           entry.runtimeContext,
           onBody,
+          options?.onTrace,
         );
         if (!lockOutcome.ok) {
           onEnvelope();
@@ -243,6 +253,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         lockedRows,
         mode,
         onBody,
+        options?.onTrace,
       );
 
       if (bodyOutcome.kind === "rejected") {

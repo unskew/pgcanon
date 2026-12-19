@@ -52,6 +52,24 @@ export type {
 export { nullableField, outputShape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, isPgCodec } from "./codecs.js";
+export type { GuardCheck } from "./combinators.js";
+export {
+  anyFilter,
+  buildBulkInsertEffects,
+  chunkRows,
+  combineFilters,
+  dryRunDecide,
+  guardChain,
+  inTenant,
+  notArchived,
+  notFilter,
+  requireNonEmpty,
+  requirePositiveBigInt,
+  tenantPermissivePolicy,
+  tenantRestrictivePolicy,
+  whenFilter,
+  worldReadPolicies,
+} from "./combinators.js";
 export {
   compileCteStatement,
   compileEffect,
@@ -82,6 +100,18 @@ export {
   PgCanonInvariantError,
 } from "./errors.js";
 export type {
+  ClaimedQueueRow,
+  ClaimQueueOptions,
+  CompleteCoalescingOptions,
+  CompleteCoalescingResult,
+  CompleteQueueOptions,
+} from "./exec-queues.js";
+export {
+  claimQueueBatch,
+  completeCoalescingItem,
+  completeQueueItem,
+} from "./exec-queues.js";
+export type {
   ReadTraceEvent,
   RunAllEntries,
   RunAllEntry,
@@ -101,6 +131,8 @@ export {
 } from "./exec-receipts.js";
 export type { AtomicStep } from "./exec-transition.js";
 export { apply, atomic, can, canApply, preview, unsafeSql } from "./exec-transition.js";
+export type { ExplainOptions, ExplainQueryReport, PlanCacheMode } from "./explain.js";
+export { explain } from "./explain.js";
 export type { KeysetKeySpec, TableColumnRefs } from "./expr.js";
 export { expr, makeTableRefs } from "./expr.js";
 export {
@@ -119,6 +151,13 @@ export type {
   SelectBranchContext,
 } from "./projection.js";
 export { defineProjection } from "./projection.js";
+export type {
+  DefineFunctionProjectionSpec,
+  DefineViewProjectionSpec,
+} from "./projection-sources.js";
+export { defineFunctionProjection, defineViewProjection } from "./projection-sources.js";
+export type { ScaffoldGraphOptions, ScaffoldGraphResult } from "./scaffold-graph.js";
+export { scaffoldGraph } from "./scaffold-graph.js";
 export type {
   ActorScope,
   AnyScope,
@@ -140,6 +179,8 @@ export {
   asUser,
   isValidScope,
 } from "./scopes.js";
+export type { PgQueryParserPort } from "./sql-fragment-check.js";
+export { assertSafeSqlFragment, validateSqlFragmentWithParser } from "./sql-fragment-check.js";
 export { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 export type {
   AggregateFootprintInvariant,
@@ -233,6 +274,7 @@ export type {
   ReconcileChildRow,
   ReconcileChildrenEffectNode,
   ScopeLockSpec,
+  SqlTraceEvent,
   SqlTransitionSpec,
   Transition,
   TransitionContext,

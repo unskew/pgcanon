@@ -9,7 +9,7 @@ import { assertValidCodec, type PgCodec } from "./codecs.js";
 import { planLockOrder } from "./compile-write.js";
 import type { PgDriver } from "./driver.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn } from "./exec-read.js";
+import { applyLocalApplicationName, enterScopeOnConn } from "./exec-read.js";
 import {
   assertCounterAnchorsLocked,
   assertNotSecurityBreach,
@@ -24,6 +24,7 @@ import { validateStandardSchema } from "./types/standard-schema.js";
 import type {
   AnyTransition,
   LockSpec,
+  SqlTraceEvent,
   Transition,
   TransitionContext,
   TransitionRunResult,
@@ -44,7 +45,12 @@ export async function atomic(
   driver: PgDriver,
   scope: AnyScope,
   steps: readonly AtomicStep[],
-  options?: { readonly maxRetries?: number; readonly operation?: string },
+  options?: {
+    readonly maxRetries?: number;
+    readonly operation?: string;
+    readonly applicationName?: string | boolean;
+    readonly onTrace?: (event: SqlTraceEvent) => void;
+  },
 ): Promise<TransitionRunResult<readonly unknown[], string, string>> {
   const validScope = assertValidScope(scope);
   if (steps.length === 0) {
@@ -103,8 +109,16 @@ export async function atomic(
       );
       txOpen = true;
 
+      await applyLocalApplicationName(
+        conn,
+        opName,
+        options?.applicationName,
+        onEnvelope,
+        options?.onTrace,
+      );
+
       onEnvelope();
-      const entry = await enterScopeOnConn(conn, validScope, opName);
+      const entry = await enterScopeOnConn(conn, validScope, opName, options?.onTrace);
       if (entry === null) {
         onEnvelope();
         await conn.query("ROLLBACK");
@@ -192,6 +206,7 @@ export async function atomic(
             validScope,
             entry.runtimeContext,
             onBody,
+            options?.onTrace,
           );
           if (!res.ok) {
             onEnvelope();
@@ -256,6 +271,7 @@ export async function atomic(
           currentLockedRows,
           "apply",
           onBody,
+          options?.onTrace,
         );
         if (outcome.kind === "rejected") {
           onEnvelope();
@@ -334,7 +350,11 @@ export async function unsafeSql<TValue>(
   sql: string,
   params: readonly unknown[],
   codec: PgCodec<TValue, unknown>,
-  options?: { readonly operation?: string },
+  options?: {
+    readonly operation?: string;
+    readonly applicationName?: string | boolean;
+    readonly onTrace?: (event: SqlTraceEvent) => void;
+  },
 ): Promise<TransitionRunResult<readonly TValue[], never, never>> {
   const validScope = assertValidScope(scope);
   assertValidCodec(codec, "unsafeSql");
@@ -361,8 +381,18 @@ export async function unsafeSql<TValue>(
     );
     txOpen = true;
 
+    await applyLocalApplicationName(
+      conn,
+      operation,
+      options?.applicationName,
+      () => {
+        envelopeRoundTrips += 1;
+      },
+      options?.onTrace,
+    );
+
     envelopeRoundTrips += 1;
-    const entry = await enterScopeOnConn(conn, validScope, operation);
+    const entry = await enterScopeOnConn(conn, validScope, operation, options?.onTrace);
     if (entry === null) {
       envelopeRoundTrips += 1;
       await conn.query("ROLLBACK");
