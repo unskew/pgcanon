@@ -1,14 +1,16 @@
 /**
  * Core invariant: First-class `explain()` diagnostic runner executing
  * `EXPLAIN (ANALYZE?, BUFFERS?, FORMAT JSON)` strictly inside the verified
- * `app_web`/`app_worker` capability envelope under `READ ONLY` rollback, with
+ * `app_web`/`app_worker` capability envelope under `READ ONLY` rollback (system
+ * scope attaches a pre-committed audit ticket, so the audit row survives the
+ * diagnostic `ROLLBACK`), with
  * `plan_cache_mode` control (`force_custom_plan` | `force_generic_plan`) and
  * structured index / sequential-scan / buffer metrics.
  */
 
 import type { PgDriver } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn } from "./exec-read.js";
+import { isConnectionLossError, PgCanonInvariantError } from "./errors.js";
+import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "./exec-read.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   CompiledSqlQuery,
@@ -147,13 +149,19 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
   let destroy = false;
 
   try {
-    const accessMode = validScope.kind === "system" ? "READ WRITE" : "READ ONLY";
+    const operation = `${projection.name}.explain`;
+    // U3: system scope issues the audit ticket pre-BEGIN (committed), then attaches it
+    // inside the READ ONLY diagnostic transaction; ROLLBACK can no longer erase it.
+    const plan = await prepareScopedTransaction(driver, conn, validScope, operation, {
+      readOnly: true,
+      onEnvelopeQuery: () => {},
+    });
     await conn.query(
-      `/* pgcanon:op=${projection.name}.explain */ BEGIN ISOLATION LEVEL READ COMMITTED ${accessMode}`,
+      `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
     );
     txOpen = true;
 
-    const entry = await enterScopeOnConn(conn, validScope, `${projection.name}.explain`);
+    const entry = await enterScopeOnConn(conn, validScope, operation, undefined, plan.ticket);
     if (entry === null) {
       await conn.query("ROLLBACK");
       txOpen = false;
@@ -184,7 +192,14 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
 
     return summarizePlan(rootQuery, res.rows[0]?.["QUERY PLAN"] ?? "[]");
   } catch (error) {
-    if (txOpen) {
+    const breach = securityBreachToThrow(error);
+    if (breach !== undefined) {
+      destroy = true;
+      throw breach;
+    }
+    if (isConnectionLossError(error)) {
+      destroy = true;
+    } else if (txOpen) {
       await conn.query("ROLLBACK").catch(() => {
         destroy = true;
       });

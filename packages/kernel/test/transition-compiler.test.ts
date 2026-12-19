@@ -8,11 +8,19 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { compareCodePoints } from "../src/canonical-json.js";
+import { isConnectionLossError, isSecurityBreachError } from "../src/errors.js";
+import { computeCommandFingerprint } from "../src/exec-receipts.js";
+import { assertCounterAnchorsLocked, resolveReceiptStore } from "../src/exec-transition-core.js";
 import {
   apply,
   asSystem,
   asTenant,
   asUser,
+  atomic,
+  can,
+  canApply,
+  canonicalJsonStringify,
   codecs,
   col,
   compileCteStatement,
@@ -24,6 +32,7 @@ import {
   deriveLockStrength,
   expr,
   isPgCanonInvariantError,
+  isPgDatabaseError,
   lockedTransition,
   nullableField,
   outputShape,
@@ -31,8 +40,11 @@ import {
   type PgLeasedConnection,
   planLockOrder,
   preview,
+  type SqlTraceEvent,
   sqlTransition,
+  unsafeSql,
 } from "../src/index.js";
+import { validateStandardSchema } from "../src/types/standard-schema.js";
 
 function expectInvariantCode(fn: () => unknown, code: string): void {
   try {
@@ -747,43 +759,67 @@ describe("Iteration 3: write compiler, lock planner & fail-closed AST assertions
   });
 });
 
+type FakeQueryResult = {
+  readonly rows: readonly Record<string, unknown>[];
+  readonly rowCount: number;
+  readonly command?: string;
+};
+
+/** PostgreSQL-like command tag inference for the in-memory fake driver. */
+function inferCommandTag(sql: string): string {
+  const stripped = sql.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+  const verb = stripped.split(/\s+/)[0]?.toUpperCase() ?? "";
+  return verb === "WITH" ? "SELECT" : verb;
+}
+
+function makeFakeDriver(
+  handler: (
+    sql: string,
+    params: readonly unknown[] | undefined,
+    attemptIdx: number,
+  ) => Promise<FakeQueryResult>,
+): {
+  readonly driver: PgDriver;
+  readonly queries: string[];
+  readonly calls: { readonly sql: string; readonly params: readonly unknown[] | undefined }[];
+  readonly destroyed: boolean[];
+} {
+  const queries: string[] = [];
+  const calls: { readonly sql: string; readonly params: readonly unknown[] | undefined }[] = [];
+  const destroyed: boolean[] = [];
+  let connCount = 0;
+
+  const run = async (sql: string, params: readonly unknown[] | undefined, attempt: number) => {
+    queries.push(sql);
+    calls.push({ sql, params });
+    const res = await handler(sql, params, attempt);
+    return { command: inferCommandTag(sql), ...res };
+  };
+
+  const driver: PgDriver = {
+    async query<TRow>(sql: string, params?: readonly unknown[]) {
+      const res = await run(sql, params, connCount);
+      return res as unknown as { readonly rows: readonly TRow[]; readonly rowCount: number };
+    },
+    async connect(): Promise<PgLeasedConnection> {
+      const myAttempt = connCount;
+      connCount += 1;
+      return {
+        async query<TRow>(sql: string, params?: readonly unknown[]) {
+          const res = await run(sql, params, myAttempt);
+          return res as unknown as { readonly rows: readonly TRow[]; readonly rowCount: number };
+        },
+        release(destroy?: boolean) {
+          destroyed.push(destroy === true);
+        },
+      };
+    },
+    async close() {},
+  };
+  return { driver, queries, calls, destroyed };
+}
+
 describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fake PgDriver)", () => {
-  function makeFakeDriver(
-    handler: (
-      sql: string,
-      params: readonly unknown[] | undefined,
-      attemptIdx: number,
-    ) => Promise<{ readonly rows: readonly Record<string, unknown>[]; readonly rowCount: number }>,
-  ): { readonly driver: PgDriver; readonly queries: string[]; readonly destroyed: boolean[] } {
-    const queries: string[] = [];
-    const destroyed: boolean[] = [];
-    let connCount = 0;
-
-    const driver: PgDriver = {
-      async query<TRow>(sql: string, params?: readonly unknown[]) {
-        queries.push(sql);
-        const res = await handler(sql, params, connCount);
-        return res as { readonly rows: readonly TRow[]; readonly rowCount: number };
-      },
-      async connect(): Promise<PgLeasedConnection> {
-        const myAttempt = connCount;
-        connCount += 1;
-        return {
-          async query<TRow>(sql: string, params?: readonly unknown[]) {
-            queries.push(sql);
-            const res = await handler(sql, params, myAttempt);
-            return res as { readonly rows: readonly TRow[]; readonly rowCount: number };
-          },
-          release(destroy?: boolean) {
-            destroyed.push(destroy === true);
-          },
-        };
-      },
-      async close() {},
-    };
-    return { driver, queries, destroyed };
-  }
-
   it("rejects async decide() in lockedTransition and missing counter anchor lock", async () => {
     const { driver } = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_tenant_user")) {
@@ -991,5 +1027,748 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
       () => apply(pgcMock.driver, tr, asTenant(TENANT_ID, USER_ID), {}, { maxRetries: 2 }),
       "PGC01",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Audit remediation (executors): D1, D2, D7, D8, D10, D12, D13, U2, U6, U7, L4, L10
+// ---------------------------------------------------------------------------
+
+const NOW = "2026-01-01T00:00:00.000000Z";
+const AUDIT_ID = "01950000-0000-7000-8000-0000000000a1";
+
+function tenantEntry(role: string): FakeQueryResult {
+  return { rows: [{ now_utc: NOW, actor_role: role }], rowCount: 1 };
+}
+
+const EMPTY: FakeQueryResult = { rows: [], rowCount: 0 };
+
+const okShape = outputShape({ ok: codecs.boolean });
+
+describe("Audit remediation: requiredRoles intersection (D1) and system-scope audit entry (U6/U3)", () => {
+  const ownerOnly = sqlTransition(testGraph, {
+    name: "d1.owner_only",
+    scopes: ["tenant"],
+    requiredRoles: ["owner"],
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async () => ({ kind: "applied", value: { ok: true } }),
+  });
+
+  it("intersects caller requireRole(...) with transition.requiredRoles across apply, preview, can and canApply", async () => {
+    // Middleware-style broad requireRole must NOT override the owner-only transition.
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("member") : EMPTY,
+    );
+    const broad = asTenant(TENANT_ID, USER_ID).requireRole("owner", "member", "viewer");
+    for (const verb of [apply, preview] as const) {
+      const res = await verb(fake.driver, ownerOnly, broad, {});
+      expect(res.status).toBe("rejected");
+      if (res.status === "rejected") expect(res.reason).toEqual({ kind: "Forbidden" });
+    }
+    const entryCalls = fake.calls.filter((c) => c.sql.includes("app.enter_tenant_user"));
+    expect(entryCalls).toHaveLength(2);
+    for (const call of entryCalls) expect(call.params?.[2]).toEqual(["owner"]);
+    expect(fake.queries).not.toContain("COMMIT");
+
+    const canRes = await can(fake.driver, ownerOnly, broad, {});
+    expect(canRes.status === "ok" && canRes.value).toEqual({
+      allowed: false,
+      reason: { kind: "Forbidden" },
+    });
+    const canApplyRes = await canApply(fake.driver, ownerOnly, broad, {});
+    expect(canApplyRes.allowed).toBe(false);
+    expect(canApplyRes.reasons).toEqual([{ kind: "Forbidden" }]);
+
+    // Disjoint caller roles -> Forbidden with ZERO round-trips.
+    const disjoint = makeFakeDriver(async () => EMPTY);
+    const viewerOnly = asTenant(TENANT_ID, USER_ID).requireRole("viewer");
+    const disjointRes = await apply(disjoint.driver, ownerOnly, viewerOnly, {});
+    expect(disjointRes.status === "rejected" && disjointRes.reason).toEqual({ kind: "Forbidden" });
+    expect(disjointRes.metrics).toEqual({ envelopeRoundTrips: 0, bodyRoundTrips: 0 });
+    expect(disjoint.queries).toHaveLength(0);
+
+    // Owner passes.
+    const owner = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    const ok = await apply(owner.driver, ownerOnly, broad, {});
+    expect(ok.status).toBe("applied");
+  });
+
+  const systemTr = sqlTransition(testGraph, {
+    name: "u6.system_check",
+    scopes: ["system"],
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async () => ({ kind: "applied", value: { ok: true } }),
+    evaluateCan: async () => ({ allowed: true }),
+  });
+  const systemScope = asSystem("ops-bot").forTenant(TENANT_ID, "incident-42");
+
+  function twoStepHandler(failAttachOnAttempt?: number) {
+    return async (sql: string, _p: readonly unknown[] | undefined, attempt: number) => {
+      if (sql.includes("system_audit.probe")) {
+        return { rows: [{ two_step: "true" }], rowCount: 1 };
+      }
+      if (sql.includes("app.issue_system_audit")) {
+        return { rows: [{ audit_id: AUDIT_ID, proof: "secret-proof-hmac" }], rowCount: 1 };
+      }
+      if (sql.includes("app.attach_system_audit")) {
+        if (attempt === failAttachOnAttempt) {
+          throw Object.assign(new Error("could not serialize"), { code: "40001" });
+        }
+        return {
+          rows: [{ now_utc: NOW, tenant_id: TENANT_ID, actor: "ops-bot", audit_id: AUDIT_ID }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("enter_tenant_system")) {
+        throw new Error("legacy entry must not be used under the 2-step protocol");
+      }
+      return EMPTY;
+    };
+  }
+
+  it("can()/canApply() under system scope: pre-BEGIN issue_system_audit + READ ONLY attach (no 25006)", async () => {
+    const fake = makeFakeDriver(twoStepHandler());
+    const res = await can(fake.driver, systemTr, systemScope, {});
+    expect(res.status === "ok" && res.value).toEqual({ allowed: true });
+    const issueIdx = fake.queries.findIndex((q) => q.includes("FROM app.issue_system_audit("));
+    const beginIdx = fake.queries.findIndex((q) => q.includes("BEGIN"));
+    const attachIdx = fake.queries.findIndex((q) => q.includes("FROM app.attach_system_audit("));
+    expect(issueIdx).toBeGreaterThanOrEqual(0);
+    expect(issueIdx).toBeLessThan(beginIdx);
+    expect(fake.queries[beginIdx]).toContain("READ COMMITTED READ ONLY");
+    expect(attachIdx).toBeGreaterThan(beginIdx);
+    const attachCall = fake.calls[attachIdx];
+    expect(attachCall?.params).toEqual([TENANT_ID, "ops-bot", AUDIT_ID, "secret-proof-hmac"]);
+
+    const canApplyRes = await canApply(fake.driver, systemTr, systemScope, {});
+    expect(canApplyRes.allowed).toBe(true);
+  });
+
+  it("apply() under system scope issues ONE committed audit ticket reused across retries and redacts the proof in traces", async () => {
+    const fake = makeFakeDriver(twoStepHandler(0));
+    const traces: SqlTraceEvent[] = [];
+    const res = await apply(
+      fake.driver,
+      systemTr,
+      systemScope,
+      {},
+      {
+        maxRetries: 1,
+        onTrace: (e) => traces.push(e),
+      },
+    );
+    expect(res.status).toBe("applied");
+    expect(fake.queries.filter((q) => q.includes("FROM app.issue_system_audit("))).toHaveLength(1);
+    expect(fake.queries.filter((q) => q.includes("FROM app.attach_system_audit("))).toHaveLength(2);
+    const attachTraces = traces.filter((t) => t.label.endsWith(".attach_system_audit"));
+    expect(attachTraces.length).toBeGreaterThan(0);
+    for (const t of attachTraces) expect(t.redactedParams[3]).toBe("[REDACTED]");
+    expect(JSON.stringify(traces)).not.toContain("secret-proof-hmac");
+    expect(traces.some((t) => t.label.endsWith(".issue_system_audit"))).toBe(true);
+  });
+
+  it("legacy in-tx enter_tenant_system protocol forces READ WRITE for can() (bridge until the migration lands)", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("system_audit.probe")) return { rows: [{ two_step: "false" }], rowCount: 1 };
+      if (sql.includes("enter_tenant_system")) {
+        return { rows: [{ now_utc: NOW, audit_id: AUDIT_ID }], rowCount: 1 };
+      }
+      return EMPTY;
+    });
+    const res = await can(fake.driver, systemTr, systemScope, {});
+    expect(res.status).toBe("ok");
+    expect(fake.queries.find((q) => q.includes("BEGIN"))).toContain("READ WRITE");
+    expect(fake.queries.some((q) => q.includes("FROM app.issue_system_audit("))).toBe(false);
+  });
+
+  it("emits onTrace events for worker, guest and actor scope entries", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (
+        sql.includes("enter_worker") ||
+        sql.includes("enter_guest") ||
+        sql.includes("enter_actor")
+      ) {
+        return { rows: [{ now_utc: NOW }], rowCount: 1 };
+      }
+      return EMPTY;
+    });
+    const { asActor, asGuest, enterScopeOnConn } = await import("../src/index.js");
+    const traces: SqlTraceEvent[] = [];
+    const conn = await fake.driver.connect();
+    try {
+      await enterScopeOnConn(conn, asSystem("bg-job"), "op.worker", (e) => traces.push(e));
+      await enterScopeOnConn(conn, asGuest(), "op.guest", (e) => traces.push(e));
+      await enterScopeOnConn(conn, asActor(USER_ID), "op.actor", (e) => traces.push(e));
+    } finally {
+      conn.release();
+    }
+    expect(traces.map((t) => t.label)).toEqual([
+      "op.worker.enter_worker",
+      "op.guest.enter_guest",
+      "op.actor.enter_actor",
+    ]);
+  });
+});
+
+describe("Audit remediation: connection poisoning, COMMIT tag, connection-loss classification, commitLsn (U2, U7, D10, D12)", () => {
+  const simple = sqlTransition(testGraph, {
+    name: "u7.simple",
+    scopes: ["tenant"],
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async () => ({ kind: "applied", value: { ok: true } }),
+  });
+  const scope = asTenant(TENANT_ID, USER_ID);
+
+  it("PGCxx security breaches destroy the connection (never released back with an aborted tx)", async () => {
+    const pgc = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) {
+        throw Object.assign(new Error("tenant already entered"), { code: "PGC01" });
+      }
+      return EMPTY;
+    });
+    await expectAsyncInvariantCode(() => apply(pgc.driver, simple, scope, {}), "PGC01");
+    expect(pgc.destroyed).toEqual([true]);
+    expect(pgc.queries).not.toContain("ROLLBACK");
+
+    await expectAsyncInvariantCode(() => can(pgc.driver, simple, scope, {}), "PGC01");
+    expect(pgc.destroyed).toEqual([true, true]);
+
+    expect(isSecurityBreachError(Object.assign(new Error("x"), { code: "PGC01" }))).toBe(true);
+    expect(isSecurityBreachError(Object.assign(new Error("x"), { code: "40001" }))).toBe(false);
+  });
+
+  it("COMMIT answered with tag ROLLBACK fails closed (PGCANON_UNEXPECTED_COMMIT_TAG)", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql === "COMMIT") return { rows: [], rowCount: 0, command: "ROLLBACK" };
+      return EMPTY;
+    });
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, simple, scope, {}),
+      "PGCANON_UNEXPECTED_COMMIT_TAG",
+    );
+    await expectAsyncInvariantCode(
+      () => atomic(fake.driver, scope, [[simple as never, {}]]),
+      "PGCANON_UNEXPECTED_COMMIT_TAG",
+    );
+    await expectAsyncInvariantCode(
+      () => unsafeSql(fake.driver, scope, "SELECT 1::text", [], codecs.text),
+      "PGCANON_UNEXPECTED_COMMIT_TAG",
+    );
+  });
+
+  it("a statement failure swallowed inside execute() poisons the context and can never report applied", async () => {
+    const swallowing = sqlTransition(testGraph, {
+      name: "u7.swallow",
+      scopes: ["tenant"],
+      touchesTables: ["tenants"],
+      output: okShape,
+      onConstraint: { tenants_last_owner: "LastOwner" },
+      execute: async ({ runEffect }) => {
+        try {
+          await runEffect({
+            kind: "update",
+            table: "tenants",
+            set: { name: "x" },
+            where: { id: TENANT_ID },
+          });
+        } catch {
+          // Author bug: swallow the failure and claim success.
+        }
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("UPDATE public.tenants")) {
+        throw Object.assign(new Error("check violation"), {
+          code: "23514",
+          constraint: "tenants_last_owner",
+        });
+      }
+      return EMPTY;
+    });
+    const res = await apply(fake.driver, swallowing, scope, {});
+    expect(res.status).toBe("rejected");
+    if (res.status === "rejected") {
+      expect(res.reason).toEqual({
+        kind: "ConstraintViolation",
+        code: "LastOwner",
+        constraint: "tenants_last_owner",
+      });
+    }
+    expect(fake.queries).not.toContain("COMMIT");
+    expect(fake.queries).toContain("ROLLBACK");
+  });
+
+  it("classifies EPIPE/ECONNRESET as connection loss (never a SQLSTATE): CommitUnknown after COMMIT, ConnectionLost before", async () => {
+    const epipe = Object.assign(new Error("write EPIPE"), {
+      code: "EPIPE",
+      errno: -32,
+      syscall: "write",
+    });
+    expect(isPgDatabaseError(epipe)).toBe(false);
+    expect(isPgDatabaseError(Object.assign(new Error("bare"), { code: "EPIPE" }))).toBe(false);
+    expect(isPgDatabaseError(Object.assign(new Error("ser"), { code: "40001" }))).toBe(true);
+    expect(isPgDatabaseError(Object.assign(new Error("lower"), { code: "abcde" }))).toBe(false);
+    expect(isConnectionLossError(epipe)).toBe(true);
+    expect(isConnectionLossError(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe(
+      true,
+    );
+    expect(isConnectionLossError(new Error("invalid socket option in user parser"))).toBe(false);
+    expect(isConnectionLossError(Object.assign(new Error("admin"), { code: "57P01" }))).toBe(true);
+
+    const postCommit = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql === "COMMIT") throw epipe;
+      return EMPTY;
+    });
+    const post = await apply(postCommit.driver, simple, scope, {}, { maxRetries: 2 });
+    expect(post.status === "rejected" && post.reason).toEqual({ kind: "CommitUnknown" });
+    expect(postCommit.destroyed).toEqual([true]);
+
+    const preCommit = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) throw epipe;
+      return EMPTY;
+    });
+    const pre = await apply(preCommit.driver, simple, scope, {}, { maxRetries: 1 });
+    expect(pre.status === "rejected" && pre.reason).toEqual({ kind: "ConnectionLost" });
+    expect(preCommit.destroyed).toEqual([true, true]);
+  });
+
+  it("reads commitLsn AFTER COMMIT on the same connection", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("pg_current_wal_lsn")) return { rows: [{ lsn: "0/16B3740" }], rowCount: 1 };
+      return EMPTY;
+    });
+    const res = await apply(fake.driver, simple, scope, {}, { includeCommitLsn: true });
+    expect(res.status === "applied" && res.commitLsn).toBe("0/16B3740");
+    const commitIdx = fake.queries.indexOf("COMMIT");
+    const lsnIdx = fake.queries.findIndex((q) => q.includes("pg_current_wal_lsn"));
+    expect(commitIdx).toBeGreaterThanOrEqual(0);
+    expect(lsnIdx).toBeGreaterThan(commitIdx);
+  });
+});
+
+describe("Audit remediation: canonical JSON (D8) and Standard Schema (L10)", () => {
+  it("rejects non-plain objects, the reserved bigint tag key, and sorts keys by code point", () => {
+    for (const bad of [
+      { at: new Date(0) },
+      { m: new Map([["a", 1]]) },
+      { s: new Set([1]) },
+      { r: /x/ },
+      {
+        c: new (class Point {
+          readonly x = 1;
+        })(),
+      },
+      { b: new Uint8Array([1]) },
+      { n: Object(1) as unknown },
+    ]) {
+      expectInvariantCode(() => canonicalJsonStringify(bad), "PGCANON_NON_PLAIN_CANONICAL_JSON");
+    }
+    // Commands differing only by a Date can no longer collide on `{}`.
+    expectInvariantCode(
+      () => canonicalJsonStringify({ $pgcanon_bigint: "1" }),
+      "PGCANON_RESERVED_CANONICAL_KEY",
+    );
+    expect(canonicalJsonStringify(1n)).toBe('{"$pgcanon_bigint":"1"}');
+    expect(canonicalJsonStringify({ a: 1n })).toBe('{"a":{"$pgcanon_bigint":"1"}}');
+    const sparse: unknown[] = [1];
+    sparse[2] = 3;
+    expectInvariantCode(() => canonicalJsonStringify(sparse), "PGCANON_UNDEFINED_CANONICAL_JSON");
+
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { b: 2, a: 1 });
+    expect(canonicalJsonStringify(nullProto)).toBe('{"a":1,"b":2}');
+
+    // U+FFFF (BMP) sorts BEFORE U+1F600 by code point; UTF-16 code-unit sort inverts them.
+    const emoji = "\u{1F600}";
+    const bmpMax = "\uFFFF";
+    expect([emoji, bmpMax].sort()).toEqual([emoji, bmpMax]);
+    expect([emoji, bmpMax].sort(compareCodePoints)).toEqual([bmpMax, emoji]);
+    expect(canonicalJsonStringify({ [emoji]: 1, [bmpMax]: 2 })).toBe(
+      `{${JSON.stringify(bmpMax)}:2,${JSON.stringify(emoji)}:1}`,
+    );
+  });
+
+  it("never treats { issues: [] } (or a value-less result) as a successful validation", async () => {
+    const emptyIssues = {
+      "~standard": { version: 1 as const, vendor: "t", validate: () => ({ issues: [] }) },
+    };
+    const res = await validateStandardSchema(emptyIssues, { a: 1 });
+    expect(res.ok).toBe(false);
+    const noValue = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "t",
+        validate: () => ({}) as unknown as { readonly value: unknown },
+      },
+    };
+    expect((await validateStandardSchema(noValue, 1)).ok).toBe(false);
+    const good = {
+      "~standard": { version: 1 as const, vendor: "t", validate: (v: unknown) => ({ value: v }) },
+    };
+    expect(await validateStandardSchema(good, 7)).toEqual({ ok: true, value: 7 });
+  });
+});
+
+describe("Audit remediation: anchors, OCC, touched tables, scopeLock defaults, unsafeSql trace (D5/D13/M6/L4)", () => {
+  const scope = asTenant(TENANT_ID, USER_ID);
+
+  it("defaults scopeLock assertExactlyOne to true and requires write strength on counter anchors", async () => {
+    const tr = lockedTransition(testGraph, {
+      name: "d13.default_cardinality",
+      scopes: ["tenant"],
+      touchesTables: ["tenant_members"],
+      output: okShape,
+      locks: () => [{ kind: "scopeLock", table: "tenants", where: { id: TENANT_ID } }],
+      loadState: async () => ({}),
+      decide: () => ({ kind: "notFound" }),
+    });
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, tr, scope, {}),
+      "PGCANON_ANCHOR_LOCK_CARDINALITY",
+    );
+
+    const weak = lockedTransition(testGraph, {
+      name: "d13.weak_anchor",
+      scopes: ["tenant"],
+      touchesTables: ["tenant_members"],
+      output: okShape,
+      locks: () => [
+        { kind: "scopeLock", table: "tenants", where: { id: TENANT_ID }, strength: "FOR SHARE" },
+      ],
+      loadState: async () => ({}),
+      decide: () => ({ kind: "notFound" }),
+    });
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, weak, scope, {}),
+      "PGCANON_WEAK_ANCHOR_LOCK",
+    );
+  });
+
+  it("verifies footprint anchors generically: exact declared advisory key, exclusive for aggregate-root writers", () => {
+    const fpGraph = defineGraph({
+      tenants: testGraph.tables.tenants,
+      proposals: testGraph.tables.proposals,
+      proposal_lines: testGraph.tables.proposal_lines,
+    }).invariants([
+      {
+        kind: "footprint",
+        name: "proposal_seal",
+        anchor: "advisory:fp:seal:<tenant_id>",
+        covers: ["proposals", "proposal_lines"],
+        errorCode: "nothingToSeal",
+      },
+    ]);
+    const mk = (name: string, touches: readonly string[]) =>
+      sqlTransition(fpGraph, {
+        name,
+        scopes: ["tenant"],
+        touchesTables: touches,
+        output: okShape,
+        execute: async () => ({ kind: "applied", value: { ok: true } }),
+      });
+    const root = mk("fp.root", ["proposals"]);
+    const leaf = mk("fp.leaf", ["proposal_lines"]);
+    const runtime = { tenantId: TENANT_ID, userId: USER_ID };
+    const key = `fp:seal:${TENANT_ID}`;
+
+    expectInvariantCode(
+      () => assertCounterAnchorsLocked(leaf, [], "tenant", runtime),
+      "PGCANON_MISSING_FOOTPRINT_ANCHOR",
+    );
+    expectInvariantCode(
+      () =>
+        assertCounterAnchorsLocked(
+          leaf,
+          [{ kind: "advisoryLock", key: "fp:seal:some-other-tenant" }],
+          "tenant",
+          runtime,
+        ),
+      "PGCANON_MISSING_FOOTPRINT_ANCHOR",
+    );
+    expectInvariantCode(
+      () =>
+        assertCounterAnchorsLocked(
+          root,
+          [{ kind: "advisoryLock", key, shared: true }],
+          "tenant",
+          runtime,
+        ),
+      "PGCANON_SHARED_FOOTPRINT_ANCHOR",
+    );
+    expect(() =>
+      assertCounterAnchorsLocked(
+        leaf,
+        [{ kind: "advisoryLock", key, shared: true }],
+        "tenant",
+        runtime,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertCounterAnchorsLocked(root, [{ kind: "advisoryLock", key }], "tenant", runtime),
+    ).not.toThrow();
+    expect(() =>
+      assertCounterAnchorsLocked(root, [], "tenant", runtime, "SERIALIZABLE"),
+    ).not.toThrow();
+    expectInvariantCode(
+      () => assertCounterAnchorsLocked(root, [{ kind: "advisoryLock", key }], "tenant", {}),
+      "PGCANON_FOOTPRINT_ANCHOR_TEMPLATE",
+    );
+  });
+
+  it("rejects effects on tables outside touchesTables", async () => {
+    const tr = sqlTransition(testGraph, {
+      name: "d5.undeclared_touch",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect }) => {
+        await runEffect({
+          kind: "update",
+          table: "proposal_lines",
+          set: { description: "x" },
+          where: { id: ID_A },
+        });
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, tr, scope, {}),
+      "PGCANON_UNDECLARED_TOUCH",
+    );
+    expect(fake.queries.some((q) => q.includes("UPDATE public.proposal_lines"))).toBe(false);
+  });
+
+  it("maps a zero-row expectedVersion update to StaleVersion (even if execute() swallows it), or NotFound", async () => {
+    const tr = sqlTransition(testGraph, {
+      name: "m6.occ",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect }) => {
+        try {
+          await runEffect({
+            kind: "update",
+            table: "proposals",
+            set: { title: "New" },
+            where: { id: ID_A },
+            expectedVersion: { column: "version", value: 1 },
+          });
+        } catch {
+          // Author swallowed the OCC miss.
+        }
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    let currentRows: FakeQueryResult = { rows: [{ version: "3" }], rowCount: 1 };
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("stale_version")) return currentRows;
+      if (sql.includes("UPDATE public.proposals")) return EMPTY;
+      return EMPTY;
+    });
+    const stale = await apply(fake.driver, tr, scope, {});
+    expect(stale.status === "rejected" && stale.reason).toEqual({
+      kind: "StaleVersion",
+      expected: 1,
+      current: 3,
+    });
+    expect(fake.queries).not.toContain("COMMIT");
+
+    currentRows = EMPTY;
+    const missing = await apply(fake.driver, tr, scope, {});
+    expect(missing.status === "rejected" && missing.reason).toEqual({ kind: "NotFound" });
+  });
+
+  it("traces the unsafeSql body with every parameter redacted", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("secret_lookup")) return { rows: [{ v: "hello" }], rowCount: 1 };
+      return EMPTY;
+    });
+    const traces: SqlTraceEvent[] = [];
+    const res = await unsafeSql(
+      fake.driver,
+      scope,
+      "SELECT 'hello'::text AS v /* secret_lookup */ WHERE $1::text IS NOT NULL",
+      ["alice@example.com"],
+      codecs.text,
+      { operation: "l4.unsafe", onTrace: (e) => traces.push(e) },
+    );
+    expect(res.status === "applied" && res.value).toEqual(["hello"]);
+    const body = traces.find((t) => t.phase === "body");
+    expect(body?.sql).toContain("secret_lookup");
+    expect(body?.redactedParams).toEqual(["[REDACTED]"]);
+    expect(JSON.stringify(traces)).not.toContain("alice@example.com");
+  });
+});
+
+describe("Audit remediation: atomic isolation + shared receipts (D2) and receipt protocol (D7)", () => {
+  const scope = asTenant(TENANT_ID, USER_ID);
+  const rcStep = sqlTransition(testGraph, {
+    name: "d2.rc_step",
+    scopes: ["tenant"],
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async () => ({ kind: "applied", value: { ok: true } }),
+  });
+  const serializableStep = sqlTransition(testGraph, {
+    name: "d2.serializable_step",
+    scopes: ["tenant"],
+    isolation: "SERIALIZABLE",
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async () => ({ kind: "applied", value: { ok: true } }),
+  });
+  const keyedStep = (key: string) =>
+    sqlTransition(testGraph, {
+      name: `d2.keyed_${key}`,
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      idempotency: () => ({ key, canonicalInput: { k: key } }),
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+
+  it("runs SERIALIZABLE when any step requires it", async () => {
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    const res = await atomic(fake.driver, scope, [
+      [rcStep as never, {}],
+      [serializableStep as never, {}],
+    ]);
+    expect(res.status).toBe("applied");
+    expect(fake.queries.find((q) => q.includes("BEGIN"))).toContain(
+      "BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE",
+    );
+  });
+
+  it("executes the shared receipt protocol for keyed steps, replays, and fails closed on conflicting descriptors", async () => {
+    const step = keyedStep("k1");
+    let stored: FakeQueryResult = EMPTY;
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("receipt.lookup")) return stored;
+      if (sql.includes("receipt.insert")) return { rows: [{ id: ID_B }], rowCount: 1 };
+      return EMPTY;
+    });
+    const first = await atomic(fake.driver, scope, [
+      [step as never, {}],
+      [rcStep as never, {}],
+    ]);
+    expect(first.status === "applied" && first.receiptId).toBe(ID_B);
+    expect(fake.queries.some((q) => q.includes("receipt.advisory_lock"))).toBe(true);
+    expect(fake.queries.some((q) => q.includes("receipt.lookup"))).toBe(true);
+    expect(fake.queries.some((q) => q.includes("receipt.insert"))).toBe(true);
+    const insertCall = fake.calls.find((c) => c.sql.includes("receipt.insert"));
+    expect(insertCall?.params?.[3]).toBe("atomic(d2.keyed_k1+d2.rc_step)");
+    expect(JSON.parse(String(insertCall?.params?.[8]))).toEqual([{ ok: true }, { ok: true }]);
+
+    stored = {
+      rows: [
+        {
+          id: ID_B,
+          command_fingerprint: computeCommandFingerprint({ k: "k1" }),
+          fingerprint_version: "1",
+          outcome_schema_version: "1",
+          outcome_json: JSON.stringify([{ ok: true }, { ok: true }]),
+        },
+      ],
+      rowCount: 1,
+    };
+    const replay = await atomic(fake.driver, scope, [
+      [step as never, {}],
+      [rcStep as never, {}],
+    ]);
+    expect(replay.status).toBe("replayed");
+    if (replay.status === "replayed") {
+      expect(replay.value).toEqual([{ ok: true }, { ok: true }]);
+      expect(replay.receiptId).toBe(ID_B);
+    }
+
+    await expectAsyncInvariantCode(
+      () =>
+        atomic(fake.driver, scope, [
+          [keyedStep("k1") as never, {}],
+          [keyedStep("k2") as never, {}],
+        ]),
+      "PGCANON_ATOMIC_IDEMPOTENCY_CONFLICT",
+    );
+    await expectAsyncInvariantCode(
+      () =>
+        atomic(fake.driver, scope, [[keyedStep("k1") as never, {}]], {
+          idempotency: { key: "other", canonicalInput: {} },
+        }),
+      "PGCANON_ATOMIC_IDEMPOTENCY_CONFLICT",
+    );
+  });
+
+  it("retries on 23505 command_receipts_idempotency_unique and fails closed on outcome_schema_version mismatch", async () => {
+    expect(resolveReceiptStore(testGraph)).toEqual({
+      table: "public.command_receipts",
+      uniqueConstraint: "command_receipts_idempotency_unique",
+    });
+    const step = keyedStep("race");
+    const replayRow = {
+      id: ID_B,
+      command_fingerprint: computeCommandFingerprint({ k: "race" }),
+      fingerprint_version: "1",
+      outcome_schema_version: "1",
+      outcome_json: JSON.stringify({ ok: true }),
+    };
+    const race = makeFakeDriver(async (sql, _p, attempt) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("receipt.lookup")) {
+        return attempt === 0 ? EMPTY : { rows: [replayRow], rowCount: 1 };
+      }
+      if (sql.includes("receipt.insert")) {
+        throw Object.assign(new Error("duplicate key"), {
+          code: "23505",
+          constraint: "command_receipts_idempotency_unique",
+        });
+      }
+      return EMPTY;
+    });
+    const raced = await apply(race.driver, step, scope, {}, { maxRetries: 1 });
+    expect(raced.status).toBe("replayed");
+
+    const versioned = sqlTransition(testGraph, {
+      name: "d7.versioned",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      idempotency: () => ({ key: "v", canonicalInput: { k: "v" }, outcomeSchemaVersion: 2 }),
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const mismatch = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("receipt.lookup")) {
+        return {
+          rows: [{ ...replayRow, command_fingerprint: computeCommandFingerprint({ k: "v" }) }],
+          rowCount: 1,
+        };
+      }
+      return EMPTY;
+    });
+    await expectAsyncInvariantCode(
+      () => apply(mismatch.driver, versioned, scope, {}),
+      "PGCANON_RECEIPT_SCHEMA_MISMATCH",
+    );
+    expect(mismatch.queries).toContain("ROLLBACK");
   });
 });

@@ -10,6 +10,13 @@ import { PgCanonInvariantError } from "./errors.js";
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
   readonly rowCount: number | null;
+  /**
+   * PostgreSQL command tag verb (`SELECT`, `UPDATE`, `COMMIT`, `ROLLBACK`, ...).
+   * Executors verify `COMMIT` answered `COMMIT` (PostgreSQL answers `ROLLBACK`
+   * without raising when the transaction was already aborted). Adapters that omit
+   * it make every commit fail closed with `PGCANON_UNEXPECTED_COMMIT_TAG`.
+   */
+  readonly command?: string | undefined;
 }
 
 export interface PgStatement {
@@ -135,6 +142,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
             return {
               rows: result.rows as readonly TRow[],
               rowCount: result.rowCount,
+              command: result.command,
             };
           } catch (error) {
             if (asyncFatalError !== undefined) {
@@ -163,6 +171,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
       return {
         rows: result.rows as readonly TRow[],
         rowCount: result.rowCount,
+        command: result.command,
       };
     },
 

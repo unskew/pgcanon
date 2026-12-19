@@ -1,15 +1,22 @@
 /**
  * Core invariant: Queue lease-claiming (`FOR NO KEY UPDATE SKIP LOCKED`,
- * committing the `available_at` lease BEFORE any external delivery I/O) and
+ * committing the `available_at` lease BEFORE any external delivery I/O,
+ * reclaiming expired `processing` leases), fenced completion (`status =
+ * 'processing'` + optional claimed `attempts` fence, `delivered_at` stamped) and
  * coalescing dirty-set `dirty_rev` CAS completion (strictly updating delivery
  * status without ever writing `revColumn`, re-queueing automatically if a new
  * write incremented `dirty_rev` during render/delivery).
  */
 
 import { parsePgBigInt } from "./canonical-json.js";
-import type { PgDriver } from "./driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn, type ReadTraceEvent } from "./exec-read.js";
+import type { PgDriver, PgQueryResult } from "./driver.js";
+import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import {
+  enterScopeOnConn,
+  prepareScopedTransaction,
+  type ReadTraceEvent,
+  securityBreachToThrow,
+} from "./exec-read.js";
 import { assertSqlIdentifier, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
@@ -41,6 +48,86 @@ function assertQueueTable(
   return tbl;
 }
 
+/**
+ * Runs ONE queue statement inside an operation-owned `READ COMMITTED READ WRITE`
+ * transaction: verified scope entry (system scope via pre-committed audit
+ * ticket), `COMMIT` tag verification, and connection poisoning rules (`PGCxx`,
+ * fatal timeouts and connection loss always destroy the connection).
+ */
+async function runQueueStatement<TRow>(
+  driver: PgDriver,
+  scope: AnyScope,
+  op: string,
+  sql: string,
+  params: readonly unknown[],
+  redactedParams: readonly unknown[],
+  onTrace: ((event: ReadTraceEvent) => void) | undefined,
+): Promise<{ readonly res: PgQueryResult<TRow>; readonly metrics: RoundTripMetrics }> {
+  let envelopeRoundTrips = 0;
+  let bodyRoundTrips = 0;
+  const onEnvelope = (): void => {
+    envelopeRoundTrips += 1;
+  };
+  const conn = await driver.connect();
+  let txOpen = false;
+  let destroy = false;
+
+  try {
+    const plan = await prepareScopedTransaction(driver, conn, scope, op, {
+      readOnly: false,
+      onEnvelopeQuery: onEnvelope,
+      onTrace,
+    });
+    onEnvelope();
+    await conn.query(`/* pgcanon:op=${op} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
+    txOpen = true;
+
+    onEnvelope();
+    const entry = await enterScopeOnConn(conn, scope, op, onTrace, plan.ticket);
+    if (entry === null) {
+      throw new PgCanonInvariantError(
+        "PGCANON_SCOPE_ENTRY_FAILED",
+        `Scope entry returned zero rows for queue operation "${op}"`,
+      );
+    }
+
+    bodyRoundTrips += 1;
+    onTrace?.({ operation: op, label: op, sql, redactedParams, phase: "body" });
+    const res = await conn.query<TRow>(sql, params);
+
+    onEnvelope();
+    const commitRes = await conn.query("COMMIT");
+    txOpen = false;
+    if (commitRes.command !== "COMMIT") {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNEXPECTED_COMMIT_TAG",
+        `COMMIT for "${op}" answered command tag ${JSON.stringify(commitRes.command ?? null)}`,
+      );
+    }
+    return { res, metrics: { envelopeRoundTrips, bodyRoundTrips } };
+  } catch (error) {
+    const breach = securityBreachToThrow(error);
+    if (breach !== undefined) {
+      destroy = true;
+      throw breach;
+    }
+    if (isConnectionLossError(error)) {
+      destroy = true;
+    } else if (txOpen) {
+      if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
+        destroy = true;
+      } else {
+        await conn.query("ROLLBACK").catch(() => {
+          destroy = true;
+        });
+      }
+    }
+    throw error;
+  } finally {
+    conn.release(destroy);
+  }
+}
+
 export interface ClaimQueueOptions {
   readonly table: string;
   readonly scope: AnyScope;
@@ -51,6 +138,8 @@ export interface ClaimQueueOptions {
   readonly attemptsColumn?: string;
   readonly pendingStatus?: string;
   readonly processingStatus?: string;
+  /** Defaults to `delivered_at` when the table declares it (claimable rows require `IS NULL`). */
+  readonly deliveredAtColumn?: string;
   readonly selectColumns?: readonly string[];
   readonly orderByColumns?: readonly string[];
   readonly onTrace?: (event: ReadTraceEvent) => void;
@@ -61,9 +150,12 @@ export interface ClaimedQueueRow {
 }
 
 /**
- * Claims up to `limit` pending queue items using `FOR NO KEY UPDATE SKIP LOCKED`,
- * advances `available_at` by `leaseSeconds`, and **commits** the lease before
- * returning so external I/O never holds open PostgreSQL transactions or locks.
+ * Claims up to `limit` claimable queue items using `FOR NO KEY UPDATE SKIP LOCKED`:
+ * `pending` rows that are due AND `processing` rows whose lease expired
+ * (`available_at <= now()`, i.e. a crashed/stalled worker), excluding delivered
+ * rows (`delivered_at IS NULL` when declared). Advances `available_at` by
+ * `leaseSeconds`, increments `attempts` (the completion fence), and **commits**
+ * the lease before returning so external I/O never holds open transactions.
  */
 export async function claimQueueBatch(
   driver: PgDriver,
@@ -89,6 +181,12 @@ export async function claimQueueBatch(
       ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
       : tbl.columns["attempts"] !== undefined
         ? "attempts"
+        : undefined;
+  const deliveredAtCol =
+    options.deliveredAtColumn !== undefined
+      ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
+      : tbl.columns["delivered_at"] !== undefined
+        ? "delivered_at"
         : undefined;
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
@@ -129,8 +227,9 @@ export async function claimQueueBatch(
     `WITH claimed AS (`,
     `  SELECT ${pkCols.join(", ")}`,
     `    FROM ${tbl.schema}.${tbl.name}`,
-    `   WHERE ${statusCol} = ${pPending}`,
+    `   WHERE ${statusCol} IN (${pPending}, ${pProcessing})`,
     `     AND ${availCol} <= pg_catalog.now()`,
+    ...(deliveredAtCol !== undefined ? [`     AND ${deliveredAtCol} IS NULL`] : []),
     `   ORDER BY ${orderCols.map((c) => `${c} ASC`).join(", ")}`,
     `   LIMIT ${pLimit}`,
     `     FOR NO KEY UPDATE SKIP LOCKED`,
@@ -142,54 +241,26 @@ export async function claimQueueBatch(
     `RETURNING ${returningParts.join(", ")}`,
   ].join("\n");
 
-  let envelopeRoundTrips = 0;
-  let bodyRoundTrips = 0;
-  const conn = await driver.connect();
-  let txOpen = false;
-  let destroy = false;
-
-  try {
-    envelopeRoundTrips += 1;
-    await conn.query(`/* pgcanon:op=${op} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
-    txOpen = true;
-
-    envelopeRoundTrips += 1;
-    await enterScopeOnConn(conn, validScope, op);
-
-    bodyRoundTrips += 1;
-    options.onTrace?.({
-      operation: op,
-      label: op,
-      sql,
-      redactedParams: params.redactedParams,
-    });
-    const res = await conn.query<Readonly<Record<string, string | null>>>(sql, params.params);
-
-    envelopeRoundTrips += 1;
-    await conn.query("COMMIT");
-    txOpen = false;
-
-    const items = res.rows.map((raw) => {
-      const decoded: Record<string, unknown> = {};
-      for (const c of selectCols) {
-        const colDef = tbl.columns[c];
-        const v = raw[c];
-        decoded[c] =
-          v === null || v === undefined || colDef === undefined ? null : colDef.codec.decode(v);
-      }
-      return decoded;
-    });
-    return { items, metrics: { envelopeRoundTrips, bodyRoundTrips } };
-  } catch (error) {
-    if (txOpen) {
-      await conn.query("ROLLBACK").catch(() => {
-        destroy = true;
-      });
+  const { res, metrics } = await runQueueStatement<Readonly<Record<string, string | null>>>(
+    driver,
+    validScope,
+    op,
+    sql,
+    params.params,
+    params.redactedParams,
+    options.onTrace,
+  );
+  const items = res.rows.map((raw) => {
+    const decoded: Record<string, unknown> = {};
+    for (const c of selectCols) {
+      const colDef = tbl.columns[c];
+      const v = raw[c];
+      decoded[c] =
+        v === null || v === undefined || colDef === undefined ? null : colDef.codec.decode(v);
     }
-    throw error;
-  } finally {
-    conn.release(destroy);
-  }
+    return decoded;
+  });
+  return { items, metrics };
 }
 
 export interface CompleteCoalescingOptions {
@@ -291,57 +362,22 @@ export async function completeCoalescingItem(
     `RETURNING ${statusCol}::text AS status_after, ${revCol}::text AS rev_after`,
   ].join("\n");
 
-  let envelopeRoundTrips = 0;
-  let bodyRoundTrips = 0;
-  const conn = await driver.connect();
-  let txOpen = false;
-  let destroy = false;
-
-  try {
-    envelopeRoundTrips += 1;
-    await conn.query(`/* pgcanon:op=${op} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
-    txOpen = true;
-
-    envelopeRoundTrips += 1;
-    await enterScopeOnConn(conn, validScope, op);
-
-    bodyRoundTrips += 1;
-    options.onTrace?.({ operation: op, label: op, sql, redactedParams: params.redactedParams });
-    const res = await conn.query<{ readonly status_after: string; readonly rev_after: string }>(
-      sql,
-      params.params,
-    );
-
-    envelopeRoundTrips += 1;
-    await conn.query("COMMIT");
-    txOpen = false;
-
-    const row = res.rows[0];
-    if (row === undefined) {
-      return { found: false, requeued: false, metrics: { envelopeRoundTrips, bodyRoundTrips } };
-    }
-    const revAfter = parsePgBigInt(row.rev_after, "rev_after");
-    return {
-      found: true,
-      statusAfter: row.status_after,
-      revAfter,
-      requeued: row.status_after === pendingStatus,
-      metrics: { envelopeRoundTrips, bodyRoundTrips },
-    };
-  } catch (error) {
-    if (txOpen) {
-      if (!isPgDatabaseError(error) || (error.code !== "25P03" && error.code !== "25P04")) {
-        await conn.query("ROLLBACK").catch(() => {
-          destroy = true;
-        });
-      } else {
-        destroy = true;
-      }
-    }
-    throw error;
-  } finally {
-    conn.release(destroy);
+  const { res, metrics } = await runQueueStatement<{
+    readonly status_after: string;
+    readonly rev_after: string;
+  }>(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace);
+  const row = res.rows[0];
+  if (row === undefined) {
+    return { found: false, requeued: false, metrics };
   }
+  const revAfter = parsePgBigInt(row.rev_after, "rev_after");
+  return {
+    found: true,
+    statusAfter: row.status_after,
+    revAfter,
+    requeued: row.status_after === pendingStatus,
+    metrics,
+  };
 }
 
 export interface CompleteQueueOptions {
@@ -351,13 +387,27 @@ export interface CompleteQueueOptions {
   readonly status: "delivered" | "failed" | "pending";
   readonly statusColumn?: string;
   readonly availableAtColumn?: string;
+  /** Precondition status of a leased row (default `'processing'`). */
+  readonly processingStatus?: string;
+  /** Defaults to `delivered_at` when declared; stamped `now()` on `status: "delivered"`. */
+  readonly deliveredAtColumn?: string;
+  readonly attemptsColumn?: string;
+  /**
+   * Lease fence: the `attempts` value returned by `claimQueueBatch`. A stale worker
+   * whose lease expired and was reclaimed (attempts incremented) completes nothing.
+   */
+  readonly expectedAttempts?: number;
   readonly retryDelaySeconds?: number;
   readonly lastErrorColumn?: string;
   readonly lastError?: string | null;
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
-/** Completes or requeues an append-only queue item after external delivery I/O finishes. */
+/**
+ * Completes or requeues a LEASED queue item after external delivery I/O finishes.
+ * Matches only rows still in `processing` (and, with `expectedAttempts`, still
+ * holding the caller's lease); returns `updated: false` for stale workers.
+ */
 export async function completeQueueItem(
   driver: PgDriver,
   graph: Graph,
@@ -373,9 +423,39 @@ export async function completeQueueItem(
       : tbl.columns["available_at"] !== undefined
         ? "available_at"
         : undefined;
+  const deliveredAtCol =
+    options.deliveredAtColumn !== undefined
+      ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
+      : tbl.columns["delivered_at"] !== undefined
+        ? "delivered_at"
+        : undefined;
+  const attemptsCol =
+    options.attemptsColumn !== undefined
+      ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
+      : tbl.columns["attempts"] !== undefined
+        ? "attempts"
+        : undefined;
+  if (options.expectedAttempts !== undefined) {
+    if (!Number.isInteger(options.expectedAttempts) || options.expectedAttempts < 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        "expectedAttempts must be a non-negative integer",
+      );
+    }
+    if (attemptsCol === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        `Queue table "${tbl.name}" has no attempts column to fence completion on`,
+      );
+    }
+  }
+  const processingStatus = options.processingStatus ?? "processing";
 
   const params = new ParamCollector();
   const setParts = [`${statusCol} = ${params.add(options.status, "text", false)}`];
+  if (options.status === "delivered" && deliveredAtCol !== undefined) {
+    setParts.push(`${deliveredAtCol} = pg_catalog.now()`);
+  }
   if (options.retryDelaySeconds !== undefined && availCol !== undefined) {
     const pDelay = params.add(options.retryDelaySeconds, "double precision", false);
     setParts.push(`${availCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pDelay})`);
@@ -399,6 +479,10 @@ export async function completeQueueItem(
       `${assertSqlIdentifier(pkCol, "pkKey")} = ${params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive)}`,
     );
   }
+  whereParts.push(`${statusCol} = ${params.add(processingStatus, "text", false)}`);
+  if (options.expectedAttempts !== undefined && attemptsCol !== undefined) {
+    whereParts.push(`${attemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  }
 
   const op = `queue.complete.${tbl.name}`;
   const sql = [
@@ -408,37 +492,14 @@ export async function completeQueueItem(
     ` WHERE ${whereParts.join(" AND ")}`,
   ].join("\n");
 
-  let envelopeRoundTrips = 0;
-  let bodyRoundTrips = 0;
-  const conn = await driver.connect();
-  let txOpen = false;
-  let destroy = false;
-
-  try {
-    envelopeRoundTrips += 1;
-    await conn.query(`/* pgcanon:op=${op} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
-    txOpen = true;
-
-    envelopeRoundTrips += 1;
-    await enterScopeOnConn(conn, validScope, op);
-
-    bodyRoundTrips += 1;
-    options.onTrace?.({ operation: op, label: op, sql, redactedParams: params.redactedParams });
-    const res = await conn.query(sql, params.params);
-
-    envelopeRoundTrips += 1;
-    await conn.query("COMMIT");
-    txOpen = false;
-
-    return { updated: (res.rowCount ?? 0) > 0, metrics: { envelopeRoundTrips, bodyRoundTrips } };
-  } catch (error) {
-    if (txOpen) {
-      await conn.query("ROLLBACK").catch(() => {
-        destroy = true;
-      });
-    }
-    throw error;
-  } finally {
-    conn.release(destroy);
-  }
+  const { res, metrics } = await runQueueStatement(
+    driver,
+    validScope,
+    op,
+    sql,
+    params.params,
+    params.redactedParams,
+    options.onTrace,
+  );
+  return { updated: (res.rowCount ?? 0) > 0, metrics };
 }

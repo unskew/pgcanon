@@ -1,7 +1,8 @@
 /**
  * Core invariant: Sentinel errors carry `Symbol.for("pgcanon/...")` brands so
- * cross-bundle checks stay reliable, while `assertNever` enforces exhaustive
- * tagged-union handling across the codebase.
+ * cross-bundle checks stay reliable, `assertNever` enforces exhaustive
+ * tagged-union handling, and driver errors are classified strictly: a
+ * PostgreSQL SQLSTATE is never confused with a Node.js errno code (`EPIPE`).
  */
 
 const INVARIANT_ERROR_BRAND = Symbol.for("pgcanon/invariant-error");
@@ -41,12 +42,120 @@ export function isPgCanonInvariantError(value: unknown): value is PgCanonInvaria
   );
 }
 
+/** SQLSTATE: exactly 5 characters from `[0-9A-Z]`. */
+const SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+
+/** Node.js socket / OS errno codes that signal a lost or unusable connection. */
+export const NODE_CONNECTION_ERRNOS: ReadonlySet<string> = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "ENOTCONN",
+  "EAI_AGAIN",
+]);
+
+/** Additional 5-character Node errno codes that would otherwise match the SQLSTATE shape. */
+const NODE_FIVE_CHAR_ERRNOS: ReadonlySet<string> = new Set([
+  "EPIPE",
+  "EPERM",
+  "EBADF",
+  "EBUSY",
+  "EROFS",
+  "ESRCH",
+  "EXDEV",
+  "ENXIO",
+  "EFBIG",
+  "EMFILE",
+  "ENFILE",
+]);
+
+function isNodeSystemError(value: Error): boolean {
+  const maybe = value as {
+    readonly code?: unknown;
+    readonly errno?: unknown;
+    readonly syscall?: unknown;
+  };
+  if (typeof maybe.errno === "number" || typeof maybe.syscall === "string") return true;
+  return (
+    typeof maybe.code === "string" &&
+    (NODE_FIVE_CHAR_ERRNOS.has(maybe.code) || NODE_CONNECTION_ERRNOS.has(maybe.code))
+  );
+}
+
+/**
+ * True only for errors carrying a genuine PostgreSQL SQLSTATE. Node errno
+ * errors (`EPIPE`, `ECONNRESET`, anything with `errno`/`syscall`) are excluded
+ * even when their code happens to be five upper-case characters.
+ */
 export function isPgDatabaseError(value: unknown): value is PgDatabaseError {
   if (!(value instanceof Error)) {
     return false;
   }
-  const maybe = value as { code?: unknown };
-  return typeof maybe.code === "string" && maybe.code.length === 5;
+  const maybe = value as { readonly code?: unknown };
+  if (typeof maybe.code !== "string" || !SQLSTATE_RE.test(maybe.code)) {
+    return false;
+  }
+  return !isNodeSystemError(value);
+}
+
+/** True for PostgreSQL-raised kernel security breaches (custom `PGCxx` SQLSTATEs). */
+export function isSecurityBreachError(error: unknown): error is PgDatabaseError {
+  return isPgDatabaseError(error) && error.code?.startsWith("PGC") === true;
+}
+
+/** Wraps a `PGCxx` database error into the thrown kernel invariant error. */
+export function toSecurityBreachError(error: PgDatabaseError): PgCanonInvariantError {
+  const code = error.code ?? "PGC00";
+  return new PgCanonInvariantError(
+    code,
+    `Security/kernel invariant breach (${code}): ${error.message}`,
+    { cause: error },
+  );
+}
+
+const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "08000",
+  "08001",
+  "08003",
+  "08004",
+  "08006",
+  "08007",
+]);
+
+/** Exact lower-cased message fragments emitted by node-postgres on connection loss. */
+const PG_CONNECTION_LOSS_MESSAGES: readonly string[] = [
+  "connection terminated unexpectedly",
+  "connection terminated",
+  "connection ended",
+  "client has encountered a connection error and is not queryable",
+  "client was closed and is not queryable",
+  "cannot use a pool after calling end on the pool",
+];
+
+/**
+ * Classifies a connection drop: PostgreSQL admin-shutdown / connection-exception
+ * SQLSTATEs, an explicit Node errno allowlist, or node-postgres connection-loss
+ * messages. Never a substring match on generic words such as "socket".
+ */
+export function isConnectionLossError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (isPgDatabaseError(error)) {
+    return CONNECTION_LOSS_SQLSTATES.has(error.code ?? "");
+  }
+  const code = (error as { readonly code?: unknown }).code;
+  if (typeof code === "string" && NODE_CONNECTION_ERRNOS.has(code)) {
+    return true;
+  }
+  const msg = error.message.toLowerCase();
+  return PG_CONNECTION_LOSS_MESSAGES.some((m) => msg === m || msg.startsWith(m));
 }
 
 export function assertNever(value: never, context = "Unexpected union variant"): never {

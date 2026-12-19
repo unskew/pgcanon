@@ -7,23 +7,31 @@
 
 import { planLockOrder } from "./compile-write.js";
 import type { PgDriver, PgLeasedConnection } from "./driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { applyLocalApplicationName, enterScopeOnConn, type ScopeEntryResult } from "./exec-read.js";
+import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  prepareScopedTransaction,
+  type ScopeEntryResult,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "./exec-read.js";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
 } from "./exec-receipts.js";
 import {
+  actorRoleSatisfies,
+  assertCommitTag,
   assertCounterAnchorsLocked,
-  assertNotSecurityBreach,
   executeLocksOnConn,
   executeTransitionBody,
   FATAL_TIMEOUT_CODES,
   getBackendPidOnConn,
-  isSocketOrConnectionDrop,
+  intersectRequiredRoles,
   mapWriteSqlState,
-  RECEIPT_UNIQUE_CONSTRAINT,
+  resolveReceiptStore,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
@@ -57,13 +65,17 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     );
   }
 
-  const effectiveScope: AnyScope =
-    validScope.kind === "tenant" &&
-    validScope.requiredRoles === undefined &&
-    transition.requiredRoles !== undefined &&
-    transition.requiredRoles.length > 0
-      ? validScope.requireRole(...transition.requiredRoles)
-      : validScope;
+  // D1: caller `requireRole(...)` roles are INTERSECTED with `transition.requiredRoles`
+  // (never replace them); the DB entry function then enforces the intersection.
+  const effectiveScope = intersectRequiredRoles(validScope, transition.requiredRoles);
+  if (effectiveScope === null) {
+    return {
+      status: "rejected",
+      reason: { kind: "Forbidden" },
+      metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
+    };
+  }
+  const receiptStore = resolveReceiptStore(transition.graph);
 
   // Phase 1: Pre-BEGIN Standard Schema validation (0 DB connections held).
   let validatedInput = input;
@@ -82,6 +94,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
   const maxRetries = options?.maxRetries ?? (mode === "preview" ? 0 : 2);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
+  let systemTicket: SystemAuditTicket | undefined;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const conn: PgLeasedConnection = await driver.connect();
@@ -98,6 +111,15 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     };
 
     try {
+      // Phase 1b (system scope): pre-committed audit ticket, issued once per operation.
+      const plan = await prepareScopedTransaction(driver, conn, effectiveScope, transition.name, {
+        readOnly: false,
+        ticket: systemTicket,
+        onEnvelopeQuery: onEnvelope,
+        onTrace: options?.onTrace,
+      });
+      systemTicket = plan.ticket;
+
       // Phase 2: Explicit isolation level on every BEGIN.
       onEnvelope();
       await conn.query(
@@ -128,6 +150,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         effectiveScope,
         transition.name,
         options?.onTrace,
+        plan.ticket,
       );
       if (entry === null) {
         onEnvelope();
@@ -136,6 +159,18 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         return {
           status: "rejected",
           reason: { kind: "NotFound" },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
+      }
+
+      // D1: re-verify the DB-resolved actor role against the transition's own roles.
+      if (!actorRoleSatisfies(transition, effectiveScope.kind, entry.actorRole)) {
+        onEnvelope();
+        await conn.query("ROLLBACK");
+        txOpen = false;
+        return {
+          status: "rejected",
+          reason: { kind: "Forbidden" },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
@@ -158,6 +193,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           entry.runtimeContext,
           transition.name,
           idem,
+          receiptStore,
         );
         const lookup = await lockAndLookupReceipt(
           conn,
@@ -216,7 +252,12 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             ? transition.spec.locks(txCtx)
             : [];
 
-      assertCounterAnchorsLocked(transition as AnyTransition, rawLocks, effectiveScope.kind);
+      assertCounterAnchorsLocked(
+        transition as AnyTransition,
+        rawLocks,
+        effectiveScope.kind,
+        entry.runtimeContext,
+      );
       const orderedLocks = planLockOrder(transition.graph, rawLocks, {
         strictDeclaredOrder: true,
       });
@@ -295,19 +336,28 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       await options?.testHooks?.beforeCommit?.(hookCtx);
 
-      let commitLsn: string | undefined;
-      if (options?.includeCommitLsn === true) {
-        onEnvelope();
-        const lsnRes = await conn.query<{ readonly lsn: string }>(
-          "SELECT pg_catalog.pg_current_wal_lsn()::text AS lsn",
-        );
-        commitLsn = lsnRes.rows[0]?.lsn;
-      }
-
       commitSent = true;
       onEnvelope();
-      await conn.query("COMMIT");
+      const commitRes = await conn.query("COMMIT");
       txOpen = false;
+      // U7: PostgreSQL answers COMMIT on an aborted transaction with tag ROLLBACK (no error).
+      assertCommitTag(commitRes, transition.name);
+
+      // D12: the WAL position is read AFTER COMMIT on the same connection, so it is
+      // >= the commit record (safe for replica read-your-writes routing).
+      let commitLsn: string | undefined;
+      if (options?.includeCommitLsn === true) {
+        try {
+          onEnvelope();
+          const lsnRes = await conn.query<{ readonly lsn: string }>(
+            `/* pgcanon:op=${transition.name}.commit_lsn */ SELECT pg_catalog.pg_current_wal_lsn()::text AS lsn`,
+          );
+          commitLsn = lsnRes.rows[0]?.lsn;
+        } catch (lsnError) {
+          // Committed already: never misreport the outcome; omit commitLsn instead.
+          if (isConnectionLossError(lsnError)) destroyOnRelease = true;
+        }
+      }
 
       return {
         status: "applied",
@@ -317,17 +367,22 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };
     } catch (error) {
-      assertNotSecurityBreach(error);
+      const breach = securityBreachToThrow(error);
+      if (breach !== undefined) {
+        // U2: aborted, never-rolled-back transaction -> destroy, never return to the pool.
+        destroyOnRelease = true;
+        txOpen = false;
+        throw breach;
+      }
 
-      const isDrop = isSocketOrConnectionDrop(error);
-      if (isDrop) {
+      if (isConnectionLossError(error)) {
         destroyOnRelease = true;
         txOpen = false;
         if (!commitSent) {
           if (attempt < maxRetries) continue;
           return {
             status: "rejected",
-            reason: { kind: "Contended", code: "40001" },
+            reason: { kind: "ConnectionLost" },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -358,7 +413,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       if (isPgDatabaseError(error)) {
         if (
           error.code === "23505" &&
-          error.constraint === RECEIPT_UNIQUE_CONSTRAINT &&
+          error.constraint === receiptStore.uniqueConstraint &&
           attempt < maxRetries
         ) {
           continue;
@@ -427,23 +482,43 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
     };
   }
 
+  // D1: intersect caller roles with transition roles (empty intersection -> Forbidden).
+  const effectiveScope = intersectRequiredRoles(validScope, transition.requiredRoles);
+  if (effectiveScope === null) {
+    return {
+      status: "ok",
+      value: { allowed: false, reason: { kind: "Forbidden" } },
+      metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
+    };
+  }
+
+  const operation = `${transition.name}.can`;
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
+  const onEnvelope = (): void => {
+    envelopeRoundTrips += 1;
+  };
   const conn = await driver.connect();
   let txOpen = false;
   let destroyOnRelease = false;
 
   try {
-    envelopeRoundTrips += 1;
+    // U6: system scope attaches a pre-committed audit ticket so `READ ONLY` works
+    // (legacy in-tx audit protocol forces `READ WRITE` until the migration lands).
+    const plan = await prepareScopedTransaction(driver, conn, effectiveScope, operation, {
+      readOnly: true,
+      onEnvelopeQuery: onEnvelope,
+    });
+    onEnvelope();
     await conn.query(
-      `/* pgcanon:op=${transition.name}.can */ BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`,
+      `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
     );
     txOpen = true;
 
-    envelopeRoundTrips += 1;
-    const entry = await enterScopeOnConn(conn, validScope, `${transition.name}.can`);
+    onEnvelope();
+    const entry = await enterScopeOnConn(conn, effectiveScope, operation, undefined, plan.ticket);
     if (entry === null) {
-      envelopeRoundTrips += 1;
+      onEnvelope();
       await conn.query("ROLLBACK");
       txOpen = false;
       return {
@@ -453,13 +528,8 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
       };
     }
 
-    if (
-      transition.requiredRoles !== undefined &&
-      transition.requiredRoles.length > 0 &&
-      entry.actorRole !== undefined &&
-      !transition.requiredRoles.includes(entry.actorRole)
-    ) {
-      envelopeRoundTrips += 1;
+    if (!actorRoleSatisfies(transition, effectiveScope.kind, entry.actorRole)) {
+      onEnvelope();
       await conn.query("ROLLBACK");
       txOpen = false;
       return {
@@ -482,7 +552,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
             return res.rows;
           },
         },
-        scope: validScope,
+        scope: effectiveScope,
         runtime: entry.runtimeContext,
         actorRole: entry.actorRole,
         target,
@@ -498,11 +568,25 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
       metrics: { envelopeRoundTrips, bodyRoundTrips },
     };
   } catch (error) {
-    assertNotSecurityBreach(error);
+    const breach = securityBreachToThrow(error);
+    if (breach !== undefined) {
+      destroyOnRelease = true;
+      txOpen = false;
+      throw breach;
+    }
+    if (isConnectionLossError(error)) {
+      destroyOnRelease = true;
+      txOpen = false;
+    }
     if (txOpen) {
-      await conn.query("ROLLBACK").catch(() => {
+      if (isPgDatabaseError(error) && FATAL_TIMEOUT_CODES.has(error.code ?? "")) {
         destroyOnRelease = true;
-      });
+      } else {
+        await conn.query("ROLLBACK").catch(() => {
+          destroyOnRelease = true;
+        });
+      }
+      txOpen = false;
     }
     if (isPgDatabaseError(error)) {
       if (error.code === "P0002") {

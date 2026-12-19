@@ -9,19 +9,30 @@
 
 import {
   apply,
+  asSystem,
   asTenant,
   atomic,
+  can,
+  canApply,
   codecs,
   createPgDriver,
+  isPgCanonInvariantError,
+  outputShape,
   type PgInstant,
+  preview,
+  type SqlTraceEvent,
+  sqlTransition,
   unsafeSql,
 } from "@pgcanon/kernel";
 import { createBarrier, inspectActiveLocks, waitUntilBlockedBy } from "@pgcanon/kernel/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  antiTodoGraph,
+  changeMemberRoleTransition,
   createInvitationTransition,
   editDraftProposalTransition,
   issueCreditAdjustmentTransition,
+  postLedgerTransactionTransition,
   runR1Projection,
   runW0Transition,
   runW1CanApplyChangeRole,
@@ -1240,5 +1251,313 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
         `ALTER ROLE app_web IN DATABASE "${db.dbName}" RESET default_transaction_isolation`,
       );
     }
+  });
+
+  it("Audit regressions (live PG 18.7): requiredRoles intersection, atomic receipts & SERIALIZABLE, system can(), PGC01 pool hygiene, swallowed error poison, commitLsn >= pre-commit, StaleVersion & unsafeSql trace", async () => {
+    const db = await openTestDatabase("it3_audit_reg");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [
+            { userKey: "alice", role: "owner" },
+            { userKey: "bob", role: "member" },
+          ],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-1",
+          title: "Audit Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Line", qtyFixed4: 10_000n, unitPriceMinor: 1_000n }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const p1 = seeded.proposals.p1;
+    const line1Id = p1.lineIds[0] ?? "";
+    const ownerScope = asTenant(acmeId, aliceId);
+    const broadMemberScope = asTenant(acmeId, bobId).requireRole("owner", "member", "viewer");
+
+    // 1. D1: broad caller requireRole must NOT override owner-only changeMemberRoleTransition.
+    const w1Input = { targetUserId: aliceId, newRole: "member" as const };
+    for (const verb of [apply, preview] as const) {
+      const res = await verb(db.web, changeMemberRoleTransition, broadMemberScope, w1Input);
+      expect(res.status).toBe("rejected");
+      if (res.status === "rejected") expect(res.reason).toEqual({ kind: "Forbidden" });
+    }
+    const d1Can = await can(db.web, changeMemberRoleTransition, broadMemberScope, w1Input);
+    expect(d1Can.status === "ok" && d1Can.value).toEqual({
+      allowed: false,
+      reason: { kind: "Forbidden" },
+    });
+    const d1CanApply = await canApply(
+      db.web,
+      changeMemberRoleTransition,
+      broadMemberScope,
+      w1Input,
+    );
+    expect(d1CanApply.allowed).toBe(false);
+    expect(d1CanApply.reasons).toEqual([{ kind: "Forbidden" }]);
+
+    // 2. D2: atomic shared idempotency receipt (apply + replay + conflict) & SERIALIZABLE isolation.
+    const atomicIdem = {
+      key: "atomic-w6-w4-1",
+      canonicalInput: { proposalId: p1.id, newPrice: 2_000n, credit: 1_500n },
+    };
+    const steps = [
+      [
+        editDraftProposalTransition as never,
+        {
+          proposalId: p1.id,
+          expectedVersion: 1,
+          lines: [
+            {
+              id: line1Id,
+              position: 1,
+              description: "Raised",
+              qtyFixed4: 10_000n,
+              unitPriceMinor: 2_000n,
+            },
+          ],
+        },
+      ],
+      [
+        issueCreditAdjustmentTransition as never,
+        { proposalId: p1.id, amountMinor: 1_500n, reason: "Shared atomic receipt" },
+      ],
+    ] as const;
+    const firstAtomic = await atomic(db.web, ownerScope, steps, { idempotency: atomicIdem });
+    expect(firstAtomic.status).toBe("applied");
+    if (firstAtomic.status !== "applied") return;
+    expect(firstAtomic.receiptId).toBeDefined();
+
+    const replayAtomic = await atomic(db.web, ownerScope, steps, { idempotency: atomicIdem });
+    expect(replayAtomic.status).toBe("replayed");
+    if (replayAtomic.status === "replayed") {
+      expect(replayAtomic.receiptId).toBe(firstAtomic.receiptId);
+      expect(replayAtomic.value).toEqual(firstAtomic.value);
+    }
+
+    await expect(
+      atomic(
+        db.web,
+        ownerScope,
+        [
+          [
+            issueCreditAdjustmentTransition as never,
+            { proposalId: p1.id, amountMinor: 100n, reason: "A", idempotencyKey: "k-a" },
+          ],
+          [
+            issueCreditAdjustmentTransition as never,
+            { proposalId: p1.id, amountMinor: 100n, reason: "B", idempotencyKey: "k-b" },
+          ],
+        ],
+        {},
+      ),
+    ).rejects.toSatisfy(
+      (e: unknown) =>
+        isPgCanonInvariantError(e) && e.code === "PGCANON_ATOMIC_IDEMPOTENCY_CONFLICT",
+    );
+
+    const seenIsolation: string[] = [];
+    const serProbe = sqlTransition(antiTodoGraph, {
+      name: "audit.serializable_probe",
+      scopes: ["tenant"],
+      isolation: "SERIALIZABLE",
+      touchesTables: ["proposals"],
+      output: outputShape({ isolation: codecs.text }),
+      execute: async ({ queryCte }) => {
+        const rows = await queryCte(
+          "check_iso",
+          [
+            {
+              name: "iso_row",
+              readsTables: [],
+              sql: "SELECT pg_catalog.current_setting('transaction_isolation') AS iso",
+            },
+          ],
+          "SELECT iso FROM iso_row",
+        );
+        const iso = rows[0]?.["iso"] ?? "";
+        seenIsolation.push(iso);
+        return { kind: "applied", value: { isolation: iso } };
+      },
+    });
+    const serAtomic = await atomic(db.web, ownerScope, [[serProbe as never, {}]]);
+    expect(serAtomic.status).toBe("applied");
+    expect(seenIsolation).toEqual(["serializable"]);
+
+    // 3. U6: can() / canApply() under system scope must succeed (never fail with 25006).
+    const sysScope = asSystem("ops-auditor").forTenant(acmeId, "audit-can-check");
+    const sysCan = await can(db.worker, postLedgerTransactionTransition, sysScope, {});
+    expect(sysCan.status === "ok" && sysCan.value).toEqual({ allowed: true });
+    const sysCanApply = await canApply(db.worker, postLedgerTransactionTransition, sysScope, {
+      description: "Check",
+      legs: [],
+    });
+    expect(sysCanApply.allowed).toBe(true);
+    expect(sysCanApply.reasons).toEqual([]);
+
+    // 4. U2: PGC01 inside a single-connection pool destroys the aborted connection (no 25P02 leak).
+    const oneConnWorker = createPgDriver({
+      connectionString: db.clone.urlFor("app_worker", "pgcanon_app_worker"),
+      max: 1,
+    });
+    try {
+      const doubleEnter = sqlTransition(antiTodoGraph, {
+        name: "audit.pgc01_probe",
+        scopes: ["system"],
+        touchesTables: ["proposals"],
+        output: outputShape({ ok: codecs.boolean }),
+        execute: async ({ queryCte }) => {
+          await queryCte(
+            "reenter",
+            [
+              {
+                name: "reenter_row",
+                readsTables: [],
+                sql: "SELECT audit_id::text FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)",
+                params: [
+                  { value: acmeId, pgType: "uuid" },
+                  { value: "ops-auditor", pgType: "text" },
+                  { value: "double-enter", pgType: "text" },
+                ],
+              },
+            ],
+            "SELECT audit_id FROM reenter_row",
+          );
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+      await expect(apply(oneConnWorker, doubleEnter, sysScope, {})).rejects.toSatisfy(
+        (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGC01",
+      );
+      // Subsequent checkout on the same max:1 pool must be healthy (never 25P02).
+      const healthy = await oneConnWorker.query<{ readonly one: string }>("SELECT 1::text AS one");
+      expect(healthy.rows[0]?.one).toBe("1");
+    } finally {
+      await oneConnWorker.close();
+    }
+
+    // 5. U7: swallowed SQL failure inside execute() poisons the context (never reports applied).
+    const swallowFail = sqlTransition(antiTodoGraph, {
+      name: "audit.swallow_fail",
+      scopes: ["tenant"],
+      touchesTables: ["tenants"],
+      output: outputShape({ ok: codecs.boolean }),
+      onConstraint: { tenants_name_nonempty: "EmptyName" },
+      execute: async ({ runEffect }) => {
+        try {
+          await runEffect({
+            kind: "update",
+            table: "tenants",
+            set: { name: "   " },
+            where: { id: acmeId },
+          });
+        } catch {
+          // Intentionally swallow the CHECK failure.
+        }
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const swallowed = await apply(db.web, swallowFail, ownerScope, {});
+    expect(swallowed.status).toBe("rejected");
+    if (swallowed.status === "rejected") {
+      expect(swallowed.reason.kind).toBe("ConstraintViolation");
+    }
+
+    // 6. D12: commitLsn is read AFTER COMMIT (>= pre-commit WAL LSN measured inside beforeCommit).
+    let preCommitLsn = "";
+    const rename = sqlTransition(antiTodoGraph, {
+      name: "audit.commit_lsn_check",
+      scopes: ["tenant"],
+      touchesTables: ["tenants"],
+      output: outputShape({ ok: codecs.boolean }),
+      execute: async ({ runEffect }) => {
+        await runEffect({
+          kind: "update",
+          table: "tenants",
+          set: { name: "Acme LSN" },
+          where: { id: acmeId },
+        });
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const lsnRes = await apply(
+      db.web,
+      rename,
+      ownerScope,
+      {},
+      {
+        includeCommitLsn: true,
+        testHooks: {
+          beforeCommit: async () => {
+            const r = await db.admin.query<{ readonly lsn: string }>(
+              "SELECT pg_catalog.pg_current_wal_lsn()::text AS lsn",
+            );
+            preCommitLsn = r.rows[0]?.lsn ?? "";
+          },
+        },
+      },
+    );
+    expect(lsnRes.status).toBe("applied");
+    if (lsnRes.status === "applied") {
+      const cmp = await db.admin.query<{ readonly ge: string }>(
+        "SELECT ($1::pg_lsn >= $2::pg_lsn)::text AS ge",
+        [lsnRes.commitLsn ?? "0/0", preCommitLsn],
+      );
+      expect(cmp.rows[0]?.ge).toBe("true");
+    }
+
+    // 7. M6: zero-row expectedVersion update returns StaleVersion (proposal is now at version 2).
+    const staleUpdate = sqlTransition(antiTodoGraph, {
+      name: "audit.occ_zero_row",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: outputShape({ ok: codecs.boolean }),
+      execute: async ({ runEffect }) => {
+        await runEffect({
+          kind: "update",
+          table: "proposals",
+          set: { title: "Should Not Apply" },
+          where: { id: p1.id },
+          expectedVersion: { column: "version", value: 1 },
+        });
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const staleRes = await apply(db.web, staleUpdate, ownerScope, {});
+    expect(staleRes.status).toBe("rejected");
+    if (staleRes.status === "rejected") {
+      expect(staleRes.reason).toEqual({ kind: "StaleVersion", expected: 1, current: 2 });
+    }
+
+    // 8. L4: unsafeSql traces its body SQL and redacts every raw parameter.
+    const unsafeTraces: SqlTraceEvent[] = [];
+    const unsafeRes = await unsafeSql(
+      db.web,
+      ownerScope,
+      "SELECT title::text FROM public.proposals WHERE id = $1::uuid",
+      [p1.id],
+      codecs.text,
+      { operation: "audit.unsafe_trace", onTrace: (e) => unsafeTraces.push(e) },
+    );
+    expect(unsafeRes.status).toBe("applied");
+    const bodyTrace = unsafeTraces.find((t) => t.phase === "body");
+    expect(bodyTrace?.sql).toContain("FROM public.proposals");
+    expect(bodyTrace?.redactedParams).toEqual(["[REDACTED]"]);
+    expect(JSON.stringify(unsafeTraces)).not.toContain(p1.id);
   });
 });

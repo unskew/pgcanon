@@ -41,6 +41,22 @@ export interface KernelReceiptDescriptor {
   readonly idempotencyKey: string;
   readonly canonicalInput: unknown;
   readonly outcomeSchemaVersion?: number | undefined;
+  /** Schema-qualified receipt table (validated by `resolveReceiptStore`); defaults to `public.command_receipts`. */
+  readonly table?: string | undefined;
+}
+
+const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
+const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
+
+function receiptTable(desc: KernelReceiptDescriptor): string {
+  const table = desc.table ?? DEFAULT_RECEIPT_TABLE;
+  if (!QUALIFIED_TABLE_RE.test(table)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_STORE",
+      `Receipt table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
+    );
+  }
+  return table;
 }
 
 export type KernelReceiptLookup<TValue> =
@@ -97,6 +113,7 @@ export async function lockAndLookupReceipt<TValue>(
     readonly id: string;
     readonly command_fingerprint: string;
     readonly fingerprint_version: string;
+    readonly outcome_schema_version: string;
     readonly outcome_json: string;
   }>(
     `/* pgcanon:op=receipt.lookup */
@@ -104,8 +121,9 @@ export async function lockAndLookupReceipt<TValue>(
        id::text AS id,
        command_fingerprint,
        fingerprint_version::text AS fingerprint_version,
+       outcome_schema_version::text AS outcome_schema_version,
        outcome_json::text AS outcome_json
-     FROM public.command_receipts
+     FROM ${receiptTable(desc)}
      WHERE tenant_id = $1::uuid
        AND scope_kind = $2::text
        AND principal_key IS NOT DISTINCT FROM $3::text
@@ -127,6 +145,20 @@ export async function lockAndLookupReceipt<TValue>(
     return { kind: "conflict" };
   }
 
+  // Fail closed: a receipt written under a different outcome schema cannot be decoded
+  // faithfully, and re-executing would double-apply the command.
+  const expectedSchemaVersion = desc.outcomeSchemaVersion ?? 1;
+  if (Number.parseInt(row.outcome_schema_version, 10) !== expectedSchemaVersion) {
+    throw new PgCanonInvariantError(
+      "PGCANON_RECEIPT_SCHEMA_MISMATCH",
+      `Receipt ${row.id} for "${desc.transitionName}" key ${JSON.stringify(desc.idempotencyKey)} was stored with outcome_schema_version ${row.outcome_schema_version}, expected ${expectedSchemaVersion}`,
+      {
+        remediation:
+          "Migrate stored receipt outcomes or keep the previous outcomeSchemaVersion decoder; never re-execute a keyed command.",
+      },
+    );
+  }
+
   const wire = JSON.parse(row.outcome_json) as unknown;
   return {
     kind: "replay",
@@ -145,7 +177,7 @@ export async function insertCommandReceipt(
   onBodyQuery();
   const res = await conn.query<{ readonly id: string }>(
     `/* pgcanon:op=receipt.insert */
-     INSERT INTO public.command_receipts (
+     INSERT INTO ${receiptTable(desc)} (
        tenant_id,
        scope_kind,
        principal_key,

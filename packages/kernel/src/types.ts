@@ -25,6 +25,9 @@ export type TransitionFailure<TGuard extends string, TConstraint extends string 
   | { readonly kind: "IdempotencyConflict"; readonly key: string }
   | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" }
   | { readonly kind: "TimedOut"; readonly code: "57014" | "25P03" | "25P04" }
+  /** The connection dropped BEFORE `COMMIT` was sent on every attempt: definitely not committed. */
+  | { readonly kind: "ConnectionLost" }
+  /** The connection dropped AFTER `COMMIT` was sent: outcome unknown. */
   | { readonly kind: "CommitUnknown" };
 
 export type TransitionResult<TValue, TGuard extends string, TConstraint extends string = never> =

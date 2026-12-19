@@ -1,32 +1,51 @@
 /**
  * Core invariant: Single-tenant lock-hoisting `atomic([...])` composition
- * (forced `READ COMMITTED`, canonical upfront lock acquisition, intra-tx
- * snapshot refresh for step `i > 0`, never flipping deferred constraints
- * mid-step) and traced `unsafeSql(...)` escape hatch inside verified scopes.
+ * (`READ COMMITTED`, or `SERIALIZABLE` when any step requires it; canonical
+ * upfront lock acquisition; intra-tx snapshot refresh for step `i > 0`; never
+ * flipping deferred constraints mid-step) with ONE shared advisory-locked
+ * idempotency receipt (step or call-level descriptors must agree; conflicting
+ * descriptors fail closed), and the traced `unsafeSql(...)` escape hatch.
  */
 
+import { canonicalJsonStringify } from "./canonical-json.js";
 import { assertValidCodec, type PgCodec } from "./codecs.js";
 import { planLockOrder } from "./compile-write.js";
 import type { PgDriver } from "./driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { applyLocalApplicationName, enterScopeOnConn } from "./exec-read.js";
+import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  prepareScopedTransaction,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "./exec-read.js";
+import {
+  insertCommandReceipt,
+  type KernelReceiptDescriptor,
+  lockAndLookupReceipt,
+} from "./exec-receipts.js";
+import {
+  actorRoleSatisfies,
+  assertCommitTag,
   assertCounterAnchorsLocked,
-  assertNotSecurityBreach,
   executeLocksOnConn,
   executeTransitionBody,
   FATAL_TIMEOUT_CODES,
-  isSocketOrConnectionDrop,
   mapWriteSqlState,
+  resolveReceiptStore,
+  toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
+import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
 import type {
   AnyTransition,
+  IdempotencyDescriptor,
   LockSpec,
   SqlTraceEvent,
   Transition,
   TransitionContext,
+  TransitionIsolation,
   TransitionRunResult,
 } from "./types/transition-types.js";
 
@@ -35,22 +54,71 @@ export type AtomicStep<TInput = unknown, TValue = unknown> = readonly [
   input: TInput,
 ];
 
+export interface AtomicOptions {
+  readonly maxRetries?: number;
+  readonly operation?: string;
+  readonly applicationName?: string | boolean;
+  readonly onTrace?: (event: SqlTraceEvent) => void;
+  /** Call-level idempotency descriptor for the whole composition (one shared receipt). */
+  readonly idempotency?: IdempotencyDescriptor;
+}
+
+/** Highest isolation demanded by any step (`SERIALIZABLE` wins over `READ COMMITTED`). */
+export function resolveAtomicIsolation(
+  transitions: readonly Pick<AnyTransition, "isolation">[],
+): TransitionIsolation {
+  return transitions.some((t) => t.isolation === "SERIALIZABLE")
+    ? "SERIALIZABLE"
+    : "READ COMMITTED";
+}
+
+function idempotencyIdentity(idem: IdempotencyDescriptor): string {
+  return canonicalJsonStringify({
+    key: idem.key,
+    scope: idem.scope ?? "principal",
+    outcomeSchemaVersion: idem.outcomeSchemaVersion ?? 1,
+    canonicalInput: idem.canonicalInput,
+  });
+}
+
 /**
- * Single-tenant, forced `READ COMMITTED` multi-step atomic composition.
- * Hoists all declared anchor/row locks across steps into phases 6–7 via
- * `planLockOrder` and runs step bodies sequentially without mid-step
- * `SET CONSTRAINTS ALL IMMEDIATE`.
+ * Merges call-level + step-level idempotency descriptors into ONE shared
+ * receipt descriptor. Any disagreement fails closed (never silently dropped).
+ */
+export function resolveAtomicIdempotency(
+  opName: string,
+  callLevel: IdempotencyDescriptor | undefined,
+  stepLevel: readonly { readonly stepIdx: number; readonly idem: IdempotencyDescriptor }[],
+): IdempotencyDescriptor | undefined {
+  const all = [
+    ...(callLevel !== undefined ? [{ source: "options.idempotency", idem: callLevel }] : []),
+    ...stepLevel.map((s) => ({ source: `step ${s.stepIdx}`, idem: s.idem })),
+  ];
+  const first = all[0];
+  if (first === undefined) return undefined;
+  const identity = idempotencyIdentity(first.idem);
+  for (const other of all.slice(1)) {
+    if (idempotencyIdentity(other.idem) !== identity) {
+      throw new PgCanonInvariantError(
+        "PGCANON_ATOMIC_IDEMPOTENCY_CONFLICT",
+        `${opName}: ${other.source} declares an idempotency descriptor (key ${JSON.stringify(other.idem.key)}) that conflicts with ${first.source} (key ${JSON.stringify(first.idem.key)}); pass one options.idempotency for the whole composition`,
+      );
+    }
+  }
+  return first.idem;
+}
+
+/**
+ * Single-tenant multi-step atomic composition. Hoists all declared anchor/row
+ * locks across steps into phases 6–7 via `planLockOrder`, runs step bodies
+ * sequentially without mid-step `SET CONSTRAINTS ALL IMMEDIATE`, and honours
+ * step isolation and idempotency (shared receipt keyed on the composition name).
  */
 export async function atomic(
   driver: PgDriver,
   scope: AnyScope,
   steps: readonly AtomicStep[],
-  options?: {
-    readonly maxRetries?: number;
-    readonly operation?: string;
-    readonly applicationName?: string | boolean;
-    readonly onTrace?: (event: SqlTraceEvent) => void;
-  },
+  options?: AtomicOptions,
 ): Promise<TransitionRunResult<readonly unknown[], string, string>> {
   const validScope = assertValidScope(scope);
   if (steps.length === 0) {
@@ -59,6 +127,7 @@ export async function atomic(
       "atomic(...) requires at least one step",
     );
   }
+  const primaryGraph = steps[0]?.[0].graph;
 
   const validatedInputs: unknown[] = [];
   const mergedConstraintMap: Record<string, string> = {};
@@ -67,6 +136,12 @@ export async function atomic(
       throw new PgCanonInvariantError(
         "PGCANON_SCOPE_NOT_ALLOWED",
         `Step ${stepIdx} ("${tr.name}") does not allow scope "${validScope.kind}"`,
+      );
+    }
+    if (tr.graph !== primaryGraph) {
+      throw new PgCanonInvariantError(
+        "PGCANON_ATOMIC_MIXED_GRAPH",
+        `Step ${stepIdx} ("${tr.name}") belongs to a different Graph; atomic(...) lock planning requires one Graph`,
       );
     }
     Object.assign(mergedConstraintMap, tr.onConstraint);
@@ -85,28 +160,74 @@ export async function atomic(
     }
   }
 
+  const transitions = steps.map(([t]) => t as AnyTransition);
+  const isolation = resolveAtomicIsolation(transitions);
   const maxRetries = options?.maxRetries ?? 2;
   const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
+  const receiptStore = primaryGraph !== undefined ? resolveReceiptStore(primaryGraph) : undefined;
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
+  let systemTicket: SystemAuditTicket | undefined;
+
+  const resolveIdempotency = (runtime: ScopeRuntimeContext): IdempotencyDescriptor | undefined => {
+    const stepLevel: { readonly stepIdx: number; readonly idem: IdempotencyDescriptor }[] = [];
+    for (let i = 0; i < steps.length; i += 1) {
+      const tr = steps[i]?.[0];
+      const idem = tr?.spec.idempotency?.({
+        scope: validScope,
+        runtime,
+        input: validatedInputs[i],
+      });
+      if (idem !== undefined) stepLevel.push({ stepIdx: i, idem });
+    }
+    return resolveAtomicIdempotency(opName, options?.idempotency, stepLevel);
+  };
+
+  const decodeReplay = (wire: unknown): readonly unknown[] => {
+    if (!Array.isArray(wire) || wire.length !== steps.length) {
+      throw new PgCanonInvariantError(
+        "PGCANON_RECEIPT_SHAPE",
+        `${opName}: stored receipt outcome is not a ${steps.length}-element step array`,
+      );
+    }
+    return wire.map((w, i) => steps[i]?.[0].output.fromWire(w as never));
+  };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const conn = await driver.connect();
     let txOpen = false;
     let commitSent = false;
     let destroyOnRelease = false;
+    let isKeyedIdempotent = false;
     const onEnvelope = (): void => {
       envelopeRoundTrips += 1;
     };
     const onBody = (): void => {
       bodyRoundTrips += 1;
     };
+    const rollbackWith = async (
+      reason: Extract<
+        TransitionRunResult<readonly unknown[], string, string>,
+        { readonly status: "rejected" }
+      >["reason"],
+    ): Promise<TransitionRunResult<readonly unknown[], string, string>> => {
+      onEnvelope();
+      await conn.query("ROLLBACK");
+      txOpen = false;
+      return { status: "rejected", reason, metrics: { envelopeRoundTrips, bodyRoundTrips } };
+    };
 
     try {
+      const plan = await prepareScopedTransaction(driver, conn, validScope, opName, {
+        readOnly: false,
+        ticket: systemTicket,
+        onEnvelopeQuery: onEnvelope,
+        onTrace: options?.onTrace,
+      });
+      systemTicket = plan.ticket;
+
       onEnvelope();
-      await conn.query(
-        `/* pgcanon:op=${opName} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`,
-      );
+      await conn.query(`/* pgcanon:op=${opName} */ BEGIN ISOLATION LEVEL ${isolation} READ WRITE`);
       txOpen = true;
 
       await applyLocalApplicationName(
@@ -118,34 +239,53 @@ export async function atomic(
       );
 
       onEnvelope();
-      const entry = await enterScopeOnConn(conn, validScope, opName, options?.onTrace);
+      const entry = await enterScopeOnConn(conn, validScope, opName, options?.onTrace, plan.ticket);
       if (entry === null) {
-        onEnvelope();
-        await conn.query("ROLLBACK");
-        txOpen = false;
-        return {
-          status: "rejected",
-          reason: { kind: "NotFound" },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
+        return await rollbackWith({ kind: "NotFound" });
       }
 
-      for (const [tr] of steps) {
-        if (
-          tr.requiredRoles !== undefined &&
-          tr.requiredRoles.length > 0 &&
-          entry.actorRole !== undefined &&
-          !tr.requiredRoles.includes(entry.actorRole)
-        ) {
+      for (const tr of transitions) {
+        if (!actorRoleSatisfies(tr, validScope.kind, entry.actorRole)) {
+          return await rollbackWith({ kind: "Forbidden" });
+        }
+      }
+
+      // Shared idempotency receipt (advisory lock + lookup BEFORE any anchor lock).
+      let receiptDesc: KernelReceiptDescriptor | undefined;
+      let fingerprint: string | undefined;
+      const idem = resolveIdempotency(entry.runtimeContext);
+      if (idem !== undefined) {
+        isKeyedIdempotent = true;
+        receiptDesc = toKernelReceiptDescriptor(
+          validScope,
+          entry.runtimeContext,
+          opName,
+          idem,
+          receiptStore,
+        );
+        const lookup = await lockAndLookupReceipt(conn, receiptDesc, decodeReplay, {
+          preview: false,
+          onEnvelopeQuery: onEnvelope,
+          onBodyQuery: onBody,
+        });
+        if (lookup.kind === "contended") {
+          return await rollbackWith({ kind: "Contended", code: "55P03" });
+        }
+        if (lookup.kind === "conflict") {
+          return await rollbackWith({ kind: "IdempotencyConflict", key: idem.key });
+        }
+        if (lookup.kind === "replay") {
           onEnvelope();
           await conn.query("ROLLBACK");
           txOpen = false;
           return {
-            status: "rejected",
-            reason: { kind: "Forbidden" },
+            status: "replayed",
+            value: lookup.value,
+            receiptId: lookup.receiptId,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
+        fingerprint = lookup.fingerprint;
       }
 
       const stepContexts: TransitionContext<unknown>[] = [];
@@ -155,7 +295,6 @@ export async function atomic(
         readonly lockIdx: number;
         readonly lock: LockSpec;
       }[] = [];
-      const primaryGraph = steps[0]?.[0].graph;
 
       for (let i = 0; i < steps.length; i += 1) {
         const pair = steps[i];
@@ -175,7 +314,14 @@ export async function atomic(
             : tr.spec.tier === "locked"
               ? tr.spec.locks(ctx)
               : [];
-        assertCounterAnchorsLocked(tr as AnyTransition, rawLocks, validScope.kind);
+        // Footprint exemption only when the WHOLE composition actually runs SERIALIZABLE.
+        assertCounterAnchorsLocked(
+          tr as AnyTransition,
+          rawLocks,
+          validScope.kind,
+          entry.runtimeContext,
+          isolation,
+        );
         stepRawLocks.push(rawLocks);
         for (let li = 0; li < rawLocks.length; li += 1) {
           const lock = rawLocks[li];
@@ -209,14 +355,7 @@ export async function atomic(
             options?.onTrace,
           );
           if (!res.ok) {
-            onEnvelope();
-            await conn.query("ROLLBACK");
-            txOpen = false;
-            return {
-              status: "rejected",
-              reason: res.reason,
-              metrics: { envelopeRoundTrips, bodyRoundTrips },
-            };
+            return await rollbackWith(res.reason);
           }
           const targetArr = stepLockedRows[item.stepIdx];
           if (targetArr !== undefined && res.rows[0] !== undefined) {
@@ -250,16 +389,10 @@ export async function atomic(
             validScope,
             entry.runtimeContext,
             onBody,
+            options?.onTrace,
           );
           if (!refreshed.ok) {
-            onEnvelope();
-            await conn.query("ROLLBACK");
-            txOpen = false;
-            return {
-              status: "rejected",
-              reason: refreshed.reason,
-              metrics: { envelopeRoundTrips, bodyRoundTrips },
-            };
+            return await rollbackWith(refreshed.reason);
           }
           currentLockedRows = [...refreshed.rows];
         }
@@ -274,41 +407,56 @@ export async function atomic(
           options?.onTrace,
         );
         if (outcome.kind === "rejected") {
-          onEnvelope();
-          await conn.query("ROLLBACK");
-          txOpen = false;
-          return {
-            status: "rejected",
-            reason: outcome.reason,
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
+          return await rollbackWith(outcome.reason);
         }
         values.push(outcome.value);
       }
 
+      let receiptId: string | undefined;
+      if (receiptDesc !== undefined && fingerprint !== undefined) {
+        const wire = values.map((v, i) => steps[i]?.[0].output.toWire(v as never));
+        receiptId = await insertCommandReceipt(conn, receiptDesc, fingerprint, wire, onBody);
+      }
+
       commitSent = true;
       onEnvelope();
-      await conn.query("COMMIT");
+      const commitRes = await conn.query("COMMIT");
       txOpen = false;
+      assertCommitTag(commitRes, opName);
       return {
         status: "applied",
         value: values,
+        ...(receiptId !== undefined ? { receiptId } : {}),
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };
     } catch (error) {
-      assertNotSecurityBreach(error);
-      if (isSocketOrConnectionDrop(error)) {
+      const breach = securityBreachToThrow(error);
+      if (breach !== undefined) {
         destroyOnRelease = true;
         txOpen = false;
-        if (!commitSent && attempt < maxRetries) continue;
+        throw breach;
+      }
+      if (isConnectionLossError(error)) {
+        destroyOnRelease = true;
+        txOpen = false;
+        if (!commitSent) {
+          if (attempt < maxRetries) continue;
+          return {
+            status: "rejected",
+            reason: { kind: "ConnectionLost" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        if (isKeyedIdempotent && attempt < maxRetries) continue;
         return {
           status: "rejected",
-          reason: commitSent ? { kind: "CommitUnknown" } : { kind: "Contended", code: "40001" },
+          reason: { kind: "CommitUnknown" },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
       if (txOpen) {
         if (!isPgDatabaseError(error) || !FATAL_TIMEOUT_CODES.has(error.code ?? "")) {
+          onEnvelope();
           await conn.query("ROLLBACK").catch(() => {
             destroyOnRelease = true;
           });
@@ -318,6 +466,14 @@ export async function atomic(
         txOpen = false;
       }
       if (isPgDatabaseError(error)) {
+        if (
+          error.code === "23505" &&
+          receiptStore !== undefined &&
+          error.constraint === receiptStore.uniqueConstraint &&
+          attempt < maxRetries
+        ) {
+          continue;
+        }
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {
           continue;
         }
@@ -370,12 +526,21 @@ export async function unsafeSql<TValue>(
   const operation = options?.operation ?? "unsafe_sql";
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
+  const onEnvelope = (): void => {
+    envelopeRoundTrips += 1;
+  };
   const conn = await driver.connect();
   let txOpen = false;
+  let commitSent = false;
   let destroyOnRelease = false;
 
   try {
-    envelopeRoundTrips += 1;
+    const plan = await prepareScopedTransaction(driver, conn, validScope, operation, {
+      readOnly: false,
+      onEnvelopeQuery: onEnvelope,
+      onTrace: options?.onTrace,
+    });
+    onEnvelope();
     await conn.query(
       `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`,
     );
@@ -385,14 +550,18 @@ export async function unsafeSql<TValue>(
       conn,
       operation,
       options?.applicationName,
-      () => {
-        envelopeRoundTrips += 1;
-      },
+      onEnvelope,
       options?.onTrace,
     );
 
-    envelopeRoundTrips += 1;
-    const entry = await enterScopeOnConn(conn, validScope, operation, options?.onTrace);
+    onEnvelope();
+    const entry = await enterScopeOnConn(
+      conn,
+      validScope,
+      operation,
+      options?.onTrace,
+      plan.ticket,
+    );
     if (entry === null) {
       envelopeRoundTrips += 1;
       await conn.query("ROLLBACK");
@@ -404,11 +573,18 @@ export async function unsafeSql<TValue>(
       };
     }
 
+    const bodySql = `/* pgcanon:op=${operation} */\n${sql}`;
+    // Opus L4: the escape-hatch body is always traced; raw params carry no
+    // sensitivity metadata, so every value is redacted (fail closed).
+    options?.onTrace?.({
+      operation,
+      label: `${operation}.unsafe_sql`,
+      sql: bodySql,
+      redactedParams: params.map(() => "[REDACTED]"),
+      phase: "body",
+    });
     bodyRoundTrips += 1;
-    const res = await conn.query<Readonly<Record<string, string | null>>>(
-      `/* pgcanon:op=${operation} */\n${sql}`,
-      params,
-    );
+    const res = await conn.query<Readonly<Record<string, string | null>>>(bodySql, params);
     const decoded = res.rows.map((row) => {
       const firstVal = Object.values(row)[0];
       if (firstVal === null || firstVal === undefined) {
@@ -421,19 +597,39 @@ export async function unsafeSql<TValue>(
     });
 
     envelopeRoundTrips += 1;
-    await conn.query("COMMIT");
+    commitSent = true;
+    const commitRes = await conn.query("COMMIT");
     txOpen = false;
+    assertCommitTag(commitRes, operation);
     return {
       status: "applied",
       value: decoded,
       metrics: { envelopeRoundTrips, bodyRoundTrips },
     };
   } catch (error) {
-    assertNotSecurityBreach(error);
+    const breach = securityBreachToThrow(error);
+    if (breach !== undefined) {
+      destroyOnRelease = true;
+      txOpen = false;
+      throw breach;
+    }
+    if (isConnectionLossError(error)) {
+      destroyOnRelease = true;
+      return {
+        status: "rejected",
+        reason: commitSent ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
+        metrics: { envelopeRoundTrips, bodyRoundTrips },
+      };
+    }
     if (txOpen) {
-      await conn.query("ROLLBACK").catch(() => {
+      if (isPgDatabaseError(error) && FATAL_TIMEOUT_CODES.has(error.code ?? "")) {
         destroyOnRelease = true;
-      });
+      } else {
+        await conn.query("ROLLBACK").catch(() => {
+          destroyOnRelease = true;
+        });
+      }
+      txOpen = false;
     }
     const mapped = mapWriteSqlState<never, never>(error, {});
     if (mapped !== undefined) {

@@ -111,14 +111,81 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     expect(itemA?.["status"]).toBe("processing");
     expect(itemA?.["attempts"]).toBe(1);
 
-    // Complete item A -> delivered
+    // Complete item A -> delivered (fenced on attempts = 1, sets delivered_at)
     const completed = await completeQueueItem(db.worker, antiTodoGraph, {
       table: "outbox_messages",
       scope: asSystem("worker-a"),
       key: { tenant_id: acmeId, id: itemA?.["id"] },
       status: "delivered",
+      expectedAttempts: 1,
     });
     expect(completed.updated).toBe(true);
+    const deliveredRow = await db.migrator.query<{
+      readonly status: string;
+      readonly delivered_at: string | null;
+    }>(
+      "SELECT status, delivered_at::text AS delivered_at FROM public.outbox_messages WHERE tenant_id = $1::uuid AND id = $2::uuid",
+      [acmeId, itemA?.["id"]],
+    );
+    expect(deliveredRow.rows[0]?.status).toBe("delivered");
+    expect(deliveredRow.rows[0]?.delivered_at).not.toBeNull();
+
+    // D3: Crash / lease-expiry reclaim + stale-worker lease fencing + delivered rows never reclaimed.
+    // Force itemB's lease (held by crashed worker-b at attempts = 1) into the past.
+    await db.migrator.query(
+      "UPDATE public.outbox_messages SET available_at = pg_catalog.now() - interval '5 seconds' WHERE tenant_id = $1::uuid AND id = $2::uuid",
+      [acmeId, itemB?.["id"]],
+    );
+    // Also push delivered itemA's available_at into the past: it must NOT be reclaimed!
+    await db.migrator.query(
+      "UPDATE public.outbox_messages SET available_at = pg_catalog.now() - interval '5 seconds' WHERE tenant_id = $1::uuid AND id = $2::uuid",
+      [acmeId, itemA?.["id"]],
+    );
+
+    const reclaimed = await claimQueueBatch(db.worker, antiTodoGraph, {
+      table: "outbox_messages",
+      scope: asSystem("worker-c"),
+      limit: 5,
+      leaseSeconds: 60,
+      selectColumns: ["tenant_id", "id", "status", "attempts"],
+    });
+    expect(reclaimed.items).toHaveLength(1);
+    expect(reclaimed.items[0]?.["id"]).toBe(itemB?.["id"]);
+    expect(reclaimed.items[0]?.["attempts"]).toBe(2);
+
+    // Stale worker-b (attempts = 1) cannot complete reclaimed itemB!
+    const staleComplete = await completeQueueItem(db.worker, antiTodoGraph, {
+      table: "outbox_messages",
+      scope: asSystem("worker-b"),
+      key: { tenant_id: acmeId, id: itemB?.["id"] },
+      status: "delivered",
+      expectedAttempts: 1,
+    });
+    expect(staleComplete.updated).toBe(false);
+
+    // Active worker-c (attempts = 2) completes itemB cleanly.
+    const fencedComplete = await completeQueueItem(db.worker, antiTodoGraph, {
+      table: "outbox_messages",
+      scope: asSystem("worker-c"),
+      key: { tenant_id: acmeId, id: itemB?.["id"] },
+      status: "delivered",
+      expectedAttempts: 2,
+    });
+    expect(fencedComplete.updated).toBe(true);
+
+    // Completing an unclaimed 'pending' row fails precondition (`updated: false`).
+    const pendingSeed = await db.migrator.query<{ readonly id: string }>(
+      "INSERT INTO public.outbox_messages (tenant_id, topic, payload_json, status) VALUES ($1::uuid, 'job.pending', '{}'::jsonb, 'pending') RETURNING id::text AS id",
+      [acmeId],
+    );
+    const pendingId = pendingSeed.rows[0]?.id ?? "";
+    const unclaimedComplete = await completeQueueItem(db.worker, antiTodoGraph, {
+      table: "outbox_messages",
+      scope: asSystem("worker-c"),
+      key: { tenant_id: acmeId, id: pendingId },
+      status: "delivered",
+    });
+    expect(unclaimedComplete.updated).toBe(false);
 
     // 2. Coalescing dirty-set queue (`dirty_rev` CAS without worker ever touching `dirty_rev`!)
     await db.migrator.query(`

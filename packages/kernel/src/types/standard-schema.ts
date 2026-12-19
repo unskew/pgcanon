@@ -53,14 +53,39 @@ export async function validateStandardSchema<TOutput>(
   | { readonly ok: true; readonly value: TOutput }
   | { readonly ok: false; readonly issues: readonly ValidationIssue[] }
 > {
-  const result = await schema["~standard"].validate(input);
-  if (result.issues !== undefined && result.issues.length > 0) {
+  const result: unknown = await schema["~standard"].validate(input);
+  if (typeof result !== "object" || result === null) {
     return {
       ok: false,
-      issues: result.issues.map((issue) => ({
+      issues: [{ path: [], message: "Standard Schema validator returned a non-object result" }],
+    };
+  }
+  const issues = (result as { readonly issues?: unknown }).issues;
+  if (issues !== undefined) {
+    // Fail closed: per Standard Schema v1, ANY present `issues` array means failure.
+    // An empty `issues` array carries no `value`, so it must never be treated as success.
+    if (!Array.isArray(issues) || issues.length === 0) {
+      return {
+        ok: false,
+        issues: [
+          { path: [], message: "Standard Schema validator returned an issues field without value" },
+        ],
+      };
+    }
+    return {
+      ok: false,
+      issues: (issues as readonly StandardSchemaIssue[]).map((issue) => ({
         path: normalizeIssuePath(issue.path),
         message: issue.message,
       })),
+    };
+  }
+  if (!("value" in result)) {
+    return {
+      ok: false,
+      issues: [
+        { path: [], message: "Standard Schema validator returned neither value nor issues" },
+      ],
     };
   }
   return { ok: true, value: (result as { readonly value: TOutput }).value };

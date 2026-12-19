@@ -339,7 +339,16 @@ export const issueCreditAdjustmentTransition = lockedTransition<
             supersedesId: input.supersedesId ?? null,
           },
         },
-  locks: ({ input }) => [
+  // `credit_adjustments` is covered by the `export_batch_seal` footprint: credit writers
+  // hold its advisory anchor SHARED (never blocking each other) so they serialize only
+  // against the exclusive W5 sealer. Advisory locks run first, so the proposal anchor
+  // row is `lockedRows[1]`.
+  locks: ({ input, runtime }) => [
+    {
+      kind: "advisoryLock",
+      key: `pgcanon:export_seal:${runtime.tenantId ?? ""}`,
+      shared: true,
+    },
     {
       kind: "scopeLock",
       table: "proposals",
@@ -410,7 +419,7 @@ export const issueCreditAdjustmentTransition = lockedTransition<
     return { allowed: true, detail: { remainingCreditMinor: remaining } };
   },
   loadState: async ({ lockedRows, read, runtime, input }) => {
-    const propRow = lockedRows[0]?.[0];
+    const propRow = lockedRows[1]?.[0];
     if (propRow === undefined) return null;
     let superseded: LockedSupersededCredit | null = null;
     if (input.supersedesId !== undefined && input.supersedesId !== null) {
