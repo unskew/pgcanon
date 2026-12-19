@@ -9,5 +9,4 @@ coverage/
 .env.*
 !.env.example
 .DS_Store
-.pglite/
 tmp/
