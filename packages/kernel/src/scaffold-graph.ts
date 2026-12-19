@@ -42,6 +42,10 @@ function mapPgTypeToColBuilder(col: CatalogColumnInfo): string {
     case "int2":
       builder = "col.smallint()";
       break;
+    case "double precision":
+    case "float8":
+      builder = "col.doublePrecision()";
+      break;
     case "boolean":
     case "bool":
       builder = "col.boolean()";
@@ -66,6 +70,33 @@ function mapPgTypeToColBuilder(col: CatalogColumnInfo): string {
     case "uuid[]":
       builder = "col.uuidArray()";
       break;
+    case "integer[]":
+    case "int4[]":
+      builder = "col.array(codecs.integer)";
+      break;
+    case "smallint[]":
+    case "int2[]":
+      builder = "col.array(codecs.smallint)";
+      break;
+    case "bigint[]":
+    case "int8[]":
+      builder = "col.array(codecs.bigint)";
+      break;
+    case "double precision[]":
+    case "float8[]":
+      builder = "col.array(codecs.doublePrecision)";
+      break;
+    case "date[]":
+      builder = "col.array(codecs.date)";
+      break;
+    case "boolean[]":
+    case "bool[]":
+      builder = "col.array(codecs.boolean)";
+      break;
+    case "timestamp with time zone[]":
+    case "timestamptz[]":
+      builder = "col.array(codecs.timestamptz)";
+      break;
     case "tstzrange":
       builder = "col.tstzrange()";
       break;
@@ -79,7 +110,9 @@ function mapPgTypeToColBuilder(col: CatalogColumnInfo): string {
       builder = "col.tsvector()";
       break;
     default:
-      if (dt.startsWith("numeric") || dt.startsWith("decimal")) {
+      if (/^(?:numeric|decimal)(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?\[\]$/.test(dt)) {
+        builder = "col.array(codecs.numeric)";
+      } else if (dt.startsWith("numeric") || dt.startsWith("decimal")) {
         builder = "col.numeric()";
       } else {
         builder = "col.text()";
@@ -172,11 +205,17 @@ export async function scaffoldGraph(
       t.schema === targetSchema && !exclude.has(t.name) && (pkByTable.get(t.name)?.length ?? 0) > 0,
   );
   const tableSet = new Set(tables.map((t) => t.name));
+  const usesCodecsImport = tables.some((t) =>
+    (colsByTable.get(t.name) ?? []).some((c) => mapPgTypeToColBuilder(c).includes("codecs.")),
+  );
+  const importList = usesCodecsImport
+    ? "codecs, col, defineGraph, defineTable"
+    : "col, defineGraph, defineTable";
 
   const lines: string[] = [
     "// Generated one-off starter Graph by pgcanon scaffoldGraph().",
     "// Edit scopes, lifecycles, invariants, visibleTo, sensitive flags, and grants as domain truth.",
-    'import { col, defineGraph, defineTable } from "@pgcanon/kernel";',
+    `import { ${importList} } from "@pgcanon/kernel";`,
     "",
     `export const ${exportName} = defineGraph({`,
   ];

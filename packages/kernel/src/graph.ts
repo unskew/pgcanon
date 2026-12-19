@@ -8,6 +8,7 @@
 
 import { codecs, type PgCodec, type PgNumeric } from "./codecs.js";
 import { PgCanonInvariantError } from "./errors.js";
+import { assertSqlIdentifier } from "./format-sql.js";
 import type {
   AnyColumnDef,
   CheckConstraintSpec,
@@ -98,6 +99,7 @@ export const col = Object.freeze({
   integer: (): ColumnBuilder<number> => baseCol(codecs.integer),
   smallint: (): ColumnBuilder<number> => baseCol(codecs.smallint),
   bigint: (): ColumnBuilder<bigint> => baseCol(codecs.bigint),
+  doublePrecision: (): ColumnBuilder<number> => baseCol(codecs.doublePrecision),
   boolean: (): ColumnBuilder<boolean> => baseCol(codecs.boolean),
   timestamptz: (): ColumnBuilder<PgInstant> => baseCol(codecs.timestamptz),
   date: (): ColumnBuilder<string> => baseCol(codecs.date),
@@ -105,6 +107,9 @@ export const col = Object.freeze({
   interval: (): ColumnBuilder<string> => baseCol(codecs.interval),
   textArray: (): ColumnBuilder<readonly string[]> => baseCol(codecs.textArray),
   uuidArray: (): ColumnBuilder<readonly string[]> => baseCol(codecs.uuidArray),
+  array: <TItem, TItemWire>(
+    itemCodec: PgCodec<TItem, TItemWire>,
+  ): ColumnBuilder<readonly TItem[]> => baseCol(codecs.array(itemCodec)),
   tstzrange: (): ColumnBuilder<string> => baseCol(codecs.tstzrange),
   numeric: (): ColumnBuilder<PgNumeric> => baseCol(codecs.numeric),
   jsonb: (): ColumnBuilder<unknown> => baseCol(codecs.jsonb),
@@ -392,6 +397,11 @@ export function validateGraph(graph: Graph): void {
   // SECURITY DEFINER function hygiene: trusted pg_temp-last search_path & allow-listed NOLOGIN NOBYPASSRLS owner
   const definerOwners = allowedDefinerOwners(graph);
   for (const fn of graph.spec.functions) {
+    if (fn.raisedConstraints !== undefined) {
+      for (const c of fn.raisedConstraints) {
+        assertSqlIdentifier(c, `function ${fn.schema}.${fn.name}.raisedConstraints`);
+      }
+    }
     if (!fn.securityDefiner) continue;
     const spProblem = definerSearchPathProblem(`search_path=${fn.searchPath.join(", ")}`);
     if (spProblem !== null) {

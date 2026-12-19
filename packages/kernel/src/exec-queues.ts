@@ -384,23 +384,31 @@ export interface CompleteQueueOptions {
   readonly table: string;
   readonly scope: AnyScope;
   readonly key: Readonly<Record<string, unknown>>;
-  readonly status: "delivered" | "failed" | "pending";
-  readonly statusColumn?: string;
-  readonly availableAtColumn?: string;
+  /** Target status name, or logical key (`"delivered"` / `"failed"` / `"pending"`) mapped through `doneStatus`/`failedStatus`/`pendingStatus`. */
+  readonly status?: "delivered" | "failed" | "pending" | (string & {}) | undefined;
+  /** Alternative logical outcome mapped through `doneStatus` / `failedStatus` / `pendingStatus`. */
+  readonly outcome?: "delivered" | "failed" | "retry" | undefined;
+  readonly doneStatus?: string | undefined;
+  readonly failedStatus?: string | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
   /** Precondition status of a leased row (default `'processing'`). */
-  readonly processingStatus?: string;
-  /** Defaults to `delivered_at` when declared; stamped `now()` on `status: "delivered"`. */
-  readonly deliveredAtColumn?: string;
-  readonly attemptsColumn?: string;
+  readonly processingStatus?: string | undefined;
+  /** Defaults to `delivered_at` when declared; stamped `now()` on done/delivered completion. */
+  readonly deliveredAtColumn?: string | undefined;
+  /** Defaults to `updated_at` when declared; stamped `now()` on every completion update. */
+  readonly updatedAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
   /**
    * Lease fence: the `attempts` value returned by `claimQueueBatch`. A stale worker
    * whose lease expired and was reclaimed (attempts incremented) completes nothing.
    */
-  readonly expectedAttempts?: number;
-  readonly retryDelaySeconds?: number;
-  readonly lastErrorColumn?: string;
-  readonly lastError?: string | null;
-  readonly onTrace?: (event: ReadTraceEvent) => void;
+  readonly expectedAttempts?: number | undefined;
+  readonly retryDelaySeconds?: number | undefined;
+  readonly lastErrorColumn?: string | undefined;
+  readonly lastError?: string | null | undefined;
+  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
 
 /**
@@ -416,6 +424,34 @@ export async function completeQueueItem(
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(graph, options.table, false);
 
+  const doneStatus = options.doneStatus ?? "delivered";
+  const failedStatus = options.failedStatus ?? "failed";
+  const pendingStatus = options.pendingStatus ?? "pending";
+  if (
+    (options.status === undefined && options.outcome === undefined) ||
+    (options.status !== undefined && options.outcome !== undefined)
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_STATUS",
+      "completeQueueItem requires exactly one of `status` or `outcome`",
+    );
+  }
+  const nextStatus =
+    options.outcome !== undefined
+      ? options.outcome === "delivered"
+        ? doneStatus
+        : options.outcome === "failed"
+          ? failedStatus
+          : pendingStatus
+      : options.status === "delivered"
+        ? doneStatus
+        : options.status === "failed"
+          ? failedStatus
+          : options.status === "pending"
+            ? pendingStatus
+            : (options.status ?? doneStatus);
+  const isDone = nextStatus === doneStatus;
+
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
   const availCol =
     options.availableAtColumn !== undefined
@@ -428,6 +464,12 @@ export async function completeQueueItem(
       ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
       : tbl.columns["delivered_at"] !== undefined
         ? "delivered_at"
+        : undefined;
+  const updatedAtCol =
+    options.updatedAtColumn !== undefined
+      ? assertSqlIdentifier(options.updatedAtColumn, "updatedAtCol")
+      : tbl.columns["updated_at"] !== undefined
+        ? "updated_at"
         : undefined;
   const attemptsCol =
     options.attemptsColumn !== undefined
@@ -452,9 +494,12 @@ export async function completeQueueItem(
   const processingStatus = options.processingStatus ?? "processing";
 
   const params = new ParamCollector();
-  const setParts = [`${statusCol} = ${params.add(options.status, "text", false)}`];
-  if (options.status === "delivered" && deliveredAtCol !== undefined) {
+  const setParts = [`${statusCol} = ${params.add(nextStatus, "text", false)}`];
+  if (isDone && deliveredAtCol !== undefined) {
     setParts.push(`${deliveredAtCol} = pg_catalog.now()`);
+  }
+  if (updatedAtCol !== undefined) {
+    setParts.push(`${updatedAtCol} = pg_catalog.now()`);
   }
   if (options.retryDelaySeconds !== undefined && availCol !== undefined) {
     const pDelay = params.add(options.retryDelaySeconds, "double precision", false);

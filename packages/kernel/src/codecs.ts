@@ -18,6 +18,7 @@ export type PgCodecName =
   | "integer"
   | "smallint"
   | "bigint"
+  | "double precision"
   | "boolean"
   | "timestamptz"
   | "date"
@@ -203,6 +204,59 @@ const bigintCodec = registerCodec<bigint, string>({
   toWire: (v) => v.toString(),
   fromWire: (w) =>
     parsePgBigInt(expectString(w, "PGCANON_WIRE_BIGINT", "wire.bigint"), "wire.bigint"),
+});
+
+const FINITE_DOUBLE_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function assertFiniteDouble(raw: unknown, code: string, label: string): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected finite IEEE-754 number for ${label}, got ${String(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function parsePgDouble(raw: string, code: string, label: string): number {
+  const trimmed = raw.trim();
+  if (!FINITE_DOUBLE_RE.test(trimmed)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Non-finite or invalid double precision literal for ${label}: ${JSON.stringify(raw)}`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Non-finite double precision value for ${label}: ${JSON.stringify(raw)}`,
+    );
+  }
+  return parsed;
+}
+
+const doublePrecisionCodec = registerCodec<number, number>({
+  name: "double precision",
+  pgType: "double precision",
+  sqlExpr: (c) => `${c}::text`,
+  sqlJsonExpr: (c) => c,
+  decode: (raw) => parsePgDouble(raw, "PGCANON_INVALID_DOUBLE", "double precision"),
+  decodeJson: (raw) => {
+    if (typeof raw === "number") {
+      return assertFiniteDouble(raw, "PGCANON_JSON_DOUBLE", "double precision");
+    }
+    if (typeof raw === "string") {
+      return parsePgDouble(raw, "PGCANON_JSON_DOUBLE", "double precision");
+    }
+    throw new PgCanonInvariantError(
+      "PGCANON_JSON_DOUBLE",
+      `Expected finite number for double precision, got ${typeof raw}`,
+    );
+  },
+  encode: (v) => assertFiniteDouble(v, "PGCANON_NON_FINITE_DOUBLE", "double precision"),
+  toWire: (v) => assertFiniteDouble(v, "PGCANON_NON_FINITE_DOUBLE", "double precision"),
+  fromWire: (w) => assertFiniteDouble(w, "PGCANON_WIRE_DOUBLE", "wire.double precision"),
 });
 
 const countNumberCodec = registerCodec<number, number>({
@@ -474,20 +528,154 @@ function assertTstzRange(raw: string, code: string, label: string): string {
   return raw;
 }
 
-function formatPgTextArrayLiteral(items: readonly string[]): string {
-  return `{${items.map((item) => `"${item.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
+function formatPgArrayLiteral(items: readonly (string | number | boolean)[]): string {
+  return `{${items.map((item) => `"${String(item).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
 }
 
-function parseArrayItems(
-  arr: unknown,
-  label: string,
-  code: string,
-  validate: (item: string) => string,
-): readonly string[] {
-  if (!Array.isArray(arr)) {
-    throw new PgCanonInvariantError(code, `Expected array for ${label}, got ${typeof arr}`);
+const TO_JSON_SAFE_ARRAY_TYPES = new Set([
+  "text",
+  "uuid",
+  "integer",
+  "smallint",
+  "boolean",
+  "double precision",
+  "date",
+]);
+
+interface InternalArrayCodecOptions {
+  readonly decodeCode: string;
+  readonly jsonCode: string;
+  readonly wireCode: string;
+  readonly validateItem?: (item: string, code: string, label: string) => string;
+}
+
+function createArrayCodec<TItem, TItemWire>(
+  itemCodec: PgCodec<TItem, TItemWire>,
+  opts?: InternalArrayCodecOptions,
+): PgCodec<readonly TItem[], readonly TItemWire[]> {
+  assertValidCodec(itemCodec, "codecs.array(itemCodec)");
+  if (itemCodec.pgType.endsWith("[]")) {
+    throw new PgCanonInvariantError(
+      "PGCANON_NESTED_ARRAY_CODEC",
+      `codecs.array() supports 1D scalar codecs only; got array codec "${itemCodec.pgType}"`,
+    );
   }
-  return arr.map((item, idx) => validate(expectString(item, code, `${label}[${idx}]`)));
+  const pgType = assertCodecPgType(`${itemCodec.pgType}[]`, `codecs.array(${itemCodec.name})`);
+  const decodeCode = opts?.decodeCode ?? "PGCANON_INVALID_ARRAY";
+  const jsonCode = opts?.jsonCode ?? "PGCANON_JSON_ARRAY";
+  const wireCode = opts?.wireCode ?? "PGCANON_WIRE_ARRAY";
+  const validateItem = opts?.validateItem;
+  const useDirectToJson = TO_JSON_SAFE_ARRAY_TYPES.has(itemCodec.pgType.toLowerCase());
+
+  const arrayJsonSql = (c: string): string =>
+    useDirectToJson
+      ? `pg_catalog.to_json(${c})`
+      : `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN pg_catalog.to_json(${c}) ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
+
+  const decodeElements = (arr: unknown, label: string, code: string): readonly TItem[] => {
+    if (!Array.isArray(arr)) {
+      throw new PgCanonInvariantError(code, `Expected array for ${label}, got ${typeof arr}`);
+    }
+    return arr.map((item, idx) => {
+      if (Array.isArray(item)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MULTIDIM_ARRAY",
+          `Nested multi-dimensional array rejected at ${label}[${idx}]`,
+        );
+      }
+      if (validateItem !== undefined) {
+        return validateItem(expectString(item, code, `${label}[${idx}]`), code, label) as TItem;
+      }
+      return itemCodec.decodeJson(item);
+    });
+  };
+
+  const encodeElements = (arr: unknown, label: string): readonly (string | number | boolean)[] => {
+    if (!Array.isArray(arr)) {
+      throw new PgCanonInvariantError(decodeCode, `Expected array for ${label}, got ${typeof arr}`);
+    }
+    return arr.map((item, idx) => {
+      if (Array.isArray(item)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MULTIDIM_ARRAY",
+          `Nested multi-dimensional array rejected at ${label}[${idx}]`,
+        );
+      }
+      if (validateItem !== undefined) {
+        return validateItem(expectString(item, decodeCode, `${label}[${idx}]`), decodeCode, label);
+      }
+      return itemCodec.encode(item as TItem);
+    });
+  };
+
+  const toWireElements = (arr: unknown, label: string): readonly TItemWire[] => {
+    if (!Array.isArray(arr)) {
+      throw new PgCanonInvariantError(decodeCode, `Expected array for ${label}, got ${typeof arr}`);
+    }
+    return arr.map((item, idx) => {
+      if (Array.isArray(item)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MULTIDIM_ARRAY",
+          `Nested multi-dimensional array rejected at ${label}[${idx}]`,
+        );
+      }
+      if (validateItem !== undefined) {
+        return validateItem(
+          expectString(item, decodeCode, `${label}[${idx}]`),
+          decodeCode,
+          label,
+        ) as TItemWire;
+      }
+      return itemCodec.toWire(item as TItem);
+    });
+  };
+
+  const fromWireElements = (arr: unknown, label: string): readonly TItem[] => {
+    if (!Array.isArray(arr)) {
+      throw new PgCanonInvariantError(wireCode, `Expected array for ${label}, got ${typeof arr}`);
+    }
+    return arr.map((item, idx) => {
+      if (Array.isArray(item)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MULTIDIM_ARRAY",
+          `Nested multi-dimensional array rejected at ${label}[${idx}]`,
+        );
+      }
+      if (validateItem !== undefined) {
+        return validateItem(
+          expectString(item, wireCode, `${label}[${idx}]`),
+          wireCode,
+          label,
+        ) as TItem;
+      }
+      return itemCodec.fromWire(item);
+    });
+  };
+
+  return registerCodec<readonly TItem[], readonly TItemWire[]>({
+    name: pgType,
+    pgType,
+    sqlExpr: (c) => `${arrayJsonSql(c)}::text`,
+    sqlJsonExpr: (c) => arrayJsonSql(c),
+    decode: (raw) => decodeElements(JSON.parse(raw), pgType, decodeCode),
+    decodeJson: (raw) => decodeElements(raw, pgType, jsonCode),
+    encode: (v) => formatPgArrayLiteral(encodeElements(v, pgType)),
+    toWire: (v) => toWireElements(v, pgType),
+    fromWire: (w) => fromWireElements(w, `wire.${pgType}`),
+  });
+}
+
+function publicArrayCodec<TItem, TItemWire>(
+  itemCodec: PgCodec<TItem, TItemWire>,
+): PgCodec<readonly TItem[], readonly TItemWire[]> {
+  assertValidCodec(itemCodec, "codecs.array(itemCodec)");
+  if (itemCodec === textCodec) {
+    return textArrayCodec as unknown as PgCodec<readonly TItem[], readonly TItemWire[]>;
+  }
+  if (itemCodec === uuidCodec) {
+    return uuidArrayCodec as unknown as PgCodec<readonly TItem[], readonly TItemWire[]>;
+  }
+  return createArrayCodec(itemCodec);
 }
 
 const dateCodec = registerCodec<string, string>({
@@ -548,47 +736,18 @@ const intervalCodec = registerCodec<string, string>({
     ),
 });
 
-const textArrayCodec = registerCodec<readonly string[], readonly string[]>({
-  name: "text[]",
-  pgType: "text[]",
-  sqlExpr: (c) => `pg_catalog.to_json(${c})::text`,
-  sqlJsonExpr: (c) => `pg_catalog.to_json(${c})`,
-  decode: (raw) =>
-    parseArrayItems(JSON.parse(raw), "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s),
-  decodeJson: (raw) => parseArrayItems(raw, "text[]", "PGCANON_JSON_TEXT_ARRAY", (s) => s),
-  encode: (v) =>
-    formatPgTextArrayLiteral(parseArrayItems(v, "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s)),
-  toWire: (v) => parseArrayItems(v, "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s),
-  fromWire: (w) => parseArrayItems(w, "wire.text[]", "PGCANON_WIRE_TEXT_ARRAY", (s) => s),
+const textArrayCodec = createArrayCodec<string, string>(textCodec, {
+  decodeCode: "PGCANON_INVALID_TEXT_ARRAY",
+  jsonCode: "PGCANON_JSON_TEXT_ARRAY",
+  wireCode: "PGCANON_WIRE_TEXT_ARRAY",
+  validateItem: (s) => s,
 });
 
-const uuidArrayCodec = registerCodec<readonly string[], readonly string[]>({
-  name: "uuid[]",
-  pgType: "uuid[]",
-  sqlExpr: (c) => `pg_catalog.to_json(${c})::text`,
-  sqlJsonExpr: (c) => `pg_catalog.to_json(${c})`,
-  decode: (raw) =>
-    parseArrayItems(JSON.parse(raw), "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
-      assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
-    ),
-  decodeJson: (raw) =>
-    parseArrayItems(raw, "uuid[]", "PGCANON_JSON_UUID_ARRAY", (s) =>
-      assertUuidString(s, "PGCANON_JSON_UUID_ARRAY", "uuid[]"),
-    ),
-  encode: (v) =>
-    formatPgTextArrayLiteral(
-      parseArrayItems(v, "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
-        assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
-      ),
-    ),
-  toWire: (v) =>
-    parseArrayItems(v, "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
-      assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
-    ),
-  fromWire: (w) =>
-    parseArrayItems(w, "wire.uuid[]", "PGCANON_WIRE_UUID_ARRAY", (s) =>
-      assertUuidString(s, "PGCANON_WIRE_UUID_ARRAY", "wire.uuid[]"),
-    ),
+const uuidArrayCodec = createArrayCodec<string, string>(uuidCodec, {
+  decodeCode: "PGCANON_INVALID_UUID_ARRAY",
+  jsonCode: "PGCANON_JSON_UUID_ARRAY",
+  wireCode: "PGCANON_WIRE_UUID_ARRAY",
+  validateItem: (s, code, label) => assertUuidString(s, code, label),
 });
 
 const tstzrangeCodec = registerCodec<string, string>({
@@ -715,6 +874,7 @@ export const codecs = {
   integer: integerCodec,
   smallint: smallintCodec,
   bigint: bigintCodec,
+  doublePrecision: doublePrecisionCodec,
   boolean: booleanCodec,
   timestamptz: timestamptzCodec,
   date: dateCodec,
@@ -722,6 +882,7 @@ export const codecs = {
   interval: intervalCodec,
   textArray: textArrayCodec,
   uuidArray: uuidArrayCodec,
+  array: publicArrayCodec,
   tstzrange: tstzrangeCodec,
   numeric: numericCodec,
   jsonb: jsonbCodec,

@@ -44,25 +44,274 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function formatScratchPolicy(policy: PolicyDef, target: string): string {
+function formatScratchPolicy(
+  policy: PolicyDef,
+  target: string,
+  rewrite?: (expr: string) => string,
+): string {
   const roles = policy.roles
     .map((r) => (r.toLowerCase() === "public" ? "PUBLIC" : quoteIdent(r)))
     .join(", ");
   let sql = `CREATE POLICY ${quoteIdent(policy.name)} ON ${target} AS ${
     policy.permissive ? "PERMISSIVE" : "RESTRICTIVE"
   } FOR ${policy.command} TO ${roles}`;
-  if (policy.using !== undefined) sql += ` USING (${policy.using})`;
-  if (policy.withCheck !== undefined) sql += ` WITH CHECK (${policy.withCheck})`;
+  if (policy.using !== undefined) {
+    sql += ` USING (${rewrite !== undefined ? rewrite(policy.using) : policy.using})`;
+  }
+  if (policy.withCheck !== undefined) {
+    sql += ` WITH CHECK (${rewrite !== undefined ? rewrite(policy.withCheck) : policy.withCheck})`;
+  }
   return sql;
 }
 
-function stripScratchQualifiers(expr: string | null): string | null {
-  return expr === null ? null : expr.replaceAll(/\bpg_temp_\d+\./g, "");
+function escapeRegExp(s: string): string {
+  return s.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function formatPgSimpleIdent(ident: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : quoteIdent(ident);
+}
+
+function stripScratchQualifiers(
+  expr: string | null,
+  scratchTable?: string,
+  originalTable?: string,
+): string | null {
+  if (expr === null) return null;
+  let out = expr.replaceAll(/\bpg_temp_\d+\./g, "");
+  if (scratchTable !== undefined && originalTable !== undefined && scratchTable !== originalTable) {
+    const escaped = escapeRegExp(scratchTable);
+    const replacement = formatPgSimpleIdent(originalTable);
+    out = out.replaceAll(new RegExp(`(?:"${escaped}"|\\b${escaped})\\.`, "g"), `${replacement}.`);
+  }
+  return out;
+}
+
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function readSqlIdentAt(
+  sql: string,
+  pos: number,
+): { readonly raw: string; readonly name: string; readonly end: number } | null {
+  const ch = sql[pos];
+  if (ch === '"') {
+    let i = pos + 1;
+    let name = "";
+    while (i < sql.length) {
+      if (sql[i] === '"') {
+        if (sql[i + 1] === '"') {
+          name += '"';
+          i += 2;
+          continue;
+        }
+        return { raw: sql.slice(pos, i + 1), name, end: i + 1 };
+      }
+      name += sql[i];
+      i += 1;
+    }
+    return null;
+  }
+  if (ch !== undefined && /[A-Za-z_]/.test(ch)) {
+    let i = pos + 1;
+    while (isIdentChar(sql[i])) i += 1;
+    const raw = sql.slice(pos, i);
+    return { raw, name: raw.toLowerCase(), end: i };
+  }
+  return null;
+}
+
+function skipWs(sql: string, pos: number): number {
+  let i = pos;
+  while (i < sql.length && /\s/.test(sql[i] ?? "")) i += 1;
+  return i;
+}
+
+const FROM_CLAUSE_KEYWORDS = new Set([
+  "where",
+  "on",
+  "join",
+  "inner",
+  "left",
+  "right",
+  "full",
+  "cross",
+  "natural",
+  "using",
+  "group",
+  "order",
+  "having",
+  "limit",
+  "offset",
+  "union",
+  "intersect",
+  "except",
+  "window",
+  "for",
+]);
+
+/**
+ * Rewrites self-table qualifiers (`schema.table.col` and `table.col`) to the
+ * uniquely prefixed scratch table when replaying inside `tbl.schema`. Skips
+ * string literals, comments, and inner subqueries that self-join the live table
+ * without an alias.
+ */
+function rewriteSelfQualifiers(sql: string, tbl: AnyTableDef, scratchTable: string): string {
+  const schemaLower = tbl.schema.toLowerCase();
+  const tableLower = tbl.name.toLowerCase();
+  const qScratch = quoteIdent(scratchTable);
+  const qSchemaScratch = `${quoteIdent(tbl.schema)}.${qScratch}`;
+
+  let out = "";
+  let i = 0;
+  // Stack of paren levels: true means this paren level contains an unaliased FROM/JOIN of tbl.name.
+  const shadowedStack: boolean[] = [false];
+  const isShadowed = (): boolean => shadowedStack.some(Boolean);
+  let lastWord = "";
+
+  while (i < sql.length) {
+    const ch = sql[i];
+    // Single-quoted string literal
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === "'" && sql[j + 1] === "'") {
+          j += 2;
+          continue;
+        }
+        if (sql[j] === "'") {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      lastWord = "";
+      continue;
+    }
+    // Line comment
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      const end = nl === -1 ? sql.length : nl + 1;
+      out += sql.slice(i, end);
+      i = end;
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && sql[i + 1] === "*") {
+      const close = sql.indexOf("*/", i + 2);
+      const end = close === -1 ? sql.length : close + 2;
+      out += sql.slice(i, end);
+      i = end;
+      continue;
+    }
+    // Dollar-quoted literal ($tag$...$tag$)
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (m !== null) {
+        const tag = m[0];
+        const close = sql.indexOf(tag, i + tag.length);
+        const end = close === -1 ? sql.length : close + tag.length;
+        out += sql.slice(i, end);
+        i = end;
+        lastWord = "";
+        continue;
+      }
+    }
+    if (ch === "(") {
+      shadowedStack.push(false);
+      out += ch;
+      i += 1;
+      lastWord = "";
+      continue;
+    }
+    if (ch === ")") {
+      if (shadowedStack.length > 1) shadowedStack.pop();
+      out += ch;
+      i += 1;
+      lastWord = "";
+      continue;
+    }
+
+    const id1 = readSqlIdentAt(sql, i);
+    if (id1 !== null) {
+      const prevChar = i > 0 ? sql[i - 1] : undefined;
+      if (prevChar !== ".") {
+        const ws1 = skipWs(sql, id1.end);
+        // Track unaliased FROM/JOIN [schema.]table inside subqueries (self-joins).
+        if (lastWord === "from" || lastWord === "join") {
+          let targetId = id1;
+          let afterTarget = ws1;
+          if (id1.name === schemaLower && sql[ws1] === ".") {
+            const id2 = readSqlIdentAt(sql, skipWs(sql, ws1 + 1));
+            if (id2 !== null && id2.name === tableLower) {
+              targetId = id2;
+              afterTarget = skipWs(sql, id2.end);
+            }
+          }
+          if (targetId.name === tableLower && shadowedStack.length > 1) {
+            const nextId = readSqlIdentAt(sql, afterTarget);
+            const hasAlias = nextId !== null && !FROM_CLAUSE_KEYWORDS.has(nextId.name);
+            if (!hasAlias) {
+              shadowedStack[shadowedStack.length - 1] = true;
+            }
+          }
+          out += sql.slice(i, id1.end);
+          i = id1.end;
+          lastWord = id1.name;
+          continue;
+        }
+
+        if (!isShadowed()) {
+          // Match <schema>.<table>.<col>
+          if (id1.name === schemaLower && sql[ws1] === ".") {
+            const p2 = skipWs(sql, ws1 + 1);
+            const id2 = readSqlIdentAt(sql, p2);
+            if (id2 !== null && id2.name === tableLower) {
+              const ws2 = skipWs(sql, id2.end);
+              if (sql[ws2] === ".") {
+                out += `${qSchemaScratch}.`;
+                i = ws2 + 1;
+                lastWord = "";
+                continue;
+              }
+            }
+          }
+          // Match <table>.<col>
+          if (id1.name === tableLower && sql[ws1] === ".") {
+            out += `${qScratch}.`;
+            i = ws1 + 1;
+            lastWord = "";
+            continue;
+          }
+        }
+      }
+      out += id1.raw;
+      i = id1.end;
+      lastWord = id1.name;
+      continue;
+    }
+
+    if (!/\s/.test(ch ?? "")) {
+      lastWord = "";
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function makeScratchTableName(tblName: string, idx: number, hex: string): string {
+  const prefix = `__pgcanon_dp_${hex}_${idx}_`;
+  return `${prefix}${tblName}`.slice(0, 63);
 }
 
 interface ScratchPlan {
   readonly tbl: AnyTableDef;
   readonly scratchSchema: string;
+  readonly scratchTable: string;
   readonly createTable: string;
   readonly items: readonly { readonly object: string; readonly sql: string }[];
 }
@@ -72,7 +321,7 @@ async function readScratchDefinitions(
   plan: ScratchPlan,
   graph: Graph,
 ): Promise<{ policies: CatalogPolicyInfo[]; checks: DeparsedCheckInfo[] }> {
-  const target = `${quoteIdent(plan.scratchSchema)}.${quoteIdent(plan.tbl.name)}`;
+  const target = `${quoteIdent(plan.scratchSchema)}.${quoteIdent(plan.scratchTable)}`;
   const polRes = await conn.query<{
     readonly polname: string;
     readonly polpermissive: string;
@@ -109,14 +358,14 @@ async function readScratchDefinitions(
       permissive: parsePgBool(p.polpermissive),
       command: mapPgPolicyCmd(p.polcmd),
       roles: [...(declared.get(p.polname)?.roles ?? [])].sort(),
-      qual: stripScratchQualifiers(p.qual),
-      withCheck: stripScratchQualifiers(p.with_check),
+      qual: stripScratchQualifiers(p.qual, plan.scratchTable, plan.tbl.name),
+      withCheck: stripScratchQualifiers(p.with_check, plan.scratchTable, plan.tbl.name),
     })),
     checks: conRes.rows.map((c) => ({
       schema: plan.tbl.schema,
       table: plan.tbl.name,
       name: c.conname,
-      definition: c.condef,
+      definition: stripScratchQualifiers(c.condef, plan.scratchTable, plan.tbl.name) ?? c.condef,
     })),
   };
 }
@@ -232,40 +481,67 @@ export async function deparseOnConn(
   );
   const taken = new Set(takenRes.rows.map((r) => qualifiedName(r.nspname, r.relname)));
 
-  const pickScratchSchema = (tbl: AnyTableDef): string | undefined => {
-    if (canTemp && !taken.has(qualifiedName("pg_temp", tbl.name))) return "pg_temp";
+  const pickScratch = (
+    tbl: AnyTableDef,
+    idx: number,
+    fallbackHex: string,
+  ): { readonly scratchSchema: string; readonly scratchTable: string } | undefined => {
+    if (canTemp && !taken.has(qualifiedName("pg_temp", tbl.name))) {
+      return { scratchSchema: "pg_temp", scratchTable: tbl.name };
+    }
     const ownIdx = tableSchemas.indexOf(tbl.schema);
-    return createSchemas.find((s) => {
+    const otherSchema = createSchemas.find((s) => {
       if (s === tbl.schema || taken.has(qualifiedName(s, tbl.name))) return false;
-      const idx = tableSchemas.indexOf(s);
+      const sIdx = tableSchemas.indexOf(s);
       // Never shadow: the scratch schema must not precede the table's schema in the replay search_path.
-      return idx === -1 || idx > ownIdx;
+      return sIdx === -1 || sIdx > ownIdx;
     });
+    if (otherSchema !== undefined) {
+      return { scratchSchema: otherSchema, scratchTable: tbl.name };
+    }
+    if (createSchemas.includes(tbl.schema)) {
+      return {
+        scratchSchema: tbl.schema,
+        scratchTable: makeScratchTableName(tbl.name, idx, fallbackHex),
+      };
+    }
+    return undefined;
   };
+
+  const randomBytes = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(randomBytes);
+  const fallbackHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
   const createSearchPath = [...tableSchemas.map(quoteIdent), "pg_temp"].join(", ");
   const policies: CatalogPolicyInfo[] = [];
   const checks: DeparsedCheckInfo[] = [];
   const failures: { object: string; message: string }[] = [];
 
-  for (const tbl of targets) {
-    const scratchSchema = pickScratchSchema(tbl);
-    if (scratchSchema === undefined) {
+  for (let i = 0; i < targets.length; i += 1) {
+    const tbl = targets[i];
+    if (tbl === undefined) continue;
+    const picked = pickScratch(tbl, i, fallbackHex);
+    if (picked === undefined) {
       return {
         policies: [],
         checks: [],
         failures: [],
-        unavailable: `no scratch location for ${tbl.schema}.${tbl.name}: current_user lacks TEMP on the database and CREATE on any non-shadowing schema`,
+        unavailable: `no scratch location for ${tbl.schema}.${tbl.name}: current_user lacks TEMP on the database and CREATE on any writable schema`,
       };
     }
-    const target = `${quoteIdent(scratchSchema)}.${quoteIdent(tbl.name)}`;
+    const { scratchSchema, scratchTable } = picked;
+    const target = `${quoteIdent(scratchSchema)}.${quoteIdent(scratchTable)}`;
+    const rewrite =
+      scratchTable !== tbl.name
+        ? (expr: string): string => rewriteSelfQualifiers(expr, tbl, scratchTable)
+        : undefined;
     const cols = colsByTable.get(qualifiedName(tbl.schema, tbl.name)) ?? [];
     const items = [
       ...graph.spec.policies
         .filter((p) => p.table === tbl.name)
         .map((p) => ({
           object: `policy:${tbl.name}.${p.name}`,
-          sql: formatScratchPolicy(p, target),
+          sql: formatScratchPolicy(p, target, rewrite),
         })),
       ...tbl.checks.flatMap((c) =>
         c.expression === undefined
@@ -273,7 +549,7 @@ export async function deparseOnConn(
           : [
               {
                 object: `constraint:${tbl.name}.${c.name}`,
-                sql: `ALTER TABLE ${target} ADD CONSTRAINT ${quoteIdent(c.name)} CHECK (${c.expression})`,
+                sql: `ALTER TABLE ${target} ADD CONSTRAINT ${quoteIdent(c.name)} CHECK (${rewrite !== undefined ? rewrite(c.expression) : c.expression})`,
               },
             ],
       ),
@@ -283,6 +559,7 @@ export async function deparseOnConn(
       {
         tbl,
         scratchSchema,
+        scratchTable,
         createTable: `CREATE TABLE ${target} (${cols.join(", ")})`,
         items,
       },

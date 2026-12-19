@@ -47,6 +47,7 @@ function validateBaseTransition(
   touchesTables: readonly string[],
   onConstraint: Readonly<Record<string, string>> | undefined,
   derivedCanAnchors: readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
+  extraConstraints?: readonly string[],
 ): void {
   if (name.trim() === "") {
     throw new PgCanonInvariantError(
@@ -63,12 +64,13 @@ function validateBaseTransition(
     }
   }
   if (onConstraint !== undefined) {
-    const known = collectKnownConstraints(graph);
+    const known = new Set(collectKnownConstraints(graph));
+    for (const c of extraConstraints ?? []) known.add(c);
     for (const constraintName of Object.keys(onConstraint)) {
       if (!known.has(constraintName)) {
         throw new PgCanonInvariantError(
           "PGCANON_UNKNOWN_CONSTRAINT",
-          `Transition "${name}" maps unknown constraint "${constraintName}" in onConstraint (not declared in Graph constraints, uniques, or trigger raisedConstraints)`,
+          `Transition "${name}" maps unknown constraint "${constraintName}" in onConstraint (not declared in Graph constraints, uniques, trigger raisedConstraints, or target function raisedConstraints)`,
         );
       }
     }
@@ -207,20 +209,20 @@ export function definerTransition<
   graph: Graph,
   spec: Omit<DefinerTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
-  validateBaseTransition(
-    graph,
-    spec.name,
-    spec.touchesTables,
-    spec.onConstraint,
-    spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
-  );
-
   const fnParts = spec.functionName.split(".");
   const schema = fnParts.length === 2 ? fnParts[0] : "app";
   const fnName = fnParts.length === 2 ? fnParts[1] : spec.functionName;
   const declared = graph.spec.functions.find(
     (f) =>
       f.schema === schema && f.name === fnName && f.argTypes.join(",") === spec.argTypes.join(","),
+  );
+  validateBaseTransition(
+    graph,
+    spec.name,
+    spec.touchesTables,
+    spec.onConstraint,
+    spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
+    declared?.raisedConstraints,
   );
   if (declared === undefined) {
     throw new PgCanonInvariantError(

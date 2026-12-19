@@ -263,6 +263,8 @@ export interface FunctionSpec {
   readonly securityDefiner: boolean;
   readonly searchPath: readonly string[];
   readonly executeRoles: readonly RoleName[];
+  /** Constraint names raised via `RAISE EXCEPTION ... USING ERRCODE = ..., CONSTRAINT = '...'`. */
+  readonly raisedConstraints?: readonly string[] | undefined;
 }
 
 export interface ViewSpec {
