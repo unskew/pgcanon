@@ -590,7 +590,10 @@ AS $$
          AND l.id = app.system_audit_id()
          AND l.actor = app.system_actor()
          AND (
-           pg_catalog.pg_xact_status(l.xid) = 'committed'
+           (
+             pg_catalog.pg_xact_status(l.xid) = 'committed'
+             AND l.entered_at >= pg_catalog.now() - interval '15 minutes'
+           )
            -- LEGACY (delete together with app.enter_tenant_system): audit row written
            -- inside the current transaction, which a ROLLBACK erases.
            OR l.xid = pg_catalog.pg_current_xact_id_if_assigned()

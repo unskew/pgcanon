@@ -382,7 +382,7 @@ export const antiTodoGraph = defineGraph({
       owner: "migrator",
       securityDefiner: false,
       searchPath: DEFINER_SEARCH_PATH,
-      executeRoles: ["app_worker"],
+      executeRoles: ["app_worker", "audit_writer"],
     },
     // Keyed digest over a system audit token / transaction proof (owner-only EXECUTE).
     {
@@ -402,7 +402,7 @@ export const antiTodoGraph = defineGraph({
       owner: "invariant_owner",
       securityDefiner: true,
       searchPath: DEFINER_SEARCH_PATH,
-      executeRoles: ["app_web"],
+      executeRoles: ["app_web", "search_owner"],
     },
     // Keyed digest over the current web-scope GUCs (owner-only EXECUTE).
     {
@@ -421,7 +421,7 @@ export const antiTodoGraph = defineGraph({
       owner: "audit_writer",
       securityDefiner: true,
       searchPath: DEFINER_SEARCH_PATH,
-      executeRoles: ["app_worker"],
+      executeRoles: ["app_worker", "audit_writer", "search_owner"],
     },
     {
       schema: "app",
