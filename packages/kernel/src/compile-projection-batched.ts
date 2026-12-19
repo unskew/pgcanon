@@ -23,17 +23,17 @@ import {
   ParamCollector,
   quoteDoubleIdent,
 } from "./format-sql.js";
+import { decodeExprJson, decodeExprTopLevel, isPresenceGroup } from "./projection-decode.js";
 import {
-  buildSoftArchivePredicate,
-  buildTableScopePredicate,
-  decodeExprJson,
-  decodeExprTopLevel,
   effectiveBranchOrderBy,
   formatJoinOnClause,
-  isPresenceGroup,
   type ResolvedJoin,
   resolveOneJoins,
   resolveRelation,
+} from "./projection-joins.js";
+import {
+  buildSoftArchivePredicate,
+  buildTableScopePredicate,
   weaveExprScopes,
 } from "./projection-scope.js";
 import type { AnyTableDef } from "./types/graph-types.js";

@@ -1,31 +1,19 @@
 /**
- * Core invariant: Pure scope-visibility weaving, soft-archive filtering, sound
- * (FK/NOT NULL/scope-verified) `INNER JOIN` vs. `LEFT JOIN` resolution, recursive
- * AST scope-predicate injection, and unified lossless codec decoding (with
- * fail-closed non-null assertions) / `.toWire()` / `.fromWire()` shared by both
- * `lateral` and `batched` projection compilers. Token-scope (share / invite /
- * user-bridge) predicates are derived from `Graph` table scopes and foreign keys,
- * never from example-domain table names.
+ * Core invariant: Pure scope-visibility weaving, soft-archive filtering, and
+ * recursive AST scope-predicate injection shared by both `lateral` and `batched`
+ * projection compilers. Token-scope (share / invite / user-bridge) predicates
+ * are derived from `Graph` table scopes and foreign keys, never from
+ * example-domain table names.
  */
 
-import type { AnyExprNode, ColumnExprNode, ExprNode, OrderBySpec } from "./ast.js";
-import { type AnyPgCodec, codecs } from "./codecs.js";
+import type { AnyExprNode, ColumnExprNode } from "./ast.js";
+import { codecs } from "./codecs.js";
 import { assertNever, PgCanonInvariantError } from "./errors.js";
 import { expr, makeTableRefs } from "./expr.js";
-import {
-  type AliasRegistry,
-  assertQualifiedFunctionName,
-  assertSqlIdentifier,
-} from "./format-sql.js";
+import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";
 import type { AnyScope } from "./scopes.js";
-import type { AnyTableDef, Graph, RelationDef } from "./types/graph-types.js";
-import type {
-  JoinSpec,
-  ManyFieldNode,
-  ScopeRuntimeContext,
-  SelectFieldNode,
-  SelectShape,
-} from "./types/projection-types.js";
+import type { AnyTableDef, Graph } from "./types/graph-types.js";
+import type { ScopeRuntimeContext } from "./types/projection-types.js";
 
 /** Scope kinds admitted by the shared-`world` visibility predicate (aligned with `worldReadPolicies`). */
 export const WORLD_READ_SCOPE_KINDS = [
@@ -36,19 +24,6 @@ export const WORLD_READ_SCOPE_KINDS = [
   "worker",
   "system",
 ] as const;
-
-export interface ResolvedJoin {
-  readonly key: string;
-  readonly relationName: string;
-  readonly relation: RelationDef;
-  readonly targetTable: AnyTableDef;
-  readonly alias: string;
-  readonly fromAlias: string;
-  readonly joinType: "INNER" | "LEFT";
-  readonly includeArchived: boolean;
-  readonly scopePredicate: AnyExprNode | null;
-  readonly archivePredicate: AnyExprNode | null;
-}
 
 export function resolveRuntimeContext(
   scope: AnyScope,
@@ -100,7 +75,7 @@ export function resolveRuntimeContext(
 // Graph-derived token-scope topology (zero example-domain table names)
 // ---------------------------------------------------------------------------
 
-function tenantKeyOf(table: AnyTableDef): string | undefined {
+export function tenantKeyOf(table: AnyTableDef): string | undefined {
   return table.scope.kind === "tenant" ? (table.scope.tenantKey ?? "tenant_id") : undefined;
 }
 
@@ -116,7 +91,7 @@ function principalTableNames(graph: Graph): ReadonlySet<string> {
  * Membership-bridge column: a single-column FK to a `principal` table that is part
  * of the table's primary key (e.g. a `(tenant_id, user_id)` membership row).
  */
-function membershipUserColumn(graph: Graph, table: AnyTableDef): string | undefined {
+export function membershipUserColumn(graph: Graph, table: AnyTableDef): string | undefined {
   if (table.scope.kind !== "tenant" || table.scope.memberUserBridge !== true) return undefined;
   const principals = principalTableNames(graph);
   for (const fk of table.foreignKeys) {
@@ -132,7 +107,7 @@ function membershipUserColumn(graph: Graph, table: AnyTableDef): string | undefi
   return undefined;
 }
 
-interface TokenEntity {
+export interface TokenEntity {
   readonly table: AnyTableDef;
   readonly keyColumn: string;
 }
@@ -144,7 +119,7 @@ const tokenEntityCache = new WeakMap<Graph, Map<string, readonly TokenEntity[]>>
  * that is not the tenant root (`tenantKey: "id"`), not a membership bridge, has exactly one
  * non-tenant PK column, and does not FK-depend on another candidate of the same policy.
  */
-function tokenEntities(graph: Graph, policy: "share" | "invite"): readonly TokenEntity[] {
+export function tokenEntities(graph: Graph, policy: "share" | "invite"): readonly TokenEntity[] {
   let perGraph = tokenEntityCache.get(graph);
   if (perGraph === undefined) {
     perGraph = new Map();
@@ -176,7 +151,7 @@ function tokenEntities(graph: Graph, policy: "share" | "invite"): readonly Token
 }
 
 /** Column of `table` that carries the token entity key (the entity PK itself, or an FK to it). */
-function tokenKeyColumnFor(table: AnyTableDef, entity: TokenEntity): string | undefined {
+export function tokenKeyColumnFor(table: AnyTableDef, entity: TokenEntity): string | undefined {
   if (table.name === entity.table.name) return entity.keyColumn;
   for (const fk of table.foreignKeys) {
     if (fk.referencesTable !== entity.table.name) continue;
@@ -543,406 +518,4 @@ export function weaveExprScopes(
     default:
       return assertNever(node);
   }
-}
-
-export function resolveRelation(
-  graph: Graph,
-  fromTable: string,
-  relationName: string,
-  expectedKind?: "one" | "many",
-): RelationDef {
-  const rel = graph.spec.relations[fromTable]?.[relationName];
-  if (rel === undefined) {
-    throw new PgCanonInvariantError(
-      "PGCANON_UNKNOWN_RELATION",
-      `Unknown relation "${relationName}" on table "${fromTable}"`,
-    );
-  }
-  if (expectedKind !== undefined && rel.kind !== expectedKind) {
-    throw new PgCanonInvariantError(
-      "PGCANON_WRONG_RELATION_KIND",
-      `Relation "${fromTable}.${relationName}" has kind "${rel.kind}", expected "${expectedKind}"`,
-    );
-  }
-  return rel;
-}
-
-export interface PlannedJoin {
-  readonly key: string;
-  readonly spec: JoinSpec;
-  readonly relation: RelationDef;
-  readonly fromTable: AnyTableDef;
-  readonly fromJoinKey: string | undefined;
-  readonly targetTable: AnyTableDef;
-  readonly joinType: "INNER" | "LEFT";
-  readonly includeArchived: boolean;
-}
-
-function fkCoversRelation(
-  fromTable: AnyTableDef,
-  fkColumns: readonly string[],
-  fkRefColumns: readonly string[],
-  relFrom: readonly string[],
-  relTo: readonly string[],
-): boolean {
-  if (
-    fkColumns.length !== fkRefColumns.length ||
-    relFrom.length !== relTo.length ||
-    relFrom.length === 0
-  ) {
-    return false;
-  }
-  // Under PostgreSQL MATCH SIMPLE, a composite FK guarantees the target row exists only when
-  // EVERY column of the FK (including extra columns such as `currency`) is NOT NULL.
-  for (const c of fkColumns) {
-    const def = fromTable.columns[c];
-    if (def === undefined || def.isNullable) return false;
-  }
-  const key = (f: string | undefined, t: string | undefined): string =>
-    `${f ?? ""}\u0000${t ?? ""}`;
-  const fkPairs = new Set(fkColumns.map((f, i) => key(f, fkRefColumns[i])));
-  return relFrom.every((f, i) => fkPairs.has(key(f, relTo[i])));
-}
-
-/**
- * Verifies (instead of trusting) a relation's `innerJoinSafe` flag: the relation must be
- * covered by a declared FK whose columns are ALL NOT NULL (preventing MATCH SIMPLE bypass),
- * the target must not be a narrower-RLS companion, and the target's visibility under
- * `scope` must be implied by the source row's visibility (global target, or a
- * tenant-composite FK carrying the tenant key with no narrower token/bridge predicate).
- */
-export function isInnerJoinVerified(
-  graph: Graph,
-  fromTable: AnyTableDef,
-  rel: RelationDef,
-  targetTable: AnyTableDef,
-  scope: AnyScope,
-): boolean {
-  if (rel.innerJoinSafe !== true || targetTable.companionOf !== undefined) return false;
-  for (const c of rel.fromColumns) {
-    const def = fromTable.columns[c];
-    if (def === undefined || def.isNullable) return false;
-  }
-  const fkBacked = fromTable.foreignKeys.some(
-    (fk) =>
-      fk.referencesTable === targetTable.name &&
-      fkCoversRelation(fromTable, fk.columns, fk.referencesColumns, rel.fromColumns, rel.toColumns),
-  );
-  if (!fkBacked) return false;
-
-  switch (targetTable.scope.kind) {
-    case "global":
-      return true;
-    case "tenant": {
-      const srcKey = tenantKeyOf(fromTable);
-      const dstKey = tenantKeyOf(targetTable);
-      if (srcKey === undefined || dstKey === undefined) return false;
-      const carriesTenant = rel.fromColumns.some(
-        (fc, i) => fc === srcKey && rel.toColumns[i] === dstKey,
-      );
-      if (!carriesTenant) return false;
-      if (scope.kind === "user") return membershipUserColumn(graph, targetTable) === undefined;
-      if (scope.kind === "invite") {
-        return !tokenEntities(graph, "invite").some((e) => e.table.name === targetTable.name);
-      }
-      if (scope.kind === "share") {
-        const entities = tokenEntities(graph, "share");
-        const entity = entities.length === 1 ? entities[0] : undefined;
-        if (entity === undefined) return false;
-        const srcCol = tokenKeyColumnFor(fromTable, entity);
-        const dstCol = tokenKeyColumnFor(targetTable, entity);
-        return rel.fromColumns.some((fc, i) => fc === srcCol && rel.toColumns[i] === dstCol);
-      }
-      return scope.kind === "tenant" || scope.kind === "system";
-    }
-    default:
-      return false;
-  }
-}
-
-/**
- * Resolves every `one` join's target table and sound join type without registering
- * aliases, so builder-time column refs (nullable / `outerJoined`) and compiled SQL
- * always agree. `inner: true` demands a verified INNER join or throws.
- */
-export function planJoins(
-  graph: Graph,
-  baseTable: AnyTableDef,
-  joinsSpec: Readonly<Record<string, JoinSpec>> | undefined,
-  scope: AnyScope,
-  parentLeftJoined = false,
-): readonly PlannedJoin[] {
-  if (joinsSpec === undefined) return [];
-  const byKey = new Map<string, PlannedJoin>();
-  const out: PlannedJoin[] = [];
-  for (const [key, spec] of Object.entries(joinsSpec)) {
-    const parentJoin = spec.fromJoin !== undefined ? byKey.get(spec.fromJoin) : undefined;
-    if (spec.fromJoin !== undefined && parentJoin === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNKNOWN_FROM_JOIN",
-        `Join "${key}" references unknown preceding join "${spec.fromJoin}"`,
-      );
-    }
-    const fromTable = parentJoin !== undefined ? parentJoin.targetTable : baseTable;
-    const rel = resolveRelation(graph, fromTable.name, spec.relation, "one");
-    const targetTable = graph.tables[rel.toTable];
-    if (targetTable === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNKNOWN_TABLE",
-        `Relation "${fromTable.name}.${spec.relation}" targets unknown table "${rel.toTable}"`,
-      );
-    }
-    if (spec.table !== undefined && spec.table.name !== targetTable.name) {
-      throw new PgCanonInvariantError(
-        "PGCANON_RELATION_TABLE_MISMATCH",
-        `Join "${key}" relation "${fromTable.name}.${spec.relation}" targets "${targetTable.name}", got table "${spec.table.name}"`,
-      );
-    }
-    // `one` preserves historical soft-archived targets by default unless includeArchived: false!
-    const includeArchived = spec.includeArchived ?? true;
-    const archiveFiltered = !includeArchived && targetTable.lifecycle.kind === "softArchivable";
-    const isParentLeft = parentLeftJoined || parentJoin?.joinType === "LEFT";
-    // An INNER join that filters the target (archive) or loses verified visibility would
-    // silently drop the PARENT row -> only verified, unfiltered joins may be INNER.
-    const joinType: "INNER" | "LEFT" =
-      !isParentLeft &&
-      !archiveFiltered &&
-      isInnerJoinVerified(graph, fromTable, rel, targetTable, scope)
-        ? "INNER"
-        : "LEFT";
-    if (spec.inner === true && joinType !== "INNER") {
-      throw new PgCanonInvariantError(
-        "PGCANON_INNER_JOIN_UNSAFE",
-        `Join "${key}" (${fromTable.name}.${spec.relation} -> ${targetTable.name}) declares inner: true but is not provably row-preserving under scope "${scope.kind}" (requires innerJoinSafe + FK-backed NOT NULL tenant-composite columns, no companion/archive filter, no LEFT-joined parent)`,
-      );
-    }
-    const planned: PlannedJoin = {
-      key,
-      spec,
-      relation: rel,
-      fromTable,
-      fromJoinKey: spec.fromJoin,
-      targetTable,
-      joinType,
-      includeArchived,
-    };
-    byKey.set(key, planned);
-    out.push(planned);
-  }
-  return out;
-}
-
-export function resolveOneJoins(
-  graph: Graph,
-  baseTable: AnyTableDef,
-  baseAlias: string,
-  joinsSpec: Readonly<Record<string, JoinSpec>> | undefined,
-  scope: AnyScope,
-  runtimeCtx: ScopeRuntimeContext,
-  aliases: AliasRegistry,
-  parentLeftJoined = false,
-): {
-  readonly joins: readonly ResolvedJoin[];
-  readonly joinedRefs: Readonly<Record<string, Record<string, ColumnExprNode>>>;
-} {
-  const planned = planJoins(graph, baseTable, joinsSpec, scope, parentLeftJoined);
-  const resolved: ResolvedJoin[] = [];
-  const aliasByKey = new Map<string, string>();
-  const joinedRefs: Record<string, Record<string, ColumnExprNode>> = {};
-
-  for (const p of planned) {
-    const fromAlias =
-      p.fromJoinKey !== undefined ? (aliasByKey.get(p.fromJoinKey) ?? baseAlias) : baseAlias;
-    const alias = aliases.register(p.spec.alias, `join:${p.key}`);
-    aliasByKey.set(p.key, alias);
-    const scopePred = buildTableScopePredicate(graph, p.targetTable, alias, scope, runtimeCtx);
-    const archivePred = buildSoftArchivePredicate(p.targetTable, alias, p.includeArchived);
-    resolved.push({
-      key: p.key,
-      relationName: p.spec.relation,
-      relation: p.relation,
-      targetTable: p.targetTable,
-      alias,
-      fromAlias,
-      joinType: p.joinType,
-      includeArchived: p.includeArchived,
-      scopePredicate: scopePred,
-      archivePredicate: archivePred,
-    });
-    joinedRefs[p.key] = makeTableRefs(p.targetTable, alias, {
-      outerJoined: p.joinType === "LEFT",
-    }) as Record<string, ColumnExprNode>;
-  }
-
-  return { joins: resolved, joinedRefs };
-}
-
-/** Branch ordering shared with `lateral`: declared `orderBy`, else deterministic child PK order when limited. */
-export function effectiveBranchOrderBy(
-  manyNode: ManyFieldNode<SelectShape>,
-  childTable: AnyTableDef,
-  childAlias: string,
-): readonly OrderBySpec[] {
-  if (manyNode.orderBy.length > 0 || manyNode.limit === undefined) return manyNode.orderBy;
-  const refs = makeTableRefs(childTable, childAlias) as Readonly<
-    Record<string, OrderBySpec["expr"] | undefined>
-  >;
-  return childTable.primaryKey.map((pk) => {
-    const ref = refs[pk];
-    if (ref === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNKNOWN_COLUMN",
-        `Primary key column "${childTable.name}.${pk}" is not declared`,
-      );
-    }
-    return expr.asc(ref);
-  });
-}
-
-export function formatJoinOnClause(join: ResolvedJoin): string {
-  const eqParts = join.relation.fromColumns.map((fromCol, idx) => {
-    const toCol = join.relation.toColumns[idx];
-    if (toCol === undefined) {
-      throw new PgCanonInvariantError("PGCANON_JOIN_ARITY", `Join "${join.key}" column mismatch`);
-    }
-    assertSqlIdentifier(fromCol, "fromCol");
-    assertSqlIdentifier(toCol, "toCol");
-    return `${join.alias}.${toCol} = ${join.fromAlias}.${fromCol}`;
-  });
-  return eqParts.join(" AND ");
-}
-
-export function isSelectContainer(
-  node: SelectFieldNode,
-): node is Exclude<SelectFieldNode, AnyExprNode> {
-  return node.kind === "group" || node.kind === "one" || node.kind === "many";
-}
-
-// ---------------------------------------------------------------------------
-// Decoding with fail-closed nullability assertions
-// ---------------------------------------------------------------------------
-
-/** True only when the expression provably never yields SQL NULL (masks & outer joins excluded). */
-function isStaticallyNonNull(node: ExprNode): boolean {
-  switch (node.kind) {
-    case "col":
-      return !node.nullable && node.allowedRoles === undefined;
-    case "collate":
-      return isStaticallyNonNull(node.target);
-    case "coalesce":
-      return isStaticallyNonNull(node.target) || isStaticallyNonNull(node.fallback);
-    case "param":
-    case "literal":
-      return node.value !== null;
-    case "now":
-      return true;
-    case "agg":
-      return node.fn === "count";
-    default:
-      return false;
-  }
-}
-
-/** Inside a present presence-group, LEFT-joined refs whose declared column is NOT NULL must be non-null. */
-function isOuterJoinBaseNonNull(node: ExprNode): boolean {
-  if (node.kind === "col") {
-    return (
-      node.outerJoined === true && node.columnNullable === false && node.allowedRoles === undefined
-    );
-  }
-  if (node.kind === "collate") return isOuterJoinBaseNonNull(node.target);
-  return false;
-}
-
-function assertNullAllowed(node: ExprNode, presentGroup: boolean): void {
-  if (isStaticallyNonNull(node) || (presentGroup && isOuterJoinBaseNonNull(node))) {
-    const where = node.kind === "col" ? ` (${node.tableName}.${node.columnName})` : "";
-    throw new PgCanonInvariantError(
-      "PGCANON_UNEXPECTED_NULL",
-      `Projected non-nullable ${node.kind} expression${where} decoded SQL NULL`,
-    );
-  }
-}
-
-export function decodeExprTopLevel(
-  node: ExprNode,
-  raw: string | null,
-  presentGroup = false,
-): unknown {
-  if (raw === null) {
-    assertNullAllowed(node, presentGroup);
-    return null;
-  }
-  return node.codec.decode(raw);
-}
-
-export function decodeExprJson(node: ExprNode, raw: unknown, presentGroup = false): unknown {
-  if (raw === null || raw === undefined) {
-    assertNullAllowed(node, presentGroup);
-    return null;
-  }
-  return node.codec.decodeJson(raw);
-}
-
-/** True for a `group(presenceExpr, {...})` whose non-null JSON object marks a present joined row. */
-export function isPresenceGroup(field: SelectFieldNode): boolean {
-  return field.kind === "group" && field.presenceExpr !== null;
-}
-
-export function encodeShapeToWire(shape: SelectShape, value: unknown): unknown {
-  if (value === null || value === undefined) return null;
-  const record = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const [key, field] of Object.entries(shape)) {
-    const fieldVal = record[key];
-    if (field.kind === "many") {
-      const items = (fieldVal ?? []) as readonly unknown[];
-      out[key] = items.map((item) => encodeShapeToWire(field.fields, item));
-    } else if (field.kind === "group" || field.kind === "one") {
-      out[key] = fieldVal === null ? null : encodeShapeToWire(field.fields, fieldVal);
-    } else {
-      const codec = field.codec as AnyPgCodec;
-      out[key] = fieldVal === null || fieldVal === undefined ? null : codec.toWire(fieldVal);
-    }
-  }
-  return out;
-}
-
-export function decodeShapeFromWire(
-  shape: SelectShape,
-  wire: unknown,
-  presentGroup = false,
-): unknown {
-  if (wire === null || wire === undefined) return null;
-  if (typeof wire !== "object" || Array.isArray(wire)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_WIRE_OBJECT",
-      `Expected wire object matching projection shape, got ${typeof wire}`,
-    );
-  }
-  const record = wire as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const [key, field] of Object.entries(shape)) {
-    const rawVal = record[key];
-    if (field.kind === "many") {
-      if (!Array.isArray(rawVal)) {
-        throw new PgCanonInvariantError(
-          "PGCANON_WIRE_ARRAY",
-          `Expected wire array for field "${key}"`,
-        );
-      }
-      out[key] = rawVal.map((item) => decodeShapeFromWire(field.fields, item));
-    } else if (field.kind === "group" || field.kind === "one") {
-      out[key] =
-        rawVal === null || rawVal === undefined
-          ? null
-          : decodeShapeFromWire(field.fields, rawVal, isPresenceGroup(field));
-    } else if (rawVal === null || rawVal === undefined) {
-      assertNullAllowed(field, presentGroup);
-      out[key] = null;
-    } else {
-      out[key] = field.codec.fromWire(rawVal);
-    }
-  }
-  return out;
 }

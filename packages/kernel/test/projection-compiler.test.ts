@@ -10,6 +10,7 @@
 
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { compareCodeUnits } from "../src/compile-locks.js";
+import { createEffectBuilders } from "../src/compile-write.js";
 import {
   asActor,
   asGuest,
@@ -17,6 +18,7 @@ import {
   asSystem,
   asTenant,
   asUser,
+  type CounterAnchorInvariant,
   codecs,
   col,
   compileCteStatement,
@@ -32,8 +34,10 @@ import {
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
+  type PgQueryParserPort,
   planLockOrder,
   run,
+  type ScopedColumnRefs,
 } from "../src/index.js";
 
 function expectInvariantCode(fn: () => unknown, code: string): void {
@@ -1418,6 +1422,558 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
           "SELECT 1",
         ),
       "PGCANON_INVALID_OPERATION_NAME",
+    );
+  });
+
+  it("enforces graph-typed createEffectBuilders (WriteSurfaceOf, global/appendOnly bans, sink RETURNING, counter columns)", () => {
+    const typedGraph = defineGraph({
+      currencies: defineTable("currencies", {
+        scope: { kind: "global", public: true },
+        lifecycle: { kind: "mutable" },
+        columns: { code: col.text(), minor_units: col.smallint() },
+        primaryKey: ["code"],
+        grants: { app_web: { select: true } },
+      }),
+      tenants: defineTable("tenants", {
+        scope: { kind: "tenant", tenantKey: "id" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          id: col.uuid().default(),
+          name: col.text(),
+          owner_count: col.integer().default(),
+        },
+        primaryKey: ["id"],
+        grants: { app_web: { select: true, update: ["name"] } },
+      }),
+      proposals: defineTable("proposals", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          title: col.text(),
+          credited_minor: col.bigint().default(),
+          version: col.integer().default(),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, insert: true, update: ["title", "version"] } },
+      }),
+      ledger_transactions: defineTable("ledger_transactions", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "appendOnly" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          description: col.text(),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, insert: true } },
+      }),
+      outbox_messages: defineTable("outbox_messages", {
+        scope: { kind: "sink" },
+        lifecycle: {
+          kind: "queue",
+          claimable: true,
+          retentionDays: 30,
+          ageColumn: "created_at",
+          mutableDeliveryColumns: ["status"],
+          pruneFunction: "app.prune_outbox",
+        },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          topic: col.text(),
+          status: col.text().default(),
+          created_at: col.timestamptz().default(),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { insert: true }, app_worker: { select: true, update: ["status"] } },
+      }),
+    }).invariants([
+      {
+        kind: "counterOnAnchor",
+        name: "tenants_last_owner",
+        anchorTable: "tenants",
+        counterColumn: "owner_count",
+        sourceTable: "proposals",
+        ownerRole: "invariant_owner",
+        triggerName: "trg_owner_count",
+        constraintName: "tenants_last_owner",
+        readPredicateSql: "owner_count >= 1",
+        recomputeSql: "SELECT 1",
+      },
+      {
+        kind: "counterOnAnchor",
+        name: "proposals_credit_cap",
+        anchorTable: "proposals",
+        counterColumn: "credited_minor",
+        sourceTable: "ledger_transactions",
+        ownerRole: "invariant_owner",
+        triggerName: "trg_credited_minor",
+        constraintName: "proposals_credit_cap",
+        readPredicateSql: "credited_minor >= 0",
+        recomputeSql: "SELECT 0",
+      },
+    ]);
+
+    // Preserve literal counterOnAnchor tuples (mirrors Graph<TTables, TInvariants>)
+    type CounterTypedGraph = Omit<typeof typedGraph, "spec"> & {
+      readonly spec: Omit<(typeof typedGraph)["spec"], "invariants"> & {
+        readonly invariants: readonly [
+          CounterAnchorInvariant & {
+            readonly anchorTable: "tenants";
+            readonly counterColumn: "owner_count";
+          },
+          CounterAnchorInvariant & {
+            readonly anchorTable: "proposals";
+            readonly counterColumn: "credited_minor";
+          },
+        ];
+      };
+    };
+
+    const fx = createEffectBuilders(typedGraph as unknown as CounterTypedGraph);
+    const scope = asTenant(TENANT_ID, USER_ID);
+    const runtime = { tenantId: TENANT_ID, userId: USER_ID };
+
+    // Valid effects return standard EffectNodes that compile cleanly
+    const insProp = fx.insert("proposals", { title: "Deal A" }, { returning: ["id"] });
+    expect(insProp.kind).toBe("insert");
+    expect(compileEffect(typedGraph, insProp, scope, runtime, "fx.ins")[0]?.sql).toContain(
+      "INSERT INTO public.proposals",
+    );
+
+    const insLedger = fx.insert("ledger_transactions", { description: "Entry 1" });
+    expect(insLedger.kind).toBe("insert");
+
+    const bulkLedger = fx.bulkInsert(
+      "ledger_transactions",
+      ["description"],
+      [{ description: "A" }, { description: "B" }],
+    );
+    expect(bulkLedger.kind).toBe("insertMany");
+
+    const updProp = fx.update(
+      "proposals",
+      { title: "Deal B" },
+      { id: USER_ID },
+      { expectedVersion: { column: "version", value: 1 }, returning: ["id", "version"] },
+    );
+    expect(updProp.kind).toBe("update");
+    expect(compileEffect(typedGraph, updProp, scope, runtime, "fx.upd")[0]?.sql).toContain(
+      "WHERE tenant_id = $2::uuid\n   AND id = $3::uuid\n   AND version = $4::integer",
+    );
+
+    const delProp = fx.delete("proposals", { id: USER_ID }, { returningOld: ["id"] });
+    expect(delProp.kind).toBe("delete");
+
+    // Static compile-time bans proven via @ts-expect-error (checked by pnpm typecheck):
+    expectInvariantCode(() => {
+      // @ts-expect-error global read-only table cannot be inserted
+      fx.insert("currencies", { code: "USD", minor_units: 2 });
+    }, "PGCANON_GLOBAL_READ_ONLY");
+    expectInvariantCode(() => {
+      // @ts-expect-error global read-only table cannot be bulk-inserted
+      fx.bulkInsert("currencies", ["code"], [{ code: "USD" }]);
+    }, "PGCANON_GLOBAL_READ_ONLY");
+    expectInvariantCode(() => {
+      // @ts-expect-error global read-only table cannot be updated
+      fx.update("currencies", { minor_units: 3 }, { code: "USD" });
+    }, "PGCANON_GLOBAL_READ_ONLY");
+    expectInvariantCode(() => {
+      // @ts-expect-error global read-only table cannot be deleted
+      fx.delete("currencies", { code: "USD" });
+    }, "PGCANON_GLOBAL_READ_ONLY");
+    expectInvariantCode(() => {
+      // @ts-expect-error appendOnly table cannot be updated
+      fx.update("ledger_transactions", { description: "tampered" }, { id: USER_ID });
+    }, "PGCANON_APPEND_ONLY_MUTATION");
+    expectInvariantCode(() => {
+      // @ts-expect-error appendOnly table cannot be deleted
+      fx.delete("ledger_transactions", { id: USER_ID });
+    }, "PGCANON_APPEND_ONLY_MUTATION");
+    expectInvariantCode(() => {
+      // @ts-expect-error sink table forbids RETURNING
+      fx.insert("outbox_messages", { topic: "t" }, { returning: ["id"] });
+    }, "PGCANON_SINK_RETURNING");
+    expectInvariantCode(() => {
+      // @ts-expect-error counterOnAnchor column tenants.owner_count is forbidden in insert
+      fx.insert("tenants", { name: "Acme", owner_count: 1 });
+    }, "PGCANON_COUNTER_COLUMN_WRITE");
+    expectInvariantCode(() => {
+      // @ts-expect-error counterOnAnchor column tenants.owner_count is forbidden in update
+      fx.update("tenants", { owner_count: 9 }, { id: TENANT_ID });
+    }, "PGCANON_COUNTER_COLUMN_WRITE");
+    expectInvariantCode(() => {
+      // @ts-expect-error counterOnAnchor column proposals.credited_minor is forbidden in update
+      fx.update("proposals", { credited_minor: 5n }, { id: USER_ID });
+    }, "PGCANON_COUNTER_COLUMN_WRITE");
+    expectInvariantCode(() => {
+      // @ts-expect-error counterOnAnchor column proposals.credited_minor is forbidden in bulkInsert
+      fx.bulkInsert("proposals", ["title", "credited_minor"], [{ title: "X", credited_minor: 1n }]);
+    }, "PGCANON_COUNTER_COLUMN_WRITE");
+    expectInvariantCode(() => {
+      fx.update(
+        "proposals",
+        { title: "X" },
+        { id: USER_ID },
+        // @ts-expect-error counterOnAnchor column proposals.credited_minor is forbidden in setExprs
+        { setExprs: { credited_minor: expr.lit(0n, codecs.bigint) } },
+      );
+    }, "PGCANON_COUNTER_COLUMN_WRITE");
+
+    // @ts-expect-error unknown column rejected on insert
+    fx.insert("proposals", { title: "Ok", not_a_col: 123 });
+    // @ts-expect-error unknown column rejected on update
+    fx.update("proposals", { not_a_col: 123 }, { id: USER_ID });
+  });
+
+  it("tightens static visibleTo checks across mixed scopes, system-only columns, and explicit role narrowing", () => {
+    const strictGraph = defineGraph({
+      records: defineTable("records", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          margin: col.bigint().visibleTo(["tenant:owner", "tenant:member"]),
+          sys_note: col.text().visibleTo(["system"]),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true } },
+      }),
+    });
+
+    type RecordsTbl = typeof strictGraph.tables.records;
+    expectTypeOf<ScopedColumnRefs<RecordsTbl, readonly ["tenant"]>["margin"]>().not.toBeNever();
+    expectTypeOf<
+      ScopedColumnRefs<RecordsTbl, readonly ["tenant"], readonly ["owner"]>["margin"]
+    >().not.toBeNever();
+    expectTypeOf<
+      ScopedColumnRefs<RecordsTbl, readonly ["tenant"], readonly ["viewer"]>["margin"]
+    >().toBeNever();
+    expectTypeOf<
+      ScopedColumnRefs<RecordsTbl, readonly ["tenant"], readonly ["owner", "viewer"]>["margin"]
+    >().toBeNever();
+    expectTypeOf<
+      ScopedColumnRefs<RecordsTbl, readonly ["tenant", "share"]>["margin"]
+    >().toBeNever();
+    expectTypeOf<ScopedColumnRefs<RecordsTbl, readonly ["system"]>["margin"]>().toBeNever();
+    expectTypeOf<ScopedColumnRefs<RecordsTbl, readonly ["tenant"]>["sys_note"]>().toBeNever();
+    expectTypeOf<ScopedColumnRefs<RecordsTbl, readonly ["system"]>["sys_note"]>().not.toBeNever();
+
+    // defineProjection rejects visibleTo column under mixed ["tenant", "share"] scopes
+    defineProjection(strictGraph, {
+      name: "strict.mixed_scope_never",
+      from: "records",
+      alias: "r",
+      cardinality: "one",
+      scopes: ["tenant", "share"],
+      select: ({ cols }) => {
+        expectTypeOf(cols.margin).toEqualTypeOf<never>();
+        // @ts-expect-error visibleTo(["tenant:owner", "tenant:member"]) collapses to never when "share" is allowed
+        const _bad: string = cols.margin.columnName;
+        void _bad;
+        return { id: cols.id };
+      },
+    });
+    // defineProjection rejects tenant-only visibleTo column under ["system"] scope
+    defineProjection(strictGraph, {
+      name: "strict.system_never",
+      from: "records",
+      alias: "r",
+      cardinality: "one",
+      scopes: ["system"],
+      select: ({ cols }) => {
+        expectTypeOf(cols.margin).toEqualTypeOf<never>();
+        expectTypeOf(cols.sys_note).not.toBeNever();
+        return { id: cols.id, sysNote: cols.sys_note };
+      },
+    });
+    // defineProjection rejects system-only visibleTo column under ["tenant"] scope
+    defineProjection(strictGraph, {
+      name: "strict.tenant_sys_never",
+      from: "records",
+      alias: "r",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols }) => {
+        expectTypeOf(cols.sys_note).toEqualTypeOf<never>();
+        return { id: cols.id, margin: cols.margin };
+      },
+    });
+  });
+
+  it("extracts CTE reads/writes/locks/RETURNING directly from optional libpg_query PgQueryParserPort AST", () => {
+    const astGraph = defineGraph({
+      ledger: defineTable("ledger", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "appendOnly" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), amount: col.bigint() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, insert: true } },
+      }),
+      sink: defineTable("sink", {
+        scope: { kind: "sink" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), topic: col.text() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { insert: true } },
+      }),
+      docs: defineTable("docs", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), title: col.text() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, update: true, delete: true } },
+      }),
+    });
+
+    const makeStubParser = (
+      map: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+    ): PgQueryParserPort => ({
+      parse: (sql) => {
+        const stmt = map[sql.trim()];
+        if (stmt === undefined) throw new Error(`Unexpected SQL in stub parser: ${sql}`);
+        return { stmts: [{ stmt }] };
+      },
+    });
+
+    // 1. Nested writable CTE inside a SELECT subquery mutating an appendOnly table (aliased)
+    const nestedSql =
+      "SELECT 1 FROM (WITH x AS (DELETE FROM public.ledger AS l RETURNING l.id) SELECT id FROM x) sub";
+    const nestedParser = makeStubParser({
+      [nestedSql]: {
+        SelectStmt: {
+          fromClause: [
+            {
+              RangeSubselect: {
+                subquery: {
+                  SelectStmt: {
+                    withClause: {
+                      ctes: [
+                        {
+                          CommonTableExpr: {
+                            ctename: "x",
+                            ctequery: {
+                              DeleteStmt: {
+                                relation: {
+                                  schemaname: "public",
+                                  relname: "ledger",
+                                  alias: { aliasname: "l" },
+                                },
+                                returningList: [{ ResTarget: {} }],
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                    fromClause: [{ RangeVar: { relname: "x" } }],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+      "SELECT 1": { SelectStmt: { targetList: [{ ResTarget: {} }] } },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.nested_append_del",
+          [{ name: "s", readsTables: [], sql: nestedSql }],
+          "SELECT 1",
+          undefined,
+          { sqlParser: nestedParser },
+        ),
+      "PGCANON_APPEND_ONLY_MUTATION",
+    );
+
+    // 2. FOR UPDATE OF l targeting an aliased appendOnly table caught via PG AST
+    const lockSql = "SELECT l.id FROM public.docs d JOIN public.ledger l ON true FOR UPDATE OF l";
+    const lockParser = makeStubParser({
+      [lockSql]: {
+        SelectStmt: {
+          fromClause: [
+            {
+              JoinExpr: {
+                larg: {
+                  RangeVar: { schemaname: "public", relname: "docs", alias: { aliasname: "d" } },
+                },
+                rarg: {
+                  RangeVar: { schemaname: "public", relname: "ledger", alias: { aliasname: "l" } },
+                },
+              },
+            },
+          ],
+          lockingClause: [
+            {
+              LockingClause: {
+                strength: "LCS_FORUPDATE",
+                lockedRels: [{ RangeVar: { relname: "l" } }],
+              },
+            },
+          ],
+        },
+      },
+      "SELECT id FROM s": { SelectStmt: { fromClause: [{ RangeVar: { relname: "s" } }] } },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.aliased_lock",
+          [{ name: "s", readsTables: [], sql: lockSql }],
+          "SELECT id FROM s",
+          undefined,
+          { sqlParser: lockParser },
+        ),
+      "PGCANON_APPEND_ONLY_LOCK",
+    );
+
+    // 3. Nested writable CTE inside finalSelectSql rejected as PGCANON_FINAL_SELECT_DML
+    const finalDmlSql = "WITH d AS (DELETE FROM public.docs RETURNING id) SELECT id FROM d";
+    const finalParser = makeStubParser({
+      "SELECT 1 AS ok": { SelectStmt: { targetList: [{ ResTarget: {} }] } },
+      [finalDmlSql]: {
+        SelectStmt: {
+          withClause: {
+            ctes: [
+              {
+                CommonTableExpr: {
+                  ctename: "d",
+                  ctequery: {
+                    DeleteStmt: {
+                      relation: { schemaname: "public", relname: "docs" },
+                      returningList: [{ ResTarget: {} }],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+          fromClause: [{ RangeVar: { relname: "d" } }],
+        },
+      },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.final_dml",
+          [{ name: "s", readsTables: [], sql: "SELECT 1 AS ok" }],
+          finalDmlSql,
+          undefined,
+          { sqlParser: finalParser },
+        ),
+      "PGCANON_FINAL_SELECT_DML",
+    );
+
+    // 4. INSERT ... ON CONFLICT DO UPDATE on appendOnly + RETURNING on sink caught from AST
+    const upsertSql = "INSERT INTO public.ledger (id) VALUES (1) ON CONFLICT DO UPDATE SET id = 1";
+    const upsertParser = makeStubParser({
+      [upsertSql]: {
+        InsertStmt: {
+          relation: { schemaname: "public", relname: "ledger" },
+          onConflictClause: { action: "ONCONFLICT_UPDATE" },
+        },
+      },
+      "SELECT 1": { SelectStmt: {} },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.upsert_append",
+          [{ name: "s", readsTables: [], sql: upsertSql }],
+          "SELECT 1",
+          undefined,
+          { sqlParser: upsertParser },
+        ),
+      "PGCANON_APPEND_ONLY_MUTATION",
+    );
+
+    const sinkRetSql = "INSERT INTO public.sink (topic) VALUES ('x') RETURNING id";
+    const sinkParser = makeStubParser({
+      [sinkRetSql]: {
+        InsertStmt: {
+          relation: { schemaname: "public", relname: "sink" },
+          returningList: [{ ResTarget: {} }],
+        },
+      },
+      "SELECT 1": { SelectStmt: {} },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.sink_ret",
+          [{ name: "s", readsTables: [], sql: sinkRetSql }],
+          "SELECT 1",
+          undefined,
+          { sqlParser: sinkParser },
+        ),
+      "PGCANON_SINK_RETURNING",
+    );
+
+    // 5. Async-only parser fails closed loudly; multi-statement & parse errors wrap cleanly
+    const asyncParser: PgQueryParserPort = {
+      parse: async () => ({ stmts: [{ stmt: { SelectStmt: {} } }] }),
+    };
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.async_parser",
+          [{ name: "s", readsTables: [], sql: "SELECT 1" }],
+          "SELECT 1",
+          undefined,
+          { sqlParser: asyncParser },
+        ),
+      "PGCANON_CTE_PARSER_ASYNC",
+    );
+
+    const multiParser: PgQueryParserPort = {
+      parse: () => ({ stmts: [{ stmt: { SelectStmt: {} } }, { stmt: { SelectStmt: {} } }] }),
+    };
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.multi_stmt",
+          [{ name: "s", readsTables: [], sql: "SELECT 1" }],
+          "SELECT 1",
+          undefined,
+          { sqlParser: multiParser },
+        ),
+      "PGCANON_SQL_FRAGMENT_MULTI_STMT",
+    );
+
+    // 6. AST-based unconsumed lock CTE is NOT fooled by a plain identifier in a SELECT alias
+    const lockStageSql = "SELECT id FROM public.docs FOR NO KEY UPDATE";
+    const unconsumedParser = makeStubParser({
+      [lockStageSql]: {
+        SelectStmt: {
+          fromClause: [{ RangeVar: { schemaname: "public", relname: "docs" } }],
+          lockingClause: [{ LockingClause: { strength: "LCS_FORNOKEYUPDATE" } }],
+        },
+      },
+      "SELECT 1 AS locked_doc": { SelectStmt: { targetList: [{ ResTarget: {} }] } },
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          astGraph,
+          "ast.unconsumed_lock",
+          [{ name: "locked_doc", locksTable: "docs", readsTables: ["docs"], sql: lockStageSql }],
+          "SELECT 1 AS locked_doc",
+          undefined,
+          { sqlParser: unconsumedParser },
+        ),
+      "PGCANON_UNCONSUMED_LOCK_CTE",
     );
   });
 });

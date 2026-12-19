@@ -17,14 +17,9 @@ import {
 import { PgCanonInvariantError } from "./errors.js";
 import { evaluateStructurally, expr, makeTableRefs } from "./expr.js";
 import { AliasRegistry } from "./format-sql.js";
-import {
-  decodeShapeFromWire,
-  encodeShapeToWire,
-  planJoins,
-  resolveOneJoins,
-  resolveRelation,
-  resolveRuntimeContext,
-} from "./projection-scope.js";
+import { decodeShapeFromWire, encodeShapeToWire } from "./projection-decode.js";
+import { planJoins, resolveOneJoins, resolveRelation } from "./projection-joins.js";
+import { resolveRuntimeContext } from "./projection-scope.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph, GraphTables, ScopeKind } from "./types/graph-types.js";
 import type {

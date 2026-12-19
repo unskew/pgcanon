@@ -366,17 +366,19 @@ export function assertSafeSqlFragment(fragment: string, options?: SqlFragmentChe
   }
 }
 
+export interface PgQueryParseResult {
+  readonly stmts?: readonly { readonly stmt?: Readonly<Record<string, unknown>> }[];
+}
+
 /**
  * Minimal port matching `libpg_query` (`parse` or `parseSync`) so consumers can
  * optionally attach real PostgreSQL C-parser AST validation without bloating
  * `@pgcanon/kernel`'s runtime dependencies.
  */
 export interface PgQueryParserPort {
-  parse(
-    sql: string,
-  ):
-    | Promise<{ readonly stmts?: readonly { readonly stmt?: Readonly<Record<string, unknown>> }[] }>
-    | { readonly stmts?: readonly { readonly stmt?: Readonly<Record<string, unknown>> }[] };
+  parse(sql: string): Promise<PgQueryParseResult> | PgQueryParseResult;
+  /** Optional synchronous parse entry point used by synchronous compilers like `compileCteStatement`. */
+  parseSync?(sql: string): PgQueryParseResult;
 }
 
 /**
@@ -392,9 +394,7 @@ export async function validateSqlFragmentWithParser(
   assertSafeSqlFragment(fragment, options);
   if (parser === undefined) return;
 
-  let parsed: {
-    readonly stmts?: readonly { readonly stmt?: Readonly<Record<string, unknown>> }[];
-  };
+  let parsed: PgQueryParseResult;
   try {
     parsed = await parser.parse(`SELECT (${fragment.trim()})`);
   } catch (error) {

@@ -22,24 +22,67 @@ export interface ScopeRuntimeContext {
   readonly actor?: string | undefined;
 }
 
-/** Checks statically whether a column's `visibleTo` allows any scope in `TScopes`. */
-type ColumnAllowedInScopes<
-  TAllowedRoles extends readonly string[] | undefined,
-  TScopes extends readonly ScopeKind[],
-> = TAllowedRoles extends undefined
-  ? true
-  : "tenant" extends TScopes[number]
-    ? true
-    : "system" extends TScopes[number]
-      ? true
+/** Extracts tenant role names from `visibleTo` entries like `"tenant:owner"`. */
+type TenantRoleNames<TAllowedRoles extends readonly string[]> =
+  TAllowedRoles[number] extends infer R
+    ? R extends `tenant:${infer TRole}`
+      ? TRole
+      : never
+    : never;
+
+type ScopeAllowsRoles<
+  TScope extends ScopeKind,
+  TAllowedRoles extends readonly string[],
+  TRequiredRoles extends readonly string[] | undefined,
+> = string extends TAllowedRoles[number]
+  ? false
+  : TScope extends "tenant"
+    ? [TenantRoleNames<TAllowedRoles>] extends [never]
+      ? false
+      : TRequiredRoles extends readonly string[]
+        ? string extends TRequiredRoles[number]
+          ? false
+          : Exclude<TRequiredRoles[number], TenantRoleNames<TAllowedRoles>> extends never
+            ? true
+            : false
+        : true
+    : TScope extends "system"
+      ? "system" extends TAllowedRoles[number]
+        ? true
+        : false
       : false;
 
 /**
- * Column references exposed to a Projection's `select`/`where`/`orderBy`:
- * columns whose `visibleTo` does not overlap `TScopes` collapse to `never`,
- * failing at compile time in TypeScript (in addition to AST runtime guards).
+ * Checks statically whether a column's `visibleTo` admits EVERY scope in `TScopes`
+ * (and, when narrowed via `TRequiredRoles`, every required tenant role).
+ * Non-tenant/system scopes (`share`, `user`, `invite`, `worker`, `guest`, `actor`)
+ * and mixed scopes such as `["tenant", "share"]` fail closed to `false`.
  */
-export type ScopedColumnRefs<TTable extends AnyTableDef, TScopes extends readonly ScopeKind[]> = {
+type ColumnAllowedInScopes<
+  TAllowedRoles extends readonly string[] | undefined,
+  TScopes extends readonly ScopeKind[],
+  TRequiredRoles extends readonly string[] | undefined = undefined,
+> = TAllowedRoles extends undefined
+  ? true
+  : false extends (
+        TScopes[number] extends infer TScope extends ScopeKind
+          ? ScopeAllowsRoles<TScope, Exclude<TAllowedRoles, undefined>, TRequiredRoles>
+          : never
+      )
+    ? false
+    : true;
+
+/**
+ * Column references exposed to a Projection's `select`/`where`/`orderBy`:
+ * columns whose `visibleTo` does not admit every scope in `TScopes` (or explicit
+ * `TRequiredRoles` narrowing) collapse to `never`, failing at compile time in
+ * TypeScript (in addition to AST runtime guards).
+ */
+export type ScopedColumnRefs<
+  TTable extends AnyTableDef,
+  TScopes extends readonly ScopeKind[],
+  TRequiredRoles extends readonly string[] | undefined = undefined,
+> = {
   readonly [K in keyof TTable["columns"]]: TTable["columns"][K] extends ColumnDef<
     infer TVal,
     infer TNull,
@@ -47,7 +90,7 @@ export type ScopedColumnRefs<TTable extends AnyTableDef, TScopes extends readonl
     infer TVisible,
     boolean
   >
-    ? ColumnAllowedInScopes<TVisible, TScopes> extends true
+    ? ColumnAllowedInScopes<TVisible, TScopes, TRequiredRoles> extends true
       ? ColumnExprNode<
           TNull extends true
             ? TVal | null
@@ -87,10 +130,16 @@ export interface JoinSpec<TTable extends AnyTableDef = AnyTableDef> {
 export type OuterJoinedColumnRefs<
   TTable extends AnyTableDef,
   TScopes extends readonly ScopeKind[],
+  TRequiredRoles extends readonly string[] | undefined = undefined,
 > = {
-  readonly [K in keyof TTable["columns"]]: [ScopedColumnRefs<TTable, TScopes>[K]] extends [never]
+  readonly [K in keyof TTable["columns"]]: [
+    ScopedColumnRefs<TTable, TScopes, TRequiredRoles>[K],
+  ] extends [never]
     ? never
-    : ScopedColumnRefs<TTable, TScopes>[K] extends ColumnExprNode<infer TVal, unknown>
+    : ScopedColumnRefs<TTable, TScopes, TRequiredRoles>[K] extends ColumnExprNode<
+          infer TVal,
+          unknown
+        >
       ? ColumnExprNode<TVal | null, unknown> & {
           readonly __pgcanonOuterJoinBase: { readonly base: TVal };
         }
