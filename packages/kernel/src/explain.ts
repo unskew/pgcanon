@@ -10,7 +10,7 @@
 
 import type { PgDriver } from "./driver.js";
 import { isConnectionLossError, PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "./exec-read.js";
+import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "./exec-scope.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   CompiledSqlQuery,

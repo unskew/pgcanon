@@ -12,25 +12,24 @@ import { assertValidCodec, type PgCodec } from "./codecs.js";
 import { planLockOrder } from "./compile-write.js";
 import type { PgDriver } from "./driver.js";
 import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import {
-  applyLocalApplicationName,
-  enterScopeOnConn,
-  prepareScopedTransaction,
-  type SystemAuditTicket,
-  securityBreachToThrow,
-} from "./exec-read.js";
+import { executeTransitionBody } from "./exec-effects.js";
+import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
 } from "./exec-receipts.js";
 import {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  FATAL_TIMEOUT_CODES,
+  prepareScopedTransaction,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "./exec-scope.js";
+import {
   actorRoleSatisfies,
   assertCommitTag,
-  assertCounterAnchorsLocked,
-  executeLocksOnConn,
-  executeTransitionBody,
-  FATAL_TIMEOUT_CODES,
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,

@@ -253,10 +253,16 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
           expiresAt: input.expiresAt,
         },
       ),
-    previewAcceptInvitation: (input, opts) =>
-      runW2PreviewTransition(drivers.web, input, {
+    previewAcceptInvitation: async (input, opts) => {
+      const res = await runW2PreviewTransition(drivers.web, input, {
         ...(opts?.testHooks !== undefined ? { testHooks: opts.testHooks } : {}),
-      }),
+      });
+      // Adapt kernel `status: "previewed"` to AntiTodoPort's pre-Wave-B `TransitionResult` contract.
+      if (res.status === "previewed") {
+        return { status: "applied", value: res.value, metrics: res.metrics };
+      }
+      return res;
+    },
     acceptInvitation: (input, opts) =>
       runW2AcceptTransition(drivers.web, input, {
         maxRetries: 0,

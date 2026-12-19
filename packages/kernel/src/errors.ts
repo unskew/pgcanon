@@ -121,6 +121,48 @@ export function toSecurityBreachError(error: PgDatabaseError): PgCanonInvariantE
   );
 }
 
+export type InsufficientPrivilegeKind = "forbidden" | "misconfig";
+
+/** Broken schema/deployment GRANT errors emitted by PostgreSQL (`42501`). */
+const BROKEN_GRANT_RE =
+  /\bpermission denied for (?:table|column|function|procedure|routine|schema|sequence|view|materialized view|relation|type|domain|database|language|aggregate|operator|parameter|foreign-data wrapper|foreign server|tablespace|large object)\b/i;
+
+/** Genuine RLS / authorization denial messages (`42501`). */
+const AUTH_DENIAL_RE =
+  /row-level security policy|does not satisfy required roles|invitation belongs to a different email|system audit proof rejected|system audit record is missing|requires active [a-z_]+ scope|access denied|forbidden|not authorized|unauthorized|app\.enter_[a-z0-9_]+|attach_system_audit/i;
+
+/**
+ * Classifies PostgreSQL insufficient-privilege errors (`42501` / `P0403`):
+ * returns `"forbidden"` only for genuine RLS or authorization denials and
+ * `"misconfig"` for broken schema/deployment `GRANT`s (and unrecognized `42501`
+ * messages, failing closed so missing grants are never disguised as HTTP 403).
+ */
+export function classifyInsufficientPrivilege(error: PgDatabaseError): InsufficientPrivilegeKind {
+  if (error.code === "P0403") {
+    return "forbidden";
+  }
+  if (BROKEN_GRANT_RE.test(error.message)) {
+    return "misconfig";
+  }
+  if (AUTH_DENIAL_RE.test(error.message)) {
+    return "forbidden";
+  }
+  return "misconfig";
+}
+
+/** Wraps a broken-GRANT `42501` error into a loud kernel invariant error. */
+export function toPrivilegeMisconfigError(error: PgDatabaseError): PgCanonInvariantError {
+  return new PgCanonInvariantError(
+    "PGCANON_PRIVILEGE_MISCONFIG",
+    `Database privilege/GRANT misconfiguration (SQLSTATE ${error.code ?? "42501"}): ${error.message}`,
+    {
+      cause: error,
+      remediation:
+        "Inspect schema/table/column/function GRANTs and run verifySchema(driver, graph, { mode: 'exact' }). Authorization denials should surface as RLS policy violations or SQLSTATE P0403.",
+    },
+  );
+}
+
 const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set([
   "57P01",
   "57P02",

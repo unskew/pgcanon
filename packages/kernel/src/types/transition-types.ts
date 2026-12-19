@@ -10,6 +10,7 @@ import type { CodecObjectShape, OutputShapeSpec, OutputValueOf } from "../codec-
 import type { AnyScope } from "../scopes.js";
 import type {
   PgInstant,
+  PreviewResult,
   RoundTripMetrics,
   TransitionFailure,
   TransitionResult,
@@ -180,6 +181,14 @@ export type TransitionRunResult<
   readonly metrics: RoundTripMetrics;
 };
 
+export type PreviewRunResult<
+  TValue,
+  TGuard extends string,
+  TConstraint extends string = never,
+> = PreviewResult<TValue, TGuard, TConstraint> & {
+  readonly metrics: RoundTripMetrics;
+};
+
 export type DecideOutcome<TValue, TGuard extends string> =
   | {
       readonly kind: "apply";
@@ -221,6 +230,42 @@ export interface CanReadExecutor {
   ): Promise<readonly TRow[]>;
 }
 
+/**
+ * Derives a read-side `can()`/`canApply()` check directly from a declared
+ * `Graph` `counterOnAnchor.readPredicateSql` invariant without duplicating the
+ * predicate SQL inside `evaluateCan`.
+ */
+export interface DerivedCanAnchorSpec<TInput = unknown, TGuard extends string = string> {
+  /** Name of a declared `counterOnAnchor` invariant in `transition.graph.spec.invariants`. */
+  readonly invariantName: string;
+  /**
+   * Filter identifying the anchor row (`tenant_id` / `tenantKey` is auto-woven
+   * under tenant/system scope). Return `null` to skip this check for a partial
+   * `target` or non-applicable input.
+   */
+  readonly where: (ctx: {
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly target: Partial<TInput>;
+  }) => Readonly<Record<string, unknown>> | null;
+  /**
+   * Optional parameter bindings for `$name` placeholders inside
+   * `readPredicateSql`. Return `null` to skip this check when a required target
+   * parameter was omitted.
+   */
+  readonly params?: (ctx: {
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly target: Partial<TInput>;
+  }) => Readonly<Record<string, unknown>> | null;
+  /** Guard code returned when the anchor exists and `readPredicateSql` is false or null. */
+  readonly guard: TGuard;
+  /** Optional human-readable detail attached to `GuardFailed`. */
+  readonly detail?: string;
+}
+
 export interface BaseTransitionSpec<
   TInput,
   TOutputSpec extends OutputShapeSpec,
@@ -243,6 +288,11 @@ export interface BaseTransitionSpec<
     readonly runtime: ScopeRuntimeContext;
     readonly input: TInput;
   }) => IdempotencyDescriptor | undefined;
+  /**
+   * Optional derived read-side `can()`/`canApply()` checks evaluated directly from
+   * declared `Graph` `counterOnAnchor.readPredicateSql` invariants before `evaluateCan`.
+   */
+  readonly derivedCanAnchors?: readonly DerivedCanAnchorSpec<TInput, TGuard>[];
   /** Optional read-only `can` / `canApply` evaluator (`READ COMMITTED READ ONLY`, zero locks). */
   readonly evaluateCan?: (ctx: {
     readonly read: CanReadExecutor;

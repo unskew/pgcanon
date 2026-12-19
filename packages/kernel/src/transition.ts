@@ -11,6 +11,7 @@ import { PgCanonInvariantError } from "./errors.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
   DefinerTransitionSpec,
+  DerivedCanAnchorSpec,
   LockedTransitionSpec,
   SqlTransitionSpec,
   Transition,
@@ -45,6 +46,7 @@ function validateBaseTransition(
   name: string,
   touchesTables: readonly string[],
   onConstraint: Readonly<Record<string, string>> | undefined,
+  derivedCanAnchors: readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
 ): void {
   if (name.trim() === "") {
     throw new PgCanonInvariantError(
@@ -71,6 +73,25 @@ function validateBaseTransition(
       }
     }
   }
+  if (derivedCanAnchors !== undefined) {
+    for (const anchor of derivedCanAnchors) {
+      const inv = graph.spec.invariants.find(
+        (i) => i.kind === "counterOnAnchor" && i.name === anchor.invariantName,
+      );
+      if (inv === undefined || inv.kind !== "counterOnAnchor") {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_INVARIANT",
+          `Transition "${name}" declares derivedCanAnchors entry for unknown counterOnAnchor invariant "${anchor.invariantName}"`,
+        );
+      }
+      if (graph.tables[inv.anchorTable] === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_TABLE",
+          `derivedCanAnchors invariant "${anchor.invariantName}" references unknown anchor table "${inv.anchorTable}"`,
+        );
+      }
+    }
+  }
 }
 
 export function sqlTransition<
@@ -83,7 +104,13 @@ export function sqlTransition<
   graph: Graph,
   spec: Omit<SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
-  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+  validateBaseTransition(
+    graph,
+    spec.name,
+    spec.touchesTables,
+    spec.onConstraint,
+    spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
+  );
 
   const fullSpec: SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
     ...spec,
@@ -127,7 +154,13 @@ export function lockedTransition<
     "tier"
   >,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
-  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+  validateBaseTransition(
+    graph,
+    spec.name,
+    spec.touchesTables,
+    spec.onConstraint,
+    spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
+  );
 
   const fullSpec: LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes> =
     {
@@ -174,7 +207,13 @@ export function definerTransition<
   graph: Graph,
   spec: Omit<DefinerTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
-  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+  validateBaseTransition(
+    graph,
+    spec.name,
+    spec.touchesTables,
+    spec.onConstraint,
+    spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
+  );
 
   const fnParts = spec.functionName.split(".");
   const schema = fnParts.length === 2 ? fnParts[0] : "app";

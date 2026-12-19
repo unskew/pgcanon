@@ -1,0 +1,349 @@
+/**
+ * Core invariant: Poison-tracked 3-tier (`sql` / `locked` / `definer`)
+ * transition body executor that verifies every executed effect stays inside
+ * `touchesTables`, rejects async `decide()` callbacks, and never reports a
+ * swallowed SQL failure or a zero-row OCC update as `applied`.
+ */
+
+import { compileCteStatement, compileEffect, compileLockStatement } from "./compile-write.js";
+import type { PgConnection, PgQueryResult } from "./driver.js";
+import { PgCanonInvariantError } from "./errors.js";
+import { mintUuidV7 } from "./exec-receipts.js";
+import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
+import type {
+  AnyTransition,
+  CanReadExecutor,
+  CteStageSpec,
+  EffectNode,
+  SqlTraceEvent,
+  Transition,
+  TransitionContext,
+} from "./types/transition-types.js";
+import type { TransitionFailure } from "./types.js";
+
+export type BodyOutcome<TValue, TGuard extends string, TConstraint extends string> =
+  | { readonly kind: "applied"; readonly value: TValue }
+  | { readonly kind: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> };
+
+function assertTouchDeclared(transition: AnyTransition, table: string, via: string): void {
+  if (!transition.touchesTables.includes(table)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNDECLARED_TOUCH",
+      `Transition "${transition.name}" writes "${table}" via ${via} but declares touchesTables [${transition.touchesTables.join(", ")}]`,
+    );
+  }
+}
+
+export async function executeTransitionBody<
+  TInput,
+  TValue,
+  TGuard extends string,
+  TConstraint extends string,
+>(
+  conn: PgConnection,
+  transition: Transition<TInput, TValue, TGuard, TConstraint>,
+  txCtx: TransitionContext<TInput>,
+  lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[],
+  mode: "apply" | "preview",
+  onBodyQuery: () => void,
+  onTrace?: (event: SqlTraceEvent) => void,
+): Promise<BodyOutcome<TValue, TGuard, TConstraint>> {
+  const anyTransition = transition as AnyTransition;
+
+  // Poison tracking: the first failed statement aborts the PostgreSQL transaction.
+  // Even if author code swallows it, the body can never report `applied`.
+  let poison: { readonly error: unknown } | undefined;
+  let staleRejection: TransitionFailure<TGuard, TConstraint> | undefined;
+  const tracked: PgConnection = {
+    async query<TRow = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<PgQueryResult<TRow>> {
+      if (poison !== undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_POISONED_TRANSACTION",
+          `Transition "${transition.name}" issued SQL after a failed statement aborted the transaction`,
+          { cause: poison.error },
+        );
+      }
+      try {
+        return await conn.query<TRow>(sql, params);
+      } catch (error) {
+        poison = { error };
+        throw error;
+      }
+    },
+  };
+
+  const finish = (
+    outcome: BodyOutcome<TValue, TGuard, TConstraint>,
+  ): BodyOutcome<TValue, TGuard, TConstraint> => {
+    if (poison !== undefined) throw poison.error;
+    if (staleRejection !== undefined) return { kind: "rejected", reason: staleRejection };
+    return outcome;
+  };
+
+  const lookupStale = async (
+    effect: Extract<EffectNode, { readonly kind: "update" }>,
+    expected: number,
+  ): Promise<TransitionFailure<TGuard, TConstraint>> => {
+    const column = effect.expectedVersion?.column ?? "";
+    const stmt = compileLockStatement(
+      transition.graph,
+      {
+        kind: "scopeLock",
+        table: effect.table,
+        where: effect.where,
+        strength: "FOR SHARE",
+        assertExactlyOne: false,
+        selectColumns: [column],
+      },
+      txCtx.scope,
+      txCtx.runtime,
+      `${transition.name}.stale_version`,
+    );
+    onTrace?.({
+      operation: transition.name,
+      label: stmt.label,
+      sql: stmt.sql,
+      redactedParams: stmt.redactedParams,
+      phase: "body",
+    });
+    onBodyQuery();
+    const res = await tracked.query<Readonly<Record<string, string | null>>>(stmt.sql, stmt.params);
+    const raw = res.rows[0]?.[column];
+    if (raw === undefined || raw === null) return { kind: "NotFound" };
+    const current = Number.parseInt(raw, 10);
+    return { kind: "StaleVersion", expected, current: Number.isFinite(current) ? current : -1 };
+  };
+
+  const runEffect = async (
+    effect: EffectNode,
+  ): Promise<readonly Readonly<Record<string, string | null>>[]> => {
+    assertTouchDeclared(anyTransition, effect.table, `runEffect(${effect.kind})`);
+    const queries = compileEffect(
+      transition.graph,
+      effect,
+      txCtx.scope,
+      txCtx.runtime,
+      transition.name,
+    );
+    let lastRows: readonly Readonly<Record<string, string | null>>[] = [];
+    let lastRowCount: number | null = null;
+    for (const q of queries) {
+      onTrace?.({
+        operation: transition.name,
+        label: q.label,
+        sql: q.sql,
+        redactedParams: q.redactedParams,
+        phase: "body",
+      });
+      onBodyQuery();
+      const res = await tracked.query<Readonly<Record<string, string | null>>>(q.sql, q.params);
+      lastRows = res.rows;
+      lastRowCount = res.rowCount;
+    }
+    if (
+      effect.kind === "update" &&
+      effect.expectedVersion !== undefined &&
+      (lastRowCount ?? lastRows.length) === 0
+    ) {
+      staleRejection = await lookupStale(effect, effect.expectedVersion.value);
+      throw new PgCanonInvariantError(
+        "PGCANON_STALE_VERSION",
+        `OCC update on "${effect.table}" matched zero rows at expected ${effect.expectedVersion.column} = ${effect.expectedVersion.value}`,
+      );
+    }
+    return lastRows;
+  };
+
+  const readExec: CanReadExecutor = {
+    async query<TRow = Readonly<Record<string, string | null>>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<readonly TRow[]> {
+      onBodyQuery();
+      const res = await tracked.query<TRow>(sql, params);
+      return res.rows;
+    },
+  };
+
+  // Converts the internal OCC signal (thrown out of `runEffect`) into a typed rejection.
+  const guard = async (
+    body: () => Promise<BodyOutcome<TValue, TGuard, TConstraint>>,
+  ): Promise<BodyOutcome<TValue, TGuard, TConstraint>> => {
+    try {
+      return finish(await body());
+    } catch (error) {
+      if (poison !== undefined) throw poison.error;
+      // A zero-row OCC update (signalled as PGCANON_STALE_VERSION) is a typed rejection,
+      // even if author code caught the signal and threw something else.
+      if (staleRejection !== undefined) return { kind: "rejected", reason: staleRejection };
+      throw error;
+    }
+  };
+
+  const spec = transition.spec;
+  if (spec.tier === "sql") {
+    const queryCte = async (
+      label: string,
+      stages: readonly CteStageSpec[],
+      finalSelectSql: string,
+      finalParams?: readonly {
+        readonly value: unknown;
+        readonly pgType: string;
+        readonly sensitive?: boolean;
+      }[],
+    ): Promise<readonly Readonly<Record<string, string | null>>[]> => {
+      for (const stage of stages) {
+        if (stage.writesTable !== undefined) {
+          assertTouchDeclared(anyTransition, stage.writesTable, `queryCte stage "${stage.name}"`);
+        }
+      }
+      const compiled = compileCteStatement(
+        transition.graph,
+        label,
+        stages,
+        finalSelectSql,
+        finalParams,
+      );
+      onTrace?.({
+        operation: transition.name,
+        label: compiled.label,
+        sql: compiled.sql,
+        redactedParams: compiled.redactedParams,
+        phase: "body",
+      });
+      onBodyQuery();
+      const res = await tracked.query<Readonly<Record<string, string | null>>>(
+        compiled.sql,
+        compiled.params,
+      );
+      return res.rows;
+    };
+
+    return await guard(async () => {
+      const result = await spec.execute({
+        ...txCtx,
+        lockedRows,
+        preview: mode === "preview",
+        queryCte,
+        runEffect,
+      });
+      return result as BodyOutcome<TValue, TGuard, TConstraint>;
+    });
+  }
+
+  if (spec.tier === "locked") {
+    return await guard(async () => {
+      const state = await spec.loadState({ ...txCtx, lockedRows, read: readExec });
+      if (state === null) {
+        return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
+      const decision = spec.decide({
+        state,
+        input: txCtx.input,
+        scope: txCtx.scope,
+        runtime: txCtx.runtime,
+        actorRole: txCtx.actorRole,
+        now: txCtx.now,
+        newId: () => mintUuidV7(),
+      });
+      if (
+        typeof decision === "object" &&
+        decision !== null &&
+        "then" in decision &&
+        typeof (decision as { readonly then?: unknown }).then === "function"
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_ASYNC_DECIDE",
+          `lockedTransition "${transition.name}" decide() must be strictly synchronous and deterministic (returned a Promise)`,
+        );
+      }
+
+      switch (decision.kind) {
+        case "notFound":
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+        case "forbidden":
+          return {
+            kind: "rejected",
+            reason:
+              decision.policy !== undefined
+                ? { kind: "Forbidden", policy: decision.policy }
+                : { kind: "Forbidden" },
+          };
+        case "staleVersion":
+          return {
+            kind: "rejected",
+            reason: {
+              kind: "StaleVersion",
+              expected: decision.expected,
+              current: decision.current,
+            },
+          };
+        case "invalidInput":
+          return {
+            kind: "rejected",
+            reason: { kind: "InvalidInput", issues: decision.issues },
+          };
+        case "guardFailed":
+          return {
+            kind: "rejected",
+            reason: {
+              kind: "GuardFailed",
+              guard: decision.guard,
+              ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+            },
+          };
+        case "apply": {
+          const effectRows: (readonly Readonly<Record<string, string | null>>[])[] = [];
+          for (const eff of decision.effects) {
+            effectRows.push(await runEffect(eff));
+          }
+          const value = decision.buildValue({ effectRows, now: txCtx.now }) as TValue;
+          return { kind: "applied", value };
+        }
+      }
+    });
+  }
+
+  // Tier 3: `definerTransition` — zero-DML SECURITY DEFINER RPC call
+  const fnName = assertQualifiedFunctionName(spec.functionName);
+  const rawArgs = spec.args(txCtx);
+  if (rawArgs.length !== spec.argTypes.length) {
+    throw new PgCanonInvariantError(
+      "PGCANON_DEFINER_ARITY",
+      `definerTransition "${transition.name}" expected ${spec.argTypes.length} args, got ${rawArgs.length}`,
+    );
+  }
+  const params = new ParamCollector();
+  const argPlaceholders = rawArgs.map((val, idx) => {
+    const pgType = spec.argTypes[idx] ?? "text";
+    if (val === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNDEFINED_PARAM",
+        `Undefined argument at index ${idx} for ${fnName}`,
+      );
+    }
+    return params.add(val, pgType, false);
+  });
+  const selectSql = spec.selectColumns.map((c) => `${c.sqlExpr} AS "${c.alias}"`).join(", ");
+  const rpcSql = `/* pgcanon:op=${transition.name} */\nSELECT ${selectSql}\n  FROM ${fnName}(${argPlaceholders.join(", ")})`;
+  onTrace?.({
+    operation: transition.name,
+    label: transition.name,
+    sql: rpcSql,
+    redactedParams: params.redactedParams,
+    phase: "body",
+  });
+  onBodyQuery();
+  const res = await tracked.query<Readonly<Record<string, string | null>>>(rpcSql, params.params);
+  const row = res.rows[0];
+  if (row === undefined) {
+    return { kind: "rejected", reason: { kind: "NotFound" } };
+  }
+  const value = (
+    spec.decodeRow !== undefined ? spec.decodeRow(row, txCtx) : transition.output.decodeRow(row)
+  ) as TValue;
+  return { kind: "applied", value };
+}

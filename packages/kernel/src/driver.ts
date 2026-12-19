@@ -38,6 +38,12 @@ export interface PgLeasedConnection extends PgConnection {
 
 export interface PgDriver {
   connect(): Promise<PgLeasedConnection>;
+  /**
+   * Optional read-your-writes replica router selecting a connection expected to
+   * have replayed at least `minLsn` (`X/Y`). Executors still verify
+   * `pg_last_wal_replay_lsn() >= minLsn` when connected to a standby.
+   */
+  selectConnectionForLsn?(minLsn: string): Promise<PgLeasedConnection>;
   query<TRow = Record<string, unknown>>(
     sql: string,
     params?: readonly unknown[],
@@ -150,6 +156,45 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
             }
             throw error;
           }
+        },
+        async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
+          if (released) {
+            throw new PgCanonInvariantError(
+              "PGCANON_RELEASED_CONNECTION",
+              "Attempted to execute SQL pipeline on an already released PgLeasedConnection.",
+            );
+          }
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
+          for (const stmt of queries) {
+            assertNoUndefinedParams(stmt.params, stmt.sql);
+          }
+          if (queries.length === 0) {
+            return [];
+          }
+          // Dispatch all queued statements synchronously on the single pg client socket
+          // before awaiting any reply; drain all replies via Promise.allSettled so an
+          // early error never leaves unhandled rejections or unread socket frames behind.
+          const pending = queries.map((stmt) =>
+            client.query(stmt.sql, stmt.params === undefined ? undefined : [...stmt.params]),
+          );
+          const settled = await Promise.allSettled(pending);
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
+          const out: PgQueryResult[] = [];
+          for (const item of settled) {
+            if (item.status === "rejected") {
+              throw item.reason;
+            }
+            out.push({
+              rows: item.value.rows,
+              rowCount: item.value.rowCount,
+              command: item.value.command,
+            });
+          }
+          return out;
         },
         release(destroy = false): void {
           if (released) {

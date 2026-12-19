@@ -6,49 +6,245 @@
  */
 
 import { planLockOrder } from "./compile-write.js";
-import type { PgDriver, PgLeasedConnection } from "./driver.js";
-import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
 import {
-  applyLocalApplicationName,
-  enterScopeOnConn,
-  prepareScopedTransaction,
-  type ScopeEntryResult,
-  type SystemAuditTicket,
-  securityBreachToThrow,
-} from "./exec-read.js";
+  classifyInsufficientPrivilege,
+  isConnectionLossError,
+  isPgDatabaseError,
+  PgCanonInvariantError,
+  toPrivilegeMisconfigError,
+} from "./errors.js";
+import { executeTransitionBody } from "./exec-effects.js";
+import {
+  assertCounterAnchorsLocked,
+  executeLocksOnConn,
+  getBackendPidOnConn,
+} from "./exec-locks.js";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
 } from "./exec-receipts.js";
 import {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  FATAL_TIMEOUT_CODES,
+  prepareScopedTransaction,
+  type ScopeEntryResult,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "./exec-scope.js";
+import {
   actorRoleSatisfies,
   assertCommitTag,
-  assertCounterAnchorsLocked,
-  executeLocksOnConn,
-  executeTransitionBody,
-  FATAL_TIMEOUT_CODES,
-  getBackendPidOnConn,
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
+import { assertSqlIdentifier, ParamCollector } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
+import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
 import type {
   AnyTransition,
   CanEvaluationResult,
+  DerivedCanAnchorSpec,
   Transition,
   TransitionContext,
   TransitionRunOptions,
   TransitionRunResult,
 } from "./types/transition-types.js";
-import type { ReadResult, RoundTripMetrics, TransitionFailure } from "./types.js";
+import type { ReadFailure, RoundTripMetrics, TransitionFailure } from "./types.js";
 
 export type { AtomicStep } from "./exec-atomic.js";
 export { atomic, unsafeSql } from "./exec-atomic.js";
 
+const PREDICATE_TOKEN_RE = /'(?:''|[^'])*'|\$([a-z_][a-z0-9_]*)\b/gi;
+
+function addPredicateParam(params: ParamCollector, value: unknown, name: string): string {
+  if (typeof value === "bigint") {
+    return params.add(value.toString(), "bigint", false);
+  }
+  if (typeof value === "number") {
+    return Number.isInteger(value)
+      ? params.add(String(value), "bigint", false)
+      : params.add(String(value), "numeric", false);
+  }
+  if (typeof value === "boolean") {
+    return params.add(value, "boolean", false);
+  }
+  if (typeof value === "string") {
+    return params.add(value, "text", false);
+  }
+  if (value === null) {
+    return params.add(null, "text", false);
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_MISSING_PREDICATE_PARAM",
+    `Unsupported value type for derivedCanAnchors parameter "$${name}"`,
+  );
+}
+
+async function evaluateDerivedCanAnchors<
+  TInput,
+  TValue,
+  TGuard extends string,
+  TConstraint extends string,
+>(
+  conn: PgConnection,
+  transition: Transition<TInput, TValue, TGuard, TConstraint>,
+  anchors: readonly DerivedCanAnchorSpec<TInput, TGuard>[],
+  ctx: {
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly target: Partial<TInput>;
+  },
+  onBodyQuery: () => void,
+): Promise<CanEvaluationResult<TGuard> | null> {
+  for (const anchor of anchors) {
+    const rawWhere = anchor.where(ctx);
+    if (rawWhere === null) continue;
+    const inv = transition.graph.spec.invariants.find(
+      (i) => i.kind === "counterOnAnchor" && i.name === anchor.invariantName,
+    );
+    if (inv === undefined || inv.kind !== "counterOnAnchor") {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_INVARIANT",
+        `Transition "${transition.name}" references unknown counterOnAnchor invariant "${anchor.invariantName}"`,
+      );
+    }
+    const tbl = transition.graph.tables[inv.anchorTable];
+    if (tbl === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Invariant "${inv.name}" references unknown anchor table "${inv.anchorTable}"`,
+      );
+    }
+
+    const params = new ParamCollector();
+    const whereClauses: string[] = [];
+    const seenCols = new Set<string>();
+
+    if (
+      tbl.scope.kind === "tenant" &&
+      (ctx.scope.kind === "tenant" || ctx.scope.kind === "system") &&
+      ctx.runtime.tenantId !== undefined
+    ) {
+      const tenantCol = tbl.scope.tenantKey ?? (tbl.columns["tenant_id"] ? "tenant_id" : undefined);
+      if (tenantCol !== undefined && tbl.columns[tenantCol] !== undefined) {
+        const provided = rawWhere[tenantCol];
+        if (provided !== undefined && provided !== ctx.runtime.tenantId) {
+          throw new PgCanonInvariantError(
+            "PGCANON_CROSS_TENANT_WHERE",
+            `derivedCanAnchors "${inv.name}" passed ${tenantCol} outside active scope`,
+          );
+        }
+        const pTenant = params.add(ctx.runtime.tenantId, "uuid", false);
+        whereClauses.push(`${assertSqlIdentifier(tenantCol, "tenantCol")} = ${pTenant}`);
+        seenCols.add(tenantCol);
+      }
+    }
+
+    for (const [colName, val] of Object.entries(rawWhere)) {
+      if (seenCols.has(colName)) continue;
+      const colDef = tbl.columns[colName];
+      if (colDef === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_COLUMN",
+          `derivedCanAnchors "${inv.name}" references unknown column "${tbl.name}.${colName}"`,
+        );
+      }
+      if (val === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNDEFINED_PARAM",
+          `derivedCanAnchors "${inv.name}" bound undefined for column "${tbl.name}.${colName}"`,
+        );
+      }
+      const ident = assertSqlIdentifier(colName, "whereCol");
+      if (val === null) {
+        whereClauses.push(`${ident} IS NULL`);
+      } else {
+        const p = params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive);
+        whereClauses.push(`${ident} = ${p}`);
+      }
+    }
+
+    const boundRaw = anchor.params !== undefined ? anchor.params(ctx) : undefined;
+    if (anchor.params !== undefined && boundRaw === null) {
+      continue;
+    }
+    const bound = boundRaw ?? {};
+    const boundPlaceholders = new Map<string, string>();
+    const predicateSql = inv.readPredicateSql.replace(
+      PREDICATE_TOKEN_RE,
+      (match, name: string | undefined) => {
+        if (name === undefined) {
+          return match;
+        }
+        const existing = boundPlaceholders.get(name);
+        if (existing !== undefined) {
+          return existing;
+        }
+        if (!(name in bound) || bound[name] === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_MISSING_PREDICATE_PARAM",
+            `Invariant "${inv.name}" readPredicateSql requires parameter "$${name}" for transition "${transition.name}"`,
+          );
+        }
+        const placeholder = addPredicateParam(params, bound[name], name);
+        boundPlaceholders.set(name, placeholder);
+        return placeholder;
+      },
+    );
+
+    const sql = `/* pgcanon:op=${transition.name}.can.${inv.name} */
+SELECT COALESCE((${predicateSql}), false)::text AS allowed
+  FROM ${tbl.schema}.${tbl.name}${whereClauses.length > 0 ? `\n WHERE ${whereClauses.join(" AND ")}` : ""}
+ LIMIT 2`;
+    onBodyQuery();
+    const res = await conn.query<{ readonly allowed: string | null }>(sql, params.params);
+    const row = res.rows[0];
+    if (row === undefined) {
+      return { allowed: false, reason: { kind: "NotFound" } };
+    }
+    if (row.allowed !== "t" && row.allowed !== "true") {
+      return {
+        allowed: false,
+        reason: {
+          kind: "GuardFailed",
+          guard: anchor.guard,
+          ...(anchor.detail !== undefined ? { detail: anchor.detail } : {}),
+        },
+      };
+    }
+  }
+  return null;
+}
+
+async function executeTransition<TInput, TValue, TGuard extends string, TConstraint extends string>(
+  driver: PgDriver,
+  transition: Transition<TInput, TValue, TGuard, TConstraint>,
+  scope: AnyScope,
+  input: TInput,
+  mode: "apply",
+  options?: TransitionRunOptions,
+): Promise<TransitionRunResult<TValue, TGuard, TConstraint>>;
+async function executeTransition<TInput, TValue, TGuard extends string, TConstraint extends string>(
+  driver: PgDriver,
+  transition: Transition<TInput, TValue, TGuard, TConstraint>,
+  scope: AnyScope,
+  input: TInput,
+  mode: "preview",
+  options?: TransitionRunOptions,
+): Promise<
+  (
+    | { readonly status: "previewed"; readonly value: TValue }
+    | { readonly status: "replayed"; readonly value: TValue; readonly receiptId: string }
+    | { readonly status: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> }
+  ) & { readonly metrics: RoundTripMetrics }
+>;
 async function executeTransition<TInput, TValue, TGuard extends string, TConstraint extends string>(
   driver: PgDriver,
   transition: Transition<TInput, TValue, TGuard, TConstraint>,
@@ -56,7 +252,14 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
   input: TInput,
   mode: "apply" | "preview",
   options?: TransitionRunOptions,
-): Promise<TransitionRunResult<TValue, TGuard, TConstraint>> {
+): Promise<
+  | TransitionRunResult<TValue, TGuard, TConstraint>
+  | ((
+      | { readonly status: "previewed"; readonly value: TValue }
+      | { readonly status: "replayed"; readonly value: TValue; readonly receiptId: string }
+      | { readonly status: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> }
+    ) & { readonly metrics: RoundTripMetrics })
+> {
   const validScope = assertValidScope(scope);
   if (!transition.scopes.includes(validScope.kind)) {
     throw new PgCanonInvariantError(
@@ -317,7 +520,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         await conn.query("ROLLBACK");
         txOpen = false;
         return {
-          status: "applied",
+          status: "previewed",
           value: bodyOutcome.value,
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
@@ -462,7 +665,13 @@ export async function preview<TInput, TValue, TGuard extends string, TConstraint
   scope: AnyScope,
   input: NoInfer<TInput>,
   options?: TransitionRunOptions,
-): Promise<TransitionRunResult<TValue, TGuard, TConstraint>> {
+): Promise<
+  (
+    | { readonly status: "previewed"; readonly value: TValue }
+    | { readonly status: "replayed"; readonly value: TValue; readonly receiptId: string }
+    | { readonly status: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> }
+  ) & { readonly metrics: RoundTripMetrics }
+> {
   return await executeTransition(driver, transition, scope, input, "preview", options);
 }
 
@@ -472,7 +681,15 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
   transition: Transition<TInput, TValue, TGuard, TConstraint>,
   scope: AnyScope,
   target: Partial<NoInfer<TInput>>,
-): Promise<ReadResult<CanEvaluationResult<TGuard>> & { readonly metrics: RoundTripMetrics }> {
+): Promise<
+  (
+    | { readonly status: "ok"; readonly value: CanEvaluationResult<TGuard> }
+    | {
+        readonly status: "failed";
+        readonly reason: Exclude<ReadFailure, { readonly kind: "ReplicaLag" }>;
+      }
+  ) & { readonly metrics: RoundTripMetrics }
+> {
   const validScope = assertValidScope(scope);
   if (!transition.scopes.includes(validScope.kind)) {
     return {
@@ -539,7 +756,30 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
     }
 
     let result: CanEvaluationResult<TGuard> = { allowed: true };
-    if (transition.spec.evaluateCan !== undefined) {
+    const canCtx = {
+      scope: effectiveScope,
+      runtime: entry.runtimeContext,
+      actorRole: entry.actorRole,
+      target,
+    };
+    if (
+      transition.spec.derivedCanAnchors !== undefined &&
+      transition.spec.derivedCanAnchors.length > 0
+    ) {
+      const anchorOutcome = await evaluateDerivedCanAnchors(
+        conn,
+        transition,
+        transition.spec.derivedCanAnchors,
+        canCtx,
+        () => {
+          bodyRoundTrips += 1;
+        },
+      );
+      if (anchorOutcome !== null) {
+        result = anchorOutcome;
+      }
+    }
+    if (result.allowed && transition.spec.evaluateCan !== undefined) {
       result = await transition.spec.evaluateCan({
         read: {
           async query<TRow = Readonly<Record<string, string | null>>>(
@@ -551,10 +791,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
             return res.rows;
           },
         },
-        scope: effectiveScope,
-        runtime: entry.runtimeContext,
-        actorRole: entry.actorRole,
-        target,
+        ...canCtx,
       });
     }
 
@@ -595,7 +832,17 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
+      if (error.code === "P0403") {
+        return {
+          status: "ok",
+          value: { allowed: false, reason: { kind: "Forbidden" } },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
+      }
       if (error.code === "42501") {
+        if (classifyInsufficientPrivilege(error) === "misconfig") {
+          throw toPrivilegeMisconfigError(error);
+        }
         return {
           status: "ok",
           value: { allowed: false, reason: { kind: "Forbidden" } },

@@ -16,7 +16,7 @@ import {
   prepareScopedTransaction,
   type ReadTraceEvent,
   securityBreachToThrow,
-} from "./exec-read.js";
+} from "./exec-scope.js";
 import { assertSqlIdentifier, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";

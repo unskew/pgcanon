@@ -4,19 +4,32 @@
  * explicit isolation levels (`READ COMMITTED READ ONLY` for `lateral` and
  * audited `asSystem` tenant reads after pre-`BEGIN` `app.issue_system_audit`,
  * `REPEATABLE READ READ ONLY` for `batched` and `runAll`), automatic bounded
- * `40001` retries, typed operational failures, optional `minLsn`, `sensitive`
- * trace redaction, and split round-trip metrics.
+ * `40001` retries, strict `42501` RLS-vs-GRANT classification, `minLsn` replica
+ * routing & lag checking, optional single-flush pipelining, `sensitive` trace
+ * redaction, and split round-trip metrics.
  */
 
-import { assertCanonicalPgInstant } from "./canonical-json.js";
-import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
+import type { PgConnection, PgDriver, PgLeasedConnection, PgStatement } from "./driver.js";
 import {
-  assertNever,
+  classifyInsufficientPrivilege,
   isPgDatabaseError,
-  isSecurityBreachError,
   PgCanonInvariantError,
-  toSecurityBreachError,
+  type PgDatabaseError,
+  toPrivilegeMisconfigError,
 } from "./errors.js";
+import {
+  applyLocalApplicationName,
+  buildApplicationNameStatement,
+  buildPreEntryRuntimeContext,
+  buildScopeEntryStatement,
+  enterScopeOnConn,
+  FATAL_TIMEOUT_CODES,
+  prepareScopedTransaction,
+  type ReadTraceEvent,
+  type ScopeEntryResult,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "./exec-scope.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   AnyProjection,
@@ -24,58 +37,44 @@ import type {
   Projection,
   ProjectionCardinality,
   ProjectionStrategy,
-  ScopeRuntimeContext,
 } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
-import type {
-  PgInstant,
-  ReadFailure,
-  ReadResult,
-  RoundTripMetrics,
-  ValidationIssue,
-} from "./types.js";
+import type { ReadFailure, ReadResult, RoundTripMetrics, ValidationIssue } from "./types.js";
+
+// Import compatibility re-exports for `packages/kernel/src/index.ts` until Wave B.
+export {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  enterSystemScopeWithAudit,
+  issueSystemAuditTicket,
+  prepareScopedTransaction,
+  type ReadTraceEvent,
+  type ScopedTxPlan,
+  type ScopeEntryResult,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+  type TxAccessMode,
+} from "./exec-scope.js";
 
 const PG_LSN_RE = /^[0-9A-Fa-f]+\/[0-9A-Fa-f]+$/;
-const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
-
-export interface ScopeEntryResult {
-  readonly nowUtc: PgInstant;
-  readonly runtimeContext: ScopeRuntimeContext;
-  readonly actorRole?: string | undefined;
-  readonly auditId?: string | undefined;
-}
-
-/**
- * Pre-committed system audit ticket issued OUTSIDE any transaction by
- * `app.issue_system_audit(...)`, so the `system_access_log` row survives every
- * later `ROLLBACK` (preview, explain, rejected transitions, `can()`).
- */
-export interface SystemAuditTicket {
-  readonly tenantId: string;
-  readonly actor: string;
-  readonly auditId: string;
-  readonly proof: string;
-}
-
-export type TxAccessMode = "READ ONLY" | "READ WRITE";
-
-export interface ScopedTxPlan {
-  readonly accessMode: TxAccessMode;
-  readonly ticket?: SystemAuditTicket | undefined;
-}
-
-export interface ReadTraceEvent {
-  readonly operation: string;
-  readonly label: string;
-  readonly sql: string;
-  readonly redactedParams: readonly unknown[];
-  readonly phase?: "envelope" | "body" | undefined;
-}
 
 export interface RunReadOptions {
   readonly strategy?: ProjectionStrategy | undefined;
-  /** Reserved for read-your-writes replica routing (validated PG LSN `X/Y`). */
+  /**
+   * Read-your-writes replica routing target (validated PG LSN `X/Y`).
+   * Selects a connection via `driver.selectConnectionForLsn(minLsn)` when
+   * provided, and on standbys (`pg_is_in_recovery()`) fails cleanly with
+   * `{ kind: "ReplicaLag", requiredLsn, replayedLsn }` if replay trails `minLsn`.
+   */
   readonly minLsn?: string | undefined;
+  /**
+   * When `true`, sends `BEGIN` + optional `application_name` + `enter_*` +
+   * `SELECT` + `COMMIT` in one pipelined flush on single-statement non-system
+   * `READ ONLY` projections (`strategy: "lateral"` and scopes whose runtime
+   * context is known pre-entry: `user`, `tenant`, `worker`, `guest`, `actor`).
+   * Counted as `envelopeRoundTrips: 1, bodyRoundTrips: 0` when pipelined.
+   */
+  readonly pipeline?: boolean | undefined;
   /** Maximum automatic retries on `40001` read recovery / serialization conflicts (default 2). */
   readonly maxRetries?: number | undefined;
   /** When set (`string` or `true` -> `pgcanon:<op>`), issues transaction-local `SET LOCAL application_name`. */
@@ -114,367 +113,74 @@ function assertValidLsn(minLsn: string | undefined): void {
   }
 }
 
-function mapReadSqlState(code: string | undefined): ReadFailure | undefined {
-  switch (code) {
+function mapReadSqlState(error: PgDatabaseError): ReadFailure | undefined {
+  switch (error.code) {
     case "P0002":
       return { kind: "NotFound" };
+    case "P0403":
+      return { kind: "Forbidden" };
     case "42501":
+      if (classifyInsufficientPrivilege(error) === "misconfig") {
+        throw toPrivilegeMisconfigError(error);
+      }
       return { kind: "Forbidden" };
     case "40001":
     case "40P01":
     case "55P03":
-      return { kind: "Contended", code };
+      return { kind: "Contended", code: error.code };
     case "57014":
     case "25P03":
     case "25P04":
-      return { kind: "TimedOut", code };
+      return { kind: "TimedOut", code: error.code };
     default:
       return undefined;
   }
 }
 
-/**
- * Wraps a caught error for rethrow: `PGCxx` security breaches become
- * `PgCanonInvariantError` and ALWAYS require destroying the connection (the
- * transaction is aborted and was never rolled back, so it must never return to
- * the pool). Returns `undefined` for every other error.
- */
-export function securityBreachToThrow(error: unknown): PgCanonInvariantError | undefined {
-  return isSecurityBreachError(error) ? toSecurityBreachError(error) : undefined;
-}
-
-// ---------------------------------------------------------------------------
-// System-scope audit custody (pre-committed `issue_system_audit` + in-tx attach)
-// ---------------------------------------------------------------------------
-
-/**
- * Step 1 (pre-`BEGIN`, autocommit): issues a committed `system_access_log` row
- * and returns its HMAC proof. MUST run outside any transaction.
- */
-export async function issueSystemAuditTicket(
+async function checkMinLsnOnConn(
   conn: PgConnection,
-  scope: Extract<AnyScope, { readonly kind: "system" }>,
   operation: string,
-  onEnvelopeQuery: () => void,
+  minLsn: string,
+  onEnvelope: () => void,
   onTrace?: (event: ReadTraceEvent) => void,
-): Promise<SystemAuditTicket> {
-  const sql = `/* pgcanon:op=${operation}.issue_system_audit */
-         SELECT audit_id::text AS audit_id, proof
-           FROM app.issue_system_audit($1::uuid, $2::text, $3::text)`;
+): Promise<ReadFailure | null> {
+  const sql = `/* pgcanon:op=${operation}.check_min_lsn */
+         SELECT pg_catalog.pg_is_in_recovery()::text AS in_recovery,
+                pg_catalog.pg_last_wal_replay_lsn()::text AS replayed_lsn,
+                (CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN true
+                      WHEN pg_catalog.pg_last_wal_replay_lsn() IS NULL THEN false
+                      ELSE pg_catalog.pg_last_wal_replay_lsn() >= $1::pg_lsn
+                 END)::text AS caught_up`;
   onTrace?.({
     operation,
-    label: `${operation}.issue_system_audit`,
+    label: `${operation}.check_min_lsn`,
     sql,
-    redactedParams: [scope.tenantId, scope.actor, scope.reason],
+    redactedParams: [minLsn],
     phase: "envelope",
   });
-  onEnvelopeQuery();
-  const res = await conn.query<{ readonly audit_id: string; readonly proof: string }>(sql, [
-    scope.tenantId,
-    scope.actor,
-    scope.reason,
-  ]);
-  const row = res.rows[0];
-  if (row === undefined || typeof row.audit_id !== "string" || typeof row.proof !== "string") {
-    throw new PgCanonInvariantError(
-      "PGCANON_SYSTEM_AUDIT_NOT_ISSUED",
-      `app.issue_system_audit returned no audit ticket for operation "${operation}"`,
-    );
-  }
-  return { tenantId: scope.tenantId, actor: scope.actor, auditId: row.audit_id, proof: row.proof };
-}
-
-/**
- * Step 2 (inside the operation's transaction, `READ ONLY`-safe): attaches the
- * pre-committed audit ticket via `app.attach_system_audit(...)`, which verifies
- * the committed row + proof and pins tx-local system scope GUCs.
- */
-export async function enterSystemScopeWithAudit(
-  conn: PgConnection,
-  scope: Extract<AnyScope, { readonly kind: "system" }>,
-  ticket: SystemAuditTicket,
-  operation: string,
-  onTrace?: (event: ReadTraceEvent) => void,
-): Promise<ScopeEntryResult | null> {
-  if (ticket.tenantId !== scope.tenantId || ticket.actor !== scope.actor) {
-    throw new PgCanonInvariantError(
-      "PGCANON_SYSTEM_AUDIT_MISMATCH",
-      `System audit ticket does not match scope (tenant/actor) for operation "${operation}"`,
-    );
-  }
-  const sql = `/* pgcanon:op=${operation}.attach_system_audit */
-         SELECT app.canonical_instant(pg_catalog.transaction_timestamp()) AS now_utc,
-                a.tenant_id::text AS tenant_id,
-                a.actor AS actor,
-                a.audit_id::text AS audit_id
-           FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text) AS a`;
-  onTrace?.({
-    operation,
-    label: `${operation}.attach_system_audit`,
-    sql,
-    redactedParams: [ticket.tenantId, ticket.actor, ticket.auditId, "[REDACTED]"],
-    phase: "envelope",
-  });
+  onEnvelope();
   const res = await conn.query<{
-    readonly now_utc: string;
-    readonly tenant_id: string;
-    readonly actor: string;
-    readonly audit_id: string;
-  }>(sql, [ticket.tenantId, ticket.actor, ticket.auditId, ticket.proof]);
+    readonly in_recovery: string | null;
+    readonly replayed_lsn: string | null;
+    readonly caught_up: string | null;
+  }>(sql, [minLsn]);
   const row = res.rows[0];
-  if (row === undefined) return null;
-  if (
-    row.tenant_id !== ticket.tenantId ||
-    row.actor !== ticket.actor ||
-    row.audit_id !== ticket.auditId
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_SYSTEM_AUDIT_MISMATCH",
-      `app.attach_system_audit returned a different (tenant, actor, audit_id) than the issued ticket`,
-    );
+  if (row === undefined) {
+    return null;
+  }
+  const inRecovery = row.in_recovery === "t" || row.in_recovery === "true";
+  if (!inRecovery) {
+    return null;
+  }
+  const caughtUp = row.caught_up === "t" || row.caught_up === "true";
+  if (caughtUp) {
+    return null;
   }
   return {
-    nowUtc: assertCanonicalPgInstant(row.now_utc, "attach_system_audit.now_utc"),
-    runtimeContext: { tenantId: scope.tenantId, actor: scope.actor },
-    auditId: row.audit_id,
+    kind: "ReplicaLag",
+    requiredLsn: minLsn,
+    replayedLsn: row.replayed_lsn ?? null,
   };
-}
-
-/**
- * Pre-`BEGIN` planning for an operation-owned transaction: resolves the access
- * mode and, for `system` scope, issues (once per operation, reused across
- * retries) the pre-committed audit ticket so `READ ONLY` transactions work and
- * the audit row survives `ROLLBACK`.
- */
-export async function prepareScopedTransaction(
-  conn: PgConnection,
-  scope: AnyScope,
-  operation: string,
-  options: {
-    readonly readOnly: boolean;
-    readonly ticket?: SystemAuditTicket | undefined;
-    readonly onEnvelopeQuery: () => void;
-    readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
-  },
-): Promise<ScopedTxPlan> {
-  const requested: TxAccessMode = options.readOnly ? "READ ONLY" : "READ WRITE";
-  if (scope.kind !== "system") {
-    return { accessMode: requested };
-  }
-  if (options.ticket !== undefined) {
-    return { accessMode: requested, ticket: options.ticket };
-  }
-  const ticket = await issueSystemAuditTicket(
-    conn,
-    scope,
-    operation,
-    options.onEnvelopeQuery,
-    options.onTrace,
-  );
-  return { accessMode: requested, ticket };
-}
-
-export async function applyLocalApplicationName(
-  conn: PgConnection,
-  operation: string,
-  applicationName: string | boolean | undefined,
-  onEnvelopeQuery: () => void,
-  onTrace?: (event: ReadTraceEvent) => void,
-): Promise<void> {
-  if (applicationName === undefined || applicationName === false) return;
-  const resolved = (applicationName === true ? `pgcanon:${operation}` : applicationName).slice(
-    0,
-    63,
-  );
-  const sql = `/* pgcanon:op=${operation}.application_name */ SELECT pg_catalog.set_config('application_name', $1::text, true)`;
-  onTrace?.({
-    operation,
-    label: `${operation}.application_name`,
-    sql,
-    redactedParams: [resolved],
-    phase: "envelope",
-  });
-  onEnvelopeQuery();
-  await conn.query(sql, [resolved]);
-}
-
-export async function enterScopeOnConn(
-  conn: PgConnection,
-  scope: AnyScope,
-  operation: string,
-  onTrace?: (event: ReadTraceEvent) => void,
-  systemTicket?: SystemAuditTicket,
-): Promise<ScopeEntryResult | null> {
-  switch (scope.kind) {
-    case "user": {
-      const sql = `/* pgcanon:op=${operation}.enter_user */
-         SELECT now_utc, user_id::text AS user_id
-           FROM app.enter_user($1::uuid)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_user`,
-        sql,
-        redactedParams: [scope.userId],
-        phase: "envelope",
-      });
-      const res = await conn.query<{
-        readonly now_utc: string;
-        readonly user_id: string;
-      }>(sql, [scope.userId]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_user.now_utc"),
-        runtimeContext: { userId: row.user_id },
-      };
-    }
-
-    case "tenant": {
-      const sql = `/* pgcanon:op=${operation}.enter_tenant_user */
-         SELECT now_utc, actor_role
-           FROM app.enter_tenant_user($1::uuid, $2::uuid, $3::text[])`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_tenant_user`,
-        sql,
-        redactedParams: [scope.tenantId, scope.userId, scope.requiredRoles ?? null],
-        phase: "envelope",
-      });
-      const res = await conn.query<{
-        readonly now_utc: string;
-        readonly actor_role: string;
-      }>(sql, [scope.tenantId, scope.userId, scope.requiredRoles ?? null]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_tenant_user.now_utc"),
-        runtimeContext: { tenantId: scope.tenantId, userId: scope.userId },
-        actorRole: row.actor_role,
-      };
-    }
-
-    case "share": {
-      const sql = `/* pgcanon:op=${operation}.enter_share_token */
-         SELECT now_utc, tenant_id::text AS tenant_id, proposal_id::text AS proposal_id
-           FROM app.enter_share_token($1::text)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_share_token`,
-        sql,
-        redactedParams: ["[REDACTED]"],
-        phase: "envelope",
-      });
-      const res = await conn.query<{
-        readonly now_utc: string;
-        readonly tenant_id: string;
-        readonly proposal_id: string;
-      }>(sql, [scope.token]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_share_token.now_utc"),
-        runtimeContext: { tenantId: row.tenant_id, shareProposalId: row.proposal_id },
-      };
-    }
-
-    case "invite": {
-      const sql = `/* pgcanon:op=${operation}.enter_invitation */
-         SELECT now_utc, tenant_id::text AS tenant_id, invitation_id::text AS invitation_id
-           FROM app.enter_invitation($1::uuid, $2::text)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_invitation`,
-        sql,
-        redactedParams: [scope.userId, "[REDACTED]"],
-        phase: "envelope",
-      });
-      const res = await conn.query<{
-        readonly now_utc: string;
-        readonly tenant_id: string;
-        readonly invitation_id: string;
-      }>(sql, [scope.userId, scope.token]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_invitation.now_utc"),
-        runtimeContext: {
-          tenantId: row.tenant_id,
-          userId: scope.userId,
-          inviteId: row.invitation_id,
-        },
-      };
-    }
-
-    case "worker": {
-      const sql = `/* pgcanon:op=${operation}.enter_worker */
-         SELECT now_utc FROM app.enter_worker($1::text)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_worker`,
-        sql,
-        redactedParams: [scope.actor],
-        phase: "envelope",
-      });
-      const res = await conn.query<{ readonly now_utc: string }>(sql, [scope.actor]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_worker.now_utc"),
-        runtimeContext: { actor: scope.actor },
-      };
-    }
-
-    case "system": {
-      if (systemTicket === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_SYSTEM_AUDIT_MISSING",
-          `Operation "${operation}" attempted to enter system scope without a pre-committed audit ticket from app.issue_system_audit`,
-        );
-      }
-      return await enterSystemScopeWithAudit(conn, scope, systemTicket, operation, onTrace);
-    }
-
-    case "guest": {
-      const sql = `/* pgcanon:op=${operation}.enter_guest */
-         SELECT now_utc FROM app.enter_guest()`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_guest`,
-        sql,
-        redactedParams: [],
-        phase: "envelope",
-      });
-      const res = await conn.query<{ readonly now_utc: string }>(sql);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_guest.now_utc"),
-        runtimeContext: {},
-      };
-    }
-
-    case "actor": {
-      const sql = `/* pgcanon:op=${operation}.enter_actor */
-         SELECT now_utc FROM app.enter_actor($1::uuid)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_actor`,
-        sql,
-        redactedParams: [scope.actorId],
-        phase: "envelope",
-      });
-      const res = await conn.query<{ readonly now_utc: string }>(sql, [scope.actorId]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_actor.now_utc"),
-        runtimeContext: { actor: scope.actorId, userId: scope.actorId },
-      };
-    }
-
-    default:
-      return assertNever(scope);
-  }
 }
 
 async function executeCompiledPlan<TOutput>(
@@ -537,6 +243,106 @@ async function executeCompiledPlan<TOutput>(
   return plan.stitch(rootRes.rows, branchRows);
 }
 
+async function runPipelinedSingleRead<TParams, TOutput, TWire, TCard extends ProjectionCardinality>(
+  conn: PgLeasedConnection,
+  projection: Projection<TParams, TOutput, TWire, TCard>,
+  scope: Exclude<AnyScope, { readonly kind: "system" }>,
+  validatedParams: TParams,
+  runtimeContext: NonNullable<ReturnType<typeof buildPreEntryRuntimeContext>>,
+  config: {
+    readonly applicationName?: string | boolean | undefined;
+    readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+  },
+  onEnvelope: () => void,
+): Promise<{
+  readonly result: ReadResult<TOutput>;
+  readonly entry?: ScopeEntryResult | undefined;
+}> {
+  const pipelineFn = conn.pipeline;
+  if (pipelineFn === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_PIPELINE_UNSUPPORTED",
+      "runPipelinedSingleRead called without PgLeasedConnection.pipeline",
+    );
+  }
+  const operation = projection.name;
+  const plan = projection.compile(scope, validatedParams, {
+    strategy: "lateral",
+    runtimeContext,
+  });
+  if (plan.strategy !== "lateral") {
+    throw new PgCanonInvariantError(
+      "PGCANON_PIPELINE_STRATEGY",
+      `Expected lateral plan for pipelined projection "${operation}"`,
+    );
+  }
+
+  const beginSql = `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`;
+  const appNameStmt = buildApplicationNameStatement(operation, config.applicationName);
+  const entryStmt = buildScopeEntryStatement(scope, operation);
+  const stmts: PgStatement[] = [{ sql: beginSql }];
+  if (appNameStmt !== null) {
+    stmts.push({ sql: appNameStmt.sql, params: appNameStmt.params });
+  }
+  const entryIdx = stmts.length;
+  stmts.push(
+    entryStmt.params !== undefined
+      ? { sql: entryStmt.sql, params: entryStmt.params }
+      : { sql: entryStmt.sql },
+  );
+  const bodyIdx = stmts.length;
+  stmts.push({ sql: plan.query.sql, params: plan.query.params });
+  const commitIdx = stmts.length;
+  stmts.push({ sql: "COMMIT" });
+
+  if (appNameStmt !== null) {
+    config.onTrace?.({
+      operation,
+      label: appNameStmt.label,
+      sql: appNameStmt.sql,
+      redactedParams: appNameStmt.params,
+      phase: "envelope",
+    });
+  }
+  config.onTrace?.({
+    operation,
+    label: entryStmt.label,
+    sql: entryStmt.sql,
+    redactedParams: entryStmt.redactedParams,
+    phase: "envelope",
+  });
+  config.onTrace?.({
+    operation,
+    label: plan.query.label,
+    sql: plan.query.sql,
+    redactedParams: plan.query.redactedParams,
+    phase: "body",
+  });
+
+  onEnvelope();
+  const results = await pipelineFn.call(conn, stmts);
+  const commitRes = results[commitIdx];
+  if (commitRes?.command !== "COMMIT") {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNEXPECTED_COMMIT_TAG",
+      `Pipelined COMMIT for "${operation}" answered command tag ${JSON.stringify(commitRes?.command ?? null)} (expected "COMMIT")`,
+    );
+  }
+  const entryRow = results[entryIdx]?.rows[0];
+  if (entryRow === undefined) {
+    return { result: { status: "failed", reason: { kind: "NotFound" } } };
+  }
+  const entry = entryStmt.decodeRow(entryRow);
+  const bodyRows = (results[bodyIdx]?.rows ?? []) as readonly Readonly<
+    Record<string, string | null>
+  >[];
+  const decoded = plan.decodeRows(bodyRows);
+  if (projection.cardinality === "one" && decoded === undefined) {
+    return { result: { status: "failed", reason: { kind: "NotFound" } }, entry };
+  }
+  return { result: { status: "ok", value: decoded }, entry };
+}
+
 async function runWithReadRetries<TValue>(
   driver: PgDriver,
   scope: AnyScope,
@@ -544,6 +350,7 @@ async function runWithReadRetries<TValue>(
     readonly operation: string;
     readonly isolationLevel: "READ COMMITTED" | "REPEATABLE READ";
     readonly maxRetries: number;
+    readonly minLsn?: string | undefined;
     readonly applicationName?: string | boolean | undefined;
     readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
   },
@@ -552,6 +359,13 @@ async function runWithReadRetries<TValue>(
     entry: ScopeEntryResult,
     onBodyQuery: () => void,
   ) => Promise<ReadResult<TValue>>,
+  tryPipeline?: (
+    conn: PgLeasedConnection,
+    onEnvelope: () => void,
+  ) => Promise<{
+    readonly result: ReadResult<TValue>;
+    readonly entry?: ScopeEntryResult | undefined;
+  } | null>,
 ): Promise<RunReadResult<TValue>> {
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
@@ -561,10 +375,44 @@ async function runWithReadRetries<TValue>(
   let systemTicket: SystemAuditTicket | undefined;
 
   for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
-    const conn: PgLeasedConnection = await driver.connect();
+    const conn: PgLeasedConnection =
+      config.minLsn !== undefined && driver.selectConnectionForLsn !== undefined
+        ? await driver.selectConnectionForLsn(config.minLsn)
+        : await driver.connect();
     let destroyOnRelease = false;
     let txOpen = false;
     try {
+      if (config.minLsn !== undefined) {
+        const lag = await checkMinLsnOnConn(
+          conn,
+          config.operation,
+          config.minLsn,
+          onEnvelope,
+          config.onTrace,
+        );
+        if (lag !== null) {
+          return {
+            status: "failed",
+            reason: lag,
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+      }
+
+      if (tryPipeline !== undefined) {
+        txOpen = true;
+        const piped = await tryPipeline(conn, onEnvelope);
+        if (piped !== null) {
+          txOpen = false;
+          return {
+            ...piped.result,
+            ...(piped.entry !== undefined ? { entry: piped.entry } : {}),
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        txOpen = false;
+      }
+
       const plan = await prepareScopedTransaction(conn, scope, config.operation, {
         readOnly: true,
         ticket: systemTicket,
@@ -649,7 +497,7 @@ async function runWithReadRetries<TValue>(
         if (error.code === "40001" && attempt < config.maxRetries) {
           continue;
         }
-        const mapped = mapReadSqlState(error.code);
+        const mapped = mapReadSqlState(error);
         if (mapped !== undefined) {
           return {
             status: "failed",
@@ -674,7 +522,6 @@ async function runWithReadRetries<TValue>(
 /**
  * Executes one `Projection` under an operation-owned transaction:
  * - `strategy: "lateral"` -> `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`
- *   (or `READ WRITE` on primary for audited `asSystem(actor).forTenant(...)` reads)
  * - `strategy: "batched"` -> `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`
  */
 export async function run<TParams, TOutput, TWire, TCard extends ProjectionCardinality>(
@@ -710,6 +557,28 @@ export async function run<TParams, TOutput, TWire, TCard extends ProjectionCardi
 
   const strategy = options?.strategy ?? projection.defaultStrategy;
   const isolationLevel = strategy === "batched" ? "REPEATABLE READ" : "READ COMMITTED";
+  const preEntryRuntime =
+    options?.pipeline === true && strategy === "lateral" && validScope.kind !== "system"
+      ? buildPreEntryRuntimeContext(validScope)
+      : null;
+
+  const tryPipeline =
+    preEntryRuntime !== null && validScope.kind !== "system"
+      ? async (conn: PgLeasedConnection, onEnvelope: () => void) => {
+          if (typeof conn.pipeline !== "function") {
+            return null;
+          }
+          return await runPipelinedSingleRead(
+            conn,
+            projection,
+            validScope,
+            validatedParams,
+            preEntryRuntime,
+            { applicationName: options?.applicationName, onTrace: options?.onTrace },
+            onEnvelope,
+          );
+        }
+      : undefined;
 
   return await runWithReadRetries<TOutput>(
     driver,
@@ -718,6 +587,7 @@ export async function run<TParams, TOutput, TWire, TCard extends ProjectionCardi
       operation: projection.name,
       isolationLevel,
       maxRetries: options?.maxRetries ?? 2,
+      minLsn: options?.minLsn,
       applicationName: options?.applicationName,
       onTrace: options?.onTrace,
     },
@@ -732,19 +602,20 @@ export async function run<TParams, TOutput, TWire, TCard extends ProjectionCardi
       }
       return { status: "ok", value: decoded };
     },
+    tryPipeline,
   );
 }
 
 /**
  * Declaratively executes multiple projections in one consistent
- * `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction (or `READ WRITE`
- * for audited `asSystem` tenant reads) with zero callback boilerplate.
+ * `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with zero
+ * callback boilerplate.
  */
 export async function runAll<TEntries extends RunAllEntries>(
   driver: PgDriver,
   scope: AnyScope,
   entries: TEntries,
-  options?: Omit<RunReadOptions, "strategy"> & { readonly operation?: string },
+  options?: Omit<RunReadOptions, "strategy" | "pipeline"> & { readonly operation?: string },
 ): Promise<RunReadResult<RunAllOutput<TEntries>>> {
   const validScope = assertValidScope(scope);
   assertValidLsn(options?.minLsn);
@@ -791,6 +662,7 @@ export async function runAll<TEntries extends RunAllEntries>(
       operation,
       isolationLevel: "REPEATABLE READ",
       maxRetries: options?.maxRetries ?? 2,
+      minLsn: options?.minLsn,
       applicationName: options?.applicationName,
       onTrace: options?.onTrace,
     },

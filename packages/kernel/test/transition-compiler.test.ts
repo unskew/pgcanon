@@ -9,7 +9,11 @@
 
 import { describe, expect, it } from "vitest";
 import { compareCodePoints } from "../src/canonical-json.js";
-import { isConnectionLossError, isSecurityBreachError } from "../src/errors.js";
+import {
+  classifyInsufficientPrivilege,
+  isConnectionLossError,
+  isSecurityBreachError,
+} from "../src/errors.js";
 import { computeCommandFingerprint } from "../src/exec-receipts.js";
 import { assertCounterAnchorsLocked, resolveReceiptStore } from "../src/exec-transition-core.js";
 import {
@@ -40,10 +44,12 @@ import {
   type PgLeasedConnection,
   planLockOrder,
   preview,
+  run as runProjection,
   type SqlTraceEvent,
   sqlTransition,
   unsafeSql,
 } from "../src/index.js";
+import { defineProjection } from "../src/projection.js";
 import { validateStandardSchema } from "../src/types/standard-schema.js";
 
 function expectInvariantCode(fn: () => unknown, code: string): void {
@@ -986,7 +992,10 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
       return { rows: [], rowCount: 0 };
     });
     const prevRes = await preview(previewMock.driver, tr, asTenant(TENANT_ID, USER_ID), {});
-    expect(prevRes.status).toBe("applied");
+    expect(prevRes.status).toBe("previewed");
+    const _mustNotBeApplied: Exclude<typeof prevRes.status, "previewed" | "replayed" | "rejected"> =
+      undefined as never;
+    void _mustNotBeApplied;
     expect(previewMock.queries.some((q) => q.includes("pg_try_advisory_xact_lock"))).toBe(true);
     expect(previewMock.queries).toContain("SET CONSTRAINTS ALL IMMEDIATE");
     expect(previewMock.queries).toContain("ROLLBACK");
@@ -1810,5 +1819,300 @@ describe("Audit remediation: atomic isolation + shared receipts (D2) and receipt
       "PGCANON_RECEIPT_SCHEMA_MISMATCH",
     );
     expect(mismatch.queries).toContain("ROLLBACK");
+  });
+});
+
+describe("Wave A runtime: 42501 classification, minLsn replica lag, pipeline, and derivedCanAnchors", () => {
+  const scope = asTenant(TENANT_ID, USER_ID);
+  const simpleProj = defineProjection(testGraph, {
+    name: "wave_a.simple_proj",
+    from: "proposals",
+    cardinality: "many",
+    scopes: ["tenant"],
+    select: ({ cols }) => ({ id: cols.id, title: cols.title }),
+    orderBy: ({ cols }) => [expr.asc(cols.id)],
+    limit: 10,
+  });
+  const simpleTr = sqlTransition(testGraph, {
+    name: "wave_a.simple_tr",
+    scopes: ["tenant"],
+    touchesTables: ["proposals"],
+    output: okShape,
+    execute: async ({ runEffect }) => {
+      await runEffect({
+        kind: "update",
+        table: "proposals",
+        set: { title: "Updated" },
+        where: { id: ID_A },
+      });
+      return { kind: "applied", value: { ok: true } };
+    },
+    evaluateCan: async ({ read }) => {
+      await read.query("SELECT id FROM public.proposals LIMIT 1");
+      return { allowed: true };
+    },
+  });
+
+  it("classifies 42501 RLS/auth denials as forbidden and broken GRANTs as misconfig loudly", async () => {
+    const mkErr = (code: string, message: string) => Object.assign(new Error(message), { code });
+    expect(classifyInsufficientPrivilege(mkErr("P0403", "denied"))).toBe("forbidden");
+    expect(
+      classifyInsufficientPrivilege(
+        mkErr("42501", 'new row violates row-level security policy for table "proposals"'),
+      ),
+    ).toBe("forbidden");
+    expect(
+      classifyInsufficientPrivilege(mkErr("42501", "Role viewer does not satisfy required roles")),
+    ).toBe("forbidden");
+    expect(classifyInsufficientPrivilege(mkErr("42501", "System audit proof rejected"))).toBe(
+      "forbidden",
+    );
+    expect(
+      classifyInsufficientPrivilege(mkErr("42501", "app.enter_share_token access denied")),
+    ).toBe("forbidden");
+
+    for (const obj of ["table", "column", "function", "schema", "sequence", "view", "relation"]) {
+      expect(
+        classifyInsufficientPrivilege(mkErr("42501", `permission denied for ${obj} foo`)),
+      ).toBe("misconfig");
+    }
+    expect(classifyInsufficientPrivilege(mkErr("42501", "mystery privilege failure"))).toBe(
+      "misconfig",
+    );
+
+    const brokenGrant = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("proposals")) {
+        throw mkErr("42501", "permission denied for table proposals");
+      }
+      return EMPTY;
+    });
+    await expectAsyncInvariantCode(
+      () => runProjection(brokenGrant.driver, simpleProj, scope, {}),
+      "PGCANON_PRIVILEGE_MISCONFIG",
+    );
+    await expectAsyncInvariantCode(
+      () => apply(brokenGrant.driver, simpleTr, scope, {}),
+      "PGCANON_PRIVILEGE_MISCONFIG",
+    );
+    await expectAsyncInvariantCode(
+      () => can(brokenGrant.driver, simpleTr, scope, {}),
+      "PGCANON_PRIVILEGE_MISCONFIG",
+    );
+
+    const rlsDeny = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("proposals")) {
+        throw mkErr("42501", 'new row violates row-level security policy for table "proposals"');
+      }
+      return EMPTY;
+    });
+    const readDenied = await runProjection(rlsDeny.driver, simpleProj, scope, {});
+    expect(readDenied.status === "failed" && readDenied.reason).toEqual({ kind: "Forbidden" });
+    const writeDenied = await apply(rlsDeny.driver, simpleTr, scope, {});
+    expect(writeDenied.status === "rejected" && writeDenied.reason).toEqual({ kind: "Forbidden" });
+    const canDenied = await can(rlsDeny.driver, simpleTr, scope, {});
+    expect(canDenied.status === "ok" && canDenied.value).toEqual({
+      allowed: false,
+      reason: { kind: "Forbidden" },
+    });
+  });
+
+  it("routes minLsn via selectConnectionForLsn and reports typed ReplicaLag on lagging standby", async () => {
+    const selectedLsns: string[] = [];
+    let standbyState: {
+      readonly inRecovery: string;
+      readonly replayedLsn: string | null;
+      readonly caughtUp: string;
+    } = { inRecovery: "t", replayedLsn: "0/1000", caughtUp: "f" };
+
+    const driver: PgDriver = {
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async selectConnectionForLsn(minLsn: string) {
+        selectedLsns.push(minLsn);
+        return {
+          async query<TRow>(sql: string) {
+            if (sql.includes("pg_is_in_recovery")) {
+              return {
+                rows: [
+                  {
+                    in_recovery: standbyState.inRecovery,
+                    replayed_lsn: standbyState.replayedLsn,
+                    caught_up: standbyState.caughtUp,
+                  },
+                ] as unknown as readonly TRow[],
+                rowCount: 1,
+                command: "SELECT",
+              };
+            }
+            if (sql.includes("app.enter_tenant_user")) {
+              return tenantEntry("owner") as unknown as {
+                readonly rows: readonly TRow[];
+                readonly rowCount: number;
+                readonly command: string;
+              };
+            }
+            if (sql.includes("FROM public.proposals")) {
+              return {
+                rows: [{ id: ID_A, title: "Caught up" }] as unknown as readonly TRow[],
+                rowCount: 1,
+                command: "SELECT",
+              };
+            }
+            return { rows: [] as readonly TRow[], rowCount: 0, command: inferCommandTag(sql) };
+          },
+          release() {},
+        };
+      },
+      async connect() {
+        throw new Error("Expected selectConnectionForLsn to be called when minLsn is provided");
+      },
+      async close() {},
+    };
+
+    const lagged = await runProjection(driver, simpleProj, scope, {}, { minLsn: "0/2000" });
+    expect(selectedLsns).toEqual(["0/2000"]);
+    expect(lagged.status).toBe("failed");
+    if (lagged.status === "failed") {
+      expect(lagged.reason).toEqual({
+        kind: "ReplicaLag",
+        requiredLsn: "0/2000",
+        replayedLsn: "0/1000",
+      });
+    }
+
+    standbyState = { inRecovery: "t", replayedLsn: null, caughtUp: "f" };
+    const nullReplay = await runProjection(driver, simpleProj, scope, {}, { minLsn: "0/2000" });
+    expect(nullReplay.status === "failed" && nullReplay.reason).toEqual({
+      kind: "ReplicaLag",
+      requiredLsn: "0/2000",
+      replayedLsn: null,
+    });
+
+    standbyState = { inRecovery: "t", replayedLsn: "0/3000", caughtUp: "t" };
+    const caughtUp = await runProjection(driver, simpleProj, scope, {}, { minLsn: "0/2000" });
+    expect(caughtUp.status).toBe("ok");
+    if (caughtUp.status === "ok") {
+      expect(caughtUp.value).toEqual([{ id: ID_A, title: "Caught up" }]);
+    }
+
+    await expectAsyncInvariantCode(
+      () => runProjection(driver, simpleProj, scope, {}, { minLsn: "not-an-lsn" }),
+      "PGCANON_INVALID_LSN",
+    );
+  });
+
+  it("falls back cleanly when driver lacks pipeline() and fails closed on pipelined COMMIT tag mismatch", async () => {
+    const seqFallback = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("FROM public.proposals")) {
+        return { rows: [{ id: ID_A, title: "Seq" }], rowCount: 1 };
+      }
+      return EMPTY;
+    });
+    const seqRes = await runProjection(
+      seqFallback.driver,
+      simpleProj,
+      scope,
+      {},
+      { pipeline: true },
+    );
+    expect(seqRes.status === "ok" && seqRes.value).toEqual([{ id: ID_A, title: "Seq" }]);
+
+    const badCommitDriver: PgDriver = {
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        return {
+          async query() {
+            return { rows: [], rowCount: 0, command: "ROLLBACK" };
+          },
+          async pipeline(stmts) {
+            return stmts.map((s) => {
+              if (s.sql.includes("app.enter_tenant_user")) {
+                return {
+                  rows: [{ now_utc: NOW, actor_role: "owner" }],
+                  rowCount: 1,
+                  command: "SELECT",
+                };
+              }
+              if (s.sql === "COMMIT") {
+                return { rows: [], rowCount: 0, command: "ROLLBACK" };
+              }
+              return { rows: [], rowCount: 0, command: inferCommandTag(s.sql) };
+            });
+          },
+          release() {},
+        };
+      },
+      async close() {},
+    };
+    await expectAsyncInvariantCode(
+      () => runProjection(badCommitDriver, simpleProj, scope, {}, { pipeline: true }),
+      "PGCANON_UNEXPECTED_COMMIT_TAG",
+    );
+  });
+
+  it("validates derivedCanAnchors invariant names and missing predicate params", async () => {
+    expectInvariantCode(
+      () =>
+        sqlTransition(testGraph, {
+          name: "bad.derived_inv",
+          scopes: ["tenant"],
+          touchesTables: ["tenant_members"],
+          output: okShape,
+          derivedCanAnchors: [
+            {
+              invariantName: "does_not_exist",
+              where: ({ runtime }) => (runtime.tenantId ? { id: runtime.tenantId } : null),
+              guard: "lastOwner",
+            },
+          ],
+          execute: async () => ({ kind: "rejected", reason: { kind: "NotFound" } }),
+        }),
+      "PGCANON_UNKNOWN_INVARIANT",
+    );
+
+    const paramGraph = defineGraph({
+      tenants: testGraph.tables.tenants,
+      tenant_members: testGraph.tables.tenant_members,
+    }).invariants([
+      {
+        kind: "counterOnAnchor",
+        name: "owner_cap",
+        anchorTable: "tenants",
+        counterColumn: "owner_count",
+        sourceTable: "tenant_members",
+        ownerRole: "invariant_owner",
+        triggerName: "trg_owner_cap",
+        constraintName: "tenants_last_owner",
+        readPredicateSql: "owner_count + $delta >= 1",
+        recomputeSql: "SELECT 1",
+      },
+    ]);
+    const needsParam = sqlTransition(paramGraph, {
+      name: "bad.missing_pred_param",
+      scopes: ["tenant"],
+      touchesTables: ["tenant_members"],
+      output: okShape,
+      derivedCanAnchors: [
+        {
+          invariantName: "owner_cap",
+          where: ({ runtime }) => (runtime.tenantId ? { id: runtime.tenantId } : null),
+          guard: "lastOwner",
+        },
+      ],
+      execute: async () => ({ kind: "rejected", reason: { kind: "NotFound" } }),
+    });
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    await expectAsyncInvariantCode(
+      () => can(fake.driver, needsParam, scope, {}),
+      "PGCANON_MISSING_PREDICATE_PARAM",
+    );
   });
 });

@@ -612,4 +612,110 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     expect(w6Dry).toEqual({ kind: "staleVersion", expected: 1, current: 2 });
     expect(dryMs).toBeLessThan(5);
   });
+
+  it("Wave A (live PG 18.7): run(..., { pipeline: true }) matches sequential rows & handles errors safely, and minLsn passes on primary", async () => {
+    const db = await openTestDatabase("it4_wave_a_pipe");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-PIPE",
+          title: "Pipelined Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [
+            { position: 1, description: "Item A", qtyFixed4: 10_000n, unitPriceMinor: 1_234n },
+            { position: 2, description: "Item B", qtyFixed4: 20_000n, unitPriceMinor: 500n },
+          ],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const p1 = seeded.proposals.p1;
+    const ownerScope = asTenant(acmeId, aliceId);
+
+    // 1. Sequential vs pipelined lateral read produce bit-for-bit identical decoded values!
+    const seq = await run(
+      db.web,
+      proposalDetailProjection,
+      ownerScope,
+      { proposalId: p1.id },
+      { strategy: "lateral" },
+    );
+    const pipedTraces: SqlTraceEvent[] = [];
+    const piped = await run(
+      db.web,
+      proposalDetailProjection,
+      ownerScope,
+      { proposalId: p1.id },
+      {
+        strategy: "lateral",
+        pipeline: true,
+        applicationName: true,
+        onTrace: (e) => pipedTraces.push(e),
+      },
+    );
+    expect(seq.status).toBe("ok");
+    expect(piped.status).toBe("ok");
+    if (seq.status === "ok" && piped.status === "ok") {
+      expect(piped.value).toEqual(seq.value);
+    }
+    expect(piped.metrics).toEqual({ envelopeRoundTrips: 1, bodyRoundTrips: 0 });
+    expect(pipedTraces.map((t) => t.label)).toContain("r1.get_proposal_detail.application_name");
+
+    // 2. Pipelined error handling: non-member (P0002) and role mismatch (42501) leave pool healthy!
+    const notMember = await run(
+      db.web,
+      proposalDetailProjection,
+      asTenant(acmeId, bobId),
+      { proposalId: p1.id },
+      { strategy: "lateral", pipeline: true },
+    );
+    expect(notMember.status === "failed" && notMember.reason).toEqual({ kind: "NotFound" });
+
+    const forbidden = await run(
+      db.web,
+      proposalDetailProjection,
+      asTenant(acmeId, aliceId).requireRole("viewer"),
+      { proposalId: p1.id },
+      { strategy: "lateral", pipeline: true },
+    );
+    expect(forbidden.status === "failed" && forbidden.reason).toEqual({ kind: "Forbidden" });
+
+    const missingRow = await run(
+      db.web,
+      proposalDetailProjection,
+      ownerScope,
+      { proposalId: "01950000-0000-7000-8000-000000000999" },
+      { strategy: "lateral", pipeline: true },
+    );
+    expect(missingRow.status === "failed" && missingRow.reason).toEqual({ kind: "NotFound" });
+
+    // 3. minLsn on live PG 18.7 primary (pg_is_in_recovery() = false) passes cleanly even for a high LSN.
+    const withLsn = await run(
+      db.web,
+      proposalDetailProjection,
+      ownerScope,
+      { proposalId: p1.id },
+      { strategy: "lateral", pipeline: true, minLsn: "FF/FFFFFFFF" },
+    );
+    expect(withLsn.status).toBe("ok");
+    if (seq.status === "ok" && withLsn.status === "ok") {
+      expect(withLsn.value).toEqual(seq.value);
+    }
+  });
 });

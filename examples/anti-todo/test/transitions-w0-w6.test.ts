@@ -17,9 +17,11 @@ import {
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
+  isPgDatabaseError,
   outputShape,
   type PgInstant,
   preview,
+  run,
   type SqlTraceEvent,
   sqlTransition,
   unsafeSql,
@@ -279,8 +281,8 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
       userId: bobId,
       token: "secret-inv-token-1",
     });
-    expect(prev.status).toBe("applied");
-    if (prev.status === "applied") {
+    expect(prev.status).toBe("previewed");
+    if (prev.status === "previewed") {
       expect(prev.value.preview).toBe(true);
       expect(prev.value.tenantId).toBe(acmeId);
       expect(prev.value.role).toBe("member");
@@ -1560,5 +1562,296 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     expect(bodyTrace?.sql).toContain("FROM public.proposals");
     expect(bodyTrace?.redactedParams).toEqual(["[REDACTED]"]);
     expect(JSON.stringify(unsafeTraces)).not.toContain(p1.id);
+  });
+
+  it("Negative control (live PG 18.7): unsorted multi-row locks deadlock with 40P01 while sorted lockPeers achieves zero 40P01", async () => {
+    const db = await openTestDatabase("it3_deadlock_neg");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: { alice: { email: "alice@example.com", name: "Alice" } },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      ledgerAccounts: {
+        accA: {
+          tenantKey: "acme",
+          code: "1001",
+          name: "Account A",
+          type: "asset",
+          currency: "USD",
+        },
+        accB: {
+          tenantKey: "acme",
+          code: "1002",
+          name: "Account B",
+          type: "asset",
+          currency: "USD",
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const accA = seeded.ledgerAccounts.accA.id;
+    const accB = seeded.ledgerAccounts.accB.id;
+
+    // 1. Negative control: two direct connections lock (accA -> accB) vs (accB -> accA)
+    const conn1 = await db.web.connect();
+    const conn2 = await db.web.connect();
+    const firstLocked = createBarrier(2);
+    const runUnsorted = async (
+      conn: typeof conn1,
+      firstId: string,
+      secondId: string,
+    ): Promise<"ok" | string> => {
+      try {
+        await conn.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+        await conn.query("SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, NULL)", [
+          acmeId,
+          aliceId,
+        ]);
+        await conn.query(
+          "SELECT id FROM public.ledger_accounts WHERE tenant_id = $1::uuid AND id = $2::uuid FOR NO KEY UPDATE",
+          [acmeId, firstId],
+        );
+        await firstLocked.arrive();
+        await conn.query(
+          "SELECT id FROM public.ledger_accounts WHERE tenant_id = $1::uuid AND id = $2::uuid FOR NO KEY UPDATE",
+          [acmeId, secondId],
+        );
+        await conn.query("COMMIT");
+        return "ok";
+      } catch (err) {
+        await conn.query("ROLLBACK").catch(() => {});
+        return isPgDatabaseError(err) ? (err.code ?? "unknown") : String(err);
+      }
+    };
+    let outcomes: ["ok" | string, "ok" | string];
+    try {
+      outcomes = await Promise.all([
+        runUnsorted(conn1, accA, accB),
+        runUnsorted(conn2, accB, accA),
+      ]);
+    } finally {
+      conn1.release();
+      conn2.release();
+    }
+    expect([...outcomes].sort()).toEqual(["40P01", "ok"]);
+
+    // 2. Positive control: @pgcanon/kernel lockPeers sorts keys deterministically (zero 40P01, retries OFF)
+    const sortedLockTr = sqlTransition<
+      { readonly ids: readonly string[] },
+      { readonly ok: typeof codecs.boolean },
+      never,
+      never,
+      readonly ["tenant"]
+    >(antiTodoGraph, {
+      name: "concurrency.sorted_lock_peers",
+      scopes: ["tenant"],
+      touchesTables: ["ledger_accounts"],
+      output: outputShape({ ok: codecs.boolean }),
+      locks: ({ input }) => [
+        {
+          kind: "lockPeers",
+          table: "ledger_accounts",
+          keys: input.ids.map((id) => ({ id })),
+          strength: "FOR NO KEY UPDATE",
+        },
+      ],
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const traces: SqlTraceEvent[] = [];
+    const scope = asTenant(acmeId, aliceId);
+    const [resA, resB] = await Promise.all([
+      apply(
+        db.web,
+        sortedLockTr,
+        scope,
+        { ids: [accA, accB] },
+        { maxRetries: 0, onTrace: (e) => traces.push(e) },
+      ),
+      apply(
+        db.web,
+        sortedLockTr,
+        scope,
+        { ids: [accB, accA] },
+        { maxRetries: 0, onTrace: (e) => traces.push(e) },
+      ),
+    ]);
+    expect(resA.status).toBe("applied");
+    expect(resB.status).toBe("applied");
+    const peerSqls = traces.filter((t) => t.sql.includes("FOR NO KEY UPDATE")).map((t) => t.sql);
+    expect(peerSqls).toHaveLength(2);
+    for (const s of peerSqls) {
+      expect(s).toContain("ORDER BY t.tenant_id ASC, t.id ASC");
+    }
+  });
+
+  it("Wave A (live PG 18.7): missing GRANT throws PGCANON_PRIVILEGE_MISCONFIG while RLS denial stays Forbidden, and derivedCanAnchors evaluates readPredicateSql", async () => {
+    const db = await openTestDatabase("it3_wave_a_live");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-DER",
+          title: "Derived Can Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Line", qtyFixed4: 10_000n, unitPriceMinor: 1_000n }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const p1 = seeded.proposals.p1;
+    const ownerScope = asTenant(acmeId, aliceId);
+
+    // 1. derivedCanAnchors: tenants_last_owner (NO evaluateCan hook!)
+    const demoteDerived = sqlTransition<
+      { readonly targetUserId: string },
+      { readonly ok: typeof codecs.boolean },
+      "lastOwner",
+      never,
+      readonly ["tenant"]
+    >(antiTodoGraph, {
+      name: "wave_a.demote_derived",
+      scopes: ["tenant"],
+      touchesTables: ["tenant_members"],
+      output: outputShape({ ok: codecs.boolean }),
+      derivedCanAnchors: [
+        {
+          invariantName: "tenants_last_owner",
+          where: ({ runtime }) =>
+            runtime.tenantId !== undefined ? { id: runtime.tenantId } : null,
+          guard: "lastOwner",
+        },
+      ],
+      execute: async () => ({ kind: "rejected", reason: { kind: "NotFound" } }),
+    });
+    const blocked1Owner = await can(db.web, demoteDerived, ownerScope, { targetUserId: aliceId });
+    expect(blocked1Owner.status === "ok" && blocked1Owner.value).toEqual({
+      allowed: false,
+      reason: { kind: "GuardFailed", guard: "lastOwner" },
+    });
+    expect(blocked1Owner.metrics.bodyRoundTrips).toBe(1);
+
+    // Add second owner Bob -> owner_count becomes 2 -> readPredicateSql evaluates true!
+    await db.migrator.query(
+      "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner')",
+      [acmeId, bobId],
+    );
+    const allowed2Owners = await can(db.web, demoteDerived, ownerScope, { targetUserId: aliceId });
+    expect(allowed2Owners.status === "ok" && allowed2Owners.value).toEqual({ allowed: true });
+
+    // 2. derivedCanAnchors with $amount param composing cleanly with evaluateCan
+    let evaluateCanRan = false;
+    const creditDerived = sqlTransition<
+      { readonly proposalId: string; readonly amountMinor: bigint },
+      { readonly ok: typeof codecs.boolean },
+      "exceedsProposalTotal" | "customBlocked",
+      never,
+      readonly ["tenant"]
+    >(antiTodoGraph, {
+      name: "wave_a.credit_derived",
+      scopes: ["tenant"],
+      touchesTables: ["credit_adjustments"],
+      output: outputShape({ ok: codecs.boolean }),
+      derivedCanAnchors: [
+        {
+          invariantName: "proposals_credit_cap",
+          where: ({ target }) =>
+            target.proposalId !== undefined ? { id: target.proposalId } : null,
+          params: ({ target }) =>
+            target.amountMinor !== undefined ? { amount: target.amountMinor } : null,
+          guard: "exceedsProposalTotal",
+        },
+      ],
+      evaluateCan: async () => {
+        evaluateCanRan = true;
+        return { allowed: true };
+      },
+      execute: async () => ({ kind: "rejected", reason: { kind: "NotFound" } }),
+    });
+    const overCap = await canApply(db.web, creditDerived, ownerScope, {
+      proposalId: p1.id,
+      amountMinor: 1_500n,
+    });
+    expect(overCap.allowed).toBe(false);
+    expect(overCap.reasons).toEqual([{ kind: "GuardFailed", guard: "exceedsProposalTotal" }]);
+    expect(evaluateCanRan).toBe(false);
+
+    const withinCap = await canApply(db.web, creditDerived, ownerScope, {
+      proposalId: p1.id,
+      amountMinor: 500n,
+    });
+    expect(withinCap.allowed).toBe(true);
+    expect(evaluateCanRan).toBe(true);
+
+    // 3. Genuine 42501 RLS denial stays Forbidden (role check inside enter_tenant_user)
+    const bobMember = asTenant(acmeId, aliceId).requireRole("viewer");
+    const realAuthDenial = await run(
+      db.web,
+      (await import("../src/index.js")).proposalDetailProjection,
+      bobMember,
+      {
+        proposalId: p1.id,
+      },
+    );
+    expect(realAuthDenial.status === "failed" && realAuthDenial.reason).toEqual({
+      kind: "Forbidden",
+    });
+
+    // 4. Broken GRANT (REVOKE SELECT on proposals from app_web) throws PGCANON_PRIVILEGE_MISCONFIG loudly!
+    await db.migrator.query("REVOKE SELECT ON public.proposals FROM app_web");
+    try {
+      await expect(
+        run(db.web, (await import("../src/index.js")).proposalDetailProjection, ownerScope, {
+          proposalId: p1.id,
+        }),
+      ).rejects.toSatisfy(
+        (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_PRIVILEGE_MISCONFIG",
+      );
+      await expect(
+        can(db.web, creditDerived, ownerScope, { proposalId: p1.id, amountMinor: 100n }),
+      ).rejects.toSatisfy(
+        (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_PRIVILEGE_MISCONFIG",
+      );
+      const brokenWrite = sqlTransition(antiTodoGraph, {
+        name: "wave_a.broken_grant_write",
+        scopes: ["tenant"],
+        touchesTables: ["proposals"],
+        output: outputShape({ ok: codecs.boolean }),
+        execute: async ({ runEffect }) => {
+          await runEffect({
+            kind: "update",
+            table: "proposals",
+            set: { title: "No grant" },
+            where: { id: p1.id },
+          });
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+      await expect(apply(db.web, brokenWrite, ownerScope, {})).rejects.toSatisfy(
+        (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_PRIVILEGE_MISCONFIG",
+      );
+    } finally {
+      await db.migrator.query("GRANT SELECT ON public.proposals TO app_web");
+    }
   });
 });

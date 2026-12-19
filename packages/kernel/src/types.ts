@@ -47,12 +47,32 @@ export type TransitionResult<TValue, TGuard extends string, TConstraint extends 
       readonly reason: TransitionFailure<TGuard, TConstraint>;
     };
 
+export type PreviewResult<TValue, TGuard extends string, TConstraint extends string = never> =
+  | {
+      readonly status: "previewed";
+      readonly value: TValue;
+    }
+  | {
+      readonly status: "replayed";
+      readonly value: TValue;
+      readonly receiptId: string;
+    }
+  | {
+      readonly status: "rejected";
+      readonly reason: TransitionFailure<TGuard, TConstraint>;
+    };
+
 export type ReadFailure =
   | { readonly kind: "InvalidInput"; readonly issues: readonly ValidationIssue[] }
   | { readonly kind: "NotFound" }
   | { readonly kind: "Forbidden"; readonly policy?: string }
   | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" }
-  | { readonly kind: "TimedOut"; readonly code: "57014" | "25P03" | "25P04" };
+  | { readonly kind: "TimedOut"; readonly code: "57014" | "25P03" | "25P04" }
+  | {
+      readonly kind: "ReplicaLag";
+      readonly requiredLsn: string;
+      readonly replayedLsn: string | null;
+    };
 
 export type ReadResult<TValue> =
   | { readonly status: "ok"; readonly value: TValue }
