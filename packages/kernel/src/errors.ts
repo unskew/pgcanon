@@ -72,6 +72,9 @@ const NODE_FIVE_CHAR_ERRNOS: ReadonlySet<string> = new Set([
   "EFBIG",
   "EMFILE",
   "ENFILE",
+  "EINTR",
+  "ELOOP",
+  "E2BIG",
 ]);
 
 function isNodeSystemError(value: Error): boolean {

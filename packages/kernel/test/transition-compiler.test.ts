@@ -1094,6 +1094,46 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
     );
     const ok = await apply(owner.driver, ownerOnly, broad, {});
     expect(ok.status).toBe("applied");
+
+    // atomic() intersects all step requiredRoles into effectiveScope before enterScopeOnConn.
+    const memberOrOwner = sqlTransition(testGraph, {
+      name: "u6.member_or_owner",
+      scopes: ["tenant"],
+      requiredRoles: ["owner", "member"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const atomicFake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
+    );
+    const atomicOk = await atomic(atomicFake.driver, broad, [
+      [memberOrOwner, {}],
+      [ownerOnly, {}],
+    ]);
+    expect(atomicOk.status).toBe("applied");
+    expect(
+      atomicFake.calls.find((c) => c.sql.includes("app.enter_tenant_user"))?.params?.[2],
+    ).toEqual(["owner"]);
+
+    const atomicDisjoint = makeFakeDriver(async () => EMPTY);
+    const memberOnly = sqlTransition(testGraph, {
+      name: "u6.member_only",
+      scopes: ["tenant"],
+      requiredRoles: ["member"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const atomicDenied = await atomic(atomicDisjoint.driver, broad, [
+      [memberOnly, {}],
+      [ownerOnly, {}],
+    ]);
+    expect(atomicDenied.status === "rejected" && atomicDenied.reason).toEqual({
+      kind: "Forbidden",
+    });
+    expect(atomicDenied.metrics).toEqual({ envelopeRoundTrips: 0, bodyRoundTrips: 0 });
+    expect(atomicDisjoint.queries).toHaveLength(0);
   });
 
   const systemTr = sqlTransition(testGraph, {
@@ -1109,7 +1149,7 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
   function twoStepHandler(failAttachOnAttempt?: number) {
     return async (sql: string, _p: readonly unknown[] | undefined, attempt: number) => {
       if (sql.includes("system_audit.probe")) {
-        return { rows: [{ two_step: "true" }], rowCount: 1 };
+        throw new Error("system_audit.probe must not be emitted");
       }
       if (sql.includes("app.issue_system_audit")) {
         return { rows: [{ audit_id: AUDIT_ID, proof: "secret-proof-hmac" }], rowCount: 1 };
@@ -1122,9 +1162,6 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
           rows: [{ now_utc: NOW, tenant_id: TENANT_ID, actor: "ops-bot", audit_id: AUDIT_ID }],
           rowCount: 1,
         };
-      }
-      if (sql.includes("enter_tenant_system")) {
-        throw new Error("legacy entry must not be used under the 2-step protocol");
       }
       return EMPTY;
     };
@@ -1171,18 +1208,18 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
     expect(traces.some((t) => t.label.endsWith(".issue_system_audit"))).toBe(true);
   });
 
-  it("legacy in-tx enter_tenant_system protocol forces READ WRITE for can() (bridge until the migration lands)", async () => {
-    const fake = makeFakeDriver(async (sql) => {
-      if (sql.includes("system_audit.probe")) return { rows: [{ two_step: "false" }], rowCount: 1 };
-      if (sql.includes("enter_tenant_system")) {
-        return { rows: [{ now_utc: NOW, audit_id: AUDIT_ID }], rowCount: 1 };
-      }
-      return EMPTY;
-    });
-    const res = await can(fake.driver, systemTr, systemScope, {});
-    expect(res.status).toBe("ok");
-    expect(fake.queries.find((q) => q.includes("BEGIN"))).toContain("READ WRITE");
-    expect(fake.queries.some((q) => q.includes("FROM app.issue_system_audit("))).toBe(false);
+  it("enterScopeOnConn rejects tenant-scoped system entry without a pre-committed audit ticket", async () => {
+    const fake = makeFakeDriver(async () => EMPTY);
+    const { enterScopeOnConn } = await import("../src/index.js");
+    const conn = await fake.driver.connect();
+    try {
+      await expect(enterScopeOnConn(conn, systemScope, "op.no_ticket")).rejects.toSatisfy(
+        (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_SYSTEM_AUDIT_MISSING",
+      );
+      expect(fake.queries).toHaveLength(0);
+    } finally {
+      conn.release();
+    }
   });
 
   it("emits onTrace events for worker, guest and actor scope entries", async () => {
@@ -1314,6 +1351,9 @@ describe("Audit remediation: connection poisoning, COMMIT tag, connection-loss c
     });
     expect(isPgDatabaseError(epipe)).toBe(false);
     expect(isPgDatabaseError(Object.assign(new Error("bare"), { code: "EPIPE" }))).toBe(false);
+    expect(isPgDatabaseError(Object.assign(new Error("bare"), { code: "EINTR" }))).toBe(false);
+    expect(isPgDatabaseError(Object.assign(new Error("bare"), { code: "ELOOP" }))).toBe(false);
+    expect(isPgDatabaseError(Object.assign(new Error("bare"), { code: "E2BIG" }))).toBe(false);
     expect(isPgDatabaseError(Object.assign(new Error("ser"), { code: "40001" }))).toBe(true);
     expect(isPgDatabaseError(Object.assign(new Error("lower"), { code: "abcde" }))).toBe(false);
     expect(isConnectionLossError(epipe)).toBe(true);

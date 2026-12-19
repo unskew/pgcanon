@@ -685,6 +685,15 @@ export async function drizzleW3PostLedger(
   return await withDrizzleWrite(
     pool,
     {
+      ...(input.scope.kind === "system"
+        ? {
+            systemAudit: {
+              tenantId: input.scope.tenantId,
+              actor: input.scope.actor,
+              reason: input.scope.reason,
+            },
+          }
+        : {}),
       constraintMap: {
         ledger_transactions_tenant_external_ref_unique: "DuplicateExternalRef",
         ledger_transactions_tenant_reverses_unique: "AlreadyReversed",
@@ -699,11 +708,6 @@ export async function drizzleW3PostLedger(
         await ctx.envelopeQuery(
           "SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, ARRAY['owner','member']::text[])",
           [tenantId, input.scope.userId],
-        );
-      } else {
-        await ctx.envelopeQuery(
-          "SELECT * FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)",
-          [tenantId, input.scope.actor, input.scope.reason],
         );
       }
       const hookCtx = { getBackendPid: ctx.getBackendPid };

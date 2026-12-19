@@ -1428,15 +1428,16 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
               {
                 name: "reenter_row",
                 readsTables: [],
-                sql: "SELECT audit_id::text FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)",
+                sql: "SELECT tenant_id::text FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text)",
                 params: [
                   { value: acmeId, pgType: "uuid" },
                   { value: "ops-auditor", pgType: "text" },
+                  { value: acmeId, pgType: "uuid" },
                   { value: "double-enter", pgType: "text" },
                 ],
               },
             ],
-            "SELECT audit_id FROM reenter_row",
+            "SELECT tenant_id FROM reenter_row",
           );
           return { kind: "applied", value: { ok: true } };
         },

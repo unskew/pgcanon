@@ -281,7 +281,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     // 14. Public EXECUTE granted on a definer function
     await expectPlantedViolation(
       db,
-      "GRANT EXECUTE ON FUNCTION app.enter_tenant_system(uuid, text, text) TO PUBLIC;",
+      "GRANT EXECUTE ON FUNCTION app.issue_system_audit(uuid, text, text) TO PUBLIC;",
       "PUBLIC_FUNCTION_EXECUTE",
     );
 

@@ -571,63 +571,66 @@ export async function ormR5TenantSystemOverview(
   workerDs: DataSource,
   input: { readonly tenantId: string; readonly actor: string; readonly reason: string },
 ): Promise<ReadResult<TenantSystemOverview> & WithMetrics> {
-  return await withOrmRead(workerDs, { accessMode: "READ WRITE" }, async (ctx) => {
-    const entry = await ctx.envelopeQuery<{ readonly audit_id: string }>(
-      "SELECT audit_id::text FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)",
-      [input.tenantId, input.actor, input.reason],
-    );
-    const auditId = entry[0]?.audit_id;
-    if (auditId === undefined) return { status: "failed", reason: { kind: "NotFound" } };
+  return await withOrmRead(
+    workerDs,
+    {
+      accessMode: "READ ONLY",
+      systemAudit: { tenantId: input.tenantId, actor: input.actor, reason: input.reason },
+    },
+    async (ctx) => {
+      const auditId = ctx.systemAuditId;
+      if (auditId === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const t = await ctx.manager
-      .createQueryBuilder(TenantEntity, "t")
-      .select(['t.id::text AS "id"', 't.name AS "name"', 't.owner_count AS "ownerCount"'])
-      .where("t.id = :tenantId", { tenantId: input.tenantId })
-      .getRawOne<Record<string, unknown>>();
-    if (t === undefined) return { status: "failed", reason: { kind: "NotFound" } };
+      ctx.countBodyQuery();
+      const t = await ctx.manager
+        .createQueryBuilder(TenantEntity, "t")
+        .select(['t.id::text AS "id"', 't.name AS "name"', 't.owner_count AS "ownerCount"'])
+        .where("t.id = :tenantId", { tenantId: input.tenantId })
+        .getRawOne<Record<string, unknown>>();
+      if (t === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const mc = await ctx.manager
-      .createQueryBuilder(TenantMemberEntity, "tm")
-      .select('pg_catalog.count(*)::text AS "cnt"')
-      .where("tm.tenant_id = :tenantId", { tenantId: input.tenantId })
-      .getRawOne<Record<string, unknown>>();
+      ctx.countBodyQuery();
+      const mc = await ctx.manager
+        .createQueryBuilder(TenantMemberEntity, "tm")
+        .select('pg_catalog.count(*)::text AS "cnt"')
+        .where("tm.tenant_id = :tenantId", { tenantId: input.tenantId })
+        .getRawOne<Record<string, unknown>>();
 
-    ctx.countBodyQuery();
-    const logs = await ctx.manager
-      .createQueryBuilder(SystemAccessLogEntity, "l")
-      .select([
-        'l.id::text AS "id"',
-        'l.actor AS "actor"',
-        'l.reason AS "reason"',
-        'app.canonical_instant(l.entered_at) AS "enteredAt"',
-      ])
-      .where("l.tenant_id = :tenantId", { tenantId: input.tenantId })
-      .orderBy("l.entered_at", "DESC")
-      .addOrderBy("l.id", "DESC")
-      .limit(10)
-      .getRawMany<Record<string, unknown>>();
+      ctx.countBodyQuery();
+      const logs = await ctx.manager
+        .createQueryBuilder(SystemAccessLogEntity, "l")
+        .select([
+          'l.id::text AS "id"',
+          'l.actor AS "actor"',
+          'l.reason AS "reason"',
+          'app.canonical_instant(l.entered_at) AS "enteredAt"',
+        ])
+        .where("l.tenant_id = :tenantId", { tenantId: input.tenantId })
+        .orderBy("l.entered_at", "DESC")
+        .addOrderBy("l.id", "DESC")
+        .limit(10)
+        .getRawMany<Record<string, unknown>>();
 
-    return {
-      status: "ok",
-      value: {
-        auditId,
-        tenantId: String(t["id"]),
-        tenantName: String(t["name"]),
-        ownerCount: Number(t["ownerCount"]),
-        memberCount: Number.parseInt(String(mc?.["cnt"] ?? "0"), 10),
-        recentAuditEntries: logs.map(
-          (l): SystemAccessLogEntry => ({
-            id: String(l["id"]),
-            actor: String(l["actor"]),
-            reason: String(l["reason"]),
-            enteredAt: toInstant(l["enteredAt"], "enteredAt"),
-          }),
-        ),
-      },
-    };
-  });
+      return {
+        status: "ok",
+        value: {
+          auditId,
+          tenantId: String(t["id"]),
+          tenantName: String(t["name"]),
+          ownerCount: Number(t["ownerCount"]),
+          memberCount: Number.parseInt(String(mc?.["cnt"] ?? "0"), 10),
+          recentAuditEntries: logs.map(
+            (l): SystemAccessLogEntry => ({
+              id: String(l["id"]),
+              actor: String(l["actor"]),
+              reason: String(l["reason"]),
+              enteredAt: toInstant(l["enteredAt"], "enteredAt"),
+            }),
+          ),
+        },
+      };
+    },
+  );
 }
 
 export async function ormR5ClaimOutbox(

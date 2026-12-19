@@ -152,7 +152,7 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
     const operation = `${projection.name}.explain`;
     // U3: system scope issues the audit ticket pre-BEGIN (committed), then attaches it
     // inside the READ ONLY diagnostic transaction; ROLLBACK can no longer erase it.
-    const plan = await prepareScopedTransaction(driver, conn, validScope, operation, {
+    const plan = await prepareScopedTransaction(conn, validScope, operation, {
       readOnly: true,
       onEnvelopeQuery: () => {},
     });

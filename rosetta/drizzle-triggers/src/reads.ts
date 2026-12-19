@@ -575,65 +575,68 @@ export async function drizzleR5TenantSystemOverview(
   workerPool: pg.Pool,
   input: { readonly tenantId: string; readonly actor: string; readonly reason: string },
 ): Promise<ReadResult<TenantSystemOverview> & WithMetrics> {
-  return await withDrizzleRead(workerPool, { accessMode: "READ WRITE" }, async (ctx) => {
-    const entry = await ctx.envelopeQuery<{ readonly audit_id: string }>(
-      "SELECT audit_id::text FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)",
-      [input.tenantId, input.actor, input.reason],
-    );
-    const auditId = entry.rows[0]?.audit_id;
-    if (auditId === undefined) return { status: "failed", reason: { kind: "NotFound" } };
+  return await withDrizzleRead(
+    workerPool,
+    {
+      accessMode: "READ ONLY",
+      systemAudit: { tenantId: input.tenantId, actor: input.actor, reason: input.reason },
+    },
+    async (ctx) => {
+      const auditId = ctx.systemAuditId;
+      if (auditId === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const tRows = await ctx.db
-      .select({
-        id: tenants.id,
-        name: tenants.name,
-        ownerCount: tenants.ownerCount,
-      })
-      .from(tenants)
-      .where(eq(tenants.id, input.tenantId))
-      .limit(1);
-    const t = tRows[0];
-    if (t === undefined) return { status: "failed", reason: { kind: "NotFound" } };
+      ctx.countBodyQuery();
+      const tRows = await ctx.db
+        .select({
+          id: tenants.id,
+          name: tenants.name,
+          ownerCount: tenants.ownerCount,
+        })
+        .from(tenants)
+        .where(eq(tenants.id, input.tenantId))
+        .limit(1);
+      const t = tRows[0];
+      if (t === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const mCountRows = await ctx.db
-      .select({ cnt: sql<string>`pg_catalog.count(*)::text` })
-      .from(tenantMembers)
-      .where(eq(tenantMembers.tenantId, input.tenantId));
+      ctx.countBodyQuery();
+      const mCountRows = await ctx.db
+        .select({ cnt: sql<string>`pg_catalog.count(*)::text` })
+        .from(tenantMembers)
+        .where(eq(tenantMembers.tenantId, input.tenantId));
 
-    ctx.countBodyQuery();
-    const logRows = await ctx.db
-      .select({
-        id: systemAccessLog.id,
-        actor: systemAccessLog.actor,
-        reason: systemAccessLog.reason,
-        enteredAt: sql<string>`app.canonical_instant(${systemAccessLog.enteredAt})`,
-      })
-      .from(systemAccessLog)
-      .where(eq(systemAccessLog.tenantId, input.tenantId))
-      .orderBy(desc(systemAccessLog.enteredAt), desc(systemAccessLog.id))
-      .limit(10);
+      ctx.countBodyQuery();
+      const logRows = await ctx.db
+        .select({
+          id: systemAccessLog.id,
+          actor: systemAccessLog.actor,
+          reason: systemAccessLog.reason,
+          enteredAt: sql<string>`app.canonical_instant(${systemAccessLog.enteredAt})`,
+        })
+        .from(systemAccessLog)
+        .where(eq(systemAccessLog.tenantId, input.tenantId))
+        .orderBy(desc(systemAccessLog.enteredAt), desc(systemAccessLog.id))
+        .limit(10);
 
-    return {
-      status: "ok",
-      value: {
-        auditId,
-        tenantId: t.id,
-        tenantName: t.name,
-        ownerCount: Number(t.ownerCount),
-        memberCount: Number.parseInt(mCountRows[0]?.cnt ?? "0", 10),
-        recentAuditEntries: logRows.map(
-          (l): SystemAccessLogEntry => ({
-            id: l.id,
-            actor: l.actor,
-            reason: l.reason,
-            enteredAt: toInstant(l.enteredAt, "enteredAt"),
-          }),
-        ),
-      },
-    };
-  });
+      return {
+        status: "ok",
+        value: {
+          auditId,
+          tenantId: t.id,
+          tenantName: t.name,
+          ownerCount: Number(t.ownerCount),
+          memberCount: Number.parseInt(mCountRows[0]?.cnt ?? "0", 10),
+          recentAuditEntries: logRows.map(
+            (l): SystemAccessLogEntry => ({
+              id: l.id,
+              actor: l.actor,
+              reason: l.reason,
+              enteredAt: toInstant(l.enteredAt, "enteredAt"),
+            }),
+          ),
+        },
+      };
+    },
+  );
 }
 
 export async function drizzleR5ClaimOutbox(

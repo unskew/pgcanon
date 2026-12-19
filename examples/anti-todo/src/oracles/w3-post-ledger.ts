@@ -214,6 +214,15 @@ export async function runW3PostLedgerTransaction(
     {
       operation: "w3.post_ledger_transaction",
       accessMode: "READ WRITE",
+      ...(input.scope.kind === "system"
+        ? {
+            systemAudit: {
+              tenantId: input.scope.tenantId,
+              actor: input.scope.actor,
+              reason: input.scope.reason,
+            },
+          }
+        : {}),
       constraintMap: {
         ledger_transactions_tenant_external_ref_unique: "DuplicateExternalRef",
         ledger_transactions_tenant_reverses_unique: "AlreadyReversed",
@@ -223,18 +232,12 @@ export async function runW3PostLedgerTransaction(
       },
     },
     async (ctx) => {
-      // Phase 3: Scope entry (returns canonical DB `now`).
+      // Phase 3: Scope entry (system scope already issued pre-BEGIN and attached on entry).
       if (input.scope.kind === "tenant") {
         await ctx.envelopeQuery(
           `/* pgcanon:op=w3.enter_tenant_user */
            SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, ARRAY['owner', 'member']::text[])`,
           [input.scope.tenantId, input.scope.userId],
-        );
-      } else {
-        await ctx.envelopeQuery(
-          `/* pgcanon:op=w3.enter_tenant_system */
-           SELECT * FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)`,
-          [input.scope.tenantId, input.scope.actor, input.scope.reason],
         );
       }
 

@@ -401,9 +401,13 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       await webConn.query("SELECT set_config('app.scope_kind', 'worker', true)");
       await expect42501("SELECT * FROM public.webhook_events");
       await expect42501("SELECT * FROM public.system_access_log");
-      await expect42501("SELECT * FROM app.enter_tenant_system($1::uuid, 'fake', 'bypass')", [
+      await expect42501("SELECT * FROM app.issue_system_audit($1::uuid, 'fake', 'bypass')", [
         acmeId,
       ]);
+      await expect42501(
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'fake', $1::uuid, 'fake')",
+        [acmeId],
+      );
       await expect42501("SELECT app.prune_webhook_events(10)");
       await expect42501("SELECT app.prune_system_access_log(10)");
       await expect42501("SELECT app.prune_outbox_messages(10)");
@@ -438,7 +442,7 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
     const workerConn = await ctx.worker.connect();
     try {
       await workerConn.query("BEGIN");
-      // Forged set_config without app.enter_tenant_system() MUST fail system_entry_proven() and expose 0 rows.
+      // Forged set_config without app.issue_system_audit() + app.attach_system_audit() MUST fail system_entry_proven() and expose 0 rows.
       await workerConn.query(
         "SELECT set_config('app.scope_kind', 'system', true), set_config('app.tenant_id', $1::text, true)",
         [acmeId],
@@ -452,12 +456,21 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       const leakedMembers = await workerConn.query("SELECT * FROM public.tenant_members");
       expect(leakedMembers.rows).toHaveLength(0);
 
-      // Reset and legitimately enter Tenant Acme via app.enter_tenant_system().
+      // Reset, commit an audit ticket pre-BEGIN, and attach inside BEGIN READ ONLY.
       await workerConn.query("ROLLBACK");
-      await workerConn.query("BEGIN");
-      await workerConn.query(
-        "SELECT * FROM app.enter_tenant_system($1::uuid, 'job:test', 'audit check')",
+      const issuedAcme = await workerConn.query<{
+        readonly audit_id: string;
+        readonly proof: string;
+      }>(
+        "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, 'job:test', 'audit check')",
         [acmeId],
+      );
+      const acmeAuditId = issuedAcme.rows[0]?.audit_id;
+      const acmeProof = issuedAcme.rows[0]?.proof;
+      await workerConn.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await workerConn.query(
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:test', $2::uuid, $3::text)",
+        [acmeId, acmeAuditId, acmeProof],
       );
       const provenAfter = await workerConn.query<{ readonly p: string }>(
         "SELECT app.system_entry_proven()::text AS p",
@@ -468,10 +481,10 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       await workerConn.query("SAVEPOINT second_tenant");
       try {
         await workerConn.query(
-          "SELECT * FROM app.enter_tenant_system($1::uuid, 'job:test', 'pivot')",
-          [betaId],
+          "SELECT * FROM app.attach_system_audit($1::uuid, 'job:test', $2::uuid, $3::text)",
+          [betaId, acmeAuditId, acmeProof],
         );
-        expect.unreachable("Expected PGC01 on second enter_tenant_system");
+        expect.unreachable("Expected PGC01 on second attach_system_audit");
       } catch (err) {
         expect(isPgDatabaseError(err) && err.code === "PGC01").toBe(true);
         await workerConn.query("ROLLBACK TO SAVEPOINT second_tenant");
@@ -482,7 +495,9 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
       const betaRows = await workerConn.query("SELECT * FROM public.tenants");
       expect(betaRows.rows).toHaveLength(0);
 
-      // Direct INSERT into system_access_log by app_worker is denied (42501).
+      // Direct INSERT into system_access_log by app_worker is denied (42501) even in READ WRITE.
+      await workerConn.query("ROLLBACK");
+      await workerConn.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
       await workerConn.query("SAVEPOINT direct_audit");
       try {
         await workerConn.query(

@@ -73,7 +73,7 @@ async function runQueueStatement<TRow>(
   let destroy = false;
 
   try {
-    const plan = await prepareScopedTransaction(driver, conn, scope, op, {
+    const plan = await prepareScopedTransaction(conn, scope, op, {
       readOnly: false,
       onEnvelopeQuery: onEnvelope,
       onTrace,

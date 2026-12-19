@@ -567,11 +567,11 @@ AS $$
 $$;
 
 -- 4.2 System audit proof helper (STABLE SECURITY DEFINER, owned by audit_writer)
--- Proven iff the transaction-bound proof written by app.attach_system_audit (or the
--- legacy app.enter_tenant_system) matches the current GUCs AND the referenced
--- system_access_log row exists. The row must be COMMITTED by an earlier transaction
--- (app.issue_system_audit), so the audit record survives any ROLLBACK of the reading
--- transaction and the check needs no XID (works inside BEGIN ... READ ONLY).
+-- Proven iff the transaction-bound proof written by app.attach_system_audit
+-- matches the current GUCs AND the referenced system_access_log row exists.
+-- The row must be COMMITTED by an earlier transaction (app.issue_system_audit),
+-- so the audit record survives any ROLLBACK of the reading transaction and the
+-- check needs no XID (works inside BEGIN ... READ ONLY).
 CREATE OR REPLACE FUNCTION app.system_entry_proven()
 RETURNS boolean
 LANGUAGE sql
@@ -589,15 +589,8 @@ AS $$
        WHERE l.tenant_id = app.current_tenant_id()
          AND l.id = app.system_audit_id()
          AND l.actor = app.system_actor()
-         AND (
-           (
-             pg_catalog.pg_xact_status(l.xid) = 'committed'
-             AND l.entered_at >= pg_catalog.now() - interval '15 minutes'
-           )
-           -- LEGACY (delete together with app.enter_tenant_system): audit row written
-           -- inside the current transaction, which a ROLLBACK erases.
-           OR l.xid = pg_catalog.pg_current_xact_id_if_assigned()
-         )
+         AND pg_catalog.pg_xact_status(l.xid) = 'committed'
+         AND l.entered_at >= pg_catalog.now() - interval '15 minutes'
     ),
     false
   );
@@ -910,70 +903,6 @@ BEGIN
 
   RETURN QUERY
   SELECT p_tenant_id, v_actor, p_audit_id;
-END;
-$$;
-
--- 4.9 LEGACY app.enter_tenant_system(tenant_id, actor, reason) (SECURITY DEFINER, owned by audit_writer)
--- Writes the audit row INSIDE the caller's transaction, so a ROLLBACK erases it.
--- Kept only until every caller has moved to app.issue_system_audit +
--- app.attach_system_audit; delete it together with the LEGACY clause in
--- app.system_entry_proven().
-CREATE OR REPLACE FUNCTION app.enter_tenant_system(
-  p_tenant_id uuid,
-  p_actor text,
-  p_reason text
-)
-RETURNS TABLE (now_utc text, audit_id uuid)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, app, pg_temp
-AS $$
-DECLARE
-  v_actor text := pg_catalog.btrim(p_actor);
-  v_reason text := pg_catalog.btrim(p_reason);
-  v_audit_id uuid;
-BEGIN
-  IF v_actor IS NULL OR v_actor = '' THEN
-    RAISE EXCEPTION 'System actor must be non-empty' USING ERRCODE = '22023';
-  END IF;
-  IF v_reason IS NULL OR v_reason = '' THEN
-    RAISE EXCEPTION 'System reason must be non-empty' USING ERRCODE = '22023';
-  END IF;
-
-  -- Enforce strict single-tenant pin per transaction (PGC01 = TENANT_ALREADY_ENTERED).
-  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
-    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to tenant %',
-      app.current_tenant_id()
-      USING ERRCODE = 'PGC01';
-  END IF;
-
-  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = p_tenant_id) THEN
-    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';
-  END IF;
-
-  INSERT INTO public.system_access_log (tenant_id, xid, actor, reason)
-  VALUES (p_tenant_id, pg_catalog.pg_current_xact_id(), v_actor, v_reason)
-  RETURNING id INTO v_audit_id;
-
-  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823793, pg_catalog.pg_backend_pid());
-
-  PERFORM pg_catalog.set_config('app.scope_kind', 'system', true);
-  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
-  PERFORM pg_catalog.set_config('app.system_actor', v_actor, true);
-  PERFORM pg_catalog.set_config('app.system_audit_id', v_audit_id::text, true);
-  PERFORM pg_catalog.set_config('app.user_id', '', true);
-  PERFORM pg_catalog.set_config('app.actor_role', '', true);
-  PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
-  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
-  PERFORM pg_catalog.set_config(
-    'app.system_tx_proof',
-    app._system_audit_mac('tx', v_audit_id, p_tenant_id, v_actor),
-    true
-  );
-
-  RETURN QUERY
-  SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_audit_id;
 END;
 $$;
 
@@ -1733,7 +1662,6 @@ ALTER FUNCTION app.create_tenant(text, uuid) OWNER TO invariant_owner;
 ALTER FUNCTION app.system_entry_proven() OWNER TO audit_writer;
 ALTER FUNCTION app.issue_system_audit(uuid, text, text) OWNER TO audit_writer;
 ALTER FUNCTION app.attach_system_audit(uuid, text, uuid, text) OWNER TO audit_writer;
-ALTER FUNCTION app.enter_tenant_system(uuid, text, text) OWNER TO audit_writer;
 
 ALTER FUNCTION app.prune_webhook_events(integer) OWNER TO retention_owner;
 ALTER FUNCTION app.prune_system_access_log(integer) OWNER TO retention_owner;
@@ -1759,7 +1687,6 @@ REVOKE ALL ON FUNCTION app.enter_user(uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_invitation(uuid, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_worker(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION app.enter_tenant_system(uuid, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.create_tenant(text, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.prune_webhook_events(integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.prune_system_access_log(integer) FROM PUBLIC;
@@ -1777,7 +1704,6 @@ GRANT EXECUTE ON FUNCTION app.enter_worker(text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.system_scope_pinned() TO app_worker, audit_writer;
 GRANT EXECUTE ON FUNCTION app.issue_system_audit(uuid, text, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.attach_system_audit(uuid, text, uuid, text) TO app_worker;
-GRANT EXECUTE ON FUNCTION app.enter_tenant_system(uuid, text, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_webhook_events(integer) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_system_access_log(integer) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_outbox_messages(integer) TO app_worker;

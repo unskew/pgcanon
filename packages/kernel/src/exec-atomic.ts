@@ -31,6 +31,7 @@ import {
   executeLocksOnConn,
   executeTransitionBody,
   FATAL_TIMEOUT_CODES,
+  intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
   toKernelReceiptDescriptor,
@@ -161,6 +162,18 @@ export async function atomic(
   }
 
   const transitions = steps.map(([t]) => t as AnyTransition);
+  let effectiveScope: AnyScope = validScope;
+  for (const tr of transitions) {
+    const next = intersectRequiredRoles(effectiveScope, tr.requiredRoles);
+    if (next === null) {
+      return {
+        status: "rejected",
+        reason: { kind: "Forbidden" },
+        metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
+      };
+    }
+    effectiveScope = next;
+  }
   const isolation = resolveAtomicIsolation(transitions);
   const maxRetries = options?.maxRetries ?? 2;
   const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
@@ -174,7 +187,7 @@ export async function atomic(
     for (let i = 0; i < steps.length; i += 1) {
       const tr = steps[i]?.[0];
       const idem = tr?.spec.idempotency?.({
-        scope: validScope,
+        scope: effectiveScope,
         runtime,
         input: validatedInputs[i],
       });
@@ -218,7 +231,7 @@ export async function atomic(
     };
 
     try {
-      const plan = await prepareScopedTransaction(driver, conn, validScope, opName, {
+      const plan = await prepareScopedTransaction(conn, effectiveScope, opName, {
         readOnly: false,
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,
@@ -239,13 +252,19 @@ export async function atomic(
       );
 
       onEnvelope();
-      const entry = await enterScopeOnConn(conn, validScope, opName, options?.onTrace, plan.ticket);
+      const entry = await enterScopeOnConn(
+        conn,
+        effectiveScope,
+        opName,
+        options?.onTrace,
+        plan.ticket,
+      );
       if (entry === null) {
         return await rollbackWith({ kind: "NotFound" });
       }
 
       for (const tr of transitions) {
-        if (!actorRoleSatisfies(tr, validScope.kind, entry.actorRole)) {
+        if (!actorRoleSatisfies(tr, effectiveScope.kind, entry.actorRole)) {
           return await rollbackWith({ kind: "Forbidden" });
         }
       }
@@ -257,7 +276,7 @@ export async function atomic(
       if (idem !== undefined) {
         isKeyedIdempotent = true;
         receiptDesc = toKernelReceiptDescriptor(
-          validScope,
+          effectiveScope,
           entry.runtimeContext,
           opName,
           idem,
@@ -301,7 +320,7 @@ export async function atomic(
         if (pair === undefined) continue;
         const [tr] = pair;
         const ctx: TransitionContext<unknown> = {
-          scope: validScope,
+          scope: effectiveScope,
           runtime: entry.runtimeContext,
           input: validatedInputs[i],
           actorRole: entry.actorRole,
@@ -318,7 +337,7 @@ export async function atomic(
         assertCounterAnchorsLocked(
           tr as AnyTransition,
           rawLocks,
-          validScope.kind,
+          effectiveScope.kind,
           entry.runtimeContext,
           isolation,
         );
@@ -349,7 +368,7 @@ export async function atomic(
             conn,
             tr as AnyTransition,
             [item.lock],
-            validScope,
+            effectiveScope,
             entry.runtimeContext,
             onBody,
             options?.onTrace,
@@ -535,7 +554,7 @@ export async function unsafeSql<TValue>(
   let destroyOnRelease = false;
 
   try {
-    const plan = await prepareScopedTransaction(driver, conn, validScope, operation, {
+    const plan = await prepareScopedTransaction(conn, validScope, operation, {
       readOnly: false,
       onEnvelopeQuery: onEnvelope,
       onTrace: options?.onTrace,

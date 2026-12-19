@@ -1,10 +1,11 @@
 /**
  * Core invariant: Operation-owned read executors (`run` and declarative `runAll`)
  * with `WeakSet` scope validation, pre-`BEGIN` Standard Schema input validation,
- * explicit isolation levels (`READ COMMITTED READ ONLY` for `lateral`, `READ WRITE`
- * on primary for audited `asSystem` tenant reads, `REPEATABLE READ READ ONLY` for
- * `batched` and `runAll`), automatic bounded `40001` retries, typed operational
- * failures, optional `minLsn`, `sensitive` trace redaction, and split round-trip metrics.
+ * explicit isolation levels (`READ COMMITTED READ ONLY` for `lateral` and
+ * audited `asSystem` tenant reads after pre-`BEGIN` `app.issue_system_audit`,
+ * `REPEATABLE READ READ ONLY` for `batched` and `runAll`), automatic bounded
+ * `40001` retries, typed operational failures, optional `minLsn`, `sensitive`
+ * trace redaction, and split round-trip metrics.
  */
 
 import { assertCanonicalPgInstant } from "./canonical-json.js";
@@ -146,42 +147,6 @@ export function securityBreachToThrow(error: unknown): PgCanonInvariantError | u
 // System-scope audit custody (pre-committed `issue_system_audit` + in-tx attach)
 // ---------------------------------------------------------------------------
 
-type SystemAuditProtocol = "two-step" | "legacy";
-
-const systemAuditProtocolCache = new WeakMap<object, Promise<SystemAuditProtocol>>();
-
-/**
- * TEMPORARY bridge (deleted once the 2-step audit migration lands everywhere):
- * detects whether `app.issue_system_audit` + `app.attach_system_audit` exist.
- * Cached per driver. Legacy `app.enter_tenant_system` inserts its audit row
- * in-transaction, which forces `READ WRITE` and is erased by `ROLLBACK`.
- */
-async function resolveSystemAuditProtocol(
-  conn: PgConnection,
-  cacheKey: object,
-  onEnvelopeQuery: () => void,
-): Promise<SystemAuditProtocol> {
-  const cached = systemAuditProtocolCache.get(cacheKey);
-  if (cached !== undefined) return await cached;
-  const probe = (async (): Promise<SystemAuditProtocol> => {
-    onEnvelopeQuery();
-    const res = await conn.query<{ readonly two_step: string }>(
-      `/* pgcanon:op=system_audit.probe */
-       SELECT (pg_catalog.to_regprocedure('app.issue_system_audit(uuid,text,text)') IS NOT NULL
-           AND pg_catalog.to_regprocedure('app.attach_system_audit(uuid,text,uuid,text)') IS NOT NULL)::text AS two_step`,
-    );
-    const flag = res.rows[0]?.two_step;
-    return flag === "true" || flag === "t" ? "two-step" : "legacy";
-  })();
-  systemAuditProtocolCache.set(cacheKey, probe);
-  try {
-    return await probe;
-  } catch (error) {
-    systemAuditProtocolCache.delete(cacheKey);
-    throw error;
-  }
-}
-
 /**
  * Step 1 (pre-`BEGIN`, autocommit): issues a committed `system_access_log` row
  * and returns its HMAC proof. MUST run outside any transaction.
@@ -279,11 +244,9 @@ export async function enterSystemScopeWithAudit(
  * Pre-`BEGIN` planning for an operation-owned transaction: resolves the access
  * mode and, for `system` scope, issues (once per operation, reused across
  * retries) the pre-committed audit ticket so `READ ONLY` transactions work and
- * the audit row survives `ROLLBACK`. Under the legacy in-tx audit protocol the
- * access mode is forced to `READ WRITE`.
+ * the audit row survives `ROLLBACK`.
  */
 export async function prepareScopedTransaction(
-  driver: PgDriver,
   conn: PgConnection,
   scope: AnyScope,
   operation: string,
@@ -300,10 +263,6 @@ export async function prepareScopedTransaction(
   }
   if (options.ticket !== undefined) {
     return { accessMode: requested, ticket: options.ticket };
-  }
-  const protocol = await resolveSystemAuditProtocol(conn, driver, options.onEnvelopeQuery);
-  if (protocol === "legacy") {
-    return { accessMode: "READ WRITE" };
   }
   const ticket = await issueSystemAuditTicket(
     conn,
@@ -466,31 +425,13 @@ export async function enterScopeOnConn(
     }
 
     case "system": {
-      if (systemTicket !== undefined) {
-        return await enterSystemScopeWithAudit(conn, scope, systemTicket, operation, onTrace);
+      if (systemTicket === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_SYSTEM_AUDIT_MISSING",
+          `Operation "${operation}" attempted to enter system scope without a pre-committed audit ticket from app.issue_system_audit`,
+        );
       }
-      // TEMPORARY legacy in-transaction audit (requires READ WRITE; erased by ROLLBACK).
-      const sql = `/* pgcanon:op=${operation}.enter_tenant_system */
-         SELECT now_utc, audit_id::text AS audit_id
-           FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)`;
-      onTrace?.({
-        operation,
-        label: `${operation}.enter_tenant_system`,
-        sql,
-        redactedParams: [scope.tenantId, scope.actor, scope.reason],
-        phase: "envelope",
-      });
-      const res = await conn.query<{
-        readonly now_utc: string;
-        readonly audit_id: string;
-      }>(sql, [scope.tenantId, scope.actor, scope.reason]);
-      const row = res.rows[0];
-      if (row === undefined) return null;
-      return {
-        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_tenant_system.now_utc"),
-        runtimeContext: { tenantId: scope.tenantId, actor: scope.actor },
-        auditId: row.audit_id,
-      };
+      return await enterSystemScopeWithAudit(conn, scope, systemTicket, operation, onTrace);
     }
 
     case "guest": {
@@ -624,7 +565,7 @@ async function runWithReadRetries<TValue>(
     let destroyOnRelease = false;
     let txOpen = false;
     try {
-      const plan = await prepareScopedTransaction(driver, conn, scope, config.operation, {
+      const plan = await prepareScopedTransaction(conn, scope, config.operation, {
         readOnly: true,
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,

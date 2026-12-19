@@ -346,15 +346,6 @@ export const antiTodoGraph = defineGraph({
       searchPath: DEFINER_SEARCH_PATH,
       executeRoles: ["app_worker"],
     },
-    {
-      schema: "app",
-      name: "enter_tenant_system",
-      argTypes: ["uuid", "text", "text"],
-      owner: "audit_writer",
-      securityDefiner: true,
-      searchPath: DEFINER_SEARCH_PATH,
-      executeRoles: ["app_worker"],
-    },
     // Rollback-proof system entry: step 1 commits the audit row in its own transaction,
     // step 2 attaches it (READ ONLY safe) and writes a per-transaction proof.
     {

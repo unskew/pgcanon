@@ -112,7 +112,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
     try {
       // Phase 1b (system scope): pre-committed audit ticket, issued once per operation.
-      const plan = await prepareScopedTransaction(driver, conn, effectiveScope, transition.name, {
+      const plan = await prepareScopedTransaction(conn, effectiveScope, transition.name, {
         readOnly: false,
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,
@@ -503,9 +503,8 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
   let destroyOnRelease = false;
 
   try {
-    // U6: system scope attaches a pre-committed audit ticket so `READ ONLY` works
-    // (legacy in-tx audit protocol forces `READ WRITE` until the migration lands).
-    const plan = await prepareScopedTransaction(driver, conn, effectiveScope, operation, {
+    // U6: system scope attaches a pre-committed audit ticket so `READ ONLY` works.
+    const plan = await prepareScopedTransaction(conn, effectiveScope, operation, {
       readOnly: true,
       onEnvelopeQuery: onEnvelope,
     });
