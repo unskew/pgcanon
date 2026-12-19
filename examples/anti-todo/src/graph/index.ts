@@ -25,6 +25,13 @@ export const antiTodoGraph = defineGraph({
         toTable: "tenant_members",
         toColumns: ["user_id"],
       },
+      invitationsByEmail: {
+        kind: "many",
+        fromTable: "users",
+        fromColumns: ["email"],
+        toTable: "tenant_invitations",
+        toColumns: ["email"],
+      },
     },
     tenants: {
       members: {
@@ -40,6 +47,23 @@ export const antiTodoGraph = defineGraph({
         fromColumns: ["id"],
         toTable: "tenant_invitations",
         toColumns: ["tenant_id"],
+      },
+      auditLogs: {
+        kind: "many",
+        fromTable: "tenants",
+        fromColumns: ["id"],
+        toTable: "system_access_log",
+        toColumns: ["tenant_id"],
+      },
+    },
+    tenant_invitations: {
+      tenant: {
+        kind: "one",
+        fromTable: "tenant_invitations",
+        fromColumns: ["tenant_id"],
+        toTable: "tenants",
+        toColumns: ["id"],
+        innerJoinSafe: true,
       },
     },
     tenant_members: {

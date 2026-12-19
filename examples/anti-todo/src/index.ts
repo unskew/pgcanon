@@ -61,6 +61,26 @@ export type {
 } from "./port.js";
 export { proposalDetailToWire, roundLineTotalMinor } from "./port.js";
 export type {
+  LedgerAccountsParams,
+  LedgerTransactionsParams,
+  RecentWebhooksParams,
+} from "./projections/read-projections.js";
+export {
+  ledgerAccountsProjection,
+  ledgerTransactionsProjection,
+  proposalDetailProjection,
+  recentWebhooksProjection,
+  runR1Projection,
+  runR2Projection,
+  runR3Projection,
+  runR4Projection,
+  runR5TenantOverviewProjection,
+  runR5WebhooksProjection,
+  sharedProposalProjection,
+  tenantSystemOverviewProjection,
+  userWorkspacesProjection,
+} from "./projections/read-projections.js";
+export type {
   SeedCreditAdjustmentSpec,
   SeededCreditAdjustment,
   SeededInvitation,

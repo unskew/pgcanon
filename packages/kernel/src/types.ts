@@ -45,6 +45,7 @@ export type TransitionResult<TValue, TGuard extends string, TConstraint extends 
     };
 
 export type ReadFailure =
+  | { readonly kind: "InvalidInput"; readonly issues: readonly ValidationIssue[] }
   | { readonly kind: "NotFound" }
   | { readonly kind: "Forbidden"; readonly policy?: string }
   | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" }

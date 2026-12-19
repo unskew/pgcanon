@@ -1,0 +1,255 @@
+/**
+ * Core invariant: Quarantined shallow TypeScript types for `Projection`,
+ * inferring deeply readonly domain output types and lossless `.toWire()` types
+ * directly from `PgCodec`s while statically blocking `visibleTo`-gated columns
+ * on unauthorized capability scopes (e.g., `share` tokens in R2).
+ */
+
+import type { AnyExprNode, ColumnExprNode, ExprNode, OrderBySpec } from "../ast.js";
+import type { AnyScope } from "../scopes.js";
+import type { AnyTableDef, ColumnDef, Graph, ScopeKind } from "./graph-types.js";
+import type { StandardSchemaV1 } from "./standard-schema.js";
+
+export type ProjectionStrategy = "lateral" | "batched";
+export type ProjectionCardinality = "one" | "many";
+
+/** Runtime scope metadata populated by the DB entry function (e.g., enter_share_token). */
+export interface ScopeRuntimeContext {
+  readonly tenantId?: string | undefined;
+  readonly userId?: string | undefined;
+  readonly shareProposalId?: string | undefined;
+  readonly inviteId?: string | undefined;
+  readonly actor?: string | undefined;
+}
+
+/** Checks statically whether a column's `visibleTo` allows any scope in `TScopes`. */
+type ColumnAllowedInScopes<
+  TAllowedRoles extends readonly string[] | undefined,
+  TScopes extends readonly ScopeKind[],
+> = TAllowedRoles extends undefined
+  ? true
+  : "tenant" extends TScopes[number]
+    ? true
+    : "system" extends TScopes[number]
+      ? true
+      : false;
+
+/**
+ * Column references exposed to a Projection's `select`/`where`/`orderBy`:
+ * columns whose `visibleTo` does not overlap `TScopes` collapse to `never`,
+ * failing at compile time in TypeScript (in addition to AST runtime guards).
+ */
+export type ScopedColumnRefs<TTable extends AnyTableDef, TScopes extends readonly ScopeKind[]> = {
+  readonly [K in keyof TTable["columns"]]: TTable["columns"][K] extends ColumnDef<
+    infer TVal,
+    infer TNull,
+    boolean,
+    infer TVisible,
+    boolean
+  >
+    ? ColumnAllowedInScopes<TVisible, TScopes> extends true
+      ? ColumnExprNode<
+          TNull extends true
+            ? TVal | null
+            : TVisible extends readonly string[]
+              ? TVal | null // SQL role mask may return NULL for unauthorized tenant roles (e.g. viewer)
+              : TVal,
+          unknown
+        >
+      : never
+    : never;
+};
+
+export interface JoinSpec<TTable extends AnyTableDef = AnyTableDef> {
+  readonly relation: string;
+  readonly table?: TTable | undefined;
+  readonly alias: string;
+  /** Optional join key on the same branch to chain from (e.g., `exportItem` -> `batch`). */
+  readonly fromJoin?: string | undefined;
+  /** Override soft-archive behavior on `one` joins (default: `true`, preserving historical targets). */
+  readonly includeArchived?: boolean | undefined;
+}
+
+export interface GroupFieldNode<
+  TFields extends Readonly<Record<string, SelectFieldNode>> = Readonly<
+    Record<string, SelectFieldNode>
+  >,
+  TNullable extends boolean = false,
+> {
+  readonly kind: "group";
+  readonly presenceExpr: AnyExprNode | null;
+  readonly nullable: TNullable;
+  readonly fields: TFields;
+}
+
+export interface OneFieldNode<
+  TFields extends Readonly<Record<string, SelectFieldNode>> = Readonly<
+    Record<string, SelectFieldNode>
+  >,
+  TNullable extends boolean = boolean,
+> {
+  readonly kind: "one";
+  readonly relation: string;
+  readonly alias: string;
+  readonly nullable: TNullable;
+  readonly includeArchived?: boolean | undefined;
+  readonly joins?: Readonly<Record<string, JoinSpec>> | undefined;
+  readonly fields: TFields;
+}
+
+export interface ManyFieldNode<
+  TFields extends Readonly<Record<string, SelectFieldNode>> = Readonly<
+    Record<string, SelectFieldNode>
+  >,
+> {
+  readonly kind: "many";
+  readonly relation: string;
+  readonly alias: string;
+  readonly includeArchived?: boolean | undefined;
+  readonly joins?: Readonly<Record<string, JoinSpec>> | undefined;
+  readonly where?: AnyExprNode | undefined;
+  readonly orderBy: readonly OrderBySpec[];
+  readonly limit?: number | undefined;
+  readonly fields: TFields;
+}
+
+export type SelectFieldNode =
+  | AnyExprNode
+  | GroupFieldNode<Readonly<Record<string, SelectFieldNode>>, boolean>
+  | OneFieldNode<Readonly<Record<string, SelectFieldNode>>, boolean>
+  | ManyFieldNode<Readonly<Record<string, SelectFieldNode>>>;
+
+export type SelectShape = Readonly<Record<string, SelectFieldNode>>;
+
+export type FieldOutput<F> =
+  F extends GroupFieldNode<infer TFields, infer TNull>
+    ? TNull extends true
+      ? { readonly [K in keyof TFields]: FieldOutput<TFields[K]> } | null
+      : { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }
+    : F extends OneFieldNode<infer TFields, infer TNull>
+      ? TNull extends true
+        ? { readonly [K in keyof TFields]: FieldOutput<TFields[K]> } | null
+        : { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }
+      : F extends ManyFieldNode<infer TFields>
+        ? readonly { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }[]
+        : F extends ExprNode<infer TVal, unknown>
+          ? TVal
+          : never;
+
+type WireOfValue<V> = [V] extends [bigint]
+  ? string
+  : [V] extends [bigint | null]
+    ? string | null
+    : V extends readonly (infer U)[]
+      ? readonly WireOfValue<U>[]
+      : V;
+
+export type FieldWire<F> =
+  F extends GroupFieldNode<infer TFields, infer TNull>
+    ? TNull extends true
+      ? { readonly [K in keyof TFields]: FieldWire<TFields[K]> } | null
+      : { readonly [K in keyof TFields]: FieldWire<TFields[K]> }
+    : F extends OneFieldNode<infer TFields, infer TNull>
+      ? TNull extends true
+        ? { readonly [K in keyof TFields]: FieldWire<TFields[K]> } | null
+        : { readonly [K in keyof TFields]: FieldWire<TFields[K]> }
+      : F extends ManyFieldNode<infer TFields>
+        ? readonly { readonly [K in keyof TFields]: FieldWire<TFields[K]> }[]
+        : F extends ExprNode<infer TVal, unknown>
+          ? WireOfValue<TVal>
+          : never;
+
+export type ProjectionRowOutput<TShape extends SelectShape> = {
+  readonly [K in keyof TShape]: FieldOutput<TShape[K]>;
+};
+
+export type ProjectionRowWire<TShape extends SelectShape> = {
+  readonly [K in keyof TShape]: FieldWire<TShape[K]>;
+};
+
+export type ProjectionOutput<
+  TShape extends SelectShape,
+  TCard extends ProjectionCardinality,
+> = TCard extends "many" ? readonly ProjectionRowOutput<TShape>[] : ProjectionRowOutput<TShape>;
+
+export type ProjectionWire<
+  TShape extends SelectShape,
+  TCard extends ProjectionCardinality,
+> = TCard extends "many" ? readonly ProjectionRowWire<TShape>[] : ProjectionRowWire<TShape>;
+
+export interface CompiledSqlQuery {
+  readonly label: string;
+  readonly sql: string;
+  readonly params: readonly unknown[];
+  readonly redactedParams: readonly unknown[];
+}
+
+export interface CompiledLateralPlan<TValue = unknown> {
+  readonly strategy: "lateral";
+  readonly operation: string;
+  readonly query: CompiledSqlQuery;
+  decodeRows(rows: readonly Readonly<Record<string, string | null>>[]): TValue;
+}
+
+export interface CompiledBatchedBranchPlan {
+  readonly fieldKey: string;
+  readonly relationName: string;
+  readonly parentJoinKeyIndices: readonly number[];
+  readonly childFkColumnAliases: readonly string[];
+  buildChildQuery(
+    parentRows: readonly Readonly<Record<string, string | null>>[],
+  ): CompiledSqlQuery | null;
+  decodeChildRow(row: Readonly<Record<string, string | null>>): unknown;
+}
+
+export interface CompiledBatchedPlan<TValue = unknown> {
+  readonly strategy: "batched";
+  readonly operation: string;
+  readonly rootQuery: CompiledSqlQuery;
+  readonly branches: readonly CompiledBatchedBranchPlan[];
+  stitch(
+    rootRows: readonly Readonly<Record<string, string | null>>[],
+    branchRowsByField: Readonly<Record<string, readonly Readonly<Record<string, string | null>>[]>>,
+  ): TValue;
+}
+
+export type CompiledProjectionPlan<TValue = unknown> =
+  CompiledLateralPlan<TValue> | CompiledBatchedPlan<TValue>;
+
+export interface Projection<
+  TParams = unknown,
+  TOutput = unknown,
+  TWire = unknown,
+  TCard extends ProjectionCardinality = ProjectionCardinality,
+  TScopes extends readonly ScopeKind[] = readonly ScopeKind[],
+> {
+  readonly kind: "projection";
+  readonly name: string;
+  readonly graph: Graph;
+  readonly from: string;
+  readonly cardinality: TCard;
+  readonly defaultStrategy: ProjectionStrategy;
+  readonly allowedScopes: TScopes;
+  readonly inputSchema?: StandardSchemaV1<unknown, TParams> | undefined;
+  compile(
+    scope: AnyScope,
+    params: TParams,
+    options?: {
+      readonly strategy?: ProjectionStrategy | undefined;
+      readonly runtimeContext?: ScopeRuntimeContext | undefined;
+    },
+  ): CompiledProjectionPlan<TOutput>;
+  toWire(value: TOutput): TWire;
+  fromWire(wire: unknown): TOutput;
+}
+
+export type AnyProjection = Projection<
+  // biome-ignore lint/suspicious/noExplicitAny: covariant projection container for runAll
+  any,
+  // biome-ignore lint/suspicious/noExplicitAny: covariant projection container for runAll
+  any,
+  // biome-ignore lint/suspicious/noExplicitAny: covariant projection container for runAll
+  any,
+  ProjectionCardinality,
+  readonly ScopeKind[]
+>;

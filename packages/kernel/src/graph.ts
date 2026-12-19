@@ -87,6 +87,9 @@ function baseCol<TValue>(codec: PgCodec<TValue, unknown>): ColumnBuilder<TValue>
 export const col = Object.freeze({
   uuid: (): ColumnBuilder<string> => baseCol(codecs.uuid),
   text: (): ColumnBuilder<string> => baseCol(codecs.text),
+  enum: <const TValues extends readonly [string, ...string[]]>(
+    ...values: TValues
+  ): ColumnBuilder<TValues[number]> => baseCol(codecs.enum(...values)),
   integer: (): ColumnBuilder<number> => baseCol(codecs.integer),
   smallint: (): ColumnBuilder<number> => baseCol(codecs.smallint),
   bigint: (): ColumnBuilder<bigint> => baseCol(codecs.bigint),

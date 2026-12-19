@@ -1,0 +1,409 @@
+/**
+ * Core invariant: Pure, I/O-free SQL formatter and fail-closed AST assertion
+ * engine. Enforces 63-byte unique identifiers, explicit `$n::type` casts on
+ * every parameter, zero `undefined` binds, `sensitive` parameter redaction,
+ * 2-layer `visibleTo` column protection + SQL role masks, mandatory scope
+ * predicates on scoped tables, text-only `COLLATE "C"`, and automatic
+ * `to_json(subselect)` for JSON objects exceeding 50 fields.
+ */
+
+import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
+import { assertValidCodec } from "./codecs.js";
+import { assertNever, PgCanonInvariantError } from "./errors.js";
+import type { AnyScope } from "./scopes.js";
+import type { Graph } from "./types/graph-types.js";
+
+const UTF8 = new TextEncoder();
+const SAFE_IDENT_RE = /^[a-z_][a-z0-9_]*$/i;
+const SAFE_QUALIFIED_FN_RE = /^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$/i;
+const MAX_PG_IDENT_BYTES = 63;
+
+/** PostgreSQL functions accept at most 100 arguments -> 50 key/value pairs in json_build_object. */
+export const WIDE_JSON_OBJECT_THRESHOLD = 50;
+
+export function assertSqlIdentifier(ident: string, label: string): string {
+  if (!SAFE_IDENT_RE.test(ident)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_IDENTIFIER",
+      `Invalid SQL identifier for ${label}: ${JSON.stringify(ident)}`,
+    );
+  }
+  const bytes = UTF8.encode(ident).length;
+  if (bytes > MAX_PG_IDENT_BYTES) {
+    throw new PgCanonInvariantError(
+      "PGCANON_ALIAS_TOO_LONG",
+      `SQL identifier "${ident}" for ${label} is ${bytes} UTF-8 bytes (PostgreSQL limit is 63 bytes)`,
+    );
+  }
+  return ident;
+}
+
+export function assertQualifiedFunctionName(fnName: string): string {
+  if (!SAFE_QUALIFIED_FN_RE.test(fnName)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_FUNCTION_NAME",
+      `Function name must be schema-qualified identifier: ${JSON.stringify(fnName)}`,
+    );
+  }
+  return fnName;
+}
+
+export class AliasRegistry {
+  private readonly used = new Set<string>();
+
+  register(alias: string, label: string): string {
+    assertSqlIdentifier(alias, label);
+    if (this.used.has(alias)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_DUPLICATE_ALIAS",
+        `Duplicate SQL alias "${alias}" registered for ${label}`,
+      );
+    }
+    this.used.add(alias);
+    return alias;
+  }
+}
+
+export class ParamCollector {
+  private readonly rawParams: unknown[] = [];
+  private readonly redacted: unknown[] = [];
+
+  add(value: unknown, pgType: string, sensitive: boolean): string {
+    if (value === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNDEFINED_PARAM",
+        `Undefined parameter cannot be bound to $${this.rawParams.length + 1}::${pgType}`,
+      );
+    }
+    this.rawParams.push(value);
+    this.redacted.push(sensitive ? "[REDACTED]" : value);
+    return `$${this.rawParams.length}::${pgType}`;
+  }
+
+  get params(): readonly unknown[] {
+    return this.rawParams;
+  }
+
+  get redactedParams(): readonly unknown[] {
+    return this.redacted;
+  }
+}
+
+export type ExprPosition = "select" | "predicate";
+
+export interface FormatContext {
+  readonly graph: Graph;
+  readonly scope: AnyScope;
+  readonly params: ParamCollector;
+  readonly aliases: AliasRegistry;
+}
+
+function extractTenantRoles(allowedRoles: readonly string[]): readonly string[] {
+  const out: string[] = [];
+  for (const role of allowedRoles) {
+    if (role.startsWith("tenant:")) {
+      out.push(role.slice("tenant:".length));
+    }
+  }
+  return out;
+}
+
+function isScopeAuthorizedForColumn(scope: AnyScope, allowedRoles: readonly string[]): boolean {
+  if (scope.kind === "tenant") {
+    if (scope.requiredRoles === undefined || scope.requiredRoles.length === 0) {
+      return false;
+    }
+    const allowedSet = new Set(allowedRoles);
+    return scope.requiredRoles.every((r) => allowedSet.has(`tenant:${r}`));
+  }
+  if (scope.kind === "system") {
+    return allowedRoles.includes("system");
+  }
+  return false;
+}
+
+export function assertVisibleToAccess(
+  col: ColumnExprNode,
+  scope: AnyScope,
+  position: ExprPosition,
+): { readonly needsSqlMask: boolean; readonly maskRoles: readonly string[] } {
+  if (col.allowedRoles === undefined) {
+    return { needsSqlMask: false, maskRoles: [] };
+  }
+
+  const tenantRoles = extractTenantRoles(col.allowedRoles);
+
+  if (position === "predicate") {
+    if (!isScopeAuthorizedForColumn(scope, col.allowedRoles)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_VISIBLE_TO_FORBIDDEN",
+        `Column ${col.tableName}.${col.columnName} is restricted by visibleTo=[${col.allowedRoles.join(", ")}] and cannot be used in WHERE/ORDER BY/aggregates under scope "${scope.kind}" without matching requireRole(...)`,
+      );
+    }
+    return { needsSqlMask: false, maskRoles: tenantRoles };
+  }
+
+  // SELECT position: tenant scope may project masked columns; non-tenant scopes (share/user/invite) are blocked!
+  if (scope.kind === "tenant" && tenantRoles.length > 0) {
+    return { needsSqlMask: true, maskRoles: tenantRoles };
+  }
+  if (isScopeAuthorizedForColumn(scope, col.allowedRoles)) {
+    return { needsSqlMask: false, maskRoles: [] };
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_VISIBLE_TO_FORBIDDEN",
+    `Column ${col.tableName}.${col.columnName} is restricted by visibleTo=[${col.allowedRoles.join(", ")}] and cannot be projected under scope "${scope.kind}"`,
+  );
+}
+
+export function formatSqlLiteral(value: string | number | boolean | null, pgType: string): string {
+  if (value === null) return `NULL::${pgType}`;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_NON_FINITE_LITERAL",
+        `Non-finite numeric literal rejected: ${value}`,
+      );
+    }
+    return String(value);
+  }
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+export function quoteDoubleIdent(name: string): string {
+  if (UTF8.encode(name).length > MAX_PG_IDENT_BYTES) {
+    throw new PgCanonInvariantError(
+      "PGCANON_ALIAS_TOO_LONG",
+      `JSON/column alias "${name}" exceeds 63-byte PostgreSQL identifier limit`,
+    );
+  }
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: ExprPosition): string {
+  assertValidCodec(node.codec, `expr(${node.kind})`);
+
+  switch (node.kind) {
+    case "col": {
+      assertSqlIdentifier(node.tableAlias, "tableAlias");
+      assertSqlIdentifier(node.columnName, "columnName");
+      assertVisibleToAccess(node, ctx.scope, position);
+      return `${node.tableAlias}.${node.columnName}`;
+    }
+
+    case "param": {
+      const encoded = node.value === null ? null : node.codec.encode(node.value);
+      return ctx.params.add(encoded, node.codec.pgType, node.sensitive);
+    }
+
+    case "literal": {
+      return formatSqlLiteral(node.value, node.codec.pgType);
+    }
+
+    case "binary": {
+      const leftSql = formatExpr(node.left, ctx, "predicate");
+      const rightSql = formatExpr(node.right, ctx, "predicate");
+      return `(${leftSql} ${node.op} ${rightSql})`;
+    }
+
+    case "unary": {
+      const inner = formatExpr(node.operand, ctx, "predicate");
+      if (node.op === "NOT") {
+        return `(NOT ${inner})`;
+      }
+      return `(${inner} ${node.op})`;
+    }
+
+    case "logic": {
+      if (node.operands.length === 0) {
+        return node.op === "AND" ? "true" : "false";
+      }
+      const parts = node.operands.map((op) => formatExpr(op, ctx, "predicate"));
+      return parts.length === 1 && parts[0] !== undefined
+        ? parts[0]
+        : `(${parts.join(` ${node.op} `)})`;
+    }
+
+    case "anyArray": {
+      const leftSql = formatExpr(node.left, ctx, "predicate");
+      const encoded = node.values.map((v) => {
+        if (v === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_UNDEFINED_PARAM",
+            "Undefined element inside expr.anyArray()",
+          );
+        }
+        return node.itemCodec.encode(v);
+      });
+      const paramSql = ctx.params.add(encoded, `${node.itemCodec.pgType}[]`, node.sensitive);
+      return `(${leftSql} = ANY(${paramSql}))`;
+    }
+
+    case "tupleCmp": {
+      const leftSql = node.left.map((e) => formatExpr(e, ctx, "predicate")).join(", ");
+      const rightSql = node.right.map((e) => formatExpr(e, ctx, "predicate")).join(", ");
+      return `((${leftSql}) ${node.op} (${rightSql}))`;
+    }
+
+    case "collate": {
+      if (node.target.codec.pgType !== "text") {
+        throw new PgCanonInvariantError(
+          "PGCANON_COLLATE_NON_TEXT",
+          `COLLATE "C" is permitted on text expressions only, got "${node.target.codec.pgType}"`,
+        );
+      }
+      return `${formatExpr(node.target, ctx, position)} COLLATE "C"`;
+    }
+
+    case "now": {
+      return "pg_catalog.now()";
+    }
+
+    case "coalesce": {
+      const targetSql = formatExpr(node.target, ctx, "predicate");
+      const fallbackSql = formatExpr(node.fallback, ctx, "predicate");
+      return `coalesce(${targetSql}, ${fallbackSql})`;
+    }
+
+    case "agg": {
+      const inner =
+        node.target === null
+          ? "*"
+          : `${node.distinct ? "DISTINCT " : ""}${formatExpr(node.target, ctx, "predicate")}`;
+      const call = `pg_catalog.${node.fn}(${inner})`;
+      return node.castPgType !== undefined ? `(${call})::${node.castPgType}` : call;
+    }
+
+    case "exists": {
+      const tbl = ctx.graph.tables[node.tableName];
+      if (tbl === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_TABLE",
+          `Unknown table "${node.tableName}" in expr.exists`,
+        );
+      }
+      assertSqlIdentifier(node.tableAlias, "exists.alias");
+      const needsScope =
+        tbl.scope.kind === "tenant" ||
+        tbl.scope.kind === "principal" ||
+        tbl.scope.kind === "system";
+      if (needsScope && node.scopePredicate === null) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MISSING_SCOPE_PREDICATE",
+          `Scoped table "${tbl.name}" inside EXISTS (${node.tableAlias}) is missing a compiled visibility predicate`,
+        );
+      }
+      const userWhere = formatExpr(node.where, ctx, "predicate");
+      const combined =
+        node.scopePredicate !== null
+          ? `${formatExpr(node.scopePredicate, ctx, "predicate")} AND ${userWhere}`
+          : userWhere;
+      return `EXISTS (SELECT 1 FROM ${tbl.schema}.${tbl.name} ${node.tableAlias} WHERE ${combined})`;
+    }
+
+    case "inSetFunction": {
+      assertQualifiedFunctionName(node.functionName);
+      assertSqlIdentifier(node.returnColumn, "inSetFunction.returnColumn");
+      const leftSql = formatExpr(node.left, ctx, "predicate");
+      const argsSql = node.args.map((a) => formatExpr(a, ctx, "predicate")).join(", ");
+      return `(${leftSql} = ANY(ARRAY(SELECT ${node.returnColumn} FROM ${node.functionName}(${argsSql}))))`;
+    }
+
+    case "scalarSubquery": {
+      const tbl = ctx.graph.tables[node.tableName];
+      if (tbl === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_TABLE",
+          `Unknown table "${node.tableName}" in expr.scalarSubquery`,
+        );
+      }
+      assertSqlIdentifier(node.tableAlias, "scalarSubquery.alias");
+      const needsScope =
+        tbl.scope.kind === "tenant" ||
+        tbl.scope.kind === "principal" ||
+        tbl.scope.kind === "system";
+      if (needsScope && node.scopePredicate === null) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MISSING_SCOPE_PREDICATE",
+          `Scoped table "${tbl.name}" inside scalar subquery (${node.tableAlias}) is missing a compiled visibility predicate`,
+        );
+      }
+      const selSql = formatExpr(node.selectExpr, ctx, "predicate");
+      const userWhere = formatExpr(node.where, ctx, "predicate");
+      const combined =
+        node.scopePredicate !== null
+          ? `${formatExpr(node.scopePredicate, ctx, "predicate")} AND ${userWhere}`
+          : userWhere;
+      return `(SELECT ${selSql} FROM ${tbl.schema}.${tbl.name} ${node.tableAlias} WHERE ${combined})`;
+    }
+
+    case "rawSql": {
+      let sql = "";
+      for (let i = 0; i < node.fragments.length; i += 1) {
+        sql += node.fragments[i] ?? "";
+        const interp = node.interpolations[i];
+        if (interp !== undefined) {
+          sql += formatExpr(interp, ctx, "predicate");
+        }
+      }
+      return `(${sql.trim()})`;
+    }
+
+    default:
+      return assertNever(node);
+  }
+}
+
+/**
+ * Formats a projected output expression, applying top-level or JSON codec SQL
+ * wrapping AND emitting SQL role masks for `visibleTo`-gated columns.
+ */
+export function formatProjectedExpr(
+  node: AnyExprNode,
+  ctx: FormatContext,
+  target: "topLevel" | "json",
+): string {
+  const baseSql = formatExpr(node, ctx, "select");
+  const codecWrapped =
+    target === "topLevel" ? node.codec.sqlExpr(baseSql) : node.codec.sqlJsonExpr(baseSql);
+
+  if (node.kind === "col" && node.allowedRoles !== undefined) {
+    const { needsSqlMask, maskRoles } = assertVisibleToAccess(node, ctx.scope, "select");
+    if (needsSqlMask) {
+      const rolesSql = maskRoles.map((r) => `'${r.replaceAll("'", "''")}'`).join(", ");
+      return `CASE WHEN (SELECT app.actor_role()) = ANY(ARRAY[${rolesSql}]::text[]) THEN ${codecWrapped} ELSE NULL END`;
+    }
+  }
+  return codecWrapped;
+}
+
+export function formatOrderBy(orderBy: readonly OrderBySpec[], ctx: FormatContext): string {
+  return orderBy
+    .map((item) => {
+      const exprSql = formatExpr(item.expr, ctx, "predicate");
+      const nullsSql = item.nulls !== undefined ? ` NULLS ${item.nulls}` : "";
+      return `${exprSql} ${item.direction}${nullsSql}`;
+    })
+    .join(", ");
+}
+
+export interface JsonObjectField {
+  readonly key: string;
+  readonly sql: string;
+}
+
+/**
+ * Formats a PostgreSQL JSON object expression, automatically switching to
+ * `pg_catalog.to_json((SELECT pgcanon_row FROM (SELECT ...) pgcanon_row))`
+ * when the field count exceeds 50 (avoiding PG's 100-arg function limit while
+ * preserving declared key order).
+ */
+export function formatJsonObject(fields: readonly JsonObjectField[]): string {
+  if (fields.length > WIDE_JSON_OBJECT_THRESHOLD) {
+    const selectList = fields.map((f) => `${f.sql} AS ${quoteDoubleIdent(f.key)}`).join(", ");
+    return `pg_catalog.to_json((SELECT pgcanon_row FROM (SELECT ${selectList}) pgcanon_row))`;
+  }
+  const args = fields.map((f) => `'${f.key.replaceAll("'", "''")}', ${f.sql}`).join(", ");
+  return `pg_catalog.json_build_object(${args})`;
+}

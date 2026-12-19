@@ -1,0 +1,435 @@
+/**
+ * Core invariant: Pure `strategy: "batched"` SQL compiler for `Projection`.
+ * Emits 1 root query plus 1 `= ANY($n::type[])` query per `many` child branch
+ * (intended for `REPEATABLE READ READ ONLY`), stitching child rows onto parents
+ * in JS through the exact same `PgCodec`s so `batched` and `lateral` return
+ * bit-for-bit identical values.
+ */
+
+import type { ResolvedProjectionTree } from "./compile-projection-lateral.js";
+import { PgCanonInvariantError } from "./errors.js";
+import { expr } from "./expr.js";
+import {
+  AliasRegistry,
+  assertSqlIdentifier,
+  type FormatContext,
+  formatExpr,
+  formatJsonObject,
+  formatOrderBy,
+  formatProjectedExpr,
+  type JsonObjectField,
+  ParamCollector,
+  quoteDoubleIdent,
+} from "./format-sql.js";
+import {
+  buildSoftArchivePredicate,
+  buildTableScopePredicate,
+  decodeExprJson,
+  decodeExprTopLevel,
+  formatJoinOnClause,
+  type ResolvedJoin,
+  resolveOneJoins,
+  resolveRelation,
+  weaveExprScopes,
+} from "./projection-scope.js";
+import type { AnyTableDef } from "./types/graph-types.js";
+import type {
+  CompiledBatchedBranchPlan,
+  CompiledBatchedPlan,
+  CompiledSqlQuery,
+  GroupFieldNode,
+  ManyFieldNode,
+  SelectFieldNode,
+  SelectShape,
+} from "./types/projection-types.js";
+
+function buildJoinClauses(joins: readonly ResolvedJoin[], ctx: FormatContext): readonly string[] {
+  return joins.map((j) => {
+    const onParts = [formatJoinOnClause(j)];
+    if (j.scopePredicate !== null) {
+      onParts.push(formatExpr(j.scopePredicate, ctx, "predicate"));
+    }
+    if (j.archivePredicate !== null) {
+      onParts.push(formatExpr(j.archivePredicate, ctx, "predicate"));
+    }
+    return `${j.joinType} JOIN ${j.targetTable.schema}.${j.targetTable.name} ${j.alias} ON ${onParts.join(" AND ")}`;
+  });
+}
+
+function formatGroupJsonForBatch(
+  group: GroupFieldNode<SelectShape, boolean>,
+  ctx: FormatContext,
+  tree: ResolvedProjectionTree,
+): string {
+  const fields: JsonObjectField[] = [];
+  for (const [k, f] of Object.entries(group.fields)) {
+    if (f.kind === "group") {
+      fields.push({ key: k, sql: formatGroupJsonForBatch(f, ctx, tree) });
+    } else if (f.kind === "many" || f.kind === "one") {
+      throw new PgCanonInvariantError(
+        "PGCANON_BATCHED_NESTED_UNSUPPORTED",
+        `Nested "${f.kind}" inside group is unsupported in batched projection`,
+      );
+    } else {
+      const woven = weaveExprScopes(f, tree.graph, tree.scope, tree.runtimeCtx);
+      fields.push({ key: k, sql: formatProjectedExpr(woven, ctx, "json") });
+    }
+  }
+  const objSql = formatJsonObject(fields);
+  if (group.presenceExpr === null) return objSql;
+  const presSql = formatExpr(
+    weaveExprScopes(group.presenceExpr, tree.graph, tree.scope, tree.runtimeCtx),
+    ctx,
+    "predicate",
+  );
+  return `CASE WHEN ${presSql} IS NULL THEN NULL ELSE ${objSql} END`;
+}
+
+function decodeJsonGroup(shape: SelectShape, raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(shape)) {
+    const v = obj[key];
+    if (field.kind === "group" || field.kind === "one") {
+      out[key] = v === null || v === undefined ? null : decodeJsonGroup(field.fields, v);
+    } else if (field.kind === "many") {
+      out[key] = [];
+    } else {
+      out[key] = decodeExprJson(field, v);
+    }
+  }
+  return out;
+}
+
+function compileChildBranch(
+  fieldKey: string,
+  manyNode: ManyFieldNode<SelectShape>,
+  tree: ResolvedProjectionTree,
+  parentKeyCols: readonly string[],
+): CompiledBatchedBranchPlan {
+  const rel = resolveRelation(tree.graph, tree.rootTable.name, manyNode.relation, "many");
+  const childTable: AnyTableDef | undefined = tree.graph.tables[rel.toTable];
+  if (childTable === undefined) {
+    throw new PgCanonInvariantError("PGCANON_UNKNOWN_TABLE", `Unknown table "${rel.toTable}"`);
+  }
+
+  const parentJoinKeyIndices = rel.fromColumns.map((fc) => {
+    const idx = parentKeyCols.indexOf(fc);
+    if (idx < 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_BATCHED_KEY_MISSING",
+        `Parent join column "${fc}" missing for batched branch "${fieldKey}"`,
+      );
+    }
+    return idx;
+  });
+
+  const childFkColumnAliases = rel.toColumns.map((_tc, i) => `__pgcanon_fk_${i}`);
+  const colMapping: { readonly key: string; readonly field: SelectFieldNode }[] = [];
+  for (const [k, f] of Object.entries(manyNode.fields)) {
+    if (f.kind === "many" || f.kind === "one") {
+      throw new PgCanonInvariantError(
+        "PGCANON_BATCHED_NESTED_UNSUPPORTED",
+        `Use joins + group(...) for nested one-relations or strategy: "lateral" for nested "${f.kind}" in batched branch "${fieldKey}"`,
+      );
+    }
+    colMapping.push({ key: k, field: f });
+  }
+
+  return {
+    fieldKey,
+    relationName: manyNode.relation,
+    parentJoinKeyIndices,
+    childFkColumnAliases,
+
+    buildChildQuery(parentRows): CompiledSqlQuery | null {
+      if (parentRows.length === 0) return null;
+
+      const aliases = new AliasRegistry();
+      const params = new ParamCollector();
+      const ctx: FormatContext = {
+        graph: tree.graph,
+        scope: tree.scope,
+        params,
+        aliases,
+      };
+      const childAlias = aliases.register(manyNode.alias, `batched:${fieldKey}`);
+      const { joins } = resolveOneJoins(
+        tree.graph,
+        childTable,
+        childAlias,
+        manyNode.joins,
+        tree.scope,
+        tree.runtimeCtx,
+        aliases,
+      );
+
+      const whereParts: string[] = [];
+      const scopePred = buildTableScopePredicate(
+        childTable,
+        childAlias,
+        tree.scope,
+        tree.runtimeCtx,
+      );
+      const archPred = buildSoftArchivePredicate(
+        childTable,
+        childAlias,
+        manyNode.includeArchived ?? false,
+      );
+      if (scopePred !== null) whereParts.push(formatExpr(scopePred, ctx, "predicate"));
+      if (archPred !== null) whereParts.push(formatExpr(archPred, ctx, "predicate"));
+      if (manyNode.where !== undefined) {
+        whereParts.push(
+          formatExpr(
+            weaveExprScopes(manyNode.where, tree.graph, tree.scope, tree.runtimeCtx),
+            ctx,
+            "predicate",
+          ),
+        );
+      }
+
+      // Bind distinct parent join key values using `= ANY($n::<type>[])` on the discriminating key column(s).
+      for (let i = 0; i < rel.toColumns.length; i += 1) {
+        const toCol = rel.toColumns[i];
+        const parentKeyIdx = parentJoinKeyIndices[i];
+        if (toCol === undefined || parentKeyIdx === undefined) continue;
+        // Skip redundant tenant_id ANY when tenant_id = $1::uuid is already woven for single-tenant scopes.
+        if (
+          toCol === "tenant_id" &&
+          (tree.scope.kind === "tenant" ||
+            tree.scope.kind === "system" ||
+            tree.scope.kind === "share")
+        ) {
+          continue;
+        }
+        const colDef = childTable.columns[toCol];
+        if (colDef === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_UNKNOWN_COLUMN",
+            `Unknown child FK column "${childTable.name}.${toCol}"`,
+          );
+        }
+        const pColAlias = `__pgcanon_pk_${parentKeyIdx}`;
+        const distinctValues = [
+          ...new Set(
+            parentRows
+              .map((r) => r[pColAlias])
+              .filter((v): v is string => v !== null && v !== undefined),
+          ),
+        ];
+        if (distinctValues.length === 0) return null;
+        const paramSql = params.add(distinctValues, `${colDef.codec.pgType}[]`, false);
+        whereParts.push(`${childAlias}.${assertSqlIdentifier(toCol, "fkCol")} = ANY(${paramSql})`);
+      }
+
+      const selectParts: string[] = [];
+      for (let i = 0; i < rel.toColumns.length; i += 1) {
+        const tc = rel.toColumns[i];
+        const fkAlias = childFkColumnAliases[i];
+        if (tc === undefined || fkAlias === undefined) continue;
+        selectParts.push(
+          `${childAlias}.${assertSqlIdentifier(tc, "fkCol")}::text AS ${quoteDoubleIdent(fkAlias)}`,
+        );
+      }
+      for (const item of colMapping) {
+        const quoted = quoteDoubleIdent(item.key);
+        if (item.field.kind === "group") {
+          const jsonSql = formatGroupJsonForBatch(item.field, ctx, tree);
+          selectParts.push(`(${jsonSql})::text AS ${quoted}`);
+        } else if (item.field.kind !== "many" && item.field.kind !== "one") {
+          const woven = weaveExprScopes(item.field, tree.graph, tree.scope, tree.runtimeCtx);
+          selectParts.push(`${formatProjectedExpr(woven, ctx, "topLevel")} AS ${quoted}`);
+        }
+      }
+
+      const joinClauses = buildJoinClauses(joins, ctx);
+      const orderBySql =
+        manyNode.orderBy.length > 0 ? `ORDER BY ${formatOrderBy(manyNode.orderBy, ctx)}` : "";
+
+      const sqlLines = [
+        `/* pgcanon:op=${tree.name}.batched.${fieldKey} */`,
+        "SELECT",
+        `  ${selectParts.join(",\n  ")}`,
+        `FROM ${childTable.schema}.${childTable.name} ${childAlias}`,
+        ...joinClauses,
+        `WHERE ${whereParts.join(" AND ")}`,
+        ...(orderBySql !== "" ? [orderBySql] : []),
+      ];
+
+      return {
+        label: `${tree.name}.batched.${fieldKey}`,
+        sql: sqlLines.join("\n"),
+        params: params.params,
+        redactedParams: params.redactedParams,
+      };
+    },
+
+    decodeChildRow(row) {
+      const out: Record<string, unknown> = {};
+      for (const item of colMapping) {
+        const raw = row[item.key] ?? null;
+        if (item.field.kind === "group") {
+          out[item.key] = raw === null ? null : decodeJsonGroup(item.field.fields, JSON.parse(raw));
+        } else if (item.field.kind !== "many" && item.field.kind !== "one") {
+          out[item.key] = decodeExprTopLevel(item.field, raw);
+        }
+      }
+      return out;
+    },
+  };
+}
+
+export function compileBatchedProjection<TOutput>(
+  tree: ResolvedProjectionTree,
+  aliases: AliasRegistry,
+): CompiledBatchedPlan<TOutput> {
+  const params = new ParamCollector();
+  const ctx: FormatContext = {
+    graph: tree.graph,
+    scope: tree.scope,
+    params,
+    aliases,
+  };
+
+  // Collect all unique parent join key columns required by `many` child branches.
+  const parentKeyCols: string[] = [];
+  const manyFields: { readonly key: string; readonly node: ManyFieldNode<SelectShape> }[] = [];
+  const rootScalarFields: { readonly key: string; readonly field: SelectFieldNode }[] = [];
+
+  for (const [key, field] of Object.entries(tree.shape)) {
+    if (field.kind === "many") {
+      const rel = resolveRelation(tree.graph, tree.rootTable.name, field.relation, "many");
+      for (const fc of rel.fromColumns) {
+        if (!parentKeyCols.includes(fc)) {
+          parentKeyCols.push(fc);
+        }
+      }
+      manyFields.push({ key, node: field });
+    } else if (field.kind === "one") {
+      throw new PgCanonInvariantError(
+        "PGCANON_BATCHED_NESTED_UNSUPPORTED",
+        `Use joins + group(...) for root one-relations in batched mode ("${key}")`,
+      );
+    } else {
+      rootScalarFields.push({ key, field });
+    }
+  }
+
+  const rootScopePred = buildTableScopePredicate(
+    tree.rootTable,
+    tree.rootAlias,
+    tree.scope,
+    tree.runtimeCtx,
+  );
+  const rootArchPred = buildSoftArchivePredicate(
+    tree.rootTable,
+    tree.rootAlias,
+    tree.includeArchived,
+  );
+  const wovenReadPolicy =
+    tree.readPolicy !== undefined
+      ? weaveExprScopes(tree.readPolicy, tree.graph, tree.scope, tree.runtimeCtx)
+      : undefined;
+  const wovenWhere =
+    tree.where !== undefined
+      ? weaveExprScopes(tree.where, tree.graph, tree.scope, tree.runtimeCtx)
+      : undefined;
+  const rootPred = expr.and(rootScopePred, rootArchPred, wovenReadPolicy, wovenWhere);
+  const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, ctx, "predicate") : "true";
+  const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
+  const rootOrderBySql =
+    tree.orderBy.length > 0 ? `ORDER BY ${formatOrderBy(tree.orderBy, ctx)}` : "";
+  const effectiveLimit = tree.cardinality === "one" ? 1 : tree.limit;
+  const limitSql =
+    effectiveLimit !== undefined ? `LIMIT ${params.add(effectiveLimit, "int", false)}` : "";
+
+  const selectClauses: string[] = [];
+  for (let i = 0; i < parentKeyCols.length; i += 1) {
+    const colName = parentKeyCols[i];
+    if (colName === undefined) continue;
+    selectClauses.push(
+      `${tree.rootAlias}.${assertSqlIdentifier(colName, "pkCol")}::text AS ${quoteDoubleIdent(`__pgcanon_pk_${i}`)}`,
+    );
+  }
+  for (const item of rootScalarFields) {
+    const quoted = quoteDoubleIdent(item.key);
+    if (item.field.kind === "group") {
+      const jsonSql = formatGroupJsonForBatch(item.field, ctx, tree);
+      selectClauses.push(`(${jsonSql})::text AS ${quoted}`);
+    } else if (item.field.kind !== "many" && item.field.kind !== "one") {
+      const woven = weaveExprScopes(item.field, tree.graph, tree.scope, tree.runtimeCtx);
+      selectClauses.push(`${formatProjectedExpr(woven, ctx, "topLevel")} AS ${quoted}`);
+    }
+  }
+
+  const rootSqlLines = [
+    `/* pgcanon:op=${tree.name}.batched.root */`,
+    "SELECT",
+    `  ${selectClauses.join(",\n  ")}`,
+    `FROM ${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`,
+    ...rootJoinClauses,
+    `WHERE ${rootWhereSql}`,
+    ...(rootOrderBySql !== "" ? [rootOrderBySql] : []),
+    ...(limitSql !== "" ? [limitSql] : []),
+  ];
+
+  const branches = manyFields.map((m) => compileChildBranch(m.key, m.node, tree, parentKeyCols));
+
+  return {
+    strategy: "batched",
+    operation: tree.name,
+    rootQuery: {
+      label: `${tree.name}.batched.root`,
+      sql: rootSqlLines.join("\n"),
+      params: params.params,
+      redactedParams: params.redactedParams,
+    },
+    branches,
+    stitch(rootRows, branchRowsByField) {
+      // Index decoded child rows per branch by composite key string.
+      const groupedByBranch = new Map<string, Map<string, unknown[]>>();
+      for (const branch of branches) {
+        const rawChildren = branchRowsByField[branch.fieldKey] ?? [];
+        const byKey = new Map<string, unknown[]>();
+        for (const childRow of rawChildren) {
+          const compositeKey = branch.childFkColumnAliases
+            .map((a) => childRow[a] ?? "")
+            .join("\u0000");
+          let list = byKey.get(compositeKey);
+          if (list === undefined) {
+            list = [];
+            byKey.set(compositeKey, list);
+          }
+          list.push(branch.decodeChildRow(childRow));
+        }
+        groupedByBranch.set(branch.fieldKey, byKey);
+      }
+
+      const decoded = rootRows.map((row) => {
+        const out: Record<string, unknown> = {};
+        for (const item of rootScalarFields) {
+          const raw = row[item.key] ?? null;
+          if (item.field.kind === "group") {
+            out[item.key] =
+              raw === null ? null : decodeJsonGroup(item.field.fields, JSON.parse(raw));
+          } else if (item.field.kind !== "many" && item.field.kind !== "one") {
+            out[item.key] = decodeExprTopLevel(item.field, raw);
+          }
+        }
+        for (const branch of branches) {
+          const compositeKey = branch.parentJoinKeyIndices
+            .map((idx) => row[`__pgcanon_pk_${idx}`] ?? "")
+            .join("\u0000");
+          out[branch.fieldKey] = groupedByBranch.get(branch.fieldKey)?.get(compositeKey) ?? [];
+        }
+        return out;
+      });
+
+      if (tree.cardinality === "one") {
+        return decoded[0] as unknown as TOutput;
+      }
+      return decoded as unknown as TOutput;
+    },
+  };
+}

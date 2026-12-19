@@ -1,0 +1,225 @@
+/**
+ * Core invariant: Compact, pure, zero-`Proxy` typed expression AST nodes shared
+ * by the `Projection` and `Transition` compilers. Every expression carries an
+ * explicit registered `PgCodec` (never untyped `sql<T>`), and column nodes carry
+ * `visibleTo` metadata so AST assertions fail closed before SQL formatting.
+ */
+
+import type { AnyPgCodec, PgCodec } from "./codecs.js";
+
+export interface ColumnExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "col";
+  readonly tableAlias: string;
+  readonly tableName: string;
+  readonly columnName: string;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+  readonly allowedRoles?: readonly string[] | undefined;
+}
+
+export interface ParamExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "param";
+  readonly value: TValue;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly sensitive: boolean;
+  readonly nullable: boolean;
+}
+
+export interface LiteralExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "literal";
+  readonly value: string | number | boolean | null;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export interface BinaryExprNode {
+  readonly kind: "binary";
+  readonly op: "=" | "<>" | "<" | "<=" | ">" | ">=";
+  readonly left: AnyExprNode;
+  readonly right: AnyExprNode;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface UnaryExprNode {
+  readonly kind: "unary";
+  readonly op: "IS NULL" | "IS NOT NULL" | "NOT";
+  readonly operand: AnyExprNode;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface LogicExprNode {
+  readonly kind: "logic";
+  readonly op: "AND" | "OR";
+  readonly operands: readonly AnyExprNode[];
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface AnyArrayExprNode {
+  readonly kind: "anyArray";
+  readonly left: AnyExprNode;
+  readonly values: readonly unknown[];
+  readonly itemCodec: AnyPgCodec;
+  readonly sensitive: boolean;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface TupleCmpExprNode {
+  readonly kind: "tupleCmp";
+  readonly op: "<" | ">" | "<=" | ">=";
+  readonly left: readonly AnyExprNode[];
+  readonly right: readonly AnyExprNode[];
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface CollateExprNode {
+  readonly kind: "collate";
+  readonly target: AnyExprNode;
+  readonly collation: "C";
+  readonly codec: PgCodec<string, string>;
+  readonly nullable: boolean;
+}
+
+export interface NowExprNode {
+  readonly kind: "now";
+  readonly codec: PgCodec<string, string>;
+  readonly nullable: false;
+}
+
+export interface CoalesceExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "coalesce";
+  readonly target: AnyExprNode;
+  readonly fallback: AnyExprNode;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export interface AggregateExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "agg";
+  readonly fn: "count" | "sum" | "min" | "max";
+  readonly target: AnyExprNode | null;
+  readonly distinct: boolean;
+  readonly castPgType?: string | undefined;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export interface ExistsExprNode {
+  readonly kind: "exists";
+  readonly tableName: string;
+  readonly tableAlias: string;
+  readonly where: AnyExprNode;
+  readonly scopePredicate: AnyExprNode | null;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface InSetFunctionExprNode {
+  readonly kind: "inSetFunction";
+  readonly left: AnyExprNode;
+  readonly functionName: string;
+  readonly returnColumn: string;
+  readonly args: readonly AnyExprNode[];
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface ScalarSubqueryExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "scalarSubquery";
+  readonly tableName: string;
+  readonly tableAlias: string;
+  readonly selectExpr: AnyExprNode;
+  readonly where: AnyExprNode;
+  readonly scopePredicate: AnyExprNode | null;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export interface RawSqlExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "rawSql";
+  readonly fragments: readonly string[];
+  readonly interpolations: readonly AnyExprNode[];
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export type ExprNode<TValue = unknown, TWire = unknown> =
+  | ColumnExprNode<TValue, TWire>
+  | ParamExprNode<TValue, TWire>
+  | LiteralExprNode<TValue, TWire>
+  | BinaryExprNode
+  | UnaryExprNode
+  | LogicExprNode
+  | AnyArrayExprNode
+  | TupleCmpExprNode
+  | CollateExprNode
+  | NowExprNode
+  | CoalesceExprNode<TValue, TWire>
+  | AggregateExprNode<TValue, TWire>
+  | ExistsExprNode
+  | InSetFunctionExprNode
+  | ScalarSubqueryExprNode<TValue, TWire>
+  | RawSqlExprNode<TValue, TWire>;
+
+export type AnyExprNode =
+  | ColumnExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | ParamExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | LiteralExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | BinaryExprNode
+  | UnaryExprNode
+  | LogicExprNode
+  | AnyArrayExprNode
+  | TupleCmpExprNode
+  | CollateExprNode
+  | NowExprNode
+  | CoalesceExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | AggregateExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | ExistsExprNode
+  | InSetFunctionExprNode
+  | ScalarSubqueryExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | RawSqlExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >;
+
+export interface OrderBySpec {
+  readonly expr: AnyExprNode;
+  readonly direction: "ASC" | "DESC";
+  readonly nulls?: "FIRST" | "LAST" | undefined;
+}

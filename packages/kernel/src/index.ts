@@ -1,3 +1,24 @@
+export type {
+  AggregateExprNode,
+  AnyArrayExprNode,
+  AnyExprNode,
+  BinaryExprNode,
+  CoalesceExprNode,
+  CollateExprNode,
+  ColumnExprNode,
+  ExistsExprNode,
+  ExprNode,
+  InSetFunctionExprNode,
+  LiteralExprNode,
+  LogicExprNode,
+  NowExprNode,
+  OrderBySpec,
+  ParamExprNode,
+  RawSqlExprNode,
+  ScalarSubqueryExprNode,
+  TupleCmpExprNode,
+  UnaryExprNode,
+} from "./ast.js";
 export {
   assertCanonicalPgInstant,
   CANONICAL_FINGERPRINT_VERSION,
@@ -20,8 +41,8 @@ export type {
   CatalogViewInfo,
 } from "./catalog-introspect.js";
 export { introspectCatalog } from "./catalog-introspect.js";
-export type { PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
-export { codecs } from "./codecs.js";
+export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
+export { assertValidCodec, codecs, isPgCodec } from "./codecs.js";
 export type {
   PgConnection,
   PgDriver,
@@ -44,8 +65,34 @@ export {
   isPgDatabaseError,
   PgCanonInvariantError,
 } from "./errors.js";
+export type {
+  ReadTraceEvent,
+  RunAllEntries,
+  RunAllEntry,
+  RunAllOutput,
+  RunReadOptions,
+  RunReadResult,
+  ScopeEntryResult,
+} from "./exec-read.js";
+export { enterScopeOnConn, run, runAll } from "./exec-read.js";
+export type { KeysetKeySpec, TableColumnRefs } from "./expr.js";
+export { expr, makeTableRefs } from "./expr.js";
+export {
+  AliasRegistry,
+  assertSqlIdentifier,
+  formatJsonObject,
+  WIDE_JSON_OBJECT_THRESHOLD,
+} from "./format-sql.js";
 export type { ColumnBuilder, DefineTableInput, GraphBuilder } from "./graph.js";
 export { col, defineGraph, defineTable, validateGraph } from "./graph.js";
+export type {
+  BranchContext,
+  DefineProjectionSpec,
+  GroupBuilderFn,
+  JoinedColsMap,
+  SelectBranchContext,
+} from "./projection.js";
+export { defineProjection } from "./projection.js";
 export type {
   AnyScope,
   InviteScope,
@@ -101,6 +148,39 @@ export type {
   ViewSpec,
   WriteSurfaceOf,
 } from "./types/graph-types.js";
+export type {
+  AnyProjection,
+  CompiledBatchedBranchPlan,
+  CompiledBatchedPlan,
+  CompiledLateralPlan,
+  CompiledProjectionPlan,
+  CompiledSqlQuery,
+  FieldOutput,
+  FieldWire,
+  GroupFieldNode,
+  JoinSpec,
+  ManyFieldNode,
+  OneFieldNode,
+  Projection,
+  ProjectionCardinality,
+  ProjectionOutput,
+  ProjectionRowOutput,
+  ProjectionRowWire,
+  ProjectionStrategy,
+  ProjectionWire,
+  ScopedColumnRefs,
+  ScopeRuntimeContext,
+  SelectFieldNode,
+  SelectShape,
+} from "./types/projection-types.js";
+export type {
+  InferStandardInput,
+  InferStandardOutput,
+  StandardSchemaIssue,
+  StandardSchemaResult,
+  StandardSchemaV1,
+} from "./types/standard-schema.js";
+export { validateStandardSchema } from "./types/standard-schema.js";
 export type {
   PgInstant,
   ReadFailure,
