@@ -1,0 +1,1668 @@
+/**
+ * Core invariant: Self-contained, zero-extension PostgreSQL 18+ bootstrap DDL
+ * (`emitKernelBootstrapSql`) for any `pgcanon` application — emitting the full
+ * role topology, session/timeout pinning, schema & default-ACL lockdown,
+ * owner-only secret tables with nested SHA-256 keyed digests, secret rotation,
+ * unforgeable scope accessors & proof verifiers, guest/actor/worker entrypoints,
+ * rollback-proof 2-step system audit custody, canonical instant / SHA-256 /
+ * append-only helpers, `system_access_log`, and `command_receipts`. Also exports
+ * `verifyKernelRuntimeContract` to verify live PG 18 catalogs match the contract.
+ */
+
+import { parsePgBool, parsePgTextArray } from "./catalog-types.js";
+import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
+import { PgCanonInvariantError } from "./errors.js";
+import { assertSqlIdentifier } from "./format-sql.js";
+import type { VerifyDiagnostic } from "./verify-checks-security.js";
+
+export interface KernelBootstrapPasswords {
+  readonly migrator?: string;
+  readonly appWeb?: string;
+  readonly appWorker?: string;
+}
+
+export interface KernelBootstrapOptions {
+  /** Schema holding kernel helpers, entry functions, and secret tables (default `"app"`). */
+  readonly schema?: string;
+  /** Schema holding `system_access_log` and `command_receipts` (default `"public"`). */
+  readonly tableSchema?: string;
+  /** Optional passwords for the three `LOGIN` roles (safe dev defaults when omitted). */
+  readonly passwords?: KernelBootstrapPasswords;
+  /** Optional schema-qualified tenants table (e.g. `"public.tenants"`) for FK and audit checks. */
+  readonly tenantsTable?: string;
+  /** Optional schema-qualified actors table (e.g. `"public.world_actors"`) verified in `enter_actor`. */
+  readonly actorsTable?: string;
+  /** Emit `system_access_log`, `command_receipts`, triggers, RLS, and retention RPCs (default `true`). */
+  readonly includeSystemTables?: boolean;
+  /** Grant `search_owner` `NOLOGIN BYPASSRLS` (default `true`; false keeps it `NOBYPASSRLS`). */
+  readonly allowSearchOwnerBypassRls?: boolean;
+}
+
+export interface VerifyKernelContractOptions {
+  readonly schema?: string;
+  readonly tableSchema?: string;
+  readonly includeSystemTables?: boolean;
+  readonly allowSearchOwnerBypassRls?: boolean;
+}
+
+export interface VerifyKernelContractReport {
+  readonly ok: boolean;
+  readonly diagnostics: readonly VerifyDiagnostic[];
+}
+
+const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
+const DEFAULT_MIGRATOR_PASSWORD = "pgcanon_migrator";
+const DEFAULT_APP_WEB_PASSWORD = "pgcanon_app_web";
+const DEFAULT_APP_WORKER_PASSWORD = "pgcanon_app_worker";
+const SYSTEM_PIN_CLASS_ID = 1885823793; // 0x70676331 ('pgc1')
+
+function sqlLit(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function assertQualifiedTable(value: string, label: string): string {
+  if (!QUALIFIED_TABLE_RE.test(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_IDENT",
+      `Expected schema-qualified lowercase identifier for ${label}, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function roleEnsureSql(name: string, flags: string, password?: string): string {
+  const pwClause = password !== undefined ? ` PASSWORD ${sqlLit(password)}` : "";
+  return [
+    `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ${sqlLit(name)}) THEN`,
+    `    CREATE ROLE ${name} ${flags}${pwClause};`,
+    "  ELSE",
+    `    ALTER ROLE ${name} WITH ${flags}${pwClause};`,
+    "  END IF;",
+  ].join("\n");
+}
+
+function emitRolesAndSettingsSql(
+  passwords: Required<KernelBootstrapPasswords>,
+  searchBypass: boolean,
+): string {
+  const searchFlags = searchBypass ? "NOLOGIN BYPASSRLS" : "NOLOGIN NOBYPASSRLS";
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 1. Role Topology & Session/Timeout Pinning (PG 18+)",
+    "-- ---------------------------------------------------------------------------",
+    "DO $$",
+    "BEGIN",
+    roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator),
+    roleEnsureSql("app_web", "LOGIN NOBYPASSRLS", passwords.appWeb),
+    roleEnsureSql("app_worker", "LOGIN NOBYPASSRLS", passwords.appWorker),
+    roleEnsureSql("invariant_owner", "NOLOGIN NOBYPASSRLS"),
+    roleEnsureSql("audit_writer", "NOLOGIN NOBYPASSRLS"),
+    roleEnsureSql("retention_owner", "NOLOGIN NOBYPASSRLS"),
+    roleEnsureSql("purge_owner", "NOLOGIN NOBYPASSRLS"),
+    roleEnsureSql("search_owner", searchFlags),
+    "END",
+    "$$;",
+    "",
+    "ALTER ROLE app_web SET TimeZone = 'UTC';",
+    "ALTER ROLE app_web SET DateStyle = 'ISO, YMD';",
+    "ALTER ROLE app_web SET IntervalStyle = 'iso_8601';",
+    "ALTER ROLE app_web SET bytea_output = 'hex';",
+    "ALTER ROLE app_web SET extra_float_digits = 1;",
+    "ALTER ROLE app_web SET lock_timeout = '3s';",
+    "ALTER ROLE app_web SET statement_timeout = '10s';",
+    "ALTER ROLE app_web SET transaction_timeout = '30s';",
+    "ALTER ROLE app_web SET idle_in_transaction_session_timeout = '10s';",
+    "",
+    "ALTER ROLE app_worker SET TimeZone = 'UTC';",
+    "ALTER ROLE app_worker SET DateStyle = 'ISO, YMD';",
+    "ALTER ROLE app_worker SET IntervalStyle = 'iso_8601';",
+    "ALTER ROLE app_worker SET bytea_output = 'hex';",
+    "ALTER ROLE app_worker SET extra_float_digits = 1;",
+    "ALTER ROLE app_worker SET lock_timeout = '5s';",
+    "ALTER ROLE app_worker SET statement_timeout = '30s';",
+    "ALTER ROLE app_worker SET transaction_timeout = '60s';",
+    "ALTER ROLE app_worker SET idle_in_transaction_session_timeout = '15s';",
+    "",
+    "ALTER ROLE migrator SET TimeZone = 'UTC';",
+    "ALTER ROLE migrator SET DateStyle = 'ISO, YMD';",
+    "ALTER ROLE migrator SET IntervalStyle = 'iso_8601';",
+    "ALTER ROLE migrator SET bytea_output = 'hex';",
+    "ALTER ROLE migrator SET extra_float_digits = 1;",
+  ].join("\n");
+}
+
+function emitSchemasAndDefaultPrivilegesSql(s: string, ts: string): string {
+  const allRoles =
+    "migrator, app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner";
+  const schemaBlocks = [
+    ts === "public"
+      ? `ALTER SCHEMA public OWNER TO migrator;`
+      : `CREATE SCHEMA IF NOT EXISTS ${ts} AUTHORIZATION migrator;`,
+    `REVOKE ALL ON SCHEMA ${ts} FROM PUBLIC;`,
+    `GRANT USAGE ON SCHEMA ${ts} TO ${allRoles};`,
+    `GRANT CREATE ON SCHEMA ${ts} TO migrator;`,
+  ];
+  if (s !== ts) {
+    schemaBlocks.push(
+      "",
+      `CREATE SCHEMA IF NOT EXISTS ${s} AUTHORIZATION migrator;`,
+      `REVOKE ALL ON SCHEMA ${s} FROM PUBLIC;`,
+      `GRANT USAGE ON SCHEMA ${s} TO ${allRoles};`,
+      `GRANT CREATE ON SCHEMA ${s} TO migrator;`,
+    );
+  }
+  const fnOwners = [
+    "migrator",
+    "invariant_owner",
+    "audit_writer",
+    "retention_owner",
+    "purge_owner",
+    "search_owner",
+  ];
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 2. Schema Hygiene & Default Function EXECUTE Lockdown",
+    "-- ---------------------------------------------------------------------------",
+    ...schemaBlocks,
+    "",
+    ...fnOwners.map(
+      (owner) =>
+        `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;`,
+    ),
+  ].join("\n");
+}
+
+function emitCoreHelpersSql(s: string): string {
+  const accessorRoles =
+    "app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner";
+  const accessor = (name: string, ret: string, guc: string, cast = ""): string =>
+    [
+      `CREATE OR REPLACE FUNCTION ${s}.${name}()`,
+      `RETURNS ${ret}`,
+      "LANGUAGE sql",
+      "STABLE",
+      `SET search_path = pg_catalog, ${s}, pg_temp`,
+      "AS $$",
+      `  SELECT nullif(pg_catalog.current_setting(${sqlLit(guc)}, true), '')${cast};`,
+      "$$;",
+    ].join("\n");
+
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 3. Scope Accessors, Canonical Instant, SHA-256 & Append-Only Guard",
+    "-- ---------------------------------------------------------------------------",
+    "SET ROLE migrator;",
+    "",
+    accessor("scope_kind", "text", "app.scope_kind"),
+    "",
+    accessor("current_tenant_id", "uuid", "app.tenant_id", "::uuid"),
+    "",
+    accessor("current_user_id", "uuid", "app.user_id", "::uuid"),
+    "",
+    accessor("current_actor_id", "uuid", "app.actor_id", "::uuid"),
+    "",
+    accessor("actor_role", "text", "app.actor_role"),
+    "",
+    accessor("invite_id", "uuid", "app.invite_id", "::uuid"),
+    "",
+    accessor("share_proposal_id", "uuid", "app.share_proposal_id", "::uuid"),
+    "",
+    accessor("system_actor", "text", "app.system_actor"),
+    "",
+    accessor("system_audit_id", "uuid", "app.system_audit_id", "::uuid"),
+    "",
+    // Inlinable single-expression SQL function (no SET clause, no STRICT, STABLE):
+    // preserves SQLSTATE 22007 on ±infinity via an invalid timestamptz coercion.
+    `CREATE OR REPLACE FUNCTION ${s}.canonical_instant(p_ts timestamptz)`,
+    "RETURNS text",
+    "LANGUAGE sql",
+    "STABLE",
+    "AS $$",
+    "  SELECT CASE",
+    "    WHEN p_ts IS NULL THEN NULL::pg_catalog.text",
+    "    WHEN pg_catalog.isfinite(p_ts)",
+    "      THEN pg_catalog.to_char(p_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+    "    ELSE CAST(",
+    "      CAST(",
+    "        pg_catalog.concat('pgcanon: non-finite timestamptz rejected by canonical PgInstant codec: ', p_ts)",
+    "        AS pg_catalog.timestamptz",
+    "      ) AS pg_catalog.text",
+    "    )",
+    "  END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.sha256_hex(p_input text)`,
+    "RETURNS text",
+    "LANGUAGE sql",
+    "IMMUTABLE",
+    "STRICT",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p_input, 'UTF8')), 'hex');",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.forbid_mutation()`,
+    "RETURNS trigger",
+    "LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF current_user = 'purge_owner' THEN",
+    "    IF TG_OP = 'DELETE' THEN",
+    "      RETURN OLD;",
+    "    ELSIF TG_OP = 'TRUNCATE' THEN",
+    "      RETURN NULL;",
+    "    ELSE",
+    "      RETURN NEW;",
+    "    END IF;",
+    "  END IF;",
+    "",
+    "  RAISE EXCEPTION 'Table %.% is append-only; % is forbidden for role %',",
+    "    TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP, current_user",
+    "    USING ERRCODE = '23514',",
+    "          CONSTRAINT = TG_TABLE_NAME || '_append_only',",
+    "          SCHEMA = TG_TABLE_SCHEMA,",
+    "          TABLE = TG_TABLE_NAME;",
+    "END;",
+    "$$;",
+    "",
+    ...[
+      "scope_kind()",
+      "current_tenant_id()",
+      "current_user_id()",
+      "current_actor_id()",
+      "actor_role()",
+      "invite_id()",
+      "share_proposal_id()",
+      "system_actor()",
+      "system_audit_id()",
+      "canonical_instant(timestamptz)",
+      "sha256_hex(text)",
+      "forbid_mutation()",
+    ].map((sig) => `REVOKE ALL ON FUNCTION ${s}.${sig} FROM PUBLIC;`),
+    "",
+    ...[
+      "scope_kind()",
+      "current_tenant_id()",
+      "current_user_id()",
+      "current_actor_id()",
+      "actor_role()",
+      "invite_id()",
+      "share_proposal_id()",
+      "system_actor()",
+      "system_audit_id()",
+      "canonical_instant(timestamptz)",
+    ].map((sig) => `GRANT EXECUTE ON FUNCTION ${s}.${sig} TO ${accessorRoles};`),
+    `GRANT EXECUTE ON FUNCTION ${s}.sha256_hex(text) TO app_web, app_worker, invariant_owner, audit_writer;`,
+  ].join("\n");
+}
+
+function randomSecretExpr(): string {
+  return [
+    "pg_catalog.sha256(pg_catalog.convert_to(",
+    "  pg_catalog.concat(",
+    "    pg_catalog.gen_random_uuid(), pg_catalog.gen_random_uuid(),",
+    "    pg_catalog.gen_random_uuid(), pg_catalog.gen_random_uuid()",
+    "  ),",
+    "  'UTF8'",
+    "))",
+  ].join("\n");
+}
+
+function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boolean): string {
+  const systemAuditTableCheck = includeSystemTables
+    ? [
+        "    AND EXISTS (",
+        "      SELECT 1",
+        `        FROM ${ts}.system_access_log l`,
+        `       WHERE l.tenant_id = ${s}.current_tenant_id()`,
+        `         AND l.id = ${s}.system_audit_id()`,
+        `         AND l.actor = ${s}.system_actor()`,
+        "         AND pg_catalog.pg_xact_status(l.xid) = 'committed'",
+        "         AND l.entered_at >= pg_catalog.now() - interval '15 minutes'",
+        "    )",
+      ].join("\n")
+    : "    AND false";
+
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 4. Owner-Only Secret Tables, Rotation & Keyed Scope Proofs",
+    "-- ---------------------------------------------------------------------------",
+    `CREATE TABLE IF NOT EXISTS ${s}._scope_secret (`,
+    "  id smallint PRIMARY KEY",
+    "    CONSTRAINT _scope_secret_singleton CHECK (id = 1),",
+    "  secret bytea NOT NULL",
+    "    CONSTRAINT _scope_secret_length CHECK (pg_catalog.octet_length(secret) = 32)",
+    ");",
+    `INSERT INTO ${s}._scope_secret (id, secret) VALUES (1, ${randomSecretExpr()}) ON CONFLICT (id) DO NOTHING;`,
+    "",
+    `CREATE TABLE IF NOT EXISTS ${s}._system_audit_secret (`,
+    "  id smallint PRIMARY KEY",
+    "    CONSTRAINT _system_audit_secret_singleton CHECK (id = 1),",
+    "  secret bytea NOT NULL",
+    "    CONSTRAINT _system_audit_secret_length CHECK (pg_catalog.octet_length(secret) = 32)",
+    ");",
+    `INSERT INTO ${s}._system_audit_secret (id, secret) VALUES (1, ${randomSecretExpr()}) ON CONFLICT (id) DO NOTHING;`,
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.rotate_scope_secrets()`,
+    "RETURNS void",
+    "LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    `  UPDATE ${s}._scope_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
+    `  UPDATE ${s}._system_audit_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
+    "END;",
+    "$$;",
+    `REVOKE ALL ON FUNCTION ${s}.rotate_scope_secrets() FROM PUBLIC;`,
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}._web_scope_mac()`,
+    "RETURNS text",
+    "LANGUAGE sql",
+    "STABLE",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT pg_catalog.encode(",
+    "           pg_catalog.sha256(",
+    "             sec.secret || pg_catalog.sha256(",
+    "               sec.secret || pg_catalog.convert_to(",
+    "                 pg_catalog.json_build_array(",
+    "                   'pgcanon:web-scope:v1',",
+    "                   pg_catalog.pg_backend_pid(),",
+    "                   EXTRACT(epoch FROM pg_catalog.transaction_timestamp()),",
+    `                   ${s}.scope_kind(),`,
+    `                   ${s}.current_tenant_id(),`,
+    `                   ${s}.current_user_id(),`,
+    `                   ${s}.current_actor_id(),`,
+    `                   ${s}.actor_role(),`,
+    `                   ${s}.invite_id(),`,
+    `                   ${s}.share_proposal_id()`,
+    "                 )::text,",
+    "                 'UTF8'",
+    "               )",
+    "             )",
+    "           ),",
+    "           'hex'",
+    "         )",
+    `    FROM ${s}._scope_secret sec`,
+    "   WHERE sec.id = 1;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}._system_audit_mac(`,
+    "  p_kind text,",
+    "  p_audit_id uuid,",
+    "  p_tenant_id uuid,",
+    "  p_actor text",
+    ")",
+    "RETURNS text",
+    "LANGUAGE sql",
+    "STABLE",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT pg_catalog.encode(",
+    "           pg_catalog.sha256(",
+    "             sec.secret || pg_catalog.sha256(",
+    "               sec.secret || pg_catalog.convert_to(",
+    "                 CASE p_kind",
+    "                   WHEN 'issue' THEN pg_catalog.json_build_array(",
+    "                     'pgcanon:system-issue:v1', p_audit_id, p_tenant_id, p_actor",
+    "                   )::text",
+    "                   WHEN 'tx' THEN pg_catalog.json_build_array(",
+    "                     'pgcanon:system-tx:v1',",
+    "                     pg_catalog.pg_backend_pid(),",
+    "                     EXTRACT(epoch FROM pg_catalog.transaction_timestamp()),",
+    "                     p_audit_id, p_tenant_id, p_actor",
+    "                   )::text",
+    "                 END,",
+    "                 'UTF8'",
+    "               )",
+    "             )",
+    "           ),",
+    "           'hex'",
+    "         )",
+    `    FROM ${s}._system_audit_secret sec`,
+    "   WHERE sec.id = 1",
+    "     AND p_kind IN ('issue', 'tx');",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.web_scope_proven()`,
+    "RETURNS boolean",
+    "LANGUAGE sql",
+    "STABLE",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT coalesce(",
+    `    ${s}.scope_kind() IN ('user', 'tenant', 'invite', 'share', 'guest', 'actor')`,
+    `    AND nullif(pg_catalog.current_setting('app.web_scope_proof', true), '') = ${s}._web_scope_mac(),`,
+    "    false",
+    "  );",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.system_scope_pinned()`,
+    "RETURNS boolean",
+    "LANGUAGE sql",
+    "VOLATILE",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT EXISTS (",
+    "    SELECT 1",
+    "      FROM pg_catalog.pg_locks lk",
+    "     WHERE lk.locktype = 'advisory'",
+    "       AND lk.pid = pg_catalog.pg_backend_pid()",
+    `       AND lk.classid = ${SYSTEM_PIN_CLASS_ID}::oid`,
+    "       AND lk.objid = pg_catalog.pg_backend_pid()::oid",
+    "       AND lk.objsubid = 2",
+    "       AND lk.granted",
+    "  );",
+    "$$;",
+    "",
+    ...(includeSystemTables
+      ? []
+      : [
+          `CREATE OR REPLACE FUNCTION ${s}.system_entry_proven()`,
+          "RETURNS boolean",
+          "LANGUAGE sql",
+          "STABLE",
+          "SECURITY DEFINER",
+          `SET search_path = pg_catalog, ${s}, pg_temp`,
+          "AS $$",
+          "  SELECT coalesce(",
+          `    ${s}.scope_kind() = 'system'`,
+          "    AND nullif(pg_catalog.current_setting('app.system_tx_proof', true), '')",
+          `        = ${s}._system_audit_mac('tx', ${s}.system_audit_id(), ${s}.current_tenant_id(), ${s}.system_actor())`,
+          systemAuditTableCheck,
+          "    ,",
+          "    false",
+          "  );",
+          "$$;",
+        ]),
+  ].join("\n");
+}
+
+function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
+  const tenantFk =
+    tenantsTable !== undefined
+      ? `\n    CONSTRAINT system_access_log_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
+      : ",";
+  const receiptFk =
+    tenantsTable !== undefined
+      ? `\n    CONSTRAINT command_receipts_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
+      : ",";
+
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 5. System Audit Log & Idempotent Command Receipts",
+    "-- ---------------------------------------------------------------------------",
+    `CREATE TABLE ${ts}.system_access_log (`,
+    `  tenant_id uuid NOT NULL${tenantFk}`,
+    "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
+    "  xid xid8 NOT NULL,",
+    "  actor text NOT NULL",
+    "    CONSTRAINT system_access_log_actor_nonempty CHECK (pg_catalog.btrim(actor) <> ''),",
+    "  reason text NOT NULL",
+    "    CONSTRAINT system_access_log_reason_nonempty CHECK (pg_catalog.btrim(reason) <> ''),",
+    "  entered_at timestamptz NOT NULL DEFAULT pg_catalog.now(),",
+    "  PRIMARY KEY (tenant_id, id)",
+    ");",
+    `CREATE INDEX idx_system_access_log_tenant_xid ON ${ts}.system_access_log (tenant_id, xid);`,
+    `CREATE INDEX idx_system_access_log_entered_at ON ${ts}.system_access_log (entered_at, id);`,
+    `COMMENT ON TABLE ${ts}.system_access_log IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=365';`,
+    "",
+    `CREATE TABLE ${ts}.command_receipts (`,
+    `  tenant_id uuid NOT NULL${receiptFk}`,
+    "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
+    "  scope_kind text NOT NULL",
+    "    CONSTRAINT command_receipts_scope_kind_check CHECK (scope_kind IN ('tenant', 'system')),",
+    "  principal_key text",
+    "    CONSTRAINT command_receipts_principal_nonempty CHECK (principal_key IS NULL OR pg_catalog.btrim(principal_key) <> ''),",
+    "  transition_name text NOT NULL",
+    "    CONSTRAINT command_receipts_transition_nonempty CHECK (pg_catalog.btrim(transition_name) <> ''),",
+    "  idempotency_key text NOT NULL",
+    "    CONSTRAINT command_receipts_key_nonempty CHECK (pg_catalog.btrim(idempotency_key) <> ''),",
+    "  command_fingerprint text NOT NULL",
+    "    CONSTRAINT command_receipts_fingerprint_hex CHECK (command_fingerprint ~ '^[0-9a-f]{64}$'),",
+    "  fingerprint_version integer NOT NULL DEFAULT 1",
+    "    CONSTRAINT command_receipts_fp_version_pos CHECK (fingerprint_version >= 1),",
+    "  outcome_schema_version integer NOT NULL DEFAULT 1",
+    "    CONSTRAINT command_receipts_schema_version_pos CHECK (outcome_schema_version >= 1),",
+    "  outcome_json jsonb NOT NULL,",
+    "  created_at timestamptz NOT NULL DEFAULT pg_catalog.now(),",
+    "  PRIMARY KEY (tenant_id, id),",
+    "  CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (",
+    "    tenant_id, scope_kind, principal_key, transition_name, idempotency_key",
+    "  )",
+    ");",
+    `CREATE INDEX idx_command_receipts_created_at ON ${ts}.command_receipts (created_at, id);`,
+    `COMMENT ON TABLE ${ts}.command_receipts IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=30';`,
+    "",
+    `REVOKE ALL ON TABLE ${ts}.system_access_log, ${ts}.command_receipts FROM PUBLIC;`,
+    `GRANT SELECT ON TABLE ${ts}.system_access_log TO app_worker;`,
+    `GRANT SELECT, INSERT ON TABLE ${ts}.system_access_log TO audit_writer;`,
+    `GRANT SELECT, DELETE ON TABLE ${ts}.system_access_log TO retention_owner, purge_owner;`,
+    `GRANT SELECT, INSERT ON TABLE ${ts}.command_receipts TO app_web, app_worker;`,
+    `GRANT SELECT, DELETE ON TABLE ${ts}.command_receipts TO retention_owner, purge_owner;`,
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.stamp_system_access_log_entered_at()`,
+    "RETURNS trigger LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF current_user <> 'migrator' OR NEW.entered_at IS NULL THEN",
+    "    NEW.entered_at := pg_catalog.now();",
+    "  END IF;",
+    "  RETURN NEW;",
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.guard_system_access_log_retention_delete()`,
+    "RETURNS trigger LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF current_user = 'purge_owner' THEN",
+    "    RETURN OLD;",
+    "  END IF;",
+    "  IF current_user = 'retention_owner' AND OLD.entered_at < pg_catalog.now() - interval '365 days' THEN",
+    "    RETURN OLD;",
+    "  END IF;",
+    "  RAISE EXCEPTION 'DELETE on system_access_log rejected (role %, entered_at %)', current_user, OLD.entered_at",
+    "    USING ERRCODE = '23514', CONSTRAINT = 'system_access_log_retention_guard', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME;",
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.stamp_command_receipt_created_at()`,
+    "RETURNS trigger LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF current_user <> 'migrator' OR NEW.created_at IS NULL THEN",
+    "    NEW.created_at := pg_catalog.now();",
+    "  END IF;",
+    "  RETURN NEW;",
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.guard_command_receipts_retention_delete()`,
+    "RETURNS trigger LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF current_user = 'purge_owner' THEN",
+    "    RETURN OLD;",
+    "  END IF;",
+    "  IF current_user = 'retention_owner' AND OLD.created_at < pg_catalog.now() - interval '30 days' THEN",
+    "    RETURN OLD;",
+    "  END IF;",
+    "  RAISE EXCEPTION 'DELETE on command_receipts rejected (role %, created_at %)', current_user, OLD.created_at",
+    "    USING ERRCODE = '23514', CONSTRAINT = 'command_receipts_retention_guard', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME;",
+    "END;",
+    "$$;",
+    "",
+    `CREATE TRIGGER system_access_log_stamp_entered_at BEFORE INSERT ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_system_access_log_entered_at();`,
+    `CREATE TRIGGER system_access_log_forbid_update BEFORE UPDATE ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE TRIGGER system_access_log_forbid_truncate BEFORE TRUNCATE ON ${ts}.system_access_log FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE TRIGGER system_access_log_retention_delete BEFORE DELETE ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.guard_system_access_log_retention_delete();`,
+    `CREATE TRIGGER command_receipts_stamp_created_at BEFORE INSERT ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_command_receipt_created_at();`,
+    `CREATE TRIGGER command_receipts_forbid_update BEFORE UPDATE ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE TRIGGER command_receipts_forbid_truncate BEFORE TRUNCATE ON ${ts}.command_receipts FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE TRIGGER command_receipts_retention_delete BEFORE DELETE ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.guard_command_receipts_retention_delete();`,
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.system_entry_proven()`,
+    "RETURNS boolean",
+    "LANGUAGE sql",
+    "STABLE",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "  SELECT coalesce(",
+    `    ${s}.scope_kind() = 'system'`,
+    "    AND nullif(pg_catalog.current_setting('app.system_tx_proof', true), '')",
+    `        = ${s}._system_audit_mac('tx', ${s}.system_audit_id(), ${s}.current_tenant_id(), ${s}.system_actor())`,
+    "    AND EXISTS (",
+    "      SELECT 1",
+    `        FROM ${ts}.system_access_log l`,
+    `       WHERE l.tenant_id = ${s}.current_tenant_id()`,
+    `         AND l.id = ${s}.system_audit_id()`,
+    `         AND l.actor = ${s}.system_actor()`,
+    "         AND pg_catalog.pg_xact_status(l.xid) = 'committed'",
+    "         AND l.entered_at >= pg_catalog.now() - interval '15 minutes'",
+    "    ),",
+    "    false",
+    "  );",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.prune_system_access_log(p_batch_limit integer DEFAULT 1000)`,
+    "RETURNS integer LANGUAGE plpgsql SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "DECLARE v_deleted integer;",
+    "BEGIN",
+    "  IF p_batch_limit IS NULL OR p_batch_limit < 1 OR p_batch_limit > 10000 THEN",
+    "    RAISE EXCEPTION 'p_batch_limit must be between 1 and 10000' USING ERRCODE = '22023';",
+    "  END IF;",
+    "  WITH doomed AS (",
+    `    SELECT tenant_id, id FROM ${ts}.system_access_log`,
+    "     WHERE entered_at < pg_catalog.now() - interval '365 days'",
+    "     ORDER BY entered_at ASC, id ASC LIMIT p_batch_limit",
+    "  )",
+    `  DELETE FROM ${ts}.system_access_log l USING doomed`,
+    "   WHERE l.tenant_id = doomed.tenant_id AND l.id = doomed.id;",
+    "  GET DIAGNOSTICS v_deleted = ROW_COUNT;",
+    "  RETURN v_deleted;",
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.prune_command_receipts(p_batch_limit integer DEFAULT 1000)`,
+    "RETURNS integer LANGUAGE plpgsql SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "DECLARE v_deleted integer;",
+    "BEGIN",
+    "  IF p_batch_limit IS NULL OR p_batch_limit < 1 OR p_batch_limit > 10000 THEN",
+    "    RAISE EXCEPTION 'p_batch_limit must be between 1 and 10000' USING ERRCODE = '22023';",
+    "  END IF;",
+    "  WITH doomed AS (",
+    `    SELECT tenant_id, id FROM ${ts}.command_receipts`,
+    "     WHERE created_at < pg_catalog.now() - interval '30 days'",
+    "     ORDER BY created_at ASC, id ASC LIMIT p_batch_limit",
+    "  )",
+    `  DELETE FROM ${ts}.command_receipts r USING doomed`,
+    "   WHERE r.tenant_id = doomed.tenant_id AND r.id = doomed.id;",
+    "  GET DIAGNOSTICS v_deleted = ROW_COUNT;",
+    "  RETURN v_deleted;",
+    "END;",
+    "$$;",
+    "",
+    `ALTER TABLE ${ts}.system_access_log ENABLE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${ts}.system_access_log FORCE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${ts}.command_receipts ENABLE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${ts}.command_receipts FORCE ROW LEVEL SECURITY;`,
+    "",
+    `CREATE POLICY system_access_log_worker_select ON ${ts}.system_access_log AS PERMISSIVE FOR SELECT TO app_worker USING ((SELECT ${s}.scope_kind()) = 'system' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()));`,
+    `CREATE POLICY system_access_log_audit_select ON ${ts}.system_access_log AS PERMISSIVE FOR SELECT TO audit_writer USING (true);`,
+    `CREATE POLICY system_access_log_audit_insert ON ${ts}.system_access_log AS PERMISSIVE FOR INSERT TO audit_writer WITH CHECK (true);`,
+    `CREATE POLICY system_access_log_retention_select ON ${ts}.system_access_log AS PERMISSIVE FOR SELECT TO retention_owner USING (entered_at < pg_catalog.now() - interval '365 days');`,
+    `CREATE POLICY system_access_log_retention_delete ON ${ts}.system_access_log AS PERMISSIVE FOR DELETE TO retention_owner USING (entered_at < pg_catalog.now() - interval '365 days');`,
+    `CREATE POLICY system_access_log_purge_select ON ${ts}.system_access_log AS PERMISSIVE FOR SELECT TO purge_owner USING (tenant_id = (SELECT ${s}.current_tenant_id()));`,
+    `CREATE POLICY system_access_log_purge_delete ON ${ts}.system_access_log AS PERMISSIVE FOR DELETE TO purge_owner USING (tenant_id = (SELECT ${s}.current_tenant_id()));`,
+    `CREATE POLICY system_access_log_web_scope_ceiling ON ${ts}.system_access_log AS RESTRICTIVE FOR ALL TO app_web USING (false) WITH CHECK (false);`,
+    `CREATE POLICY system_access_log_worker_scope_ceiling ON ${ts}.system_access_log AS RESTRICTIVE FOR ALL TO app_worker USING (CASE (SELECT ${s}.scope_kind()) WHEN 'system' THEN tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()) ELSE false END) WITH CHECK (false);`,
+    "",
+    `CREATE POLICY command_receipts_web_tenant_select ON ${ts}.command_receipts AS PERMISSIVE FOR SELECT TO app_web USING ((SELECT ${s}.scope_kind()) = 'tenant' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT ${s}.current_user_id())::text));`,
+    `CREATE POLICY command_receipts_web_tenant_insert ON ${ts}.command_receipts AS PERMISSIVE FOR INSERT TO app_web WITH CHECK ((SELECT ${s}.scope_kind()) = 'tenant' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT ${s}.current_user_id())::text));`,
+    `CREATE POLICY command_receipts_worker_system_select ON ${ts}.command_receipts AS PERMISSIVE FOR SELECT TO app_worker USING ((SELECT ${s}.scope_kind()) = 'system' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()) AND scope_kind = 'system' AND (principal_key IS NULL OR principal_key = 'actor:' || (SELECT ${s}.system_actor())));`,
+    `CREATE POLICY command_receipts_worker_system_insert ON ${ts}.command_receipts AS PERMISSIVE FOR INSERT TO app_worker WITH CHECK ((SELECT ${s}.scope_kind()) = 'system' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()) AND scope_kind = 'system' AND (principal_key IS NULL OR principal_key = 'actor:' || (SELECT ${s}.system_actor())));`,
+    `CREATE POLICY command_receipts_retention_select ON ${ts}.command_receipts AS PERMISSIVE FOR SELECT TO retention_owner USING (created_at < pg_catalog.now() - interval '30 days');`,
+    `CREATE POLICY command_receipts_retention_delete ON ${ts}.command_receipts AS PERMISSIVE FOR DELETE TO retention_owner USING (created_at < pg_catalog.now() - interval '30 days');`,
+    `CREATE POLICY command_receipts_purge_select ON ${ts}.command_receipts AS PERMISSIVE FOR SELECT TO purge_owner USING (tenant_id = (SELECT ${s}.current_tenant_id()));`,
+    `CREATE POLICY command_receipts_purge_delete ON ${ts}.command_receipts AS PERMISSIVE FOR DELETE TO purge_owner USING (tenant_id = (SELECT ${s}.current_tenant_id()));`,
+    `CREATE POLICY command_receipts_web_scope_ceiling ON ${ts}.command_receipts AS RESTRICTIVE FOR ALL TO app_web USING ((SELECT ${s}.web_scope_proven()) AND (SELECT ${s}.scope_kind()) = 'tenant' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT ${s}.current_user_id())::text)) WITH CHECK ((SELECT ${s}.web_scope_proven()) AND (SELECT ${s}.scope_kind()) = 'tenant' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT ${s}.current_user_id())::text));`,
+    `CREATE POLICY command_receipts_worker_scope_ceiling ON ${ts}.command_receipts AS RESTRICTIVE FOR ALL TO app_worker USING ((SELECT ${s}.scope_kind()) = 'system' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()) AND scope_kind = 'system' AND (principal_key IS NULL OR principal_key = 'actor:' || (SELECT ${s}.system_actor()))) WITH CHECK ((SELECT ${s}.scope_kind()) = 'system' AND tenant_id = (SELECT ${s}.current_tenant_id()) AND (SELECT ${s}.system_entry_proven()) AND scope_kind = 'system' AND (principal_key IS NULL OR principal_key = 'actor:' || (SELECT ${s}.system_actor())));`,
+  ].join("\n");
+}
+
+function emitEntryFunctionsSql(
+  s: string,
+  ts: string,
+  includeSystemTables: boolean,
+  tenantsTable?: string,
+  actorsTable?: string,
+): string {
+  const actorExistsCheck =
+    actorsTable !== undefined
+      ? [
+          `  IF NOT EXISTS (SELECT 1 FROM ${actorsTable} a WHERE a.id = p_actor_id) THEN`,
+          "    RAISE EXCEPTION 'Actor not found' USING ERRCODE = 'P0002';",
+          "  END IF;",
+        ].join("\n")
+      : "";
+
+  const tenantExistsCheck =
+    tenantsTable !== undefined
+      ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${tenantsTable} t WHERE t.id = p_tenant_id) THEN`
+      : "  IF p_tenant_id IS NULL THEN";
+
+  const issueBody = includeSystemTables
+    ? [
+        `  INSERT INTO ${ts}.system_access_log (tenant_id, xid, actor, reason)`,
+        "  VALUES (p_tenant_id, pg_catalog.pg_current_xact_id(), v_actor, v_reason)",
+        "  RETURNING id INTO v_audit_id;",
+        "  RETURN QUERY",
+        `  SELECT v_audit_id, ${s}._system_audit_mac('issue', v_audit_id, p_tenant_id, v_actor);`,
+      ].join("\n")
+    : "  RAISE EXCEPTION 'system_access_log is not provisioned in this bootstrap' USING ERRCODE = '42501';";
+
+  const attachAuditCheck = includeSystemTables
+    ? [
+        "  SELECT l.xid",
+        "    INTO v_xid",
+        `    FROM ${ts}.system_access_log l`,
+        "   WHERE l.tenant_id = p_tenant_id",
+        "     AND l.id = p_audit_id",
+        "     AND l.actor = v_actor",
+        "     AND l.entered_at >= pg_catalog.now() - interval '15 minutes';",
+        "  IF NOT FOUND OR pg_catalog.pg_xact_status(v_xid) IS DISTINCT FROM 'committed' THEN",
+        "    RAISE EXCEPTION 'System audit record is missing, expired, or not committed by an earlier transaction' USING ERRCODE = '42501';",
+        "  END IF;",
+      ].join("\n")
+    : "  RAISE EXCEPTION 'system_access_log is not provisioned in this bootstrap' USING ERRCODE = '42501';";
+
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 6. World/Guest/Actor, Worker & Rollback-Proof System Entry Functions",
+    "-- ---------------------------------------------------------------------------",
+    `CREATE OR REPLACE FUNCTION ${s}.enter_guest()`,
+    "RETURNS TABLE (now_utc text)",
+    "LANGUAGE plpgsql",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  PERFORM pg_catalog.set_config('app.scope_kind', 'guest', true);",
+    "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
+    "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_actor', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
+    `  PERFORM pg_catalog.set_config('app.web_scope_proof', ${s}._web_scope_mac(), true);`,
+    "  RETURN QUERY",
+    `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp());`,
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.enter_actor(p_actor_id uuid)`,
+    "RETURNS TABLE (now_utc text)",
+    "LANGUAGE plpgsql",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF p_actor_id IS NULL THEN",
+    "    RAISE EXCEPTION 'Actor id must be non-null' USING ERRCODE = '22023';",
+    "  END IF;",
+    ...(actorExistsCheck !== "" ? [actorExistsCheck] : []),
+    "  PERFORM pg_catalog.set_config('app.scope_kind', 'actor', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_id', p_actor_id::text, true);",
+    "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
+    "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_actor', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
+    `  PERFORM pg_catalog.set_config('app.web_scope_proof', ${s}._web_scope_mac(), true);`,
+    "  RETURN QUERY",
+    `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp());`,
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.enter_worker(p_actor text)`,
+    "RETURNS TABLE (now_utc text)",
+    "LANGUAGE plpgsql",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "BEGIN",
+    "  IF p_actor IS NULL OR pg_catalog.btrim(p_actor) = '' THEN",
+    "    RAISE EXCEPTION 'Worker actor must be non-empty' USING ERRCODE = '22023';",
+    "  END IF;",
+    `  IF ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+    "    RAISE EXCEPTION 'Tenant system scope already entered in this transaction' USING ERRCODE = 'PGC01';",
+    "  END IF;",
+    "  PERFORM pg_catalog.set_config('app.scope_kind', 'worker', true);",
+    "  PERFORM pg_catalog.set_config('app.system_actor', pg_catalog.btrim(p_actor), true);",
+    "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
+    "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
+    "  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);",
+    "  RETURN QUERY",
+    `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp());`,
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.issue_system_audit(`,
+    "  p_tenant_id uuid,",
+    "  p_actor text,",
+    "  p_reason text",
+    ")",
+    "RETURNS TABLE (audit_id uuid, proof text)",
+    "LANGUAGE plpgsql",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "#variable_conflict use_column",
+    "DECLARE",
+    "  v_actor text := pg_catalog.btrim(p_actor);",
+    "  v_reason text := pg_catalog.btrim(p_reason);",
+    "  v_audit_id uuid;",
+    "BEGIN",
+    "  IF v_actor IS NULL OR v_actor = '' THEN",
+    "    RAISE EXCEPTION 'System actor must be non-empty' USING ERRCODE = '22023';",
+    "  END IF;",
+    "  IF v_reason IS NULL OR v_reason = '' THEN",
+    "    RAISE EXCEPTION 'System reason must be non-empty' USING ERRCODE = '22023';",
+    "  END IF;",
+    tenantExistsCheck,
+    "    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';",
+    "  END IF;",
+    issueBody,
+    "END;",
+    "$$;",
+    "",
+    `CREATE OR REPLACE FUNCTION ${s}.attach_system_audit(`,
+    "  p_tenant_id uuid,",
+    "  p_actor text,",
+    "  p_audit_id uuid,",
+    "  p_proof text",
+    ")",
+    "RETURNS TABLE (tenant_id uuid, actor text, audit_id uuid)",
+    "LANGUAGE plpgsql",
+    "SECURITY DEFINER",
+    `SET search_path = pg_catalog, ${s}, pg_temp`,
+    "AS $$",
+    "#variable_conflict use_column",
+    "DECLARE",
+    "  v_actor text := pg_catalog.btrim(p_actor);",
+    "  v_xid xid8;",
+    "BEGIN",
+    `  IF ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+    "    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to a system tenant scope' USING ERRCODE = 'PGC01';",
+    "  END IF;",
+    "  IF p_tenant_id IS NULL OR p_audit_id IS NULL OR v_actor IS NULL OR v_actor = ''",
+    "     OR p_proof IS NULL",
+    `     OR p_proof IS DISTINCT FROM ${s}._system_audit_mac('issue', p_audit_id, p_tenant_id, v_actor) THEN`,
+    "    RAISE EXCEPTION 'System audit proof rejected' USING ERRCODE = '42501';",
+    "  END IF;",
+    attachAuditCheck,
+    `  PERFORM pg_catalog.pg_advisory_xact_lock_shared(${SYSTEM_PIN_CLASS_ID}, pg_catalog.pg_backend_pid());`,
+    "  PERFORM pg_catalog.set_config('app.scope_kind', 'system', true);",
+    "  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);",
+    "  PERFORM pg_catalog.set_config('app.system_actor', v_actor, true);",
+    "  PERFORM pg_catalog.set_config('app.system_audit_id', p_audit_id::text, true);",
+    "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
+    "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+    "  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);",
+    `  PERFORM pg_catalog.set_config('app.system_tx_proof', ${s}._system_audit_mac('tx', p_audit_id, p_tenant_id, v_actor), true);`,
+    "  RETURN QUERY SELECT p_tenant_id, v_actor, p_audit_id;",
+    "END;",
+    "$$;",
+  ].join("\n");
+}
+
+function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): string {
+  const sysRevokes = includeSystemTables
+    ? [
+        `ALTER FUNCTION ${s}.prune_system_access_log(integer) OWNER TO retention_owner;`,
+        `ALTER FUNCTION ${s}.prune_command_receipts(integer) OWNER TO retention_owner;`,
+        `REVOKE ALL ON FUNCTION ${s}.stamp_system_access_log_entered_at() FROM PUBLIC;`,
+        `REVOKE ALL ON FUNCTION ${s}.guard_system_access_log_retention_delete() FROM PUBLIC;`,
+        `REVOKE ALL ON FUNCTION ${s}.stamp_command_receipt_created_at() FROM PUBLIC;`,
+        `REVOKE ALL ON FUNCTION ${s}.guard_command_receipts_retention_delete() FROM PUBLIC;`,
+        `REVOKE ALL ON FUNCTION ${s}.prune_system_access_log(integer) FROM PUBLIC;`,
+        `REVOKE ALL ON FUNCTION ${s}.prune_command_receipts(integer) FROM PUBLIC;`,
+        `GRANT EXECUTE ON FUNCTION ${s}.prune_system_access_log(integer) TO app_worker;`,
+        `GRANT EXECUTE ON FUNCTION ${s}.prune_command_receipts(integer) TO app_worker;`,
+      ]
+    : [];
+
+  return [
+    "-- ---------------------------------------------------------------------------",
+    "-- 7. Ownership Transfer & Strict Minimal EXECUTE Grants",
+    "-- ---------------------------------------------------------------------------",
+    "RESET ROLE;",
+    "",
+    `ALTER TABLE ${s}._scope_secret OWNER TO invariant_owner;`,
+    `ALTER TABLE ${s}._system_audit_secret OWNER TO audit_writer;`,
+    `REVOKE ALL ON TABLE ${s}._scope_secret FROM PUBLIC;`,
+    `REVOKE ALL ON TABLE ${s}._system_audit_secret FROM PUBLIC;`,
+    "",
+    `ALTER FUNCTION ${s}._web_scope_mac() OWNER TO invariant_owner;`,
+    `ALTER FUNCTION ${s}.web_scope_proven() OWNER TO invariant_owner;`,
+    `ALTER FUNCTION ${s}.enter_guest() OWNER TO invariant_owner;`,
+    `ALTER FUNCTION ${s}.enter_actor(uuid) OWNER TO invariant_owner;`,
+    `ALTER FUNCTION ${s}._system_audit_mac(text, uuid, uuid, text) OWNER TO audit_writer;`,
+    `ALTER FUNCTION ${s}.system_entry_proven() OWNER TO audit_writer;`,
+    `ALTER FUNCTION ${s}.issue_system_audit(uuid, text, text) OWNER TO audit_writer;`,
+    `ALTER FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) OWNER TO audit_writer;`,
+    "",
+    `REVOKE ALL ON FUNCTION ${s}._web_scope_mac() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.web_scope_proven() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.enter_guest() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.enter_actor(uuid) FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.enter_worker(text) FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}._system_audit_mac(text, uuid, uuid, text) FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.system_entry_proven() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.system_scope_pinned() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.issue_system_audit(uuid, text, text) FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) FROM PUBLIC;`,
+    "",
+    `GRANT EXECUTE ON FUNCTION ${s}.web_scope_proven() TO app_web, search_owner;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.enter_guest() TO app_web;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.enter_actor(uuid) TO app_web;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.enter_worker(text) TO app_worker;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.system_entry_proven() TO app_worker, audit_writer;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.system_scope_pinned() TO app_worker, audit_writer;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.issue_system_audit(uuid, text, text) TO app_worker;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) TO app_worker;`,
+    ...sysRevokes,
+  ].join("\n");
+}
+
+/**
+ * Emits self-contained, zero-extension PostgreSQL 18+ bootstrap SQL for any
+ * `pgcanon` application. Run as cluster admin on a fresh database before
+ * applying domain migrations.
+ */
+export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string {
+  const s = assertSqlIdentifier(options?.schema ?? "app", "bootstrap.schema");
+  const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "bootstrap.tableSchema");
+  const includeSystemTables = options?.includeSystemTables ?? true;
+  const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
+  const tenantsTable =
+    options?.tenantsTable !== undefined
+      ? assertQualifiedTable(options.tenantsTable, "bootstrap.tenantsTable")
+      : undefined;
+  const actorsTable =
+    options?.actorsTable !== undefined
+      ? assertQualifiedTable(options.actorsTable, "bootstrap.actorsTable")
+      : undefined;
+  const passwords: Required<KernelBootstrapPasswords> = {
+    migrator: options?.passwords?.migrator ?? DEFAULT_MIGRATOR_PASSWORD,
+    appWeb: options?.passwords?.appWeb ?? DEFAULT_APP_WEB_PASSWORD,
+    appWorker: options?.passwords?.appWorker ?? DEFAULT_APP_WORKER_PASSWORD,
+  };
+
+  const parts = [
+    "-- pgcanon kernel bootstrap SQL (PostgreSQL 18+, zero extensions)",
+    "-- Execute as cluster admin before applying application migrations.",
+    "",
+    "DO $$",
+    "BEGIN",
+    "  IF current_setting('server_version_num')::int < 180000 THEN",
+    "    RAISE EXCEPTION 'pgcanon requires PostgreSQL 18+, found %', current_setting('server_version');",
+    "  END IF;",
+    "END",
+    "$$;",
+    "",
+    emitRolesAndSettingsSql(passwords, allowSearchOwnerBypassRls),
+    "",
+    emitSchemasAndDefaultPrivilegesSql(s, ts),
+    "",
+    emitCoreHelpersSql(s),
+    "",
+    emitSecretsAndProofsSql(s, ts, includeSystemTables),
+  ];
+  if (includeSystemTables) {
+    parts.push("", emitSystemTablesSql(s, ts, tenantsTable));
+  }
+  parts.push(
+    "",
+    emitEntryFunctionsSql(s, ts, includeSystemTables, tenantsTable, actorsTable),
+    "",
+    emitOwnershipAndGrantsSql(s, includeSystemTables),
+    "",
+  );
+  return parts.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Live Runtime Contract Verification
+// ---------------------------------------------------------------------------
+
+interface ExpectedBootstrapFunction {
+  readonly name: string;
+  readonly argTypes: string;
+  readonly owner: string;
+  readonly securityDefiner: boolean;
+  readonly checkSearchPath: boolean;
+  readonly appWebExec?: boolean;
+  readonly appWorkerExec?: boolean;
+}
+
+function isDriver(target: PgDriver | PgConnection): target is PgDriver {
+  return "connect" in target && typeof target.connect === "function";
+}
+
+function parseRoleConfig(raw: string | null): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const entry of parsePgTextArray(raw)) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) {
+      out[entry.slice(0, eq).toLowerCase()] = entry.slice(eq + 1);
+    }
+  }
+  return out;
+}
+
+function safeSearchPath(rawConfig: string | null, schema: string): boolean {
+  const entry = parsePgTextArray(rawConfig).find((c) => c.startsWith("search_path="));
+  if (entry === undefined) return false;
+  const parts = entry
+    .slice("search_path=".length)
+    .split(",")
+    .map((p) => p.trim().replaceAll('"', ""))
+    .filter((p) => p.length > 0);
+  if (!parts.includes("pg_catalog")) return false;
+  if (parts[parts.length - 1] !== "pg_temp") return false;
+  if (parts.includes("public") && schema !== "public") return false;
+  if (parts.includes("$user")) return false;
+  return true;
+}
+
+/**
+ * Verifies a live PostgreSQL 18+ database carries the required `pgcanon`
+ * bootstrap roles, session defaults, default ACLs, owner-only secret tables,
+ * scope/audit functions, and (when enabled) `system_access_log` & `command_receipts`.
+ */
+export async function verifyKernelRuntimeContract(
+  driverOrConn: PgDriver | PgConnection,
+  options?: VerifyKernelContractOptions,
+): Promise<VerifyKernelContractReport> {
+  const s = assertSqlIdentifier(options?.schema ?? "app", "contract.schema");
+  const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
+  const includeSystemTables = options?.includeSystemTables ?? true;
+  const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
+
+  const leased: PgLeasedConnection | undefined = isDriver(driverOrConn)
+    ? await driverOrConn.connect()
+    : undefined;
+  const conn: PgConnection = leased ?? (driverOrConn as PgConnection);
+  const diagnostics: VerifyDiagnostic[] = [];
+  const push = (
+    code: string,
+    object: string,
+    message: string,
+    remediationSql: string,
+    category: "security" | "integrity" = "security",
+  ): void => {
+    diagnostics.push({ severity: "error", category, code, object, message, remediationSql });
+  };
+
+  try {
+    await conn.query("BEGIN READ ONLY");
+    await conn.query("SET LOCAL search_path = pg_catalog");
+
+    const verRes = await conn.query<{ readonly version_num: string }>(
+      "SELECT current_setting('server_version_num') AS version_num",
+    );
+    const verNum = Number.parseInt(verRes.rows[0]?.version_num ?? "0", 10);
+    if (!Number.isFinite(verNum) || verNum < 180_000) {
+      push(
+        "KERNEL_PG_VERSION",
+        "server:version",
+        `pgcanon requires PostgreSQL 18+, found server_version_num=${verNum}`,
+        "-- Upgrade cluster to PostgreSQL 18+",
+        "integrity",
+      );
+    }
+
+    const expectedRoles = [
+      { name: "migrator", login: true, bypassRls: true, pinned: true },
+      { name: "app_web", login: true, bypassRls: false, pinned: true },
+      { name: "app_worker", login: true, bypassRls: false, pinned: true },
+      { name: "invariant_owner", login: false, bypassRls: false, pinned: false },
+      { name: "audit_writer", login: false, bypassRls: false, pinned: false },
+      { name: "retention_owner", login: false, bypassRls: false, pinned: false },
+      { name: "purge_owner", login: false, bypassRls: false, pinned: false },
+      { name: "search_owner", login: false, bypassRls: allowSearchOwnerBypassRls, pinned: false },
+    ] as const;
+
+    const rolesRes = await conn.query<{
+      readonly rolname: string;
+      readonly rolcanlogin: string;
+      readonly rolbypassrls: string;
+      readonly rolsuper: string;
+      readonly rolcreaterole: string;
+      readonly rolreplication: string;
+      readonly rolconfig: string | null;
+    }>(
+      `SELECT r.rolname, r.rolcanlogin, r.rolbypassrls, r.rolsuper, r.rolcreaterole, r.rolreplication,
+              dr.setconfig::text AS rolconfig
+         FROM pg_catalog.pg_roles r
+         LEFT JOIN pg_catalog.pg_db_role_setting dr
+           ON dr.setrole = r.oid AND dr.setdatabase = 0
+        WHERE r.rolname = ANY($1::text[])`,
+      [expectedRoles.map((r) => r.name)],
+    );
+    const liveRoles = new Map(rolesRes.rows.map((r) => [r.rolname, r]));
+    for (const want of expectedRoles) {
+      const have = liveRoles.get(want.name);
+      if (have === undefined) {
+        push(
+          "KERNEL_MISSING_ROLE",
+          `role:${want.name}`,
+          `Required kernel role "${want.name}" is missing`,
+          "-- Re-run emitKernelBootstrapSql()",
+        );
+        continue;
+      }
+      const login = parsePgBool(have.rolcanlogin);
+      const bypassRls = parsePgBool(have.rolbypassrls);
+      const isSuper = parsePgBool(have.rolsuper);
+      const createRole = parsePgBool(have.rolcreaterole);
+      const replication = parsePgBool(have.rolreplication);
+      if (
+        login !== want.login ||
+        bypassRls !== want.bypassRls ||
+        isSuper ||
+        createRole ||
+        replication
+      ) {
+        push(
+          "KERNEL_ROLE_FLAGS",
+          `role:${want.name}`,
+          `Kernel role "${want.name}" flags mismatch (login=${login}, bypassrls=${bypassRls}, super=${isSuper})`,
+          `ALTER ROLE ${want.name} WITH NOSUPERUSER NOCREATEROLE NOREPLICATION ${want.login ? "LOGIN" : "NOLOGIN"} ${want.bypassRls ? "BYPASSRLS" : "NOBYPASSRLS"};`,
+        );
+      }
+      if (want.pinned) {
+        const cfg = parseRoleConfig(have.rolconfig);
+        for (const [k, v] of [
+          ["timezone", "utc"],
+          ["datestyle", "iso, ymd"],
+          ["intervalstyle", "iso_8601"],
+        ] as const) {
+          if ((cfg[k] ?? "").toLowerCase() !== v) {
+            push(
+              "KERNEL_ROLE_SETTING",
+              `role:${want.name}.${k}`,
+              `Role "${want.name}" expected ${k}='${v}', got ${JSON.stringify(cfg[k] ?? null)}`,
+              `ALTER ROLE ${want.name} SET ${k} = '${v}';`,
+            );
+          }
+        }
+      }
+    }
+
+    const aclRes = await conn.query<{ readonly public_exec: string }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM pg_catalog.pg_default_acl d
+           JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
+           CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
+          WHERE r.rolname = 'migrator'
+            AND d.defaclobjtype = 'f'
+            AND a.grantee = 0
+            AND a.privilege_type = 'EXECUTE'
+       ) AS public_exec`,
+    );
+    const hasMigratorAclRes = await conn.query<{ readonly exists: string }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_catalog.pg_default_acl d
+           JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
+          WHERE r.rolname = 'migrator' AND d.defaclobjtype = 'f'
+       ) AS exists`,
+    );
+    if (
+      !parsePgBool(hasMigratorAclRes.rows[0]?.exists ?? "f") ||
+      parsePgBool(aclRes.rows[0]?.public_exec ?? "f")
+    ) {
+      push(
+        "KERNEL_DEFAULT_ACL",
+        "default_acl:migrator.functions",
+        "Default privileges for migrator must revoke EXECUTE on functions from PUBLIC",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
+      );
+    }
+
+    const secretsRes = await conn.query<{
+      readonly relname: string;
+      readonly owner: string;
+      readonly public_priv: string;
+      readonly web_priv: string;
+      readonly worker_priv: string;
+    }>(
+      `SELECT c.relname,
+              pg_catalog.pg_get_userbyid(c.relowner) AS owner,
+              EXISTS (
+                SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+                 WHERE a.grantee = 0
+              ) AS public_priv,
+              pg_catalog.has_table_privilege('app_web', c.oid, 'SELECT,INSERT,UPDATE,DELETE') AS web_priv,
+              pg_catalog.has_table_privilege('app_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE') AS worker_priv
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1::text
+          AND c.relname = ANY($2::text[])`,
+      [s, ["_scope_secret", "_system_audit_secret"]],
+    );
+    const liveSecrets = new Map(secretsRes.rows.map((r) => [r.relname, r]));
+    for (const [tbl, expectedOwner] of [
+      ["_scope_secret", "invariant_owner"],
+      ["_system_audit_secret", "audit_writer"],
+    ] as const) {
+      const row = liveSecrets.get(tbl);
+      if (row === undefined) {
+        push(
+          "KERNEL_MISSING_SECRET_TABLE",
+          `table:${s}.${tbl}`,
+          `Missing owner-only secret table ${s}.${tbl}`,
+          "-- Re-run emitKernelBootstrapSql()",
+        );
+      } else {
+        const pubPriv = parsePgBool(row.public_priv);
+        const webPriv = parsePgBool(row.web_priv);
+        const workerPriv = parsePgBool(row.worker_priv);
+        if (row.owner !== expectedOwner || pubPriv || webPriv || workerPriv) {
+          push(
+            "KERNEL_SECRET_TABLE_EXPOSED",
+            `table:${s}.${tbl}`,
+            `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, web=${webPriv}, worker=${workerPriv})`,
+            `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC, app_web, app_worker;`,
+          );
+        }
+      }
+    }
+
+    const expectedFns: ExpectedBootstrapFunction[] = [
+      {
+        name: "scope_kind",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "current_tenant_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "current_user_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "current_actor_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "actor_role",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "invite_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "share_proposal_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "system_actor",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "system_audit_id",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "canonical_instant",
+        argTypes: "timestamp with time zone",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "sha256_hex",
+        argTypes: "text",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: true,
+        appWorkerExec: true,
+      },
+      {
+        name: "forbid_mutation",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "rotate_scope_secrets",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "_web_scope_mac",
+        argTypes: "",
+        owner: "invariant_owner",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "_system_audit_mac",
+        argTypes: "text, uuid, uuid, text",
+        owner: "audit_writer",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "web_scope_proven",
+        argTypes: "",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: true,
+        appWorkerExec: false,
+      },
+      {
+        name: "system_entry_proven",
+        argTypes: "",
+        owner: "audit_writer",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: false,
+        appWorkerExec: true,
+      },
+      {
+        name: "system_scope_pinned",
+        argTypes: "",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: true,
+      },
+      {
+        name: "enter_guest",
+        argTypes: "",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: true,
+        appWorkerExec: false,
+      },
+      {
+        name: "enter_actor",
+        argTypes: "uuid",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: true,
+        appWorkerExec: false,
+      },
+      {
+        name: "enter_worker",
+        argTypes: "text",
+        owner: "migrator",
+        securityDefiner: false,
+        checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: true,
+      },
+      {
+        name: "issue_system_audit",
+        argTypes: "uuid, text, text",
+        owner: "audit_writer",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: false,
+        appWorkerExec: true,
+      },
+      {
+        name: "attach_system_audit",
+        argTypes: "uuid, text, uuid, text",
+        owner: "audit_writer",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: false,
+        appWorkerExec: true,
+      },
+    ];
+    if (includeSystemTables) {
+      expectedFns.push(
+        {
+          name: "prune_system_access_log",
+          argTypes: "integer",
+          owner: "retention_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+        {
+          name: "prune_command_receipts",
+          argTypes: "integer",
+          owner: "retention_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+      );
+    }
+
+    const fnRes = await conn.query<{
+      readonly proname: string;
+      readonly identity_args: string;
+      readonly owner: string;
+      readonly prosecdef: string;
+      readonly proconfig: string | null;
+      readonly public_exec: string;
+      readonly web_exec: string;
+      readonly worker_exec: string;
+    }>(
+      `SELECT p.proname,
+              pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
+              pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+              p.prosecdef,
+              p.proconfig::text AS proconfig,
+              EXISTS (
+                SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, '{}'::aclitem[])) a
+                 WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+              ) AS public_exec,
+              pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE') AS web_exec,
+              pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE') AS worker_exec
+         FROM pg_catalog.pg_proc p
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = $1::text`,
+      [s],
+    );
+    const liveFns = new Map(fnRes.rows.map((f) => [`${f.proname}(${f.identity_args})`, f]));
+    for (const want of expectedFns) {
+      const sig = `${want.name}(${want.argTypes})`;
+      const have = liveFns.get(sig);
+      if (have === undefined) {
+        push(
+          "KERNEL_MISSING_FUNCTION",
+          `function:${s}.${sig}`,
+          `Required kernel function ${s}.${sig} is missing`,
+          "-- Re-run emitKernelBootstrapSql()",
+          "integrity",
+        );
+        continue;
+      }
+      const pubExec = parsePgBool(have.public_exec);
+      const secDef = parsePgBool(have.prosecdef);
+      const webExec = parsePgBool(have.web_exec);
+      const workerExec = parsePgBool(have.worker_exec);
+      if (pubExec) {
+        push(
+          "KERNEL_PUBLIC_EXECUTE",
+          `function:${s}.${sig}`,
+          `Kernel function ${s}.${sig} grants EXECUTE to PUBLIC`,
+          `REVOKE ALL ON FUNCTION ${s}.${sig} FROM PUBLIC;`,
+        );
+      }
+      if (have.owner !== want.owner || secDef !== want.securityDefiner) {
+        push(
+          "KERNEL_FUNCTION_SECURITY",
+          `function:${s}.${sig}`,
+          `Kernel function ${s}.${sig} expected owner=${want.owner}/secdef=${want.securityDefiner}, got owner=${have.owner}/secdef=${secDef}`,
+          `ALTER FUNCTION ${s}.${sig} OWNER TO ${want.owner};`,
+        );
+      }
+      if (want.checkSearchPath && !safeSearchPath(have.proconfig, s)) {
+        push(
+          "KERNEL_FUNCTION_SEARCH_PATH",
+          `function:${s}.${sig}`,
+          `SECURITY DEFINER function ${s}.${sig} has an unsafe search_path`,
+          `ALTER FUNCTION ${s}.${sig} SET search_path = pg_catalog, ${s}, pg_temp;`,
+        );
+      }
+      if (want.appWebExec !== undefined && webExec !== want.appWebExec) {
+        push(
+          "KERNEL_FUNCTION_GRANT",
+          `function:${s}.${sig}:app_web`,
+          `Kernel function ${s}.${sig} app_web EXECUTE expected ${want.appWebExec}, got ${webExec}`,
+          `${want.appWebExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWebExec ? "TO" : "FROM"} app_web;`,
+        );
+      }
+      if (want.appWorkerExec !== undefined && workerExec !== want.appWorkerExec) {
+        push(
+          "KERNEL_FUNCTION_GRANT",
+          `function:${s}.${sig}:app_worker`,
+          `Kernel function ${s}.${sig} app_worker EXECUTE expected ${want.appWorkerExec}, got ${workerExec}`,
+          `${want.appWorkerExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWorkerExec ? "TO" : "FROM"} app_worker;`,
+        );
+      }
+    }
+
+    if (includeSystemTables) {
+      const sysTblRes = await conn.query<{
+        readonly relname: string;
+        readonly relrowsecurity: string;
+        readonly relforcerowsecurity: string;
+        readonly public_priv: string;
+      }>(
+        `SELECT c.relname,
+                c.relrowsecurity,
+                c.relforcerowsecurity,
+                EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+                   WHERE a.grantee = 0
+                ) AS public_priv
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1::text
+            AND c.relname = ANY($2::text[])`,
+        [ts, ["system_access_log", "command_receipts"]],
+      );
+      const liveSys = new Map(sysTblRes.rows.map((r) => [r.relname, r]));
+      for (const tbl of ["system_access_log", "command_receipts"] as const) {
+        const row = liveSys.get(tbl);
+        if (row === undefined) {
+          push(
+            "KERNEL_MISSING_SYSTEM_TABLE",
+            `table:${ts}.${tbl}`,
+            `Required kernel table ${ts}.${tbl} is missing`,
+            "-- Re-run emitKernelBootstrapSql()",
+            "integrity",
+          );
+        } else {
+          const rls = parsePgBool(row.relrowsecurity);
+          const forced = parsePgBool(row.relforcerowsecurity);
+          const pubPriv = parsePgBool(row.public_priv);
+          if (!rls || !forced || pubPriv) {
+            push(
+              "KERNEL_SYSTEM_TABLE_RLS",
+              `table:${ts}.${tbl}`,
+              `Kernel table ${ts}.${tbl} must enforce FORCE RLS with zero PUBLIC grants`,
+              `ALTER TABLE ${ts}.${tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${ts}.${tbl} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${ts}.${tbl} FROM PUBLIC;`,
+            );
+          }
+        }
+      }
+
+      const uqRes = await conn.query<{ readonly def: string }>(
+        `SELECT pg_catalog.pg_get_constraintdef(con.oid) AS def
+           FROM pg_catalog.pg_constraint con
+           JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1::text
+            AND c.relname = 'command_receipts'
+            AND con.conname = 'command_receipts_idempotency_unique'
+            AND con.contype = 'u'`,
+        [ts],
+      );
+      const def = uqRes.rows[0]?.def ?? "";
+      if (!/UNIQUE\s+NULLS\s+NOT\s+DISTINCT/i.test(def)) {
+        push(
+          "KERNEL_RECEIPT_UNIQUE",
+          `constraint:${ts}.command_receipts_idempotency_unique`,
+          `command_receipts_idempotency_unique must be UNIQUE NULLS NOT DISTINCT (got ${JSON.stringify(def)})`,
+          "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT",
+          "integrity",
+        );
+      }
+    }
+
+    await conn.query("ROLLBACK");
+  } catch (error) {
+    await conn.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    if (leased !== undefined) {
+      leased.release();
+    }
+  }
+
+  return { ok: diagnostics.length === 0, diagnostics };
+}

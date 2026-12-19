@@ -8,10 +8,30 @@
  *    across multiplexed tenants/scopes and PG 18 FATAL timeouts (`25P03` / `25P04`).
  */
 
-import { createPgDriver } from "@pgcanon/kernel";
+import {
+  apply,
+  asSystem,
+  asTenant,
+  codecs,
+  createPgDriver,
+  defineProjection,
+  lockedTransition,
+  outputShape,
+  type PgDriver,
+  type PgLeasedConnection,
+  type PgQueryResult,
+  run,
+} from "@pgcanon/kernel";
 import { findPgBouncerBinary, startPgBouncer } from "@pgcanon/kernel/testing";
 import { afterEach, describe, expect, it } from "vitest";
-import { createRawPgOracle, seedScenario } from "../src/index.js";
+import {
+  antiTodoGraph,
+  createInvitationTransition,
+  createRawPgOracle,
+  proposalDetailProjection,
+  seedScenario,
+  tenantSystemOverviewProjection,
+} from "../src/index.js";
 import { runWriteTx } from "../src/oracles/envelope.js";
 import type { TestDbContext } from "./helpers.js";
 import { openTestDatabase } from "./helpers.js";
@@ -564,6 +584,381 @@ describe("Iteration 0b — Empirical PG 18 EXPLAIN & Transaction-Mode PgBouncer 
         }
       } finally {
         await txTimeoutWeb.close();
+        await txBouncer.stop();
+      }
+    } finally {
+      await Promise.allSettled([pooledWeb.close(), pooledWorker.close()]);
+      await bouncer.stop();
+    }
+  });
+
+  it("runs @pgcanon/kernel run() and apply() directly through transaction-mode PgBouncer", async () => {
+    const pgbouncerBin = findPgBouncerBinary();
+    expect(pgbouncerBin).toBeDefined();
+
+    const db = await openTestDatabase("pgbouncer_kernel_lane");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+        beta: {
+          name: "Beta",
+          createdByKey: "bob",
+          members: [{ userKey: "bob", role: "owner" }],
+        },
+      },
+      proposals: {
+        acmeProp: {
+          tenantKey: "acme",
+          customerCode: "ACME-1",
+          title: "Acme Kernel Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Item", qtyFixed4: 10_000n, unitPriceMinor: 5_000n }],
+        },
+        betaProp: {
+          tenantKey: "beta",
+          customerCode: "BETA-1",
+          title: "Beta Kernel Proposal",
+          status: "draft",
+          createdByKey: "bob",
+          lines: [{ position: 1, description: "Item", qtyFixed4: 10_000n, unitPriceMinor: 7_000n }],
+        },
+      },
+    });
+
+    const directUrl = new URL(db.clone.urlFor("app_web", "pgcanon_app_web"));
+    const bouncer = await startPgBouncer({
+      targetHost: directUrl.hostname,
+      targetPort: Number.parseInt(directUrl.port, 10),
+      database: db.dbName,
+      defaultPoolSize: 2,
+      users: [
+        { username: "app_web", password: "pgcanon_app_web" },
+        { username: "app_worker", password: "pgcanon_app_worker" },
+      ],
+    });
+
+    const pooledWeb = createPgDriver({
+      connectionString: bouncer.urlFor("app_web", "pgcanon_app_web"),
+      max: 8,
+    });
+    const pooledWorker = createPgDriver({
+      connectionString: bouncer.urlFor("app_worker", "pgcanon_app_worker"),
+      max: 4,
+    });
+
+    const acmeId = seeded.tenants.acme.id;
+    const betaId = seeded.tenants.beta.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+
+    try {
+      // 1. Multiplexed kernel run() + apply() across asTenant with web_scope_proven() & zero GUC leakage.
+      const outcomes = await Promise.all(
+        Array.from({ length: 20 }, async (_, idx) => {
+          if (idx % 4 === 0) {
+            const res = await run(pooledWeb, proposalDetailProjection, asTenant(acmeId, aliceId), {
+              proposalId: seeded.proposals.acmeProp.id,
+            });
+            expect(res.status).toBe("ok");
+            if (res.status === "ok") expect(res.value.title).toBe("Acme Kernel Proposal");
+          } else if (idx % 4 === 1) {
+            const res = await run(pooledWeb, proposalDetailProjection, asTenant(betaId, bobId), {
+              proposalId: seeded.proposals.betaProp.id,
+            });
+            expect(res.status).toBe("ok");
+            if (res.status === "ok") expect(res.value.title).toBe("Beta Kernel Proposal");
+          } else if (idx % 4 === 2) {
+            const isAcme = idx % 8 === 2;
+            const res = await apply(
+              pooledWeb,
+              createInvitationTransition,
+              isAcme ? asTenant(acmeId, aliceId) : asTenant(betaId, bobId),
+              {
+                email: `pgb-${idx}@example.com`,
+                role: "member",
+                token: `tok-pgb-kernel-${idx}`,
+                expiresAt: "2027-01-01T00:00:00.000000Z",
+              },
+            );
+            expect(res.status).toBe("applied");
+            if (res.status === "applied") {
+              expect(res.value.tenantId).toBe(isAcme ? acmeId : betaId);
+            }
+          } else {
+            const probe = await pooledWeb.query<{
+              readonly cnt: string;
+              readonly sk: string | null;
+              readonly proven: string;
+            }>(
+              "SELECT count(*)::text AS cnt, app.scope_kind() AS sk, app.web_scope_proven() AS proven FROM public.proposals",
+            );
+            expect(probe.rows[0]).toEqual({ cnt: "0", sk: null, proven: "f" });
+          }
+          return true;
+        }),
+      );
+      expect(outcomes).toHaveLength(20);
+
+      // 2. asSystem 2-step issue_system_audit + attach_system_audit across DIFFERENT PgBouncer server backends!
+      let issuePid: number | undefined;
+      let attachPid: number | undefined;
+      let pinnerConn: PgLeasedConnection | undefined;
+
+      const pidSpyWorker: PgDriver = {
+        async query<TRow = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ): Promise<PgQueryResult<TRow>> {
+          return await pooledWorker.query<TRow>(sql, params);
+        },
+        async connect(): Promise<PgLeasedConnection> {
+          const inner = await pooledWorker.connect();
+          const wrapped: PgLeasedConnection = {
+            async query<TRow = Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<PgQueryResult<TRow>> {
+              if (sql.includes("app.issue_system_audit(")) {
+                const injected = sql.replace(
+                  "SELECT audit_id::text AS audit_id, proof",
+                  "SELECT audit_id::text AS audit_id, proof, pg_catalog.pg_backend_pid() AS __pgc_pid",
+                );
+                const res = await inner.query<TRow & { readonly __pgc_pid?: number }>(
+                  injected,
+                  params,
+                );
+                issuePid = res.rows[0]?.__pgc_pid;
+                // Pin the just-returned backend (MRU in PgBouncer's transaction pool) in a separate tx
+                // so the very next BEGIN READ ONLY + attach_system_audit lands on the second backend.
+                pinnerConn = await pooledWorker.connect();
+                await pinnerConn.query("BEGIN");
+                await pinnerConn.query("SELECT pg_catalog.pg_backend_pid()");
+                return res;
+              }
+              if (sql.includes("app.attach_system_audit(")) {
+                const injected = sql.replace(
+                  "a.audit_id::text AS audit_id",
+                  "a.audit_id::text AS audit_id, pg_catalog.pg_backend_pid() AS __pgc_pid",
+                );
+                const res = await inner.query<TRow & { readonly __pgc_pid?: number }>(
+                  injected,
+                  params,
+                );
+                attachPid = res.rows[0]?.__pgc_pid;
+                return res;
+              }
+              return await inner.query<TRow>(sql, params);
+            },
+            release(destroy?: boolean): void {
+              inner.release(destroy);
+            },
+          };
+          return wrapped;
+        },
+        async close(): Promise<void> {
+          // Owned by outer finally block.
+        },
+      };
+
+      try {
+        const sysRes = await run(
+          pidSpyWorker,
+          tenantSystemOverviewProjection,
+          asSystem("pgbouncer-audit-lane").forTenant(acmeId, "cross-backend attach proof"),
+          {},
+        );
+        expect(sysRes.status).toBe("ok");
+        expect(issuePid).toBeDefined();
+        expect(attachPid).toBeDefined();
+        expect(attachPid).not.toBe(issuePid);
+        if (sysRes.status === "ok") {
+          expect(sysRes.entry?.auditId).toBeTruthy();
+        }
+      } finally {
+        if (pinnerConn !== undefined) {
+          await pinnerConn.query("ROLLBACK").catch(() => {});
+          pinnerConn.release();
+          pinnerConn = undefined;
+        }
+      }
+
+      // Rolled-back asSystem read (NotFound -> ROLLBACK) MUST preserve its committed system_access_log row!
+      const missingProposalSystemProj = defineProjection(antiTodoGraph, {
+        name: "pgbouncer.system_missing_proposal",
+        from: "proposals",
+        alias: "p",
+        cardinality: "one",
+        scopes: ["system"],
+        where: ({ cols, expr }) =>
+          expr.eq(cols.id, expr.param("00000000-0000-7000-8000-000000000099", codecs.uuid)),
+        select: ({ cols }) => ({ id: cols.id }),
+      });
+      const rollbackRead = await run(
+        pooledWorker,
+        missingProposalSystemProj,
+        asSystem("pgbouncer-rollback-probe").forTenant(acmeId, "survives rollback"),
+        {},
+      );
+      expect(rollbackRead.status).toBe("failed");
+      if (rollbackRead.status === "failed") {
+        expect(rollbackRead.reason.kind).toBe("NotFound");
+      }
+      const auditCheck = await db.admin.query<{ readonly reason: string }>(
+        `SELECT reason FROM public.system_access_log
+          WHERE tenant_id = $1::uuid AND actor = 'pgbouncer-rollback-probe'`,
+        [acmeId],
+      );
+      expect(auditCheck.rows).toEqual([{ reason: "survives rollback" }]);
+
+      // 3. Kernel executor classification for PG 18 FATAL 25P03 (idle_in_transaction_session_timeout) on PgBouncer.
+      const idleTimeoutTransition = lockedTransition<
+        Record<string, never>,
+        Record<string, never>,
+        { readonly ok: typeof codecs.boolean }
+      >(antiTodoGraph, {
+        name: "pgbouncer.kernel_probe_25p03",
+        scopes: ["tenant"],
+        touchesTables: ["tenants"],
+        output: outputShape({ ok: codecs.boolean }),
+        locks: ({ runtime }) => [
+          { kind: "scopeLock", table: "tenants", where: { id: runtime.tenantId ?? acmeId } },
+        ],
+        loadState: async ({ read }) => {
+          await new Promise<void>((r) => setTimeout(r, 240));
+          await read.query("SELECT 1");
+          return {};
+        },
+        decide: () => ({ kind: "apply", effects: [], buildValue: () => ({ ok: true }) }),
+      });
+
+      await db.admin.query(
+        `ALTER ROLE app_web IN DATABASE "${db.dbName}" SET idle_in_transaction_session_timeout = '100ms'`,
+      );
+      const idleBouncer = await startPgBouncer({
+        targetHost: directUrl.hostname,
+        targetPort: Number.parseInt(directUrl.port, 10),
+        database: db.dbName,
+        defaultPoolSize: 2,
+        users: [{ username: "app_web", password: "pgcanon_app_web" }],
+      });
+      const idleWeb = createPgDriver({
+        connectionString: idleBouncer.urlFor("app_web", "pgcanon_app_web"),
+        max: 2,
+      });
+      try {
+        const res25p03 = await apply(idleWeb, idleTimeoutTransition, asTenant(acmeId, aliceId), {});
+        expect(res25p03.status).toBe("rejected");
+        if (res25p03.status === "rejected") {
+          expect(res25p03.reason).toEqual({ kind: "TimedOut", code: "25P03" });
+        }
+        // Pool recovers cleanly after FATAL 25P03 connection destruction.
+        const recover = await run(idleWeb, proposalDetailProjection, asTenant(acmeId, aliceId), {
+          proposalId: seeded.proposals.acmeProp.id,
+        });
+        expect(recover.status).toBe("ok");
+      } finally {
+        await idleWeb.close();
+        await idleBouncer.stop();
+        await db.admin.query(
+          `ALTER ROLE app_web IN DATABASE "${db.dbName}" RESET idle_in_transaction_session_timeout`,
+        );
+      }
+
+      // 4. Kernel executor classification for PG 18 FATAL 25P04 (transaction_timeout) on PgBouncer via run() and apply().
+      const tenantReadProjection = defineProjection(antiTodoGraph, {
+        name: "pgbouncer.kernel_probe_25p04_read",
+        from: "tenants",
+        alias: "t",
+        cardinality: "one",
+        scopes: ["tenant"],
+        select: ({ cols }) => ({ id: cols.id }),
+      });
+      const slowSleepTransition = lockedTransition<
+        Record<string, never>,
+        Record<string, never>,
+        { readonly ok: typeof codecs.boolean }
+      >(antiTodoGraph, {
+        name: "pgbouncer.kernel_probe_25p04_write",
+        scopes: ["tenant"],
+        touchesTables: ["tenants"],
+        output: outputShape({ ok: codecs.boolean }),
+        locks: ({ runtime }) => [
+          { kind: "scopeLock", table: "tenants", where: { id: runtime.tenantId ?? acmeId } },
+        ],
+        loadState: async ({ read }) => {
+          await read.query("SELECT pg_catalog.pg_sleep(0.35)");
+          return {};
+        },
+        decide: () => ({ kind: "apply", effects: [], buildValue: () => ({ ok: true }) }),
+      });
+
+      await db.admin.query(
+        `ALTER ROLE app_web IN DATABASE "${db.dbName}" SET transaction_timeout = '150ms'`,
+      );
+      const txBouncer = await startPgBouncer({
+        targetHost: directUrl.hostname,
+        targetPort: Number.parseInt(directUrl.port, 10),
+        database: db.dbName,
+        defaultPoolSize: 2,
+        users: [{ username: "app_web", password: "pgcanon_app_web" }],
+      });
+      const txWeb = createPgDriver({
+        connectionString: txBouncer.urlFor("app_web", "pgcanon_app_web"),
+        max: 2,
+      });
+      // Inject pg_sleep inside run()'s active READ ONLY transaction (expr.sql rightly blocks pg_sleep!).
+      const slowTxWeb: PgDriver = {
+        async query<TRow = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ): Promise<PgQueryResult<TRow>> {
+          return await txWeb.query<TRow>(sql, params);
+        },
+        async connect(): Promise<PgLeasedConnection> {
+          const inner = await txWeb.connect();
+          return {
+            async query<TRow = Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<PgQueryResult<TRow>> {
+              if (sql.includes("FROM public.tenants t")) {
+                await inner.query("SELECT pg_catalog.pg_sleep(0.35)");
+              }
+              return await inner.query<TRow>(sql, params);
+            },
+            release(destroy?: boolean): void {
+              inner.release(destroy);
+            },
+          };
+        },
+        async close(): Promise<void> {
+          await txWeb.close();
+        },
+      };
+      try {
+        const read25p04 = await run(slowTxWeb, tenantReadProjection, asTenant(acmeId, aliceId), {});
+        expect(read25p04.status).toBe("failed");
+        if (read25p04.status === "failed") {
+          expect(read25p04.reason).toEqual({ kind: "TimedOut", code: "25P04" });
+        }
+
+        const write25p04 = await apply(txWeb, slowSleepTransition, asTenant(acmeId, aliceId), {});
+        expect(write25p04.status).toBe("rejected");
+        if (write25p04.status === "rejected") {
+          expect(write25p04.reason).toEqual({ kind: "TimedOut", code: "25P04" });
+        }
+      } finally {
+        await txWeb.close();
         await txBouncer.stop();
       }
     } finally {
