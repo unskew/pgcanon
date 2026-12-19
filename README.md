@@ -24,6 +24,7 @@ The dominant ORM mental model fails because it pretends a remote relational data
 
 - **[North Star](docs/NORTH-STAR.md)** — Problem diagnosis grounded in real PostgreSQL codebases, landscape map, success criteria, and explicit non-goals.
 - **[Ontology & Architecture](docs/ONTOLOGY.md)** — Complete specification of `Graph`, `Projection`, `Transition`, 4-state lifecycles, symmetric codecs, PostgreSQL MVCC/EPQ concurrency rules, defense-in-depth catalog verification, testing ergonomics, and glass-box SQL compilation.
+- **[House Style](docs/HOUSE-STYLE.md)** — Kysely × Ecto × TigerStyle × Flat Functional TS conventions, pure compiler boundaries, fail-closed assertions, and testing rules.
 - **[Iteration Plan (Iterations 0–5)](docs/ITERATION-PLAN.md)** — Vertical-slice roadmap from hand-written SQL oracle to readable ~2–3k-LOC reference kernel and runnable 4-way Rosetta benchmark.
 - **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — The non-trivial multi-tenant, ledger, proposal-visibility, draft-edit OCC, and credit-cap domain plus the 11 scenarios (`R1–R5`, `W1–W6`) used to prove the ontology against real PostgreSQL.
 
