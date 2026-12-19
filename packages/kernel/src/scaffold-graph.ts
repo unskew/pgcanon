@@ -50,6 +50,25 @@ function mapPgTypeToColBuilder(col: CatalogColumnInfo): string {
     case "timestamptz":
       builder = "col.timestamptz()";
       break;
+    case "date":
+      builder = "col.date()";
+      break;
+    case "bytea":
+      builder = "col.bytea()";
+      break;
+    case "interval":
+      builder = "col.interval()";
+      break;
+    case "text[]":
+    case "character varying[]":
+      builder = "col.textArray()";
+      break;
+    case "uuid[]":
+      builder = "col.uuidArray()";
+      break;
+    case "tstzrange":
+      builder = "col.tstzrange()";
+      break;
     case "jsonb":
       builder = "col.jsonb()";
       break;

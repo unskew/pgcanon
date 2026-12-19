@@ -5,6 +5,14 @@
  */
 
 import { describe, expect, expectTypeOf, it } from "vitest";
+import {
+  type CodecShapeValue,
+  type CodecShapeWire,
+  nullableField,
+  outputShape,
+  shape,
+} from "../src/codec-shape.js";
+import { assertValidCodec, codecs, defineCodec, isPgCodec } from "../src/codecs.js";
 import type {
   CatalogSnapshot,
   InsertRowOf,
@@ -591,6 +599,246 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expectInvariantCode(
       () => worldGraph.lockOrder(["chunks", "nonexistent"]),
       "PGCANON_GRAPH_LOCK_ORDER",
+    );
+  });
+
+  it("validates custom defineCodec(), extended PG 18 codecs, and nested codec-shape round-trips", () => {
+    // 1. Open WeakSet-backed defineCodec()
+    const trimmed = defineCodec<string, string>({
+      name: "trimmed_text",
+      pgType: "text",
+      sqlExpr: (c) => c,
+      sqlJsonExpr: (c) => c,
+      decode: (raw) => raw.trim(),
+      decodeJson: (raw) => String(raw).trim(),
+      encode: (v) => v.trim(),
+      toWire: (v) => v.trim(),
+      fromWire: (w) => String(w).trim(),
+    });
+    expect(isPgCodec(trimmed)).toBe(true);
+    expect(Object.isFrozen(trimmed)).toBe(true);
+    expect(assertValidCodec(trimmed, "test")).toBe(trimmed);
+    expect(trimmed.decode("  hi  ")).toBe("hi");
+
+    // Forged object fails closed
+    expect(
+      isPgCodec({
+        name: "trimmed_text",
+        pgType: "text",
+        sqlExpr: (c: string) => c,
+        sqlJsonExpr: (c: string) => c,
+        decode: (r: string) => r,
+        decodeJson: (r: unknown) => r,
+        encode: (v: string) => v,
+        toWire: (v: string) => v,
+        fromWire: (w: unknown) => w,
+      }),
+    ).toBe(false);
+
+    // Invalid pgType / missing hook / empty name rejected
+    expectInvariantCode(
+      () =>
+        defineCodec({
+          ...trimmed,
+          name: "   ",
+        }),
+      "PGCANON_INVALID_CODEC",
+    );
+    expectInvariantCode(
+      () =>
+        defineCodec({
+          ...trimmed,
+          pgType: "text; DROP TABLE users",
+        }),
+      "PGCANON_INVALID_PG_TYPE",
+    );
+    expectInvariantCode(
+      () =>
+        defineCodec({
+          ...trimmed,
+          fromWire: undefined as unknown as (w: unknown) => string,
+        }),
+      "PGCANON_INVALID_CODEC",
+    );
+
+    // 2. Extended PG 18 built-in codecs + col.* builders
+    expect(codecs.date.decode("2026-12-19")).toBe("2026-12-19");
+    expect(codecs.date.fromWire("2026-02-28")).toBe("2026-02-28");
+    expectInvariantCode(() => codecs.date.decode("2026-02-30"), "PGCANON_INVALID_DATE");
+    expectInvariantCode(() => codecs.date.decode("12/19/2026"), "PGCANON_INVALID_DATE");
+
+    expect(codecs.bytea.decode("\\xDEADBEEF")).toBe("\\xdeadbeef");
+    expect(codecs.bytea.encode("\\x")).toBe("\\x");
+    expect(codecs.bytea.sqlExpr("payload")).toBe("('\\x' || pg_catalog.encode(payload, 'hex'))");
+    expectInvariantCode(() => codecs.bytea.decode("deadbeef"), "PGCANON_INVALID_BYTEA");
+    expectInvariantCode(() => codecs.bytea.decode("\\x0"), "PGCANON_INVALID_BYTEA");
+
+    expect(codecs.interval.decode("P1Y2M3DT4H5M6.5S")).toBe("P1Y2M3DT4H5M6.5S");
+    expect(codecs.interval.decode("P-1DT-2H")).toBe("P-1DT-2H");
+    expect(codecs.interval.decode("PT0S")).toBe("PT0S");
+    expectInvariantCode(() => codecs.interval.decode("1 day"), "PGCANON_INVALID_INTERVAL");
+    expectInvariantCode(() => codecs.interval.decode("PT"), "PGCANON_INVALID_INTERVAL");
+
+    const weirdTexts = ["alpha", 'has "quote"', "has,comma", "back\\slash", "NULL", ""];
+    expect(codecs.textArray.decode(JSON.stringify(weirdTexts))).toEqual(weirdTexts);
+    expect(codecs.textArray.encode(weirdTexts)).toBe(
+      '{"alpha","has \\"quote\\"","has,comma","back\\\\slash","NULL",""}',
+    );
+    expect(codecs.textArray.sqlExpr("tags")).toBe("pg_catalog.to_json(tags)::text");
+
+    const u1 = "01960000-0000-7000-8000-000000000001";
+    const u2 = "01960000-0000-7000-8000-000000000002";
+    expect(codecs.uuidArray.decode(JSON.stringify([u1, u2]))).toEqual([u1, u2]);
+    expect(codecs.uuidArray.fromWire([u1])).toEqual([u1]);
+    expectInvariantCode(
+      () => codecs.uuidArray.decode(JSON.stringify(["not-a-uuid"])),
+      "PGCANON_INVALID_UUID_ARRAY",
+    );
+
+    const statusEnum = codecs.pgEnum("public.claim_state", ["open", "closed"]);
+    expect(statusEnum.pgType).toBe("public.claim_state");
+    expect(statusEnum.decode("open")).toBe("open");
+    expectInvariantCode(() => statusEnum.decode("bogus"), "PGCANON_INVALID_ENUM");
+    expectInvariantCode(() => codecs.pgEnum("public.bad;drop", ["a"]), "PGCANON_INVALID_PG_TYPE");
+
+    const range = "[2026-01-01T00:00:00.000000Z,2026-01-02T00:00:00.000000Z)";
+    expect(codecs.tstzrange.decode(range)).toBe(range);
+    expect(codecs.tstzrange.decode("empty")).toBe("empty");
+    expect(codecs.tstzrange.decode("(,2026-01-02T00:00:00.000000Z]")).toBe(
+      "(,2026-01-02T00:00:00.000000Z]",
+    );
+    expectInvariantCode(
+      () => codecs.tstzrange.decode("[2026-01-01 00:00:00+00,)"),
+      "PGCANON_INVALID_TSTZRANGE",
+    );
+    expect(codecs.tstzrange.sqlExpr("window")).toContain("WHEN (window) IS NULL THEN NULL");
+    expect(codecs.tstzrange.sqlExpr("window")).toContain("app.canonical_instant");
+
+    // col.* builders wire cleanly into defineTable
+    const richTable = defineTable("rich_items", {
+      scope: { kind: "global", public: true },
+      lifecycle: { kind: "mutable" },
+      columns: {
+        id: col.uuid(),
+        due_on: col.date(),
+        digest: col.bytea(),
+        ttl: col.interval(),
+        tags: col.textArray(),
+        refs: col.uuidArray(),
+        state: col.pgEnum("public.claim_state", ["open", "closed"]),
+        active_window: col.tstzrange(),
+      },
+      primaryKey: ["id"],
+      grants: {},
+    });
+    type RichRow = RowOf<typeof richTable>;
+    expectTypeOf<RichRow["tags"]>().toEqualTypeOf<readonly string[]>();
+    expectTypeOf<RichRow["state"]>().toEqualTypeOf<"open" | "closed">();
+
+    // 3. Flat backwards-compatible outputShape + structured nested shape.*
+    const flatShape = outputShape({
+      id: codecs.uuid,
+      total: codecs.bigint,
+      note: nullableField(codecs.text),
+    });
+    expect(flatShape.fromWire(flatShape.toWire({ id: u1, total: 99n, note: null }))).toEqual({
+      id: u1,
+      total: 99n,
+      note: null,
+    });
+
+    const nestedSpec = {
+      id: codecs.uuid,
+      header: shape.object({
+        createdAt: codecs.timestamptz,
+        digest: codecs.bytea,
+        totalMinor: codecs.bigint,
+        label: shape.nullable(codecs.text),
+      }),
+      lines: shape.array(
+        shape.object({
+          lineId: codecs.uuid,
+          amountMinor: codecs.bigint,
+        }),
+      ),
+      optionalMeta: shape.nullable(
+        shape.object({
+          tags: codecs.textArray,
+          scores: shape.array(shape.nullable(codecs.bigint)),
+        }),
+      ),
+    };
+    type NestedValue = CodecShapeValue<typeof nestedSpec>;
+    type NestedWire = CodecShapeWire<typeof nestedSpec>;
+    expectTypeOf<NestedValue["header"]["totalMinor"]>().toEqualTypeOf<bigint>();
+    expectTypeOf<NestedWire["header"]["totalMinor"]>().toEqualTypeOf<string>();
+    expectTypeOf<NestedValue["lines"]>().toEqualTypeOf<
+      readonly { readonly lineId: string; readonly amountMinor: bigint }[]
+    >();
+    expectTypeOf<NestedValue["optionalMeta"]>().toEqualTypeOf<{
+      readonly tags: readonly string[];
+      readonly scores: readonly (bigint | null)[];
+    } | null>();
+
+    const nested = outputShape(nestedSpec);
+    const sampleVal: NestedValue = {
+      id: u1,
+      header: {
+        createdAt: "2026-12-19T12:00:00.123456Z",
+        digest: "\\xabcd",
+        totalMinor: 9007199254740993n,
+        label: null,
+      },
+      lines: [{ lineId: u2, amountMinor: 42n }],
+      optionalMeta: { tags: ["a", "b"], scores: [1n, null, 3n] },
+    };
+    const wire = nested.toWire(sampleVal);
+    expect(wire).toEqual({
+      id: u1,
+      header: {
+        createdAt: "2026-12-19T12:00:00.123456Z",
+        digest: "\\xabcd",
+        totalMinor: "9007199254740993",
+        label: null,
+      },
+      lines: [{ lineId: u2, amountMinor: "42" }],
+      optionalMeta: { tags: ["a", "b"], scores: ["1", null, "3"] },
+    });
+    expect(nested.fromWire(wire)).toEqual(sampleVal);
+    expect(
+      nested.decodeRow({
+        id: u1,
+        header: JSON.stringify(wire.header),
+        lines: JSON.stringify(wire.lines),
+        optionalMeta: null,
+      }),
+    ).toEqual({
+      ...sampleVal,
+      optionalMeta: null,
+    });
+
+    // Fail-closed nested checks
+    expectInvariantCode(
+      () => nested.fromWire({ ...wire, header: "not-an-object" }),
+      "PGCANON_WIRE_OBJECT",
+    );
+    expectInvariantCode(
+      () => nested.fromWire({ ...wire, lines: { bad: true } }),
+      "PGCANON_WIRE_ARRAY",
+    );
+    expectInvariantCode(
+      () => nested.fromWire({ ...wire, header: { ...wire.header, totalMinor: null } }),
+      "PGCANON_WIRE_NULL",
+    );
+    expectInvariantCode(
+      () =>
+        nested.decodeRow({
+          id: u1,
+          header: "null",
+          lines: "[]",
+          optionalMeta: null,
+        }),
+      "PGCANON_JSON_OBJECT",
     );
   });
 });

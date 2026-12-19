@@ -273,9 +273,11 @@ export interface ViewSpec {
   readonly selectRoles: readonly RoleName[];
 }
 
-export interface GraphSpec {
+export interface GraphSpec<
+  TInvariants extends readonly GraphInvariant[] = readonly GraphInvariant[],
+> {
   readonly relations: GraphRelations;
-  readonly invariants: readonly GraphInvariant[];
+  readonly invariants: TInvariants;
   readonly policies: readonly PolicyDef[];
   readonly roles: readonly RoleSpec[];
   readonly functions: readonly FunctionSpec[];
@@ -289,9 +291,12 @@ export interface GraphSpec {
   }[];
 }
 
-export interface Graph<TTables extends GraphTables = GraphTables> {
+export interface Graph<
+  TTables extends GraphTables = GraphTables,
+  TInvariants extends readonly GraphInvariant[] = readonly GraphInvariant[],
+> {
   readonly tables: TTables;
-  readonly spec: GraphSpec;
+  readonly spec: GraphSpec<TInvariants>;
 }
 
 // ---------------------------------------------------------------------------

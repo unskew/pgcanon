@@ -186,6 +186,784 @@ export function worldReadPolicies(
   ];
 }
 
+const DEFAULT_WEB_PROVEN = "(SELECT app.web_scope_proven())";
+const DEFAULT_SYSTEM_PROVEN = "(SELECT app.system_entry_proven())";
+const DEFAULT_WRITER_CLAUSE = "(SELECT app.actor_role()) IN ('owner', 'member')";
+
+export interface ScopeCeilingArm {
+  readonly kind: string;
+  readonly predicate: string;
+}
+
+export type ExtraTablePolicy = Omit<PolicyDef, "table">;
+
+function formatCaseCeiling(arms: readonly ScopeCeilingArm[], prefix?: string): string {
+  const body = [
+    "CASE (SELECT app.scope_kind())",
+    ...arms.map((a) => `      WHEN ${scopeKindLiteral(a.kind)} THEN ${a.predicate}`),
+    "      ELSE false",
+    "    END",
+  ].join("\n");
+  return prefix !== undefined ? `${prefix} AND ${body}` : body;
+}
+
+function withPredicate(base: string, extra?: string): string {
+  return extra !== undefined && extra.length > 0 ? `${base} AND ${extra}` : base;
+}
+
+function appendRetentionAndPurge(
+  list: PolicyDef[],
+  table: string,
+  opts: {
+    readonly retentionAgeExpr?: string;
+    readonly purge?: boolean;
+    readonly purgeColumn?: string;
+  },
+): void {
+  if (opts.retentionAgeExpr !== undefined) {
+    list.push(
+      {
+        name: `${table}_retention_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["retention_owner"],
+        using: opts.retentionAgeExpr,
+      },
+      {
+        name: `${table}_retention_delete`,
+        table,
+        permissive: true,
+        command: "DELETE",
+        roles: ["retention_owner"],
+        using: opts.retentionAgeExpr,
+      },
+    );
+  }
+  if (opts.purge === true) {
+    const purgeEq = `${assertSqlIdentifier(opts.purgeColumn ?? "tenant_id", "policy.purgeColumn")} = (SELECT app.current_tenant_id())`;
+    list.push(
+      {
+        name: `${table}_purge_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["purge_owner"],
+        using: purgeEq,
+      },
+      {
+        name: `${table}_purge_delete`,
+        table,
+        permissive: true,
+        command: "DELETE",
+        roles: ["purge_owner"],
+        using: purgeEq,
+      },
+    );
+  }
+}
+
+export interface StandardTenantPoliciesOptions {
+  readonly tenantColumn?: string;
+  readonly writerClause?: string | null;
+  readonly webInsert?: boolean;
+  readonly webUpdate?: boolean;
+  readonly webDelete?: boolean;
+  readonly webInsertExtraCheck?: string;
+  readonly webScopePredicate?: string;
+  readonly workerInsert?: boolean;
+  readonly workerLock?: boolean;
+  readonly workerInsertExtraCheck?: string;
+  readonly workerScopePredicate?: string;
+  readonly workerCeilingStyle?: "and" | "case";
+  readonly invariantSelect?: boolean;
+  readonly invariantInsert?: boolean;
+  readonly invariantUpdate?: boolean;
+  readonly invariantLock?: boolean;
+  readonly auditSelect?: boolean;
+  readonly retentionAgeExpr?: string;
+  readonly purge?: boolean;
+  readonly extraWebPaths?: readonly ExtraTablePolicy[];
+  readonly extraWebCeilingArms?: readonly ScopeCeilingArm[];
+  readonly extraWebCheckArms?: readonly ScopeCeilingArm[];
+  readonly systemProofFunction?: string;
+  readonly webProofFunction?: string;
+}
+
+/**
+ * Synthesizes permissive CRUD/worker/owner policies plus `AS RESTRICTIVE`
+ * `web_scope_proven()` and `system_entry_proven()` ceilings for a `tenant`-scoped table.
+ */
+export function standardTenantPolicies(
+  table: string,
+  opts: StandardTenantPoliciesOptions = {},
+): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
+  const col = assertSqlIdentifier(opts.tenantColumn ?? "tenant_id", "policy.tenantColumn");
+  const webProof = `(SELECT ${assertQualifiedFunctionName(opts.webProofFunction ?? "app.web_scope_proven")}())`;
+  const sysProof = `(SELECT ${assertQualifiedFunctionName(opts.systemProofFunction ?? "app.system_entry_proven")}())`;
+  const colEq = `${col} = (SELECT app.current_tenant_id())`;
+  const tenantEq = `(SELECT app.scope_kind()) = 'tenant' AND ${colEq}`;
+  const systemEq = `(SELECT app.scope_kind()) = 'system' AND ${colEq} AND ${sysProof}`;
+  const writerClause = opts.writerClause === undefined ? DEFAULT_WRITER_CLAUSE : opts.writerClause;
+  const webWriteBase = writerClause === null ? tenantEq : `${tenantEq} AND ${writerClause}`;
+  const webScoped = withPredicate(tenantEq, opts.webScopePredicate);
+  const workerScoped = withPredicate(systemEq, opts.workerScopePredicate);
+  const purge = opts.purge ?? true;
+
+  const list: PolicyDef[] = [
+    {
+      name: `${table}_web_tenant_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_web"],
+      using: webScoped,
+    },
+  ];
+  if (opts.webInsert) {
+    list.push({
+      name: `${table}_web_tenant_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_web"],
+      withCheck: withPredicate(
+        withPredicate(webWriteBase, opts.webScopePredicate),
+        opts.webInsertExtraCheck,
+      ),
+    });
+  }
+  if (opts.webUpdate) {
+    list.push({
+      name: `${table}_web_tenant_update`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["app_web"],
+      using: webWriteBase,
+      withCheck: colEq,
+    });
+  }
+  if (opts.webDelete) {
+    list.push({
+      name: `${table}_web_tenant_delete`,
+      table,
+      permissive: true,
+      command: "DELETE",
+      roles: ["app_web"],
+      using: webWriteBase,
+    });
+  }
+  for (const extra of opts.extraWebPaths ?? []) {
+    list.push({ ...extra, table });
+  }
+  list.push({
+    name: `${table}_worker_system_select`,
+    table,
+    permissive: true,
+    command: "SELECT",
+    roles: ["app_worker"],
+    using: workerScoped,
+  });
+  if (opts.workerInsert) {
+    list.push({
+      name: `${table}_worker_system_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_worker"],
+      withCheck: withPredicate(workerScoped, opts.workerInsertExtraCheck),
+    });
+  }
+  if (opts.invariantSelect) {
+    list.push({
+      name: `${table}_invariant_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["invariant_owner"],
+      using: "true",
+    });
+  }
+  if (opts.invariantInsert) {
+    list.push({
+      name: `${table}_invariant_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["invariant_owner"],
+      withCheck: "true",
+    });
+  }
+  if (opts.invariantUpdate) {
+    list.push({
+      name: `${table}_invariant_update`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["invariant_owner"],
+      using: "true",
+      withCheck: "true",
+    });
+  }
+  if (opts.invariantLock) {
+    list.push({
+      name: `${table}_invariant_lock`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["invariant_owner"],
+      using: "true",
+      withCheck: "false",
+    });
+  }
+  if (opts.auditSelect) {
+    list.push({
+      name: `${table}_audit_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["audit_writer"],
+      using: "true",
+    });
+  }
+  appendRetentionAndPurge(list, table, {
+    ...(opts.retentionAgeExpr !== undefined ? { retentionAgeExpr: opts.retentionAgeExpr } : {}),
+    purge,
+    purgeColumn: col,
+  });
+
+  const webArms = opts.extraWebCeilingArms ?? [];
+  const webCheckArms = opts.extraWebCheckArms ?? [];
+  const webCeilingUsing =
+    webArms.length > 0
+      ? formatCaseCeiling([{ kind: "tenant", predicate: colEq }, ...webArms], webProof)
+      : `${webProof} AND ${webScoped}`;
+  const webCeilingWithCheck =
+    webArms.length > 0 || webCheckArms.length > 0
+      ? formatCaseCeiling([{ kind: "tenant", predicate: colEq }, ...webCheckArms], webProof)
+      : `${webProof} AND ${webScoped}`;
+  const workerCeilingUsing =
+    opts.workerCeilingStyle === "case"
+      ? formatCaseCeiling([{ kind: "system", predicate: `${colEq} AND ${sysProof}` }])
+      : workerScoped;
+
+  list.push(
+    {
+      name: `${table}_web_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_web"],
+      using: webCeilingUsing,
+      withCheck: webCeilingWithCheck,
+    },
+    {
+      name: `${table}_worker_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_worker"],
+      using: workerCeilingUsing,
+      withCheck: opts.workerInsert ? workerScoped : "false",
+    },
+  );
+  if (opts.workerLock) {
+    list.push({
+      name: `${table}_worker_system_lock`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["app_worker"],
+      using: systemEq,
+      withCheck: "false",
+    });
+  }
+  return list;
+}
+
+export interface StandardPrincipalPoliciesOptions {
+  readonly userKey?: string;
+  readonly coMemberHelper?: string;
+  readonly webScopeArms?: readonly ScopeCeilingArm[];
+  readonly invariantSelect?: boolean;
+  readonly systemProofFunction?: string;
+  readonly webProofFunction?: string;
+}
+
+/**
+ * Synthesizes permissive self/co-member/system policies plus `AS RESTRICTIVE`
+ * `web_scope_proven()` and `system_entry_proven()` ceilings for a `principal`-scoped table.
+ */
+export function standardPrincipalPolicies(
+  table: string,
+  opts: StandardPrincipalPoliciesOptions = {},
+): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
+  const key = assertSqlIdentifier(opts.userKey ?? "id", "policy.userKey");
+  const webProof = `(SELECT ${assertQualifiedFunctionName(opts.webProofFunction ?? "app.web_scope_proven")}())`;
+  const sysProof = `(SELECT ${assertQualifiedFunctionName(opts.systemProofFunction ?? "app.system_entry_proven")}())`;
+  const selfEq = `${key} = (SELECT app.current_user_id())`;
+  const coMemberFn =
+    opts.coMemberHelper !== undefined
+      ? assertQualifiedFunctionName(opts.coMemberHelper)
+      : undefined;
+  const coMemberPred = coMemberFn !== undefined ? `${coMemberFn}(${key})` : undefined;
+
+  const list: PolicyDef[] = [
+    {
+      name: `${table}_web_self_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_web"],
+      using: selfEq,
+    },
+  ];
+  if (coMemberPred !== undefined) {
+    list.push(
+      {
+        name: `${table}_web_comember_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["app_web"],
+        using: `(SELECT app.scope_kind()) = 'tenant' AND ${coMemberPred}`,
+      },
+      {
+        name: `${table}_worker_system_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["app_worker"],
+        using: `(SELECT app.scope_kind()) = 'system' AND ${sysProof} AND ${coMemberPred}`,
+      },
+    );
+  }
+  if (opts.invariantSelect ?? true) {
+    list.push({
+      name: `${table}_invariant_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["invariant_owner"],
+      using: "true",
+    });
+  }
+  const webArms: readonly ScopeCeilingArm[] = opts.webScopeArms ?? [
+    { kind: "user", predicate: selfEq },
+    { kind: "invite", predicate: selfEq },
+    ...(coMemberPred !== undefined
+      ? [{ kind: "tenant", predicate: `${selfEq} OR ${coMemberPred}` }]
+      : []),
+  ];
+  list.push({
+    name: `${table}_web_scope_ceiling`,
+    table,
+    permissive: false,
+    command: "ALL",
+    roles: ["app_web"],
+    using: formatCaseCeiling(webArms, webProof),
+    withCheck: "false",
+  });
+  if (coMemberPred !== undefined) {
+    list.push({
+      name: `${table}_worker_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_worker"],
+      using: formatCaseCeiling([{ kind: "system", predicate: `${sysProof} AND ${coMemberPred}` }]),
+      withCheck: "false",
+    });
+  }
+  return list;
+}
+
+export interface StandardSystemPoliciesOptions {
+  readonly tenantColumn?: string;
+  readonly workerScopeKinds?: readonly string[];
+  readonly workerInsert?: boolean;
+  readonly workerCeilingStyle?: "in" | "case";
+  readonly auditWrite?: boolean;
+  readonly retentionAgeExpr?: string;
+  readonly purge?: boolean;
+  readonly systemProofFunction?: string;
+}
+
+/**
+ * Synthesizes policies for `system` / audit tables: `app_web` is locked out by a
+ * `false`/`false` restrictive ceiling while `app_worker` requires either explicit
+ * scope kinds or an audited `system_entry_proven()` ceiling.
+ */
+export function standardSystemPolicies(
+  table: string,
+  opts: StandardSystemPoliciesOptions = {},
+): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
+  const sysProof = `(SELECT ${assertQualifiedFunctionName(opts.systemProofFunction ?? "app.system_entry_proven")}())`;
+  const hasTenant = opts.tenantColumn !== undefined;
+  const col = hasTenant ? assertSqlIdentifier(opts.tenantColumn, "policy.tenantColumn") : undefined;
+  const systemEq =
+    col !== undefined
+      ? `(SELECT app.scope_kind()) = 'system' AND ${col} = (SELECT app.current_tenant_id()) AND ${sysProof}`
+      : `(SELECT app.scope_kind()) = 'system' AND ${sysProof}`;
+  const kindsSql =
+    opts.workerScopeKinds !== undefined
+      ? `(SELECT app.scope_kind()) IN (${opts.workerScopeKinds.map(scopeKindLiteral).join(", ")})`
+      : undefined;
+  const workerPred = kindsSql ?? systemEq;
+
+  const list: PolicyDef[] = [
+    {
+      name: `${table}_worker_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_worker"],
+      using: workerPred,
+    },
+  ];
+  if (opts.workerInsert) {
+    list.push({
+      name: `${table}_worker_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_worker"],
+      withCheck: workerPred,
+    });
+  }
+  if (opts.auditWrite) {
+    list.push(
+      {
+        name: `${table}_audit_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["audit_writer"],
+        using: "true",
+      },
+      {
+        name: `${table}_audit_insert`,
+        table,
+        permissive: true,
+        command: "INSERT",
+        roles: ["audit_writer"],
+        withCheck: "true",
+      },
+    );
+  }
+  appendRetentionAndPurge(list, table, {
+    ...(opts.retentionAgeExpr !== undefined ? { retentionAgeExpr: opts.retentionAgeExpr } : {}),
+    purge: opts.purge ?? false,
+    ...(col !== undefined ? { purgeColumn: col } : {}),
+  });
+  const workerCeilingUsing =
+    opts.workerCeilingStyle === "case"
+      ? formatCaseCeiling([
+          {
+            kind: "system",
+            predicate:
+              col !== undefined
+                ? `${col} = (SELECT app.current_tenant_id()) AND ${sysProof}`
+                : sysProof,
+          },
+        ])
+      : workerPred;
+  list.push(
+    {
+      name: `${table}_web_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_web"],
+      using: "false",
+      withCheck: "false",
+    },
+    {
+      name: `${table}_worker_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_worker"],
+      using: workerCeilingUsing,
+      withCheck: opts.workerInsert ? workerPred : "false",
+    },
+  );
+  return list;
+}
+
+export interface StandardSinkPoliciesOptions {
+  readonly tenantColumn?: string;
+  readonly webScopeKinds?: readonly string[];
+  readonly workerUpdate?: boolean;
+  readonly workerSystemInsert?: boolean;
+  readonly retentionAgeExpr?: string;
+  readonly purge?: boolean;
+  readonly systemProofFunction?: string;
+  readonly webProofFunction?: string;
+}
+
+/**
+ * Synthesizes policies for write-only `sink` / outbox tables: `app_web` gets
+ * INSERT-only (restricted by `web_scope_proven()`, `USING (false)` ceiling),
+ * while `app_worker` gets worker + audited `system` queue processing access.
+ */
+export function standardSinkPolicies(
+  table: string,
+  opts: StandardSinkPoliciesOptions = {},
+): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
+  const col = assertSqlIdentifier(opts.tenantColumn ?? "tenant_id", "policy.tenantColumn");
+  const webProof = `(SELECT ${assertQualifiedFunctionName(opts.webProofFunction ?? "app.web_scope_proven")}())`;
+  const sysProof = `(SELECT ${assertQualifiedFunctionName(opts.systemProofFunction ?? "app.system_entry_proven")}())`;
+  const webKinds = opts.webScopeKinds ?? ["tenant", "invite"];
+  const webInsertCheck = `(SELECT app.scope_kind()) IN (${webKinds.map(scopeKindLiteral).join(", ")}) AND ${col} = (SELECT app.current_tenant_id())`;
+  const systemEq = `(SELECT app.scope_kind()) = 'system' AND ${col} = (SELECT app.current_tenant_id()) AND ${sysProof}`;
+  const workerOrSystem = `(SELECT app.scope_kind()) = 'worker' OR (${systemEq})`;
+  const workerCeiling = formatCaseCeiling([
+    { kind: "worker", predicate: "true" },
+    { kind: "system", predicate: `${col} = (SELECT app.current_tenant_id()) AND ${sysProof}` },
+  ]);
+
+  const list: PolicyDef[] = [
+    {
+      name: `${table}_web_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_web"],
+      withCheck: webInsertCheck,
+    },
+    {
+      name: `${table}_worker_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_worker"],
+      using: workerOrSystem,
+    },
+  ];
+  if (opts.workerUpdate) {
+    list.push({
+      name: `${table}_worker_update`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["app_worker"],
+      using: workerOrSystem,
+      withCheck: workerOrSystem,
+    });
+  }
+  if (opts.workerSystemInsert) {
+    list.push({
+      name: `${table}_worker_system_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_worker"],
+      withCheck: systemEq,
+    });
+  }
+  appendRetentionAndPurge(list, table, {
+    ...(opts.retentionAgeExpr !== undefined ? { retentionAgeExpr: opts.retentionAgeExpr } : {}),
+    purge: opts.purge ?? true,
+    purgeColumn: col,
+  });
+  list.push(
+    {
+      name: `${table}_web_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_web"],
+      using: "false",
+      withCheck: `${webProof} AND ${webInsertCheck}`,
+    },
+    {
+      name: `${table}_worker_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_worker"],
+      using: workerCeiling,
+      withCheck: workerCeiling,
+    },
+  );
+  return list;
+}
+
+export interface StandardWorldPoliciesOptions {
+  readonly readPredicate?: string;
+  readonly webScopeKinds?: readonly string[];
+  readonly webWriteCheck?: string;
+  readonly webInsert?: boolean;
+  readonly webUpdate?: boolean;
+  readonly webDelete?: boolean;
+  readonly workerSelect?: boolean;
+  readonly workerInsert?: boolean;
+  readonly workerUpdate?: boolean;
+  readonly invariantWrite?: boolean;
+  readonly systemProofFunction?: string;
+  readonly webProofFunction?: string;
+}
+
+/**
+ * Synthesizes permissive paths + `AS RESTRICTIVE` `web_scope_proven()` /
+ * `system_entry_proven()` ceilings for shared-`world` tables (supporting public
+ * reads, actor-only companion secrets, `definerOnly` tables, and worker queues).
+ */
+export function standardWorldPolicies(
+  table: string,
+  opts: StandardWorldPoliciesOptions = {},
+): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
+  const webProof =
+    opts.webProofFunction !== undefined
+      ? `(SELECT ${assertQualifiedFunctionName(opts.webProofFunction)}())`
+      : DEFAULT_WEB_PROVEN;
+  const sysProof =
+    opts.systemProofFunction !== undefined
+      ? `(SELECT ${assertQualifiedFunctionName(opts.systemProofFunction)}())`
+      : DEFAULT_SYSTEM_PROVEN;
+  const webKinds = opts.webScopeKinds ?? ["guest", "actor", "user", "tenant"];
+  const webKindsSql = `(SELECT app.scope_kind()) IN (${webKinds.map(scopeKindLiteral).join(", ")})`;
+  const readPred = opts.readPredicate ?? "true";
+  const webCeilingUsing =
+    readPred === "true"
+      ? `${webProof} AND ${webKindsSql}`
+      : `${webProof} AND ${webKindsSql} AND (${readPred})`;
+  const webWriteCheck = opts.webWriteCheck ?? "false";
+
+  const list: PolicyDef[] = [
+    {
+      name: `${table}_web_world_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_web"],
+      using: readPred,
+    },
+  ];
+  if (opts.webInsert) {
+    list.push({
+      name: `${table}_web_world_insert`,
+      table,
+      permissive: true,
+      command: "INSERT",
+      roles: ["app_web"],
+      withCheck: webWriteCheck,
+    });
+  }
+  if (opts.webUpdate) {
+    list.push({
+      name: `${table}_web_world_update`,
+      table,
+      permissive: true,
+      command: "UPDATE",
+      roles: ["app_web"],
+      using: webWriteCheck,
+      withCheck: webWriteCheck,
+    });
+  }
+  if (opts.webDelete) {
+    list.push({
+      name: `${table}_web_world_delete`,
+      table,
+      permissive: true,
+      command: "DELETE",
+      roles: ["app_web"],
+      using: webWriteCheck,
+    });
+  }
+  if (opts.invariantWrite) {
+    list.push(
+      {
+        name: `${table}_invariant_select`,
+        table,
+        permissive: true,
+        command: "SELECT",
+        roles: ["invariant_owner"],
+        using: "true",
+      },
+      {
+        name: `${table}_invariant_insert`,
+        table,
+        permissive: true,
+        command: "INSERT",
+        roles: ["invariant_owner"],
+        withCheck: "true",
+      },
+      {
+        name: `${table}_invariant_update`,
+        table,
+        permissive: true,
+        command: "UPDATE",
+        roles: ["invariant_owner"],
+        using: "true",
+        withCheck: "true",
+      },
+    );
+  }
+  list.push({
+    name: `${table}_web_scope_ceiling`,
+    table,
+    permissive: false,
+    command: "ALL",
+    roles: ["app_web"],
+    using: webCeilingUsing,
+    withCheck:
+      webWriteCheck === "false" ? "false" : `${webProof} AND ${webKindsSql} AND (${webWriteCheck})`,
+  });
+  if (opts.workerSelect ?? true) {
+    const workerCeiling = formatCaseCeiling([
+      { kind: "worker", predicate: "true" },
+      { kind: "system", predicate: sysProof },
+    ]);
+    list.push({
+      name: `${table}_worker_world_select`,
+      table,
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_worker"],
+      using: workerCeiling,
+    });
+    if (opts.workerInsert) {
+      list.push({
+        name: `${table}_worker_world_insert`,
+        table,
+        permissive: true,
+        command: "INSERT",
+        roles: ["app_worker"],
+        withCheck: workerCeiling,
+      });
+    }
+    if (opts.workerUpdate) {
+      list.push({
+        name: `${table}_worker_world_update`,
+        table,
+        permissive: true,
+        command: "UPDATE",
+        roles: ["app_worker"],
+        using: workerCeiling,
+        withCheck: workerCeiling,
+      });
+    }
+    list.push({
+      name: `${table}_worker_scope_ceiling`,
+      table,
+      permissive: false,
+      command: "ALL",
+      roles: ["app_worker"],
+      using: workerCeiling,
+      withCheck: opts.workerInsert || opts.workerUpdate ? workerCeiling : "false",
+    });
+  }
+  return list;
+}
+
 // ---------------------------------------------------------------------------
 // 3. Guard & Validation Combinators
 // ---------------------------------------------------------------------------

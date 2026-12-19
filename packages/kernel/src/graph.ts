@@ -91,11 +91,21 @@ export const col = Object.freeze({
   enum: <const TValues extends readonly [string, ...string[]]>(
     ...values: TValues
   ): ColumnBuilder<TValues[number]> => baseCol(codecs.enum(...values)),
+  pgEnum: <const TValues extends readonly [string, ...string[]]>(
+    pgType: string,
+    values: TValues,
+  ): ColumnBuilder<TValues[number]> => baseCol(codecs.pgEnum(pgType, values)),
   integer: (): ColumnBuilder<number> => baseCol(codecs.integer),
   smallint: (): ColumnBuilder<number> => baseCol(codecs.smallint),
   bigint: (): ColumnBuilder<bigint> => baseCol(codecs.bigint),
   boolean: (): ColumnBuilder<boolean> => baseCol(codecs.boolean),
   timestamptz: (): ColumnBuilder<PgInstant> => baseCol(codecs.timestamptz),
+  date: (): ColumnBuilder<string> => baseCol(codecs.date),
+  bytea: (): ColumnBuilder<string> => baseCol(codecs.bytea),
+  interval: (): ColumnBuilder<string> => baseCol(codecs.interval),
+  textArray: (): ColumnBuilder<readonly string[]> => baseCol(codecs.textArray),
+  uuidArray: (): ColumnBuilder<readonly string[]> => baseCol(codecs.uuidArray),
+  tstzrange: (): ColumnBuilder<string> => baseCol(codecs.tstzrange),
   numeric: (): ColumnBuilder<PgNumeric> => baseCol(codecs.numeric),
   jsonb: (): ColumnBuilder<unknown> => baseCol(codecs.jsonb),
   xid8: (): ColumnBuilder<string> => baseCol(codecs.xid8),
@@ -413,14 +423,19 @@ export function validateGraph(graph: Graph): void {
 // ---------------------------------------------------------------------------
 // Two-Phase Composable Graph Builder
 // ---------------------------------------------------------------------------
-export interface GraphBuilder<TTables extends GraphTables> extends Graph<TTables> {
-  relations(relations: GraphRelations): GraphBuilder<TTables>;
-  invariants(invariants: readonly GraphInvariant[]): GraphBuilder<TTables>;
-  policies(policies: readonly PolicyDef[]): GraphBuilder<TTables>;
-  roles(roles: readonly RoleSpec[]): GraphBuilder<TTables>;
-  functions(functions: readonly FunctionSpec[]): GraphBuilder<TTables>;
-  views(views: readonly ViewSpec[]): GraphBuilder<TTables>;
-  lockOrder(tables: readonly string[]): GraphBuilder<TTables>;
+export interface GraphBuilder<
+  TTables extends GraphTables,
+  TInvariants extends readonly GraphInvariant[] = readonly GraphInvariant[],
+> extends Graph<TTables, TInvariants> {
+  relations(relations: GraphRelations): GraphBuilder<TTables, TInvariants>;
+  invariants<const TNext extends readonly GraphInvariant[]>(
+    invariants: TNext,
+  ): GraphBuilder<TTables, readonly [...TInvariants, ...TNext]>;
+  policies(policies: readonly PolicyDef[]): GraphBuilder<TTables, TInvariants>;
+  roles(roles: readonly RoleSpec[]): GraphBuilder<TTables, TInvariants>;
+  functions(functions: readonly FunctionSpec[]): GraphBuilder<TTables, TInvariants>;
+  views(views: readonly ViewSpec[]): GraphBuilder<TTables, TInvariants>;
+  lockOrder(tables: readonly string[]): GraphBuilder<TTables, TInvariants>;
 }
 
 function collectTriggerConstraints(tables: GraphTables): readonly {
@@ -443,9 +458,10 @@ function collectTriggerConstraints(tables: GraphTables): readonly {
   return Object.freeze(list);
 }
 
-function makeGraphBuilder<TTables extends GraphTables>(
-  state: Graph<TTables>,
-): GraphBuilder<TTables> {
+function makeGraphBuilder<
+  TTables extends GraphTables,
+  TInvariants extends readonly GraphInvariant[] = readonly GraphInvariant[],
+>(state: Graph<TTables, TInvariants>): GraphBuilder<TTables, TInvariants> {
   validateGraph(state);
 
   return Object.freeze({
@@ -459,12 +475,15 @@ function makeGraphBuilder<TTables extends GraphTables>(
           relations: Object.freeze({ ...state.spec.relations, ...relations }),
         }),
       }),
-    invariants: (invariants: readonly GraphInvariant[]) =>
-      makeGraphBuilder({
+    invariants: <const TNext extends readonly GraphInvariant[]>(invariants: TNext) =>
+      makeGraphBuilder<TTables, readonly [...TInvariants, ...TNext]>({
         ...state,
         spec: Object.freeze({
           ...state.spec,
-          invariants: Object.freeze([...state.spec.invariants, ...invariants]),
+          invariants: Object.freeze([
+            ...state.spec.invariants,
+            ...invariants,
+          ]) as unknown as readonly [...TInvariants, ...TNext],
         }),
       }),
     policies: (policies: readonly PolicyDef[]) =>
@@ -512,13 +531,13 @@ function makeGraphBuilder<TTables extends GraphTables>(
 
 export function defineGraph<const TTables extends GraphTables>(
   tables: TTables,
-): GraphBuilder<TTables> {
+): GraphBuilder<TTables, readonly []> {
   const frozenTables = Object.freeze({ ...tables }) as TTables;
-  return makeGraphBuilder<TTables>({
+  return makeGraphBuilder<TTables, readonly []>({
     tables: frozenTables,
     spec: Object.freeze({
       relations: Object.freeze({}),
-      invariants: Object.freeze([]),
+      invariants: Object.freeze([]) as readonly [],
       policies: Object.freeze([]),
       roles: Object.freeze([]),
       functions: Object.freeze([]),

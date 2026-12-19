@@ -20,10 +20,18 @@ export type PgCodecName =
   | "bigint"
   | "boolean"
   | "timestamptz"
+  | "date"
+  | "bytea"
+  | "interval"
+  | "text[]"
+  | "uuid[]"
+  | "tstzrange"
+  | "enum"
   | "numeric"
   | "jsonb"
   | "xid8"
-  | "tsvector";
+  | "tsvector"
+  | (string & {});
 
 export interface PgCodec<TValue = unknown, TWire = unknown> {
   readonly name: PgCodecName;
@@ -319,6 +327,330 @@ const tsvectorCodec = registerCodec<string, string>({
   fromWire: (w) => expectString(w, "PGCANON_WIRE_TSVECTOR", "wire.tsvector"),
 });
 
+const SAFE_PG_TYPE_RE =
+  /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])*$/i;
+const MULTI_WORD_PG_TYPE_RE =
+  /^(double precision|character varying|bit varying|timestamp with(out)? time zone|time with(out)? time zone)(\s*\(\s*\d+\s*\))?(\[\])*$/i;
+
+function assertCodecPgType(pgType: string, label: string): string {
+  if (
+    typeof pgType !== "string" ||
+    (!SAFE_PG_TYPE_RE.test(pgType) && !MULTI_WORD_PG_TYPE_RE.test(pgType))
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PG_TYPE",
+      `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
+    );
+  }
+  return pgType;
+}
+
+const CODEC_HOOK_NAMES = [
+  "sqlExpr",
+  "sqlJsonExpr",
+  "decode",
+  "decodeJson",
+  "encode",
+  "toWire",
+  "fromWire",
+] as const;
+
+/**
+ * Validates and registers a custom `PgCodec` in the module-private `WeakSet` so
+ * application-defined codecs work everywhere built-ins do while forged or
+ * deserialized objects still fail closed at `assertValidCodec`.
+ */
+export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCodec<TValue, TWire> {
+  if (typeof spec !== "object" || spec === null) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CODEC",
+      "defineCodec(spec) requires a non-null codec specification object",
+    );
+  }
+  if (typeof spec.name !== "string" || spec.name.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CODEC",
+      `defineCodec(spec) requires a non-empty name, got ${JSON.stringify(spec.name)}`,
+    );
+  }
+  const pgType = assertCodecPgType(spec.pgType, `defineCodec(${spec.name}).pgType`);
+  for (const hook of CODEC_HOOK_NAMES) {
+    if (typeof spec[hook] !== "function") {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CODEC",
+        `defineCodec(${spec.name}) requires function hook "${hook}"`,
+      );
+    }
+  }
+  return registerCodec<TValue, TWire>({
+    name: spec.name.trim(),
+    pgType,
+    sqlExpr: spec.sqlExpr,
+    sqlJsonExpr: spec.sqlJsonExpr,
+    decode: spec.decode,
+    decodeJson: spec.decodeJson,
+    encode: spec.encode,
+    toWire: spec.toWire,
+    fromWire: spec.fromWire,
+  });
+}
+
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const BYTEA_HEX_RE = /^\\x(?:[0-9a-f]{2})*$/i;
+const INTERVAL_ISO_RE =
+  /^[+-]?P(?:[+-]?\d+Y)?(?:[+-]?\d+M)?(?:[+-]?\d+W)?(?:[+-]?\d+D)?(?:T(?:[+-]?\d+H)?(?:[+-]?\d+M)?(?:[+-]?\d+(?:\.\d+)?S)?)?$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TSTZRANGE_RE =
+  /^([[(])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?,(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?([\])])$/;
+
+function assertIsoDate(raw: string, code: string, label: string): string {
+  const m = DATE_RE.exec(raw);
+  if (m === null) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected YYYY-MM-DD date for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    throw new PgCanonInvariantError(
+      code,
+      `Invalid calendar date for ${label}: ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function assertByteaHex(raw: string, code: string, label: string): string {
+  if (!BYTEA_HEX_RE.test(raw)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected lossless hex bytea (\\x...) for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw.toLowerCase();
+}
+
+function assertIsoInterval(raw: string, code: string, label: string): string {
+  if (!INTERVAL_ISO_RE.test(raw) || raw.endsWith("T") || !/\d/.test(raw)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected ISO-8601 interval for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function assertUuidString(raw: string, code: string, label: string): string {
+  if (!UUID_RE.test(raw)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected UUID string for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function assertTstzRange(raw: string, code: string, label: string): string {
+  if (raw === "empty") return raw;
+  const m = TSTZRANGE_RE.exec(raw);
+  if (m === null) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected canonical tstzrange for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  const lower = m[2];
+  const upper = m[3];
+  if (lower !== undefined) assertCanonicalPgInstant(lower, `${label}.lower`);
+  if (upper !== undefined) assertCanonicalPgInstant(upper, `${label}.upper`);
+  return raw;
+}
+
+function formatPgTextArrayLiteral(items: readonly string[]): string {
+  return `{${items.map((item) => `"${item.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
+}
+
+function parseArrayItems(
+  arr: unknown,
+  label: string,
+  code: string,
+  validate: (item: string) => string,
+): readonly string[] {
+  if (!Array.isArray(arr)) {
+    throw new PgCanonInvariantError(code, `Expected array for ${label}, got ${typeof arr}`);
+  }
+  return arr.map((item, idx) => validate(expectString(item, code, `${label}[${idx}]`)));
+}
+
+const dateCodec = registerCodec<string, string>({
+  name: "date",
+  pgType: "date",
+  sqlExpr: (c) => `${c}::text`,
+  sqlJsonExpr: (c) => `${c}::text`,
+  decode: (raw) => assertIsoDate(raw, "PGCANON_INVALID_DATE", "date"),
+  decodeJson: (raw) =>
+    assertIsoDate(expectString(raw, "PGCANON_JSON_DATE", "date"), "PGCANON_JSON_DATE", "date"),
+  encode: (v) => assertIsoDate(v, "PGCANON_INVALID_DATE", "date"),
+  toWire: (v) => assertIsoDate(v, "PGCANON_INVALID_DATE", "date"),
+  fromWire: (w) =>
+    assertIsoDate(
+      expectString(w, "PGCANON_WIRE_DATE", "wire.date"),
+      "PGCANON_WIRE_DATE",
+      "wire.date",
+    ),
+});
+
+const byteaCodec = registerCodec<string, string>({
+  name: "bytea",
+  pgType: "bytea",
+  sqlExpr: (c) => `('\\x' || pg_catalog.encode(${c}, 'hex'))`,
+  sqlJsonExpr: (c) => `('\\x' || pg_catalog.encode(${c}, 'hex'))`,
+  decode: (raw) => assertByteaHex(raw, "PGCANON_INVALID_BYTEA", "bytea"),
+  decodeJson: (raw) =>
+    assertByteaHex(expectString(raw, "PGCANON_JSON_BYTEA", "bytea"), "PGCANON_JSON_BYTEA", "bytea"),
+  encode: (v) => assertByteaHex(v, "PGCANON_INVALID_BYTEA", "bytea"),
+  toWire: (v) => assertByteaHex(v, "PGCANON_INVALID_BYTEA", "bytea"),
+  fromWire: (w) =>
+    assertByteaHex(
+      expectString(w, "PGCANON_WIRE_BYTEA", "wire.bytea"),
+      "PGCANON_WIRE_BYTEA",
+      "wire.bytea",
+    ),
+});
+
+const intervalCodec = registerCodec<string, string>({
+  name: "interval",
+  pgType: "interval",
+  sqlExpr: (c) => `${c}::text`,
+  sqlJsonExpr: (c) => `${c}::text`,
+  decode: (raw) => assertIsoInterval(raw, "PGCANON_INVALID_INTERVAL", "interval"),
+  decodeJson: (raw) =>
+    assertIsoInterval(
+      expectString(raw, "PGCANON_JSON_INTERVAL", "interval"),
+      "PGCANON_JSON_INTERVAL",
+      "interval",
+    ),
+  encode: (v) => assertIsoInterval(v, "PGCANON_INVALID_INTERVAL", "interval"),
+  toWire: (v) => assertIsoInterval(v, "PGCANON_INVALID_INTERVAL", "interval"),
+  fromWire: (w) =>
+    assertIsoInterval(
+      expectString(w, "PGCANON_WIRE_INTERVAL", "wire.interval"),
+      "PGCANON_WIRE_INTERVAL",
+      "wire.interval",
+    ),
+});
+
+const textArrayCodec = registerCodec<readonly string[], readonly string[]>({
+  name: "text[]",
+  pgType: "text[]",
+  sqlExpr: (c) => `pg_catalog.to_json(${c})::text`,
+  sqlJsonExpr: (c) => `pg_catalog.to_json(${c})`,
+  decode: (raw) =>
+    parseArrayItems(JSON.parse(raw), "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s),
+  decodeJson: (raw) => parseArrayItems(raw, "text[]", "PGCANON_JSON_TEXT_ARRAY", (s) => s),
+  encode: (v) =>
+    formatPgTextArrayLiteral(parseArrayItems(v, "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s)),
+  toWire: (v) => parseArrayItems(v, "text[]", "PGCANON_INVALID_TEXT_ARRAY", (s) => s),
+  fromWire: (w) => parseArrayItems(w, "wire.text[]", "PGCANON_WIRE_TEXT_ARRAY", (s) => s),
+});
+
+const uuidArrayCodec = registerCodec<readonly string[], readonly string[]>({
+  name: "uuid[]",
+  pgType: "uuid[]",
+  sqlExpr: (c) => `pg_catalog.to_json(${c})::text`,
+  sqlJsonExpr: (c) => `pg_catalog.to_json(${c})`,
+  decode: (raw) =>
+    parseArrayItems(JSON.parse(raw), "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
+      assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
+    ),
+  decodeJson: (raw) =>
+    parseArrayItems(raw, "uuid[]", "PGCANON_JSON_UUID_ARRAY", (s) =>
+      assertUuidString(s, "PGCANON_JSON_UUID_ARRAY", "uuid[]"),
+    ),
+  encode: (v) =>
+    formatPgTextArrayLiteral(
+      parseArrayItems(v, "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
+        assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
+      ),
+    ),
+  toWire: (v) =>
+    parseArrayItems(v, "uuid[]", "PGCANON_INVALID_UUID_ARRAY", (s) =>
+      assertUuidString(s, "PGCANON_INVALID_UUID_ARRAY", "uuid[]"),
+    ),
+  fromWire: (w) =>
+    parseArrayItems(w, "wire.uuid[]", "PGCANON_WIRE_UUID_ARRAY", (s) =>
+      assertUuidString(s, "PGCANON_WIRE_UUID_ARRAY", "wire.uuid[]"),
+    ),
+});
+
+const tstzrangeCodec = registerCodec<string, string>({
+  name: "tstzrange",
+  pgType: "tstzrange",
+  sqlExpr: (c) =>
+    `CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.isempty(${c}) THEN 'empty' ELSE (CASE WHEN pg_catalog.lower_inc(${c}) THEN '[' ELSE '(' END) || COALESCE(app.canonical_instant(pg_catalog.lower(${c})), '') || ',' || COALESCE(app.canonical_instant(pg_catalog.upper(${c})), '') || (CASE WHEN pg_catalog.upper_inc(${c}) THEN ']' ELSE ')' END) END`,
+  sqlJsonExpr: (c) =>
+    `CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.isempty(${c}) THEN 'empty' ELSE (CASE WHEN pg_catalog.lower_inc(${c}) THEN '[' ELSE '(' END) || COALESCE(app.canonical_instant(pg_catalog.lower(${c})), '') || ',' || COALESCE(app.canonical_instant(pg_catalog.upper(${c})), '') || (CASE WHEN pg_catalog.upper_inc(${c}) THEN ']' ELSE ')' END) END`,
+  decode: (raw) => assertTstzRange(raw, "PGCANON_INVALID_TSTZRANGE", "tstzrange"),
+  decodeJson: (raw) =>
+    assertTstzRange(
+      expectString(raw, "PGCANON_JSON_TSTZRANGE", "tstzrange"),
+      "PGCANON_JSON_TSTZRANGE",
+      "tstzrange",
+    ),
+  encode: (v) => assertTstzRange(v, "PGCANON_INVALID_TSTZRANGE", "tstzrange"),
+  toWire: (v) => assertTstzRange(v, "PGCANON_INVALID_TSTZRANGE", "tstzrange"),
+  fromWire: (w) =>
+    assertTstzRange(
+      expectString(w, "PGCANON_WIRE_TSTZRANGE", "wire.tstzrange"),
+      "PGCANON_WIRE_TSTZRANGE",
+      "wire.tstzrange",
+    ),
+});
+
+function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>(
+  pgType: string,
+  allowed: TValues,
+): PgCodec<TValues[number], TValues[number]> {
+  const safeType = assertCodecPgType(pgType, "codecs.pgEnum.pgType");
+  if (!Array.isArray(allowed) || allowed.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CODEC",
+      `codecs.pgEnum("${safeType}") requires a non-empty values array`,
+    );
+  }
+  const allowedSet = new Set<string>(allowed);
+  const check = (raw: string, code: string): TValues[number] => {
+    if (!allowedSet.has(raw)) {
+      throw new PgCanonInvariantError(
+        code,
+        `Value ${JSON.stringify(raw)} is not in pgEnum ${safeType} [${allowed.join(", ")}]`,
+      );
+    }
+    return raw as TValues[number];
+  };
+  return registerCodec<TValues[number], TValues[number]>({
+    name: "enum",
+    pgType: safeType,
+    sqlExpr: (c) => `${c}::text`,
+    sqlJsonExpr: (c) => `${c}::text`,
+    decode: (raw) => check(raw, "PGCANON_INVALID_ENUM"),
+    decodeJson: (raw) =>
+      check(expectString(raw, "PGCANON_JSON_ENUM", safeType), "PGCANON_INVALID_ENUM"),
+    encode: (v) => check(v, "PGCANON_INVALID_ENUM"),
+    toWire: (v) => check(v, "PGCANON_INVALID_ENUM"),
+    fromWire: (w) =>
+      check(expectString(w, "PGCANON_WIRE_ENUM", `wire.${safeType}`), "PGCANON_WIRE_ENUM"),
+  });
+}
+
 function createEnumCodec<const TValues extends readonly [string, ...string[]]>(
   ...allowed: TValues
 ): PgCodec<TValues[number], TValues[number]> {
@@ -385,6 +717,12 @@ export const codecs = {
   bigint: bigintCodec,
   boolean: booleanCodec,
   timestamptz: timestamptzCodec,
+  date: dateCodec,
+  bytea: byteaCodec,
+  interval: intervalCodec,
+  textArray: textArrayCodec,
+  uuidArray: uuidArrayCodec,
+  tstzrange: tstzrangeCodec,
   numeric: numericCodec,
   jsonb: jsonbCodec,
   xid8: xid8Codec,
@@ -393,5 +731,6 @@ export const codecs = {
   countNumber: countNumberCodec,
   sumBigInt: numericCodec,
   enum: createEnumCodec,
+  pgEnum: createPgEnumCodec,
   jsonArray: createJsonArrayCodec,
 } as const;

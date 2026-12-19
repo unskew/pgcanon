@@ -39,20 +39,35 @@ export type {
   CatalogTableInfo,
   CatalogTriggerInfo,
   CatalogViewInfo,
+  DeparsedCheckInfo,
+  DeparsedDeclaredDefinitions,
 } from "./catalog-introspect.js";
 export { introspectCatalog } from "./catalog-introspect.js";
 export type {
   AnyOutputFieldSpec,
   CodecObjectShape,
+  CodecShape,
+  CodecShapeValue,
+  CodecShapeWire,
   OutputFieldSpec,
+  OutputShapeField,
   OutputShapeSpec,
   OutputValueOf,
   OutputWireOf,
 } from "./codec-shape.js";
-export { nullableField, outputShape } from "./codec-shape.js";
+export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
-export { assertValidCodec, codecs, isPgCodec } from "./codecs.js";
-export type { GuardCheck } from "./combinators.js";
+export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
+export type {
+  ExtraTablePolicy,
+  GuardCheck,
+  ScopeCeilingArm,
+  StandardPrincipalPoliciesOptions,
+  StandardSinkPoliciesOptions,
+  StandardSystemPoliciesOptions,
+  StandardTenantPoliciesOptions,
+  StandardWorldPoliciesOptions,
+} from "./combinators.js";
 export {
   anyFilter,
   buildBulkInsertEffects,
@@ -65,6 +80,11 @@ export {
   notFilter,
   requireNonEmpty,
   requirePositiveBigInt,
+  standardPrincipalPolicies,
+  standardSinkPolicies,
+  standardSystemPolicies,
+  standardTenantPolicies,
+  standardWorldPolicies,
   tenantPermissivePolicy,
   tenantRestrictivePolicy,
   whenFilter,
@@ -156,6 +176,16 @@ export type {
   DefineViewProjectionSpec,
 } from "./projection-sources.js";
 export { defineFunctionProjection, defineViewProjection } from "./projection-sources.js";
+export type {
+  CounterDriftRow,
+  CounterInvariantCheckReport,
+  CounterInvariantReconcileReport,
+  ReconcileCountersOptions,
+  ReconcileCountersReport,
+  VerifyCountersOptions,
+  VerifyCountersReport,
+} from "./reconcile-counters.js";
+export { reconcileCounters, verifyCounters } from "./reconcile-counters.js";
 export type { ScaffoldGraphOptions, ScaffoldGraphResult } from "./scaffold-graph.js";
 export { scaffoldGraph } from "./scaffold-graph.js";
 export type {

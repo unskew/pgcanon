@@ -19,7 +19,15 @@
  */
 
 import type { PgConnection, VerifySchemaReport } from "@pgcanon/kernel";
-import { emitCatalogGuards, introspectCatalog, verifySchema } from "@pgcanon/kernel";
+import {
+  codecs,
+  emitCatalogGuards,
+  introspectCatalog,
+  reconcileCounters,
+  scaffoldGraph,
+  verifyCounters,
+  verifySchema,
+} from "@pgcanon/kernel";
 import { afterEach, describe, expect, it } from "vitest";
 import { antiTodoGraph } from "../src/index.js";
 import type { TestDbContext } from "./helpers.js";
@@ -466,6 +474,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     const conn = await db.admin.connect();
     try {
       await conn.query("BEGIN");
+      await conn.query("SET LOCAL IntervalStyle = 'iso_8601'");
       await conn.query(`
         ALTER TABLE public.proposals ADD COLUMN expand_note text;
         ALTER TABLE public.proposals ADD COLUMN expand_flag boolean NOT NULL DEFAULT false;
@@ -517,6 +526,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     const conn = await db.admin.connect();
     try {
       await conn.query("BEGIN");
+      await conn.query("SET LOCAL IntervalStyle = 'iso_8601'");
       await conn.query(`
         CREATE ROLE pgc_readonly_probe NOLOGIN;
         GRANT USAGE ON SCHEMA public, app TO pgc_readonly_probe;
@@ -554,5 +564,193 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     // Subsequent pool query must succeed cleanly (PgDriver uses raw text wire mode).
     const ping = await db.admin.query<{ readonly ok: string }>("SELECT 1 AS ok");
     expect(ping.rows[0]?.ok).toBe("1");
+  });
+
+  it("emits real PG 18 col.* builders from scaffoldGraph() for extended column types", async () => {
+    const db = await openTestDatabase("scaffold_ext_codecs");
+    ctx = db;
+
+    const conn = await db.admin.connect();
+    try {
+      await conn.query("BEGIN");
+      await conn.query(`
+        CREATE TABLE public.ext_codec_probe (
+          id uuid PRIMARY KEY,
+          due_on date NOT NULL,
+          digest bytea NOT NULL,
+          ttl interval NOT NULL,
+          tags text[] NOT NULL,
+          refs uuid[] NOT NULL,
+          active_window tstzrange NOT NULL
+        );
+        GRANT SELECT ON public.ext_codec_probe TO app_web;
+      `);
+      const result = await scaffoldGraph(conn as PgConnection, {
+        schema: "public",
+        exportName: "probeGraph",
+      });
+      expect(result.source).toContain("due_on: col.date(),");
+      expect(result.source).toContain("digest: col.bytea(),");
+      expect(result.source).toContain("ttl: col.interval(),");
+      expect(result.source).toContain("tags: col.textArray(),");
+      expect(result.source).toContain("refs: col.uuidArray(),");
+      expect(result.source).toContain("active_window: col.tstzrange(),");
+      await conn.query("ROLLBACK");
+    } finally {
+      conn.release();
+    }
+  });
+
+  it("detects and reconciles counterOnAnchor drift via recomputeSql on live PG 18", async () => {
+    const db = await openTestDatabase("reconcile_counters");
+    ctx = db;
+
+    const tenantId = "01960000-0000-7000-8000-000000000101";
+    const userId = "01960000-0000-7000-8000-000000000102";
+    const proposalId = "01960000-0000-7000-8000-000000000103";
+    const adjId = "01960000-0000-7000-8000-000000000104";
+
+    const seedConn = await db.admin.connect();
+    try {
+      await seedConn.query("BEGIN");
+      await seedConn.query("SET CONSTRAINTS public.tenants_last_owner DEFERRED");
+      await seedConn.query(
+        `INSERT INTO public.users (id, email, name) VALUES ($1::uuid, 'counter@example.com', 'Counter');`,
+        [userId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.tenants (id, name, created_by) VALUES ($1::uuid, 'Counter Co', $2::uuid);`,
+        [tenantId, userId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner');`,
+        [tenantId, userId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.proposals (tenant_id, id, customer_code, title, total_minor, created_by)
+         VALUES ($1::uuid, $2::uuid, 'CUST-1', 'P1', 1000, $3::uuid);`,
+        [tenantId, proposalId, userId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.credit_adjustments (tenant_id, id, proposal_id, amount_minor, reason, created_by)
+         VALUES ($1::uuid, $2::uuid, $3::uuid, 250, 'initial', $4::uuid);`,
+        [tenantId, adjId, proposalId, userId],
+      );
+      await seedConn.query("COMMIT");
+    } catch (err) {
+      await seedConn.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      seedConn.release();
+    }
+
+    const clean = await verifyCounters(db.admin, antiTodoGraph);
+    expect(clean.ok).toBe(true);
+    expect(clean.totalDrifted).toBe(0);
+    expect(clean.invariants.map((i) => i.name)).toEqual([
+      "tenants_last_owner",
+      "proposals_credit_cap",
+    ]);
+
+    // Plant drift on both counter anchors as admin (bypassing app role column GRANTs).
+    await db.admin.query(`
+      UPDATE public.tenants SET owner_count = 7 WHERE id = '${tenantId}';
+      UPDATE public.proposals SET credited_minor = 42 WHERE tenant_id = '${tenantId}' AND id = '${proposalId}';
+    `);
+
+    const drifted = await verifyCounters(db.admin, antiTodoGraph);
+    expect(drifted.ok).toBe(false);
+    expect(drifted.totalDrifted).toBe(2);
+    expect(drifted.invariants[0]?.drifted).toEqual([
+      { primaryKey: { id: tenantId }, actual: "7", expected: "1" },
+    ]);
+    expect(drifted.invariants[1]?.drifted).toEqual([
+      { primaryKey: { tenant_id: tenantId, id: proposalId }, actual: "42", expected: "250" },
+    ]);
+
+    // Dry-run reconcile must NOT mutate database rows.
+    const dryRun = await reconcileCounters(db.admin, antiTodoGraph);
+    expect(dryRun.applied).toBe(false);
+    expect(dryRun.totalDrifted).toBe(2);
+    expect(dryRun.totalUpdated).toBe(0);
+    expect(dryRun.ok).toBe(false);
+    expect((await verifyCounters(db.admin, antiTodoGraph)).totalDrifted).toBe(2);
+
+    // Apply mode restores exact counter parity transactionally.
+    const applied = await reconcileCounters(db.admin, antiTodoGraph, { apply: true });
+    expect(applied.ok).toBe(true);
+    expect(applied.applied).toBe(true);
+    expect(applied.totalDrifted).toBe(2);
+    expect(applied.totalUpdated).toBe(2);
+
+    const after = await verifyCounters(db.admin, antiTodoGraph);
+    expect(after.ok).toBe(true);
+    expect(after.totalDrifted).toBe(0);
+  });
+
+  it("round-trips extended PG 18 codecs (date, bytea, interval, textArray, uuidArray, pgEnum, tstzrange) live", async () => {
+    const db = await openTestDatabase("ext_codec_roundtrip");
+    ctx = db;
+
+    const u1 = "01960000-0000-7000-8000-000000000201";
+    const u2 = "01960000-0000-7000-8000-000000000202";
+    const statusEnum = codecs.pgEnum("public.rt_status", ["open", "closed"]);
+    const conn = await db.admin.connect();
+    try {
+      await conn.query("BEGIN");
+      await conn.query("SET LOCAL IntervalStyle = 'iso_8601'");
+      await conn.query(`
+        CREATE TYPE public.rt_status AS ENUM ('open', 'closed');
+        CREATE TABLE public.rt_codecs (
+          d date NOT NULL,
+          b bytea NOT NULL,
+          iv interval NOT NULL,
+          ta text[] NOT NULL,
+          ua uuid[] NOT NULL,
+          st public.rt_status NOT NULL,
+          rg tstzrange NOT NULL,
+          rg_null tstzrange
+        );
+      `);
+      const tags = ["alpha", 'has "q"', "a,b", "back\\slash", "NULL", ""];
+      const range = "[2026-01-01T00:00:00.123456Z,2026-01-02T00:00:00.654321Z)";
+      await conn.query(
+        `INSERT INTO public.rt_codecs (d, b, iv, ta, ua, st, rg, rg_null)
+         VALUES ($1::date, $2::bytea, $3::interval, $4::text[], $5::uuid[], $6::public.rt_status, $7::tstzrange, NULL)`,
+        [
+          codecs.date.encode("2026-12-19"),
+          codecs.bytea.encode("\\x00ffab"),
+          codecs.interval.encode("P1DT2H3M4.5S"),
+          codecs.textArray.encode(tags),
+          codecs.uuidArray.encode([u1, u2]),
+          statusEnum.encode("open"),
+          codecs.tstzrange.encode(range),
+        ],
+      );
+      const res = await conn.query<Readonly<Record<string, string | null>>>(
+        `SELECT ${codecs.date.sqlExpr("d")} AS d,
+                ${codecs.bytea.sqlExpr("b")} AS b,
+                ${codecs.interval.sqlExpr("iv")} AS iv,
+                ${codecs.textArray.sqlExpr("ta")} AS ta,
+                ${codecs.uuidArray.sqlExpr("ua")} AS ua,
+                ${statusEnum.sqlExpr("st")} AS st,
+                ${codecs.tstzrange.sqlExpr("rg")} AS rg,
+                ${codecs.tstzrange.sqlExpr("rg_null")} AS rg_null
+           FROM public.rt_codecs`,
+      );
+      const row = res.rows[0];
+      expect(row).toBeDefined();
+      expect(codecs.date.decode(row?.["d"] ?? "")).toBe("2026-12-19");
+      expect(codecs.bytea.decode(row?.["b"] ?? "")).toBe("\\x00ffab");
+      expect(codecs.interval.decode(row?.["iv"] ?? "")).toBe("P1DT2H3M4.5S");
+      expect(codecs.textArray.decode(row?.["ta"] ?? "")).toEqual(tags);
+      expect(codecs.uuidArray.decode(row?.["ua"] ?? "")).toEqual([u1, u2]);
+      expect(statusEnum.decode(row?.["st"] ?? "")).toBe("open");
+      expect(codecs.tstzrange.decode(row?.["rg"] ?? "")).toBe(range);
+      expect(row?.["rg_null"]).toBeNull();
+      await conn.query("ROLLBACK");
+    } finally {
+      conn.release();
+    }
   });
 });

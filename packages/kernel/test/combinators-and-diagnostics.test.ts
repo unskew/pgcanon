@@ -6,6 +6,13 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  standardPrincipalPolicies,
+  standardSinkPolicies,
+  standardSystemPolicies,
+  standardTenantPolicies,
+  standardWorldPolicies,
+} from "../src/combinators.js";
+import {
   anyFilter,
   assertSafeSqlFragment,
   asTenant,
@@ -487,6 +494,95 @@ describe("Iteration 4: defineViewProjection, defineFunctionProjection & SQL frag
     const worldPols = worldReadPolicies("items");
     expect(worldPols[0]?.using).toBe(
       "(SELECT app.scope_kind()) IN ('guest', 'actor', 'user', 'tenant', 'worker', 'system')",
+    );
+  });
+
+  it("synthesizes tenant, principal, system, sink, and world policy sets with restrictive proof ceilings", () => {
+    const tenant = standardTenantPolicies("orders", {
+      webInsert: true,
+      webUpdate: true,
+      webDelete: true,
+      workerInsert: true,
+      invariantSelect: true,
+      invariantLock: true,
+    });
+    expect(tenant.map((p) => p.name)).toEqual([
+      "orders_web_tenant_select",
+      "orders_web_tenant_insert",
+      "orders_web_tenant_update",
+      "orders_web_tenant_delete",
+      "orders_worker_system_select",
+      "orders_worker_system_insert",
+      "orders_invariant_select",
+      "orders_invariant_lock",
+      "orders_purge_select",
+      "orders_purge_delete",
+      "orders_web_scope_ceiling",
+      "orders_worker_scope_ceiling",
+    ]);
+    const tenantWebCeiling = tenant.find((p) => p.name === "orders_web_scope_ceiling");
+    expect(tenantWebCeiling?.permissive).toBe(false);
+    expect(tenantWebCeiling?.using).toContain("(SELECT app.web_scope_proven())");
+    expect(tenant.find((p) => p.name === "orders_worker_scope_ceiling")?.using).toContain(
+      "(SELECT app.system_entry_proven())",
+    );
+
+    const principal = standardPrincipalPolicies("users", {
+      coMemberHelper: "app.is_user_in_current_tenant",
+    });
+    expect(principal).toHaveLength(6);
+    expect(principal.find((p) => p.name === "users_web_scope_ceiling")?.using).toContain(
+      "(SELECT app.web_scope_proven())",
+    );
+    expect(principal.find((p) => p.name === "users_worker_scope_ceiling")?.using).toContain(
+      "(SELECT app.system_entry_proven())",
+    );
+
+    const sys = standardSystemPolicies("audit_events", {
+      tenantColumn: "tenant_id",
+      auditWrite: true,
+      retentionAgeExpr: "entered_at < pg_catalog.now() - interval '365 days'",
+      purge: true,
+      workerCeilingStyle: "case",
+    });
+    expect(sys).toHaveLength(9);
+    expect(sys.find((p) => p.name === "audit_events_web_scope_ceiling")?.using).toBe("false");
+    expect(sys.find((p) => p.name === "audit_events_worker_scope_ceiling")?.using).toContain(
+      "(SELECT app.system_entry_proven())",
+    );
+
+    const sink = standardSinkPolicies("outbox_items", {
+      workerUpdate: true,
+      workerSystemInsert: true,
+      retentionAgeExpr: "created_at < pg_catalog.now() - interval '30 days'",
+      purge: true,
+    });
+    expect(sink).toHaveLength(10);
+    expect(sink.find((p) => p.name === "outbox_items_web_scope_ceiling")?.using).toBe("false");
+    expect(sink.find((p) => p.name === "outbox_items_web_scope_ceiling")?.withCheck).toContain(
+      "(SELECT app.web_scope_proven())",
+    );
+
+    const world = standardWorldPolicies("world_regions", {
+      workerUpdate: true,
+      invariantWrite: true,
+    });
+    expect(world.find((p) => p.name === "world_regions_web_scope_ceiling")?.using).toContain(
+      "(SELECT app.web_scope_proven())",
+    );
+    expect(world.find((p) => p.name === "world_regions_web_scope_ceiling")?.withCheck).toBe(
+      "false",
+    );
+    expect(world.find((p) => p.name === "world_regions_worker_scope_ceiling")?.using).toContain(
+      "(SELECT app.system_entry_proven())",
+    );
+    expect(world.some((p) => p.name === "world_regions_invariant_update")).toBe(true);
+
+    // Invalid identifiers & scope kinds fail closed
+    expectInvariantCode(() => standardWorldPolicies("bad table;"), "PGCANON_INVALID_IDENTIFIER");
+    expectInvariantCode(
+      () => standardSinkPolicies("outbox", { webScopeKinds: ["tenant' OR 1=1"] }),
+      "PGCANON_INVALID_SCOPE_KIND",
     );
   });
 });
