@@ -205,6 +205,12 @@ SELECT COALESCE((${predicateSql}), false)::text AS allowed
  LIMIT 2`;
     onBodyQuery();
     const res = await conn.query<{ readonly allowed: string | null }>(sql, params.params);
+    if (res.rows.length > 1) {
+      throw new PgCanonInvariantError(
+        "PGCANON_AMBIGUOUS_CAN_ANCHOR",
+        `derivedCanAnchors "${inv.name}" for transition "${transition.name}" matched more than one row on "${tbl.schema}.${tbl.name}"`,
+      );
+    }
     const row = res.rows[0];
     if (row === undefined) {
       return { allowed: false, reason: { kind: "NotFound" } };

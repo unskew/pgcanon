@@ -17,6 +17,7 @@ import {
   compileCteStatement,
   compileEffect,
   compileLockStatement,
+  createEffectBuilders,
   deriveLockStrength,
   expr,
   isPgCanonInvariantError,
@@ -631,6 +632,74 @@ describe("Anti-Todo Golden Compiled-SQL Snapshots (R1–R5 & W0–W6)", () => {
         "WHEN NOT MATCHED BY SOURCE AND target.tenant_id = $1::uuid AND target.proposal_id = $2::uuid THEN DELETE",
         "RETURNING merge_action(), target.id::text AS id",
       ].join("\n"),
+    );
+  });
+
+  it("TInvariants + createEffectBuilders(antiTodoGraph) statically and dynamically bans counter and appendOnly writes", () => {
+    const fx = createEffectBuilders(antiTodoGraph);
+
+    // Valid writable operations compile cleanly:
+    const validTenantUpd = fx.update("tenants", { name: "Renamed" }, { id: TENANT_ID });
+    expect(validTenantUpd.table).toBe("tenants");
+    const validProposalUpd = fx.update("proposals", { title: "Revised" }, { id: PROPOSAL_ID });
+    expect(validProposalUpd.table).toBe("proposals");
+    const validLedgerIns = fx.insert("ledger_entries", {
+      transaction_id: TX_ID,
+      account_id: ACC_A,
+      amount_minor: 100n,
+      currency: "USD",
+    });
+    expect(validLedgerIns.table).toBe("ledger_entries");
+
+    // Static + runtime rejection of inferred counterOnAnchor columns on antiTodoGraph:
+    expectInvariantCode(
+      () =>
+        fx.update(
+          "tenants",
+          // @ts-expect-error tenants.owner_count is owned by counterOnAnchor invariant tenants_last_owner
+          { owner_count: 2 },
+          { id: TENANT_ID },
+        ),
+      "PGCANON_COUNTER_COLUMN_WRITE",
+    );
+    expectInvariantCode(
+      () =>
+        fx.update(
+          "proposals",
+          // @ts-expect-error proposals.credited_minor is owned by counterOnAnchor invariant proposals_credit_cap
+          { credited_minor: 1n },
+          { id: PROPOSAL_ID },
+        ),
+      "PGCANON_COUNTER_COLUMN_WRITE",
+    );
+    expectInvariantCode(
+      () =>
+        fx.update(
+          "proposals",
+          { title: "x" },
+          { id: PROPOSAL_ID },
+          {
+            setExprs: {
+              // @ts-expect-error proposals.credited_minor is also banned in setExprs
+              credited_minor: expr.now(),
+            },
+          },
+        ),
+      "PGCANON_COUNTER_COLUMN_WRITE",
+    );
+
+    // Static + runtime rejection of appendOnly ledger_entries update/delete:
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error ledger_entries is appendOnly and has no update write surface
+        fx.update("ledger_entries", { amount_minor: 0n }, { id: ACC_A }),
+      "PGCANON_APPEND_ONLY_MUTATION",
+    );
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error ledger_entries is appendOnly and has no delete write surface
+        fx.delete("ledger_entries", { id: ACC_A }),
+      "PGCANON_APPEND_ONLY_MUTATION",
     );
   });
 });

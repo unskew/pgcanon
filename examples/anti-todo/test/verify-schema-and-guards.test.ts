@@ -753,4 +753,26 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       conn.release();
     }
   });
+
+  it("introspectCatalog handles newly created zero-grant tables (NULL relacl / pg_get_acl)", async () => {
+    const db = await openTestDatabase("introspect_zero_grant");
+    ctx = db;
+
+    const conn = await db.admin.connect();
+    try {
+      await conn.query("BEGIN");
+      await conn.query(`
+        CREATE TABLE public.zero_grant_probe (
+          id uuid PRIMARY KEY
+        );
+      `);
+      const snap = await introspectCatalog(conn as PgConnection, antiTodoGraph);
+      const found = snap.tables.find((t) => t.schema === "public" && t.name === "zero_grant_probe");
+      expect(found).toBeDefined();
+      expect(found?.hasPublicGrants).toBe(false);
+      await conn.query("ROLLBACK");
+    } finally {
+      conn.release();
+    }
+  });
 });

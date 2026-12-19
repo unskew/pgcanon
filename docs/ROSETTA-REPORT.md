@@ -80,19 +80,19 @@ All four baselines share the exact same **3,892 lines** of PostgreSQL 18 SQL mig
 
 | Metric | `classic-orm` (TypeORM) | `drizzle-triggers` (Drizzle) | `raw-pg` (Hand-written SQL) | `pgcanon` (`@pgcanon/kernel`) |
 |---|---|---|---|---|
-| **Schema / Contract / Policy Graph (TS LOC)** | 281 (`entities.ts`) | 278 (`schema.ts`) | 0 (implicit in SQL strings) | **2,821** (`examples/anti-todo/src/graph/*`: 17 tables + full RLS matrix + grants + definers + invariants) |
+| **Schema / Contract / Policy Graph (TS LOC)** | 281 (`entities.ts`) | 278 (`schema.ts`) | 0 (implicit in SQL strings) | **1,897** (`examples/anti-todo/src/graph/*`: 17 tables + full RLS matrix + grants + definers + invariants) |
 | **Envelope / Tx / Retries / Scope Glue (TS LOC)** | 331 (`envelope.ts`) | 336 (`envelope.ts`) | 529 (`envelope.ts` + `receipts.ts`) | **0** (owned by `@pgcanon/kernel`) |
 | **Reads `R1–R5` (TS LOC)** | 691 (`reads.ts`) | 699 (`reads.ts`) | 1,291 (`oracles/r1..r5.ts`) | **553** (`projections/read-projections.ts`) |
 | **Writes `W0–W6` (TS LOC)** | 1,365 (`writes.ts`) | 1,375 (`writes.ts`) | 2,518 (`oracles/w0..w6.ts`) | **1,842** (`transitions/*.ts`) |
-| **Port Adapter + Catalog Verifier (TS LOC)** | 108 (`index.ts`) | 155 (`index.ts`) | 147 (`oracles/index.ts` + `rosetta/raw-pg/src/index.ts`) | **322** (`rosetta/pgcanon/src/index.ts`) |
-| **Operational TS LOC (excl. declarative Graph)** | 2,495 | 2,565 | 4,485 | **2,717** |
-| **Total TS LOC (incl. declarative Graph)** | 2,776 | 2,843 | 4,485 | **5,538** |
+| **Port Adapter + Catalog Verifier (TS LOC)** | 108 (`index.ts`) | 155 (`index.ts`) | 147 (`oracles/index.ts` + `rosetta/raw-pg/src/index.ts`) | **328** (`rosetta/pgcanon/src/index.ts`) |
+| **Operational TS LOC (excl. declarative Graph)** | 2,495 | 2,565 | 4,485 | **2,723** |
+| **Total TS LOC (incl. declarative Graph)** | 2,776 | 2,843 | 4,485 | **4,620** |
 | **Invariant Authorship Sites** | **3** (PG SQL + TS pre-checks/locks + TS error switches) | **3** (PG SQL + TS pre-checks/locks + TS meta-test) | **2–3** (PG SQL + manual TS SQL/locks + ad-hoc check) | **2, machine-checked** (PG SQL + single `Graph` verified by `verifySchema` & `emitCatalogGuards`) |
-| **Uncached `tsc` Instantiations** | 5,156 (`0.24s` check) | **101,100** (`0.54s` check) | 316 adapter (shared in `examples/anti-todo`) | **5,036** adapter + **45,942** full `examples/anti-todo` (`0.09s` + `0.77s` check) |
+| **Uncached `tsc` Instantiations** | 5,156 (`0.23s` check) | **101,100** (`0.50s` check) | 316 adapter (`0.03s` check; shared in `examples/anti-todo`) | **4,829** adapter + **55,959** full `examples/anti-todo` (`0.11s` + `0.84s` check) |
 
 **Honest engineering trade-off:**
-- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration (`2,821` LOC, of which `1,216` LOC is the exhaustive per-table/per-role RLS & column-grant policy matrix in `examples/anti-todo/src/graph/policies.ts`) makes its total TS LOC higher than a bare EntitySchema or Drizzle schema that omits RLS, grants, definer signatures, and invariants.
-- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls and `visibleTo` violations before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `91` ORMs), and stays at **50.4% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`50,978` vs. `101,100`).
+- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration is **1,897** LOC (down **-924** LOC from `2,821` after Wave A policy synthesizers shrunk `examples/anti-todo/src/graph/policies.ts` from `1,216` to **`292`** LOC), bringing total TS LOC to **4,620** — just **+135** lines above `raw-pg` (`4,485`) while explicitly encoding RLS, grants, definer signatures, and invariants that bare EntitySchema/Drizzle schemas omit.
+- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls, `visibleTo` leaks, and `counterOnAnchor` writes before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `91` ORMs), and stays at **60.1% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`60,788` vs. `101,100`).
 
 ---
 

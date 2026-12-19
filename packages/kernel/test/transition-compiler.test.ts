@@ -2115,4 +2115,49 @@ describe("Wave A runtime: 42501 classification, minLsn replica lag, pipeline, an
       "PGCANON_MISSING_PREDICATE_PARAM",
     );
   });
+
+  it("rejects ambiguous derivedCanAnchors queries returning more than one row", async () => {
+    const ambigGraph = defineGraph({
+      tenants: testGraph.tables.tenants,
+      tenant_members: testGraph.tables.tenant_members,
+    }).invariants([
+      {
+        kind: "counterOnAnchor",
+        name: "owner_cap",
+        anchorTable: "tenants",
+        counterColumn: "owner_count",
+        sourceTable: "tenant_members",
+        ownerRole: "invariant_owner",
+        triggerName: "trg_owner_cap",
+        constraintName: "tenants_last_owner",
+        readPredicateSql: "owner_count >= 1",
+        recomputeSql: "SELECT 1",
+      },
+    ]);
+    const tx = sqlTransition(ambigGraph, {
+      name: "bad.ambiguous_can_anchor",
+      scopes: ["tenant"],
+      touchesTables: ["tenant_members"],
+      output: okShape,
+      derivedCanAnchors: [
+        {
+          invariantName: "owner_cap",
+          where: () => ({}),
+          guard: "lastOwner",
+        },
+      ],
+      execute: async () => ({ kind: "rejected", reason: { kind: "NotFound" } }),
+    });
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+      if (sql.includes("SELECT COALESCE(")) {
+        return { rows: [{ allowed: "t" }, { allowed: "t" }], rowCount: 2 };
+      }
+      return EMPTY;
+    });
+    await expectAsyncInvariantCode(
+      () => can(fake.driver, tx, scope, {}),
+      "PGCANON_AMBIGUOUS_CAN_ANCHOR",
+    );
+  });
 });

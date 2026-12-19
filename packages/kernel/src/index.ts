@@ -19,6 +19,13 @@ export type {
   TupleCmpExprNode,
   UnaryExprNode,
 } from "./ast.js";
+export type {
+  KernelBootstrapOptions,
+  KernelBootstrapPasswords,
+  VerifyKernelContractOptions,
+  VerifyKernelContractReport,
+} from "./bootstrap-sql.js";
+export { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
 export {
   assertCanonicalPgInstant,
   CANONICAL_FINGERPRINT_VERSION,
@@ -90,10 +97,20 @@ export {
   whenFilter,
   worldReadPolicies,
 } from "./combinators.js";
+export type {
+  CompileCteOptions,
+  DeletableTableName,
+  DeleteEffectOptions,
+  EffectBuilders,
+  InsertableTableName,
+  UpdatableTableName,
+  UpdateEffectOptions,
+} from "./compile-write.js";
 export {
   compileCteStatement,
   compileEffect,
   compileLockStatement,
+  createEffectBuilders,
   deriveLockStrength,
   planLockOrder,
 } from "./compile-write.js";
@@ -112,12 +129,14 @@ export type {
   GuardBatch,
 } from "./emit-guards.js";
 export { emitCatalogGuards, expectedTableComment } from "./emit-guards.js";
-export type { PgDatabaseError } from "./errors.js";
+export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   assertNever,
+  classifyInsufficientPrivilege,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
+  toPrivilegeMisconfigError,
 } from "./errors.js";
 export type {
   ClaimedQueueRow,
@@ -209,7 +228,7 @@ export {
   asUser,
   isValidScope,
 } from "./scopes.js";
-export type { PgQueryParserPort } from "./sql-fragment-check.js";
+export type { PgQueryParseResult, PgQueryParserPort } from "./sql-fragment-check.js";
 export { assertSafeSqlFragment, validateSqlFragmentWithParser } from "./sql-fragment-check.js";
 export { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 export type {
@@ -293,6 +312,7 @@ export type {
   DecideOutcome,
   DefinerTransitionSpec,
   DeleteEffectNode,
+  DerivedCanAnchorSpec,
   EffectNode,
   IdempotencyDescriptor,
   InsertEffectNode,
@@ -301,6 +321,7 @@ export type {
   LockPeersSpec,
   LockSpec,
   LockStrength,
+  PreviewRunResult,
   ReconcileChildRow,
   ReconcileChildrenEffectNode,
   ScopeLockSpec,
@@ -317,6 +338,7 @@ export type {
 } from "./types/transition-types.js";
 export type {
   PgInstant,
+  PreviewResult,
   ReadFailure,
   ReadResult,
   RoundTripMetrics,

@@ -85,16 +85,18 @@ export async function introspectSchemaObjects(
             r.rolname AS owner,
             c.relrowsecurity::text AS rls,
             c.relforcerowsecurity::text AS force_rls,
-            EXISTS (
-              SELECT 1
-                FROM pg_catalog.aclexplode(
-                  COALESCE(
-                    pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, c.oid, 0),
-                    ARRAY[]::aclitem[]
-                  )
-                ) a
-               WHERE a.grantee = 0
-            )::text AS has_public_grants,
+            (CASE
+              WHEN pg_catalog.array_ndims(
+                pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, c.oid, 0)
+              ) = 1 THEN EXISTS (
+                SELECT 1
+                  FROM pg_catalog.aclexplode(
+                    pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, c.oid, 0)
+                  ) a
+                 WHERE a.grantee = 0
+              )
+              ELSE false
+            END)::text AS has_public_grants,
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
             c.relkind::text AS relkind
        FROM pg_catalog.pg_class c
