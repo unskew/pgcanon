@@ -27,8 +27,31 @@ The dominant ORM mental model fails because it pretends a remote relational data
 - **[House Style](docs/HOUSE-STYLE.md)** — Kysely × Ecto × TigerStyle × Flat Functional TS conventions, pure compiler core, thin `PgDriver` port, fail-closed assertions, and template-DB / deterministic concurrency testing rules.
 - **[Iteration Plan (Iterations 0a/0b–5)](docs/ITERATION-PLAN.md)** — Vertical-slice roadmap from hand-written PG 18 SQL oracles to readable reference kernel and fair 3-tier, 4-way Rosetta benchmark.
 - **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — The 17-table multi-tenant, ledger, proposal-visibility, draft-edit OCC, and credit-cap domain plus the 12 scenarios (`R1–R5`, `W0–W6`), deterministic 2-connection concurrency schedules, negative controls, and planted catalog probes.
+- **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Empirical 4-way comparison (`classic-orm`, `drizzle-triggers`, `raw-pg`, `pgcanon`) across Tier 1 black-box/concurrency parity, Tier 2 planted catalog-drift detection (0/5 vs. 3/5 vs. 2/5 vs. 5/5), live PG 18.7 round-trips (75 vs. 90), LOC, and uncached `tsc` instantiations.
+
+## Quickstart
+
+### Local (PostgreSQL 18+ in `PATH` or Homebrew `postgresql@18`)
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm rosetta:metrics
+```
+
+### One-Command Docker Compose (PostgreSQL 18 + PgBouncer + Full Test Suite)
+
+```bash
+docker compose up --build --abort-on-container-exit --exit-code-from rosetta
+```
 
 ## Status
 
-**Current phase:** Iteration 4 complete — Pure filter/policy/guard/bulk combinators, sub-millisecond `dryRunDecide()` dry-run helper, `claimQueueBatch` (`FOR NO KEY UPDATE SKIP LOCKED` lease committed before delivery I/O) + `completeQueueItem` + coalescing dirty-set `completeCoalescingItem` (`dirty_rev` CAS without writing `revColumn`), typed `defineViewProjection` (`security_invoker = true`) & `defineFunctionProjection` (`Graph.functions`) composing cleanly with `run()`/`runAll()`/`.toWire()`, transaction-local `SET LOCAL application_name` + strict `sensitive: true` trace redaction across reads & writes, first-class `explain()` diagnostic runner, zero-dependency + optional `libpg_query` `assertSafeSqlFragment` / `validateSqlFragmentWithParser` checking wired into `expr.sql(codec)`, one-off `scaffoldGraph()` TypeScript source generator verified with `tsc --noEmit` against the live 17-table Anti-Todo database, and readability + 200-table `tsc --extendedDiagnostics` audit covering `Graph` + `Projection` + `Transition`.
-**Next milestone:** Iteration 5 — Fair 3-tier, 4-way Rosetta suite (`classic-orm`, `drizzle-triggers`, `raw-pg`, `pgcanon`) over the 12-scenario port with objective cost-to-pass report and one-command `docker compose up` (PostgreSQL 18 + PgBouncer) verification runner.
+**All planned iterations (Iterations 0a/0b through 5) are complete and verified against live PostgreSQL 18.7:**
+- **Iterations 0a/0b–1:** 17-table Anti-Todo PostgreSQL 18 SQL migrations (`0001..0004`), hand-written SQL oracles, `Graph` DSL, role topology & policy matrix (`scope: 'world'`, `asGuest`, `asActor`, `coalescingQueue`, `companionOf`, `lockOrder`), catalog-diffed `emitCatalogGuards`, and hardened `verifySchema` (`exact` | `compatible`).
+- **Iteration 2:** `Projection` compiler (`LATERAL` + `json_agg` and composite-PK `unnest` `batched` strategy), `visibleTo`, `expr.sql(codec)`, canonical lossless `PgInstant` / `bigint` codecs, and `.toWire()`.
+- **Iteration 3:** Operation-owned `Transition` compiler & executor (`sqlTransition`, `lockedTransition`, `definerTransition`, `atomic([...])`, `unsafeSql`), canonical `lockPeers` & FK-topological locking, `FOR SHARE` / `FOR NO KEY UPDATE`, OCC + 3-step / PG 18 `MERGE` reconciliation, advisory-locked applied-only receipts, `apply` / `can` / `canApply` / `preview`.
+- **Iteration 4:** Combinators + `<1ms` `dryRunDecide()`, `claimQueueBatch` (`SKIP LOCKED`) + `completeQueueItem` + `completeCoalescingItem` (`dirty_rev` CAS), `defineViewProjection` (`security_invoker = true`) & `defineFunctionProjection`, `SET LOCAL application_name` + `sensitive: true` trace redaction, `explain()`, `assertSafeSqlFragment` (+ optional `libpg_query` port), `scaffoldGraph()`, and 200-table `tsc` scalability verification.
+- **Iteration 5:** Fair 3-tier, 4-way Rosetta suite (`rosetta/classic-orm`, `rosetta/drizzle-triggers`, `rosetta/raw-pg`, `rosetta/pgcanon`), empirical [Rosetta Report](docs/ROSETTA-REPORT.md), and one-command `docker-compose.yml` (PostgreSQL 18 + PgBouncer) verification runner.

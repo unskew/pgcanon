@@ -1,4 +1,12 @@
 {
   "files": [],
-  "references": [{ "path": "./packages/kernel" }, { "path": "./examples/anti-todo" }]
+  "references": [
+    { "path": "./packages/kernel" },
+    { "path": "./examples/anti-todo" },
+    { "path": "./rosetta/pgcanon" },
+    { "path": "./rosetta/raw-pg" },
+    { "path": "./rosetta/drizzle-triggers" },
+    { "path": "./rosetta/classic-orm" },
+    { "path": "./rosetta/suite" }
+  ]
 }

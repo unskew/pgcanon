@@ -1,0 +1,14 @@
+{
+  "name": "@pgcanon/rosetta-suite",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@pgcanon/example-anti-todo": "workspace:*",
+    "@pgcanon/kernel": "workspace:*",
+    "@pgcanon/rosetta-classic-orm": "workspace:*",
+    "@pgcanon/rosetta-drizzle": "workspace:*",
+    "@pgcanon/rosetta-pgcanon": "workspace:*",
+    "@pgcanon/rosetta-raw-pg": "workspace:*"
+  }
+}

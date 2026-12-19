@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "dist"
+  },
+  "references": [{ "path": "../../packages/kernel" }, { "path": "../../examples/anti-todo" }],
+  "include": ["src/**/*.ts"]
+}

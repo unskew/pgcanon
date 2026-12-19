@@ -10,6 +10,7 @@
     "includes": [
       "packages/**",
       "examples/**",
+      "rosetta/**",
       "package.json",
       "tsconfig.json",
       "tsconfig.base.json",

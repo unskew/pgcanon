@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../../packages/kernel" },
+    { "path": "../../examples/anti-todo" },
+    { "path": "../pgcanon" },
+    { "path": "../raw-pg" },
+    { "path": "../drizzle-triggers" },
+    { "path": "../classic-orm" }
+  ],
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

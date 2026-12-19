@@ -1,0 +1,16 @@
+{
+  "name": "@pgcanon/rosetta-pgcanon",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@pgcanon/example-anti-todo": "workspace:*",
+    "@pgcanon/kernel": "workspace:*"
+  }
+}
