@@ -2,8 +2,10 @@
  * Core invariant: Pure, zero-`Proxy` `defineProjection(graph, spec)` builder.
  * Compiles per call into `lateral` or `batched` SQL plans, enforces mandatory
  * scope validation and bounded list limits, statically hides `visibleTo`-gated
- * columns on unauthorized scopes, and auto-derives lossless `.toWire()` and
- * `.fromWire()` codecs from the declared projection shape.
+ * columns on unauthorized scopes, types LEFT-joined columns as `T | null` (only
+ * verified `inner: true` joins stay non-null), and auto-derives lossless
+ * `.toWire()` / `.fromWire()` codecs from the declared shape (shape-only
+ * evaluation, so `select` may reference runtime params and scope).
  */
 
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
@@ -13,11 +15,12 @@ import {
   type ResolvedProjectionTree,
 } from "./compile-projection-lateral.js";
 import { PgCanonInvariantError } from "./errors.js";
-import { expr, makeTableRefs } from "./expr.js";
+import { evaluateStructurally, expr, makeTableRefs } from "./expr.js";
 import { AliasRegistry } from "./format-sql.js";
 import {
   decodeShapeFromWire,
   encodeShapeToWire,
+  planJoins,
   resolveOneJoins,
   resolveRelation,
   resolveRuntimeContext,
@@ -30,6 +33,7 @@ import type {
   JoinSpec,
   ManyFieldNode,
   OneFieldNode,
+  OuterJoinedColumnRefs,
   Projection,
   ProjectionCardinality,
   ProjectionOutput,
@@ -50,7 +54,9 @@ export type JoinedColsMap<
         readonly [K in keyof TJoins]: TJoins[K] extends {
           readonly table: infer TTable extends AnyTableDef;
         }
-          ? ScopedColumnRefs<TTable, TScopes>
+          ? TJoins[K] extends { readonly inner: true }
+            ? ScopedColumnRefs<TTable, TScopes>
+            : OuterJoinedColumnRefs<TTable, TScopes>
           : Readonly<Record<string, ColumnExprNode>>;
       }
     : Readonly<Record<string, Readonly<Record<string, ColumnExprNode>>>>;
@@ -216,6 +222,26 @@ function groupBuilder(
   };
 }
 
+/**
+ * Builder-time joined column refs, planned with the SAME join-type resolution the SQL
+ * compilers use, so LEFT-joined refs carry `nullable` / `outerJoined` metadata.
+ */
+function plannedJoinRefs(
+  graph: Graph,
+  table: AnyTableDef,
+  joinsSpec: Readonly<Record<string, JoinSpec>> | undefined,
+  scope: AnyScope,
+  parentLeftJoined: boolean,
+): Readonly<Record<string, Readonly<Record<string, ColumnExprNode>>>> {
+  const out: Record<string, Record<string, ColumnExprNode>> = {};
+  for (const p of planJoins(graph, table, joinsSpec, scope, parentLeftJoined)) {
+    out[p.key] = makeTableRefs(p.targetTable, p.spec.alias, {
+      outerJoined: p.joinType === "LEFT",
+    }) as Record<string, ColumnExprNode>;
+  }
+  return out;
+}
+
 function makeSelectHelpers<TParams>(
   graph: Graph,
   currentTable: AnyTableDef,
@@ -224,35 +250,6 @@ function makeSelectHelpers<TParams>(
   runtime: ScopeRuntimeContext,
   structureOnly: boolean,
 ): Pick<SelectBranchContext<unknown, TParams>, "group" | "one" | "many"> {
-  const resolveJoinRefsForHelper = (
-    table: AnyTableDef,
-    joinsSpec: Readonly<Record<string, JoinSpec>> | undefined,
-  ): Readonly<Record<string, Readonly<Record<string, ColumnExprNode>>>> => {
-    if (joinsSpec === undefined) return {};
-    const out: Record<string, Record<string, ColumnExprNode>> = {};
-    const tableByJoin = new Map<string, AnyTableDef>();
-    for (const [key, jSpec] of Object.entries(joinsSpec)) {
-      const srcTable = jSpec.fromJoin !== undefined ? tableByJoin.get(jSpec.fromJoin) : table;
-      if (srcTable === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_UNKNOWN_FROM_JOIN",
-          `Join "${key}" references unknown preceding join "${jSpec.fromJoin ?? ""}"`,
-        );
-      }
-      const rel = resolveRelation(graph, srcTable.name, jSpec.relation, "one");
-      const targetTable = graph.tables[rel.toTable];
-      if (targetTable === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_UNKNOWN_TABLE",
-          `Unknown target table "${rel.toTable}"`,
-        );
-      }
-      tableByJoin.set(key, targetTable);
-      out[key] = makeTableRefs(targetTable, jSpec.alias) as Record<string, ColumnExprNode>;
-    }
-    return out;
-  };
-
   return {
     group: groupBuilder,
 
@@ -269,7 +266,8 @@ function makeSelectHelpers<TParams>(
         );
       }
       const cols = makeTableRefs(targetTable, spec.alias) as Record<string, ColumnExprNode>;
-      const joined = resolveJoinRefsForHelper(targetTable, spec.joins);
+      // `one` sub-joins compile as LEFT JOINs inside the correlated subquery.
+      const joined = plannedJoinRefs(graph, targetTable, spec.joins, scope, true);
       const subHelpers = makeSelectHelpers(
         graph,
         targetTable,
@@ -311,7 +309,7 @@ function makeSelectHelpers<TParams>(
         );
       }
       const cols = makeTableRefs(childTable, spec.alias) as Record<string, ColumnExprNode>;
-      const joined = resolveJoinRefsForHelper(childTable, spec.joins);
+      const joined = plannedJoinRefs(graph, childTable, spec.joins, scope, false);
       const baseCtx = {
         cols: cols as never,
         joined: joined as never,
@@ -399,56 +397,47 @@ export function defineProjection<
   const rootAliasName = spec.alias ?? spec.from;
   const defaultStrategy: ProjectionStrategy = spec.strategy ?? "lateral";
 
-  // Lazily evaluate structural shape for `.toWire()` / `.fromWire()` without touching DB or runtime params.
+  // `.toWire()` / `.fromWire()` need only the shape's codecs. Prefer the shape captured by the
+  // latest `compile()`; otherwise evaluate `select` in shape-only mode, where unknown runtime
+  // params / scope fields bind as inert placeholders instead of throwing (zero Proxy).
   let cachedWireShape: SelectShape | undefined;
   const getWireShape = (): SelectShape => {
     if (cachedWireShape !== undefined) return cachedWireShape;
-    const cols = makeTableRefs(rootTable, rootAliasName) as unknown as ScopedColumnRefs<
-      TTables[TTableName],
-      TScopes
-    >;
-    const joined: Record<string, Record<string, ColumnExprNode>> = {};
-    if (spec.joins !== undefined) {
-      const tableByJoin = new Map<string, AnyTableDef>();
-      for (const [k, jSpec] of Object.entries(spec.joins)) {
-        const src = jSpec.fromJoin !== undefined ? tableByJoin.get(jSpec.fromJoin) : rootTable;
-        if (src === undefined) {
-          throw new PgCanonInvariantError(
-            "PGCANON_UNKNOWN_FROM_JOIN",
-            `Unknown fromJoin "${jSpec.fromJoin ?? ""}"`,
-          );
-        }
-        const rel = resolveRelation(graph, src.name, jSpec.relation, "one");
-        const target = graph.tables[rel.toTable];
-        if (target === undefined) {
-          throw new PgCanonInvariantError(
-            "PGCANON_UNKNOWN_TABLE",
-            `Unknown table "${rel.toTable}"`,
-          );
-        }
-        tableByJoin.set(k, target);
-        joined[k] = makeTableRefs(target, jSpec.alias) as Record<string, ColumnExprNode>;
-      }
-    }
     const placeholderScope = { kind: spec.scopes[0], roleTier: "app_web" } as unknown as AnyScope;
-    const helpers = makeSelectHelpers<TParams>(
-      graph,
-      rootTable,
-      placeholderScope,
-      {} as TParams,
-      {},
-      true,
-    );
-    cachedWireShape = spec.select({
-      cols,
-      joined: joined as JoinedColsMap<TJoins, TScopes>,
-      params: {} as TParams,
-      scope: placeholderScope,
-      runtime: {},
-      expr,
-      ...helpers,
+    const shape = evaluateStructurally(() => {
+      const cols = makeTableRefs(rootTable, rootAliasName) as unknown as ScopedColumnRefs<
+        TTables[TTableName],
+        TScopes
+      >;
+      const joined = plannedJoinRefs(graph, rootTable, spec.joins, placeholderScope, false);
+      const helpers = makeSelectHelpers<TParams>(
+        graph,
+        rootTable,
+        placeholderScope,
+        {} as TParams,
+        {},
+        true,
+      );
+      try {
+        return spec.select({
+          cols,
+          joined: joined as JoinedColsMap<TJoins, TScopes>,
+          params: {} as TParams,
+          scope: placeholderScope,
+          runtime: {},
+          expr,
+          ...helpers,
+        });
+      } catch (error) {
+        throw new PgCanonInvariantError(
+          "PGCANON_WIRE_SHAPE_UNAVAILABLE",
+          `Projection "${spec.name}" select() could not be evaluated shape-only (${error instanceof Error ? error.message : String(error)}); call compile() once before toWire()/fromWire()`,
+          { cause: error },
+        );
+      }
     });
-    return cachedWireShape;
+    cachedWireShape = shape;
+    return shape;
   };
 
   type TOut = ProjectionOutput<TShape, TCard>;
@@ -514,6 +503,7 @@ export function defineProjection<
       const helpers = makeSelectHelpers(graph, rootTable, validScope, params, runtimeCtx, false);
 
       const shape = spec.select({ ...baseCtx, ...helpers });
+      cachedWireShape = shape;
       const resolvedIncludeArchived =
         typeof spec.includeArchived === "function"
           ? spec.includeArchived(params)

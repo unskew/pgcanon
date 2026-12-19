@@ -18,6 +18,7 @@ import {
   formatOrderBy,
   formatProjectedExpr,
   type JsonObjectField,
+  opComment,
   ParamCollector,
   quoteDoubleIdent,
 } from "./format-sql.js";
@@ -26,7 +27,9 @@ import {
   buildTableScopePredicate,
   decodeExprJson,
   decodeExprTopLevel,
+  effectiveBranchOrderBy,
   formatJoinOnClause,
+  isPresenceGroup,
   type ResolvedJoin,
   resolveOneJoins,
   resolveRelation,
@@ -191,7 +194,7 @@ function formatNestedOneJson(
     }
     return `${alias}.${tc} = ${parentAlias}.${fc}`;
   });
-  const scopePred = buildTableScopePredicate(targetTable, alias, ctx.scope, runtimeCtx);
+  const scopePred = buildTableScopePredicate(ctx.graph, targetTable, alias, ctx.scope, runtimeCtx);
   const archivePred = buildSoftArchivePredicate(
     targetTable,
     alias,
@@ -256,7 +259,13 @@ function compileManyLateral(
     if (fc === undefined || tc === undefined) continue;
     whereParts.push(`${childAlias}.${tc} = ${parentAlias}.${fc}`);
   }
-  const scopePred = buildTableScopePredicate(childTable, childAlias, ctx.scope, runtimeCtx);
+  const scopePred = buildTableScopePredicate(
+    ctx.graph,
+    childTable,
+    childAlias,
+    ctx.scope,
+    runtimeCtx,
+  );
   const archPred = buildSoftArchivePredicate(
     childTable,
     childAlias,
@@ -274,8 +283,9 @@ function compileManyLateral(
     );
   }
 
+  const branchOrderBy = effectiveBranchOrderBy(manyNode, childTable, childAlias);
   const orderBySql =
-    manyNode.orderBy.length > 0 ? ` ORDER BY ${formatOrderBy(manyNode.orderBy, ctx)}` : "";
+    branchOrderBy.length > 0 ? ` ORDER BY ${formatOrderBy(branchOrderBy, ctx)}` : "";
   const objSql = formatJsonObject(objFields);
   const fromJoined = [
     `${childTable.schema}.${childTable.name} ${childAlias}`,
@@ -313,7 +323,7 @@ function compileManyLateral(
   };
 }
 
-function decodeJsonShape(shape: SelectShape, raw: unknown): unknown {
+function decodeJsonShape(shape: SelectShape, raw: unknown, presentGroup = false): unknown {
   if (raw === null || raw === undefined) return null;
   const obj = raw as Record<string, unknown>;
   const out: Record<string, unknown> = {};
@@ -323,9 +333,12 @@ function decodeJsonShape(shape: SelectShape, raw: unknown): unknown {
       const arr = (v ?? []) as readonly unknown[];
       out[key] = arr.map((item) => decodeJsonShape(field.fields, item));
     } else if (field.kind === "group" || field.kind === "one") {
-      out[key] = v === null || v === undefined ? null : decodeJsonShape(field.fields, v);
+      out[key] =
+        v === null || v === undefined
+          ? null
+          : decodeJsonShape(field.fields, v, isPresenceGroup(field));
     } else {
-      out[key] = decodeExprJson(field, v);
+      out[key] = decodeExprJson(field, v, presentGroup);
     }
   }
   return out;
@@ -345,6 +358,7 @@ export function compileLateralProjection<TOutput>(
 
   // Root visibility + soft-archive + readPolicy + user where
   const rootScopePred = buildTableScopePredicate(
+    tree.graph,
     tree.rootTable,
     tree.rootAlias,
     tree.scope,
@@ -369,9 +383,11 @@ export function compileLateralProjection<TOutput>(
   const rootOrderBySql = tree.orderBy.length > 0 ? formatOrderBy(tree.orderBy, ctx) : undefined;
   const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
 
-  // Determine whether we must wrap root ORDER BY ... LIMIT inside a CTE before LATERAL joins.
+  // Wrap root ORDER BY ... LIMIT inside a CTE before LATERAL joins (also when the root has
+  // `one` joins: they are re-applied inside the CTE so join-dependent filters/ordering hold,
+  // and per-row lateral aggregation runs only for the limited root rows).
   const hasManyBranches = Object.values(tree.shape).some((f) => f.kind === "many");
-  const useRootCte = tree.cardinality === "many" && hasManyBranches && tree.joins.length === 0;
+  const useRootCte = tree.cardinality === "many" && hasManyBranches;
 
   let cteSql = "";
   let fromClause = `${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`;
@@ -389,6 +405,7 @@ export function compileLateralProjection<TOutput>(
       `WITH ${cteName} AS (`,
       `  SELECT ${rootCols}`,
       `  FROM ${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`,
+      ...rootJoinClauses.map((j) => `  ${j}`),
       `  WHERE ${rootWhereSql}`,
       ...(rootOrderBySql !== undefined ? [`  ORDER BY ${rootOrderBySql}`] : []),
       ...(limitParam !== undefined ? [`  LIMIT ${limitParam}`] : []),
@@ -443,7 +460,7 @@ export function compileLateralProjection<TOutput>(
   const outerOrderByClause = rootOrderBySql !== undefined ? `ORDER BY ${rootOrderBySql}` : "";
 
   const sqlLines = [
-    `/* pgcanon:op=${tree.name} */`,
+    opComment(tree.name),
     ...(cteSql !== "" ? [cteSql] : []),
     "SELECT",
     `  ${selectClauses.join(",\n  ")}`,
@@ -466,7 +483,10 @@ export function compileLateralProjection<TOutput>(
         const parsed = raw === null ? [] : (JSON.parse(raw) as readonly unknown[]);
         out[item.key] = parsed.map((el) => decodeJsonShape(field.fields, el));
       } else if (field.kind === "group" || field.kind === "one") {
-        out[item.key] = raw === null ? null : decodeJsonShape(field.fields, JSON.parse(raw));
+        out[item.key] =
+          raw === null
+            ? null
+            : decodeJsonShape(field.fields, JSON.parse(raw), isPresenceGroup(field));
       } else {
         out[item.key] = decodeExprTopLevel(field, raw);
       }

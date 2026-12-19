@@ -183,7 +183,7 @@ export const changeMemberRoleTransition = sqlTransition<
         },
         {
           name: "actor_row",
-          readsTables: [],
+          readsTables: ["tenant_members"],
           sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
           params: [
             { value: tenantId, pgType: "uuid" },
@@ -192,7 +192,7 @@ export const changeMemberRoleTransition = sqlTransition<
         },
         {
           name: "target_member",
-          readsTables: [],
+          readsTables: ["tenant_members"],
           locksTable: "tenant_members",
           sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR NO KEY UPDATE",
           params: [
@@ -309,7 +309,7 @@ export const removeMemberTransition = sqlTransition<
         },
         {
           name: "actor_row",
-          readsTables: [],
+          readsTables: ["tenant_members"],
           sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
           params: [
             { value: tenantId, pgType: "uuid" },
@@ -318,7 +318,7 @@ export const removeMemberTransition = sqlTransition<
         },
         {
           name: "target_member",
-          readsTables: [],
+          readsTables: ["tenant_members"],
           locksTable: "tenant_members",
           sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR UPDATE",
           params: [
@@ -434,7 +434,7 @@ export const acceptInvitationTransition = sqlTransition<
       [
         {
           name: "target_invitation",
-          readsTables: ["tenants"],
+          readsTables: ["tenant_invitations", "tenants"],
           sql: `SELECT ti.tenant_id, ti.id, ti.role, ti.status, ti.expires_at, t.name AS tenant_name
                   FROM public.tenant_invitations ti
                   INNER JOIN public.tenants t ON t.id = ti.tenant_id
@@ -446,7 +446,7 @@ export const acceptInvitationTransition = sqlTransition<
         },
         {
           name: "existing_member",
-          readsTables: [],
+          readsTables: ["tenant_members"],
           sql: "SELECT 1 AS present FROM public.tenant_members tm WHERE tm.tenant_id = $1::uuid AND tm.user_id = $2::uuid",
           params: [
             { value: tenantId, pgType: "uuid" },

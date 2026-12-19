@@ -388,4 +388,105 @@ describe("Iteration 4: defineViewProjection, defineFunctionProjection & SQL frag
       "PGCANON_SQL_FRAGMENT_NOT_EXPR",
     );
   });
+
+  it("enforces U5 fragment bans (set_config, pg_sleep, raw $n, gatedColumns) while allowing a.do, U8 sensitiveArgs, L7 argTypes, and L14/L15 policy combinators", () => {
+    // U5: dot-qualified keyword column allowed; standalone keyword still rejected
+    expect(() => assertSafeSqlFragment("a.do = 'x'")).not.toThrow();
+    expect(() => assertSafeSqlFragment("t.set + 1")).not.toThrow();
+    expectInvariantCode(
+      () => assertSafeSqlFragment("DO $$ BEGIN END $$"),
+      "PGCANON_SQL_FRAGMENT_DISALLOWED_KEYWORD",
+    );
+
+    // U5: session-mutating and side-channel functions banned
+    expectInvariantCode(
+      () => assertSafeSqlFragment("set_config('app.scope_kind', 'tenant', true)"),
+      "PGCANON_SQL_FRAGMENT_DISALLOWED_FUNCTION",
+    );
+    expectInvariantCode(
+      () => assertSafeSqlFragment("pg_catalog.pg_sleep(5)"),
+      "PGCANON_SQL_FRAGMENT_DISALLOWED_FUNCTION",
+    );
+
+    // U5: raw unbound positional placeholders rejected outside string literals
+    expect(() => assertSafeSqlFragment("coalesce(i.name, '$1')")).not.toThrow();
+    expectInvariantCode(
+      () => assertSafeSqlFragment("i.id = $1::uuid"),
+      "PGCANON_SQL_FRAGMENT_RAW_PLACEHOLDER",
+    );
+
+    // U5: gated visibleTo column names rejected in raw fragments when supplied
+    expectInvariantCode(
+      () =>
+        assertSafeSqlFragment("coalesce(i.margin_notes, '')", { gatedColumns: ["margin_notes"] }),
+      "PGCANON_SQL_FRAGMENT_GATED_COLUMN",
+    );
+
+    // U8 + L7: defineFunctionProjection supports per-arg sensitiveArgs and validates argTypes
+    const fnProj = defineFunctionProjection(sampleGraph, {
+      name: "u8.fn_sensitive",
+      functionName: "app.trace_items",
+      argTypes: ["uuid", "integer"],
+      sensitiveArgs: [true, false],
+      cardinality: "many",
+      scopes: ["tenant"],
+      output: outputShape({ id: codecs.uuid }),
+      args: () => [TENANT_ID, 42],
+      limit: 10,
+    });
+    const fnPlan = fnProj.compile(asTenant(TENANT_ID, USER_ID), {});
+    if (fnPlan.strategy === "lateral") {
+      expect(fnPlan.query.redactedParams).toEqual(["[REDACTED]", 42, 10]);
+    }
+    expectInvariantCode(
+      () =>
+        defineFunctionProjection(sampleGraph, {
+          name: "l7.bad_arg_type",
+          functionName: "app.trace_items",
+          argTypes: ["uuid); DROP TABLE x; --", "integer"],
+          cardinality: "many",
+          scopes: ["tenant"],
+          output: outputShape({ id: codecs.uuid }),
+          args: () => [TENANT_ID, 1],
+          limit: 10,
+        }),
+      "PGCANON_INVALID_PG_TYPE",
+    );
+
+    // defineViewProjection allows bind() placeholders and rejects raw unbound $2
+    const goodViewProj = defineViewProjection(sampleGraph, {
+      name: "u5.view_bound_ok",
+      view: "item_lineage_view",
+      cardinality: "many",
+      scopes: ["tenant"],
+      output: outputShape({ id: codecs.uuid }),
+      where: ({ bind }) => [`v.id = ${bind(TENANT_ID, "uuid")}`],
+      limit: 10,
+    });
+    expect(goodViewProj.compile(asTenant(TENANT_ID, USER_ID), {}).strategy).toBe("lateral");
+    const badViewProj = defineViewProjection(sampleGraph, {
+      name: "u5.view_raw_placeholder",
+      view: "item_lineage_view",
+      cardinality: "many",
+      scopes: ["tenant"],
+      output: outputShape({ id: codecs.uuid }),
+      where: ({ bind }) => [`v.id = ${bind(TENANT_ID, "uuid")} AND v.other = $2::text`],
+      limit: 10,
+    });
+    expectInvariantCode(
+      () => badViewProj.compile(asTenant(TENANT_ID, USER_ID), {}),
+      "PGCANON_SQL_FRAGMENT_RAW_PLACEHOLDER",
+    );
+
+    // L14: tenantRestrictivePolicy requires app.system_entry_proven() for system scope
+    const ceiling = tenantRestrictivePolicy("items");
+    expect(ceiling.using).toContain("app.system_entry_proven()");
+    expect(ceiling.using).toContain("(SELECT app.scope_kind()) IN ('tenant')");
+
+    // L15: worldReadPolicies admits user & tenant alongside guest/actor/worker/system
+    const worldPols = worldReadPolicies("items");
+    expect(worldPols[0]?.using).toBe(
+      "(SELECT app.scope_kind()) IN ('guest', 'actor', 'user', 'tenant', 'worker', 'system')",
+    );
+  });
 });

@@ -1,15 +1,23 @@
 /**
- * Core invariant: Pure, I/O-free lock-strength derivation, lock-order DAG &
- * counter-anchor planner, and canonical `scopeLock` / `advisoryLock` /
- * `lockPeers` SQL compiler (`COLLATE "C"` strictly on `text`, never `uuid`).
+ * Core invariant: Pure, I/O-free lock-strength derivation (wired into scopeLock
+ * defaults and update-effect key-column checks), lock-order DAG & counter-anchor
+ * planner with locale-independent code-unit ordering, and canonical `scopeLock` /
+ * `advisoryLock` / `lockPeers` SQL compiler (deterministic PK `ORDER BY`,
+ * `COLLATE "C"` strictly on `text`, never `uuid`; caller-supplied tenant keys
+ * must match the scope's tenant).
  */
 
 import { PgCanonInvariantError } from "./errors.js";
-import { assertSqlIdentifier, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
+import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { CompiledSqlQuery, ScopeRuntimeContext } from "./types/projection-types.js";
 import type { LockSpec, LockStrength } from "./types/transition-types.js";
+
+/** Locale-independent UTF-16 code-unit comparison (identical on every host / ICU build). */
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export function getTableOrThrow(graph: Graph, tableName: string): AnyTableDef {
   const tbl = graph.tables[tableName];
@@ -71,8 +79,56 @@ export function buildTenantWhereForTable(
     if (!(tenantKey in where)) {
       return { [tenantKey]: runtimeCtx.tenantId, ...where };
     }
+    assertTenantKeyMatchesScope(tbl, tenantKey, where[tenantKey], runtimeCtx.tenantId);
   }
   return where;
+}
+
+/** Rejects a caller-supplied tenant key that differs from the scope's tenant (never silently trusted). */
+export function assertTenantKeyMatchesScope(
+  tbl: AnyTableDef,
+  tenantKey: string,
+  supplied: unknown,
+  scopeTenantId: string,
+): void {
+  if (supplied !== scopeTenantId) {
+    throw new PgCanonInvariantError(
+      "PGCANON_TENANT_MISMATCH",
+      `Caller-supplied "${tbl.name}.${tenantKey}" does not match the scope's tenant`,
+    );
+  }
+}
+
+/**
+ * Fails closed when an UPDATE, DELETE, or reconcileChildren predicate is empty or
+ * carries only `tenant_id` on a multi-row tenant table (unless all PK columns are
+ * pinned, as when updating the tenant root row `tenants WHERE id = $tenantId`).
+ */
+export function assertDiscriminatingWhere(
+  tbl: AnyTableDef,
+  fullWhere: Readonly<Record<string, unknown>>,
+  label: string,
+  code: "PGCANON_EMPTY_WHERE" | "PGCANON_EMPTY_PARENT_KEY" = "PGCANON_EMPTY_WHERE",
+): void {
+  const keys = Object.keys(fullWhere);
+  if (keys.length === 0) {
+    throw new PgCanonInvariantError(
+      code,
+      `${label} on "${tbl.name}" requires a non-empty predicate`,
+    );
+  }
+  const coversPk = tbl.primaryKey.length > 0 && tbl.primaryKey.every((pk) => pk in fullWhere);
+  if (coversPk) return;
+  if (tbl.scope.kind === "tenant" || tbl.scope.kind === "sink") {
+    const tenantKey =
+      tbl.scope.kind === "tenant" ? (tbl.scope.tenantKey ?? "tenant_id") : "tenant_id";
+    if (!keys.some((k) => k !== tenantKey)) {
+      throw new PgCanonInvariantError(
+        code,
+        `${label} on "${tbl.name}" requires a discriminating key beyond "${tenantKey}" (refusing tenant-wide mutation)`,
+      );
+    }
+  }
 }
 
 export function formatReturningSelectList(
@@ -241,7 +297,7 @@ export function planLockOrder(
   const fkDepth = computeFkDepthMap(graph);
   const advisory = locks
     .filter((l) => l.kind === "advisoryLock")
-    .sort((a, b) => a.key.localeCompare(b.key));
+    .sort((a, b) => compareCodeUnits(a.key, b.key));
 
   const tableLocks = locks
     .filter((l) => l.kind !== "advisoryLock")
@@ -254,7 +310,7 @@ export function planLockOrder(
       const depthA = fkDepth.get(a.table) ?? 0;
       const depthB = fkDepth.get(b.table) ?? 0;
       if (depthA !== depthB) return depthA - depthB;
-      return a.table.localeCompare(b.table);
+      return compareCodeUnits(a.table, b.table);
     });
 
   return [...advisory, ...tableLocks];
@@ -274,7 +330,7 @@ export function compileLockStatement(
     const keyParam = params.add(lock.key, "text", false);
     return {
       label: `${operation}.advisory_lock`,
-      sql: `/* pgcanon:op=${operation}.advisory_lock */\nSELECT pg_catalog.${fn}(pg_catalog.hashtextextended(${keyParam}, 0))`,
+      sql: `${opComment(`${operation}.advisory_lock`)}\nSELECT pg_catalog.${fn}(pg_catalog.hashtextextended(${keyParam}, 0))`,
       params: params.params,
       redactedParams: params.redactedParams,
     };
@@ -296,18 +352,32 @@ export function compileLockStatement(
       const pSql = params.add(encoded, pgType, sensitive);
       whereParts.push(`${assertSqlIdentifier(col, "lockWhere")} = ${pSql}`);
     }
+    if (whereParts.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_EMPTY_LOCK_WHERE",
+        `scopeLock on "${tbl.name}" has an empty WHERE (would lock the whole table)`,
+      );
+    }
     const selectList =
       lock.selectColumns !== undefined && lock.selectColumns.length > 0
         ? formatReturningSelectList(tbl, lock.selectColumns, undefined, undefined)
         : "1::text AS locked";
-    const strength = lock.strength ?? "FOR NO KEY UPDATE";
+    const strength = lock.strength ?? deriveLockStrength(tbl, "update");
+    // Deterministic PK order on (possibly multi-row) scope locks; table-qualified so output
+    // aliases (e.g. `id::text AS "id"`) never shadow the key columns.
+    const orderBy = tbl.primaryKey.map((pkCol) => {
+      const colDef = tbl.columns[pkCol];
+      const ident = `${tbl.name}.${assertSqlIdentifier(pkCol, "pkOrder")}`;
+      return colDef?.codec.pgType === "text" ? `${ident} COLLATE "C" ASC` : `${ident} ASC`;
+    });
     return {
       label: `${operation}.lock.${tbl.name}`,
       sql: [
-        `/* pgcanon:op=${operation}.lock.${tbl.name} */`,
+        opComment(`${operation}.lock.${tbl.name}`),
         `SELECT ${selectList}`,
         `FROM ${tbl.schema}.${tbl.name}`,
         `WHERE ${whereParts.join(" AND ")}`,
+        ...(orderBy.length > 0 ? [`ORDER BY ${orderBy.join(", ")}`] : []),
         `  ${strength}`,
       ].join("\n"),
       params: params.params,
@@ -334,6 +404,12 @@ export function compileLockStatement(
     whereParts.push(`t.${assertSqlIdentifier(tenantKey, "tenantKey")} = ${tParam}`);
   }
 
+  if (tenantKey !== undefined && runtimeCtx.tenantId !== undefined) {
+    for (const k of lock.keys) {
+      if (tenantKey in k)
+        assertTenantKeyMatchesScope(tbl, tenantKey, k[tenantKey], runtimeCtx.tenantId);
+    }
+  }
   const firstKeyObj = lock.keys[0] ?? {};
   const keyCols = Object.keys(firstKeyObj).filter((k) => k !== tenantKey);
   if (keyCols.length === 0) {
@@ -366,7 +442,7 @@ export function compileLockStatement(
           return colDef.codec.encode(v);
         }),
       ),
-    ].sort((a, b) => String(a).localeCompare(String(b)));
+    ].sort((a, b) => compareCodeUnits(String(a), String(b)));
     const arrParam = params.add(distinctSorted, `${colDef.codec.pgType}[]`, colDef.isSensitive);
     whereParts.push(`t.${assertSqlIdentifier(colName, "peerKey")} = ANY(${arrParam})`);
   } else {
@@ -417,7 +493,7 @@ export function compileLockStatement(
       : "1::text AS locked";
 
   const sqlLines = [
-    `/* pgcanon:op=${operation}.lock_peers.${tbl.name} */`,
+    opComment(`${operation}.lock_peers.${tbl.name}`),
     `SELECT ${selectList}`,
     `FROM ${tbl.schema}.${tbl.name} t`,
     ...(joinClause !== "" ? [joinClause] : []),
@@ -431,4 +507,32 @@ export function compileLockStatement(
     params: params.params,
     redactedParams: params.redactedParams,
   };
+}
+
+/**
+ * Wires `deriveLockStrength` into execution: an UPDATE that writes a PK / non-partial
+ * unique key column requires `FOR UPDATE`; holding only a weaker row lock on that table
+ * (`FOR NO KEY UPDATE` / `FOR SHARE`) would allow lock-upgrade deadlocks, so it fails closed.
+ */
+export function assertLockStrengthCoversUpdate(
+  graph: Graph,
+  heldLocks: readonly LockSpec[],
+  tableName: string,
+  updatedColumns: readonly string[],
+): void {
+  const tbl = getTableOrThrow(graph, tableName);
+  if (deriveLockStrength(tbl, "update", updatedColumns) !== "FOR UPDATE") return;
+  for (const lock of heldLocks) {
+    if (lock.kind === "advisoryLock" || lock.table !== tbl.name) continue;
+    const held =
+      lock.kind === "scopeLock"
+        ? (lock.strength ?? deriveLockStrength(tbl, "update"))
+        : lock.strength;
+    if (held !== "FOR UPDATE") {
+      throw new PgCanonInvariantError(
+        "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+        `UPDATE of key column(s) [${updatedColumns.join(", ")}] on "${tbl.name}" requires FOR UPDATE, but the transition holds ${held}`,
+      );
+    }
+  }
 }

@@ -235,7 +235,7 @@ export const userWorkspacesProjection = defineProjection(antiTodoGraph, {
       table: T.tenant_members,
       alias: "tm",
       joins: {
-        tenant: { relation: "tenant", table: T.tenants, alias: "t_ws" },
+        tenant: { relation: "tenant", table: T.tenants, alias: "t_ws", inner: true },
       },
       orderBy: ({ cols: mc, joined }) => [
         expr.asc(expr.collateC(joined.tenant.name)),
@@ -252,7 +252,7 @@ export const userWorkspacesProjection = defineProjection(antiTodoGraph, {
       table: T.tenant_invitations,
       alias: "ti",
       joins: {
-        tenant: { relation: "tenant", table: T.tenants, alias: "t_inv" },
+        tenant: { relation: "tenant", table: T.tenants, alias: "t_inv", inner: true },
       },
       where: ({ cols: ic }) =>
         expr.and(expr.eq(ic.status, "pending"), expr.gt(ic.expires_at, expr.now())),
@@ -380,7 +380,7 @@ export const ledgerTransactionsProjection = defineProjection(antiTodoGraph, {
       table: T.ledger_entries,
       alias: "e",
       joins: {
-        account: { relation: "account", table: T.ledger_accounts, alias: "acc" },
+        account: { relation: "account", table: T.ledger_accounts, alias: "acc", inner: true },
       },
       orderBy: ({ cols: ec }) => [expr.asc(ec.id)],
       select: ({ cols: ec, joined }) => ({

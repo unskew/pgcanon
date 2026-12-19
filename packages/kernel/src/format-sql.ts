@@ -11,7 +11,7 @@ import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { assertValidCodec } from "./codecs.js";
 import { assertNever, PgCanonInvariantError } from "./errors.js";
 import type { AnyScope } from "./scopes.js";
-import { assertSafeSqlFragment } from "./sql-fragment-check.js";
+import { assertNoRawPlaceholders, assertSafeSqlFragment } from "./sql-fragment-check.js";
 import type { Graph } from "./types/graph-types.js";
 
 const UTF8 = new TextEncoder();
@@ -46,7 +46,45 @@ export function assertQualifiedFunctionName(fnName: string): string {
       `Function name must be schema-qualified identifier: ${JSON.stringify(fnName)}`,
     );
   }
+  for (const part of fnName.split(".")) assertSqlIdentifier(part, "functionName");
   return fnName;
+}
+
+const SAFE_OP_LABEL_RE = /^[A-Za-z0-9_.:-]+$/;
+
+/**
+ * Validates an operation label embedded in `/* pgcanon:op=... *\/` attribution
+ * comments so caller-supplied names can never close the comment or smuggle SQL.
+ */
+export function assertOperationLabel(label: string): string {
+  if (!SAFE_OP_LABEL_RE.test(label) || label.length > 200) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OPERATION_NAME",
+      `Operation name must match ${SAFE_OP_LABEL_RE.source} (max 200 chars): ${JSON.stringify(label)}`,
+    );
+  }
+  return label;
+}
+
+/** Formats a validated `/* pgcanon:op=<label> *\/` attribution comment. */
+export function opComment(label: string): string {
+  return `/* pgcanon:op=${assertOperationLabel(label)} */`;
+}
+
+const SAFE_PG_TYPE_RE =
+  /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])*$/i;
+const MULTI_WORD_PG_TYPE_RE =
+  /^(double precision|character varying|bit varying|timestamp with(out)? time zone|time with(out)? time zone)(\s*\(\s*\d+\s*\))?(\[\])*$/i;
+
+/** Validates a PostgreSQL type name used in `$n::<type>` casts (e.g. `uuid`, `numeric(12,2)`, `text[]`). */
+export function assertPgTypeName(pgType: string, label: string): string {
+  if (!SAFE_PG_TYPE_RE.test(pgType) && !MULTI_WORD_PG_TYPE_RE.test(pgType)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PG_TYPE",
+      `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
+    );
+  }
+  return pgType;
 }
 
 export class AliasRegistry {
@@ -76,9 +114,10 @@ export class ParamCollector {
         `Undefined parameter cannot be bound to $${this.rawParams.length + 1}::${pgType}`,
       );
     }
+    const safeType = assertPgTypeName(pgType, `$${this.rawParams.length + 1}`);
     this.rawParams.push(value);
     this.redacted.push(sensitive ? "[REDACTED]" : value);
-    return `$${this.rawParams.length}::${pgType}`;
+    return `$${this.rawParams.length}::${safeType}`;
   }
 
   get params(): readonly unknown[] {
@@ -158,7 +197,7 @@ export function assertVisibleToAccess(
 }
 
 export function formatSqlLiteral(value: string | number | boolean | null, pgType: string): string {
-  if (value === null) return `NULL::${pgType}`;
+  if (value === null) return `NULL::${assertPgTypeName(pgType, "literal")}`;
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
@@ -182,6 +221,34 @@ export function quoteDoubleIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
+function formatRoleMask(valueSql: string, maskRoles: readonly string[]): string {
+  const rolesSql = maskRoles.map((r) => `'${r.replaceAll("'", "''")}'`).join(", ");
+  return `CASE WHEN (SELECT app.actor_role()) = ANY(ARRAY[${rolesSql}]::text[]) THEN ${valueSql} ELSE NULL END`;
+}
+
+const gatedColumnCache = new WeakMap<
+  Graph,
+  readonly { readonly name: string; readonly allowedRoles: readonly string[] }[]
+>();
+
+/** Column names whose `visibleTo` the current scope does NOT satisfy (checked against raw SQL text). */
+function unauthorizedGatedColumns(ctx: FormatContext): readonly string[] {
+  let gated = gatedColumnCache.get(ctx.graph);
+  if (gated === undefined) {
+    const list: { readonly name: string; readonly allowedRoles: readonly string[] }[] = [];
+    for (const tbl of Object.values(ctx.graph.tables)) {
+      for (const [name, def] of Object.entries(tbl.columns)) {
+        if (def.allowedRoles !== undefined) list.push({ name, allowedRoles: def.allowedRoles });
+      }
+    }
+    gated = list;
+    gatedColumnCache.set(ctx.graph, gated);
+  }
+  return gated
+    .filter((g) => !isScopeAuthorizedForColumn(ctx.scope, g.allowedRoles))
+    .map((g) => g.name);
+}
+
 export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: ExprPosition): string {
   assertValidCodec(node.codec, `expr(${node.kind})`);
 
@@ -189,8 +256,12 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
     case "col": {
       assertSqlIdentifier(node.tableAlias, "tableAlias");
       assertSqlIdentifier(node.columnName, "columnName");
-      assertVisibleToAccess(node, ctx.scope, position);
-      return `${node.tableAlias}.${node.columnName}`;
+      const access = assertVisibleToAccess(node, ctx.scope, position);
+      const ref = `${node.tableAlias}.${node.columnName}`;
+      // Mask at the column node itself so wrappers (collateC, coalesce, ...) can never strip it.
+      return position === "select" && access.needsSqlMask
+        ? formatRoleMask(ref, access.maskRoles)
+        : ref;
     }
 
     case "param": {
@@ -262,8 +333,9 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
     }
 
     case "coalesce": {
-      const targetSql = formatExpr(node.target, ctx, "predicate");
-      const fallbackSql = formatExpr(node.fallback, ctx, "predicate");
+      // Value positions propagate so gated columns stay masked in SELECT and checked in predicates.
+      const targetSql = formatExpr(node.target, ctx, position);
+      const fallbackSql = formatExpr(node.fallback, ctx, position);
       return `coalesce(${targetSql}, ${fallbackSql})`;
     }
 
@@ -273,7 +345,9 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
           ? "*"
           : `${node.distinct ? "DISTINCT " : ""}${formatExpr(node.target, ctx, "predicate")}`;
       const call = `pg_catalog.${node.fn}(${inner})`;
-      return node.castPgType !== undefined ? `(${call})::${node.castPgType}` : call;
+      return node.castPgType !== undefined
+        ? `(${call})::${assertPgTypeName(node.castPgType, "agg.castPgType")}`
+        : call;
     }
 
     case "exists": {
@@ -342,13 +416,20 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
     case "rawSql": {
       let sql = "";
       for (let i = 0; i < node.fragments.length; i += 1) {
-        sql += node.fragments[i] ?? "";
+        const fragment = node.fragments[i] ?? "";
+        // Author text may never carry unbound positional placeholders; only interpolated
+        // expr.param(...) nodes (bound by ParamCollector) produce `$n::type`.
+        assertNoRawPlaceholders(fragment, "expr.sql(...)");
+        sql += fragment;
         const interp = node.interpolations[i];
         if (interp !== undefined) {
           sql += formatExpr(interp, ctx, "predicate");
         }
       }
-      assertSafeSqlFragment(sql);
+      assertSafeSqlFragment(sql, {
+        allowPlaceholders: true,
+        gatedColumns: unauthorizedGatedColumns(ctx),
+      });
       return `(${sql.trim()})`;
     }
 
@@ -366,18 +447,20 @@ export function formatProjectedExpr(
   ctx: FormatContext,
   target: "topLevel" | "json",
 ): string {
-  const baseSql = formatExpr(node, ctx, "select");
-  const codecWrapped =
-    target === "topLevel" ? node.codec.sqlExpr(baseSql) : node.codec.sqlJsonExpr(baseSql);
+  const wrap = (sql: string): string =>
+    target === "topLevel" ? node.codec.sqlExpr(sql) : node.codec.sqlJsonExpr(sql);
 
-  if (node.kind === "col" && node.allowedRoles !== undefined) {
-    const { needsSqlMask, maskRoles } = assertVisibleToAccess(node, ctx.scope, "select");
-    if (needsSqlMask) {
-      const rolesSql = maskRoles.map((r) => `'${r.replaceAll("'", "''")}'`).join(", ");
-      return `CASE WHEN (SELECT app.actor_role()) = ANY(ARRAY[${rolesSql}]::text[]) THEN ${codecWrapped} ELSE NULL END`;
-    }
+  if (node.kind === "col") {
+    // Root column: mask OUTSIDE the codec wrapper (identical semantics, canonical shape).
+    assertSqlIdentifier(node.tableAlias, "tableAlias");
+    assertSqlIdentifier(node.columnName, "columnName");
+    assertValidCodec(node.codec, "expr(col)");
+    const access = assertVisibleToAccess(node, ctx.scope, "select");
+    const codecWrapped = wrap(`${node.tableAlias}.${node.columnName}`);
+    return access.needsSqlMask ? formatRoleMask(codecWrapped, access.maskRoles) : codecWrapped;
   }
-  return codecWrapped;
+  // Nested gated columns are masked at their own node by formatExpr(..., "select").
+  return wrap(formatExpr(node, ctx, "select"));
 }
 
 export function formatOrderBy(orderBy: readonly OrderBySpec[], ctx: FormatContext): string {

@@ -2,7 +2,8 @@
  * Core invariant: Compact, pure, zero-`Proxy` typed expression AST nodes shared
  * by the `Projection` and `Transition` compilers. Every expression carries an
  * explicit registered `PgCodec` (never untyped `sql<T>`), and column nodes carry
- * `visibleTo` metadata so AST assertions fail closed before SQL formatting.
+ * `visibleTo`, `sensitive`, and outer-join nullability metadata so AST
+ * assertions, parameter redaction, and decoding fail closed.
  */
 
 import type { AnyPgCodec, PgCodec } from "./codecs.js";
@@ -13,8 +14,15 @@ export interface ColumnExprNode<TValue = unknown, TWire = unknown> {
   readonly tableName: string;
   readonly columnName: string;
   readonly codec: PgCodec<TValue, TWire>;
+  /** Effective nullability (declared nullability OR reached through a LEFT JOIN). */
   readonly nullable: boolean;
   readonly allowedRoles?: readonly string[] | undefined;
+  /** Mirrors `ColumnDef.sensitive`: values bound against this column are redacted in traces. */
+  readonly isSensitive?: boolean | undefined;
+  /** True when the reference comes from a LEFT JOIN, so an absent row yields NULL. */
+  readonly outerJoined?: boolean | undefined;
+  /** Declared column nullability, independent of outer-join nullability. */
+  readonly columnNullable?: boolean | undefined;
 }
 
 export interface ParamExprNode<TValue = unknown, TWire = unknown> {

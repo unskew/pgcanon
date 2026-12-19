@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { compareCodeUnits } from "../src/compile-locks.js";
 import {
   asActor,
   asGuest,
@@ -18,15 +19,20 @@ import {
   asUser,
   codecs,
   col,
+  compileCteStatement,
+  compileEffect,
+  compileLockStatement,
   defineGraph,
   defineProjection,
   defineTable,
+  deriveLockStrength,
   expr,
   formatJsonObject,
   isPgCanonInvariantError,
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
+  planLockOrder,
   run,
 } from "../src/index.js";
 
@@ -80,6 +86,15 @@ const sampleGraph = defineGraph({
     },
     primaryKey: ["tenant_id", "id"],
     grants: { app_web: { select: true } },
+    foreignKeys: [
+      {
+        name: "proposals_account_fk",
+        columns: ["tenant_id", "account_id"],
+        referencesTable: "accounts",
+        referencesColumns: ["tenant_id", "id"],
+        onDelete: "RESTRICT",
+      },
+    ],
   }),
   proposal_lines: defineTable("proposal_lines", {
     scope: { kind: "tenant", tokenPolicy: "share" },
@@ -95,6 +110,15 @@ const sampleGraph = defineGraph({
     },
     primaryKey: ["tenant_id", "id"],
     grants: { app_web: { select: true } },
+    foreignKeys: [
+      {
+        name: "proposal_lines_proposal_fk",
+        columns: ["tenant_id", "proposal_id"],
+        referencesTable: "proposals",
+        referencesColumns: ["tenant_id", "id"],
+        onDelete: "CASCADE",
+      },
+    ],
   }),
   outbox: defineTable("outbox", {
     scope: { kind: "sink" },
@@ -713,5 +737,687 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
 
     // Actor scope also compiles cleanly
     expect(proj.compile(asActor(USER_ID), {}).strategy).toBe("batched");
+  });
+
+  it("covers D6 batched branch limit, M7 root CTE with joins, U5 visibleTo wrappers, U8 sensitive propagation, U9 toWire with params, U10 LEFT join nullability + innerJoinSafe check", () => {
+    // D6: batched branch limit uses row_number() OVER (PARTITION BY fk ORDER BY ...) <= $n
+    const limitedProj = defineProjection(sampleGraph, {
+      name: "d6.limited_batched",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      strategy: "batched",
+      scopes: ["tenant"],
+      limit: 5,
+      joins: {
+        account: {
+          relation: "account",
+          table: sampleGraph.tables.accounts,
+          alias: "acc",
+          inner: true,
+        },
+      },
+      orderBy: ({ cols }) => [expr.desc(cols.created_at), expr.desc(cols.id)],
+      select: ({ cols, joined, many }) => ({
+        id: cols.id,
+        accountCode: joined.account.code,
+        lines: many("lines", {
+          table: sampleGraph.tables.proposal_lines,
+          alias: "pl",
+          orderBy: ({ cols: lc }) => [expr.asc(lc.position)],
+          limit: 2,
+          select: ({ cols: lc }) => ({ id: lc.id, position: lc.position }),
+        }),
+      }),
+    });
+
+    const bPlan = limitedProj.compile(asTenant(TENANT_ID, USER_ID), {}, { strategy: "batched" });
+    expect(bPlan.strategy).toBe("batched");
+    if (bPlan.strategy === "batched") {
+      const childQ = bPlan.branches[0]?.buildChildQuery([
+        { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: "01960000-0000-7000-8000-000000000099" },
+      ]);
+      expect(childQ?.sql).toContain(
+        "pg_catalog.row_number() OVER (PARTITION BY pl.tenant_id, pl.proposal_id ORDER BY pl.position ASC) AS __pgcanon_rn",
+      );
+      expect(childQ?.sql).toContain("WHERE __pgcanon_ranked.__pgcanon_rn <= $3::int");
+      expect(childQ?.params[2]).toBe(2);
+    }
+
+    // D6 default PK ordering when limit is set without explicit orderBy
+    const pkOrderedProj = defineProjection(sampleGraph, {
+      name: "d6.pk_order",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 5,
+      select: ({ cols, many }) => ({
+        id: cols.id,
+        lines: many("lines", {
+          table: sampleGraph.tables.proposal_lines,
+          alias: "pl",
+          limit: 3,
+          select: ({ cols: lc }) => ({ id: lc.id }),
+        }),
+      }),
+    });
+    const pkPlan = pkOrderedProj.compile(asTenant(TENANT_ID, USER_ID), {}, { strategy: "batched" });
+    if (pkPlan.strategy === "batched") {
+      const childQ = pkPlan.branches[0]?.buildChildQuery([
+        { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: "01960000-0000-7000-8000-000000000099" },
+      ]);
+      expect(childQ?.sql).toContain("ORDER BY pl.tenant_id ASC, pl.id ASC");
+    }
+
+    // M7: root CTE wraps ORDER BY ... LIMIT even when root has one-joins
+    const lPlan = limitedProj.compile(asTenant(TENANT_ID, USER_ID), {}, { strategy: "lateral" });
+    expect(lPlan.strategy).toBe("lateral");
+    if (lPlan.strategy === "lateral") {
+      expect(lPlan.query.sql).toContain("WITH root_proposals AS (");
+      expect(lPlan.query.sql).toContain("INNER JOIN public.accounts acc ON");
+      expect(lPlan.query.sql).toMatch(
+        /WITH root_proposals AS \([\s\S]*LIMIT \$3::int[\s\S]*\)[\s\S]*LEFT JOIN LATERAL/,
+      );
+    }
+
+    // U5: visibleTo mask applies at column node even when wrapped in collateC or coalesce
+    const gatedGraph = defineGraph({
+      items: defineTable("items", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          margin_notes: col.text().nullable().visibleTo(["tenant:owner"]),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true } },
+      }),
+    });
+    const wrappedMaskProj = defineProjection(gatedGraph, {
+      name: "u5.wrapped_mask",
+      from: "items",
+      alias: "i",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols, expr: e }) => ({
+        collated: e.collateC(cols.margin_notes),
+        coalesced: e.coalesce(cols.margin_notes, "hidden", codecs.text),
+      }),
+    });
+    const maskPlan = wrappedMaskProj.compile(asTenant(TENANT_ID, USER_ID), {});
+    expect(maskPlan.strategy).toBe("lateral");
+    if (maskPlan.strategy === "lateral") {
+      const occurrences =
+        maskPlan.query.sql.match(
+          /CASE WHEN \(SELECT app\.actor_role\(\)\) = ANY\(ARRAY\['owner'\]::text\[\]\) THEN i\.margin_notes ELSE NULL END/g,
+        ) ?? [];
+      expect(occurrences).toHaveLength(2);
+    }
+
+    // U5: raw expr.sql referencing gated column fails closed when scope lacks required role
+    const rawGatedProj = defineProjection(gatedGraph, {
+      name: "u5.raw_gated",
+      from: "items",
+      alias: "i",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ expr: e }) => ({
+        leak: e.sql(codecs.text)`(SELECT margin_notes)`,
+      }),
+    });
+    expectInvariantCode(
+      () => rawGatedProj.compile(asTenant(TENANT_ID, USER_ID), {}),
+      "PGCANON_SQL_FRAGMENT_GATED_COLUMN",
+    );
+    expectInvariantCode(
+      () => rawGatedProj.compile(asTenant(TENANT_ID, USER_ID).requireRole("viewer"), {}),
+      "PGCANON_SQL_FRAGMENT_GATED_COLUMN",
+    );
+    expect(() =>
+      rawGatedProj.compile(asTenant(TENANT_ID, USER_ID).requireRole("owner"), {}),
+    ).not.toThrow();
+
+    // U8: sensitive column flag propagates automatically to binary / anyArray / coalesce params
+    const sensGraph = defineGraph({
+      users: defineTable("users", {
+        scope: { kind: "principal", userKey: "id" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          id: col.uuid().default(),
+          email: col.text().sensitive(),
+        },
+        primaryKey: ["id"],
+        grants: { app_web: { select: true } },
+      }),
+    });
+    const sensProj = defineProjection(sensGraph, {
+      name: "u8.sensitive_pred",
+      from: "users",
+      alias: "u",
+      cardinality: "many",
+      scopes: ["user"],
+      limit: 5,
+      where: ({ cols, expr: e }) =>
+        e.and(e.eq(cols.email, "alice@secret.test"), e.anyArray(cols.email, ["bob@secret.test"])),
+      select: ({ cols, expr: e }) => ({
+        id: cols.id,
+        fallbackEmail: e.coalesce(cols.email, "fallback@secret.test", codecs.text),
+      }),
+    });
+    const sPlan = sensProj.compile(asUser(USER_ID), {});
+    if (sPlan.strategy === "lateral") {
+      // $1 = scope userId (not sensitive), $2 = eq(email), $3 = anyArray(email), $4 = LIMIT, $5 = coalesce fallback
+      expect(sPlan.query.redactedParams).toEqual([
+        USER_ID,
+        "[REDACTED]",
+        "[REDACTED]",
+        5,
+        "[REDACTED]",
+      ]);
+    }
+
+    // U9: toWire() / fromWire() succeed before compile() even when select references params & scope
+    const paramSelectProj = defineProjection(sampleGraph, {
+      name: "u9.param_in_select",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols, params, expr: e }) => ({
+        id: cols.id,
+        totalMinor: cols.total_minor,
+        isMine: e.eq(cols.created_by, (params as unknown as { readonly userId: string }).userId),
+      }),
+    });
+    const wire = paramSelectProj.toWire({
+      id: "01960000-0000-7000-8000-000000000001",
+      totalMinor: 9_007_199_254_740_993n,
+      isMine: true,
+    } as never);
+    expect(wire).toEqual({
+      id: "01960000-0000-7000-8000-000000000001",
+      totalMinor: "9007199254740993",
+      isMine: true,
+    });
+    expect(paramSelectProj.fromWire(wire)).toEqual({
+      id: "01960000-0000-7000-8000-000000000001",
+      totalMinor: 9_007_199_254_740_993n,
+      isMine: true,
+    });
+
+    // U10: LEFT JOIN columns typed T | null; inner: true keeps non-null and rejects unsafe joins
+    const leftJoinProj = defineProjection(sampleGraph, {
+      name: "u10.left_nullability",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      joins: {
+        account: { relation: "account", table: sampleGraph.tables.accounts, alias: "acc" },
+        creator: { relation: "creator", table: sampleGraph.tables.users, alias: "u" },
+      },
+      select: ({ cols, joined }) => {
+        expectTypeOf(joined.account.code.nullable).toEqualTypeOf<boolean>();
+        return {
+          id: cols.id,
+          accountCode: joined.account.code,
+          creatorEmail: joined.creator.email,
+        };
+      },
+    });
+    expectTypeOf<ReturnType<typeof leftJoinProj.fromWire>["accountCode"]>().toEqualTypeOf<
+      string | null
+    >();
+    expectTypeOf<ReturnType<typeof leftJoinProj.fromWire>["creatorEmail"]>().toEqualTypeOf<
+      string | null
+    >();
+
+    // Runtime non-null assertion rejects SQL NULL in non-nullable field (and in present presence-group)
+    const nonNullPlan = leftJoinProj.compile(asTenant(TENANT_ID, USER_ID), {});
+    if (nonNullPlan.strategy === "lateral") {
+      expectInvariantCode(
+        () => nonNullPlan.decodeRows([{ id: null, accountCode: null, creatorEmail: null }]),
+        "PGCANON_UNEXPECTED_NULL",
+      );
+    }
+
+    // inner: true on unsafe tenant -> principal join fails closed
+    const unsafeInnerProj = defineProjection(sampleGraph, {
+      name: "u10.unsafe_inner",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      joins: {
+        creator: {
+          relation: "creator",
+          table: sampleGraph.tables.users,
+          alias: "u",
+          inner: true,
+        },
+      },
+      select: ({ cols, joined }) => ({ id: cols.id, email: joined.creator.email }),
+    });
+    expectInvariantCode(
+      () => unsafeInnerProj.compile(asTenant(TENANT_ID, USER_ID), {}),
+      "PGCANON_INNER_JOIN_UNSAFE",
+    );
+
+    // M10: Second domain without Anti-Todo names works cleanly for share/invite/user-bridge scopes!
+    const acmeGraph = defineGraph({
+      orgs: defineTable("orgs", {
+        scope: { kind: "tenant", tenantKey: "id", memberUserBridge: true, tokenPolicy: "invite" },
+        lifecycle: { kind: "mutable" },
+        columns: { id: col.uuid().default(), label: col.text() },
+        primaryKey: ["id"],
+        grants: { app_web: { select: true } },
+      }),
+      memberships: defineTable("memberships", {
+        scope: { kind: "tenant", memberUserBridge: true },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), account_id: col.uuid(), role: col.text() },
+        primaryKey: ["tenant_id", "account_id"],
+        grants: { app_web: { select: true } },
+        foreignKeys: [
+          {
+            name: "memberships_account_fk",
+            columns: ["account_id"],
+            referencesTable: "people",
+            referencesColumns: ["id"],
+            onDelete: "CASCADE",
+          },
+        ],
+      }),
+      people: defineTable("people", {
+        scope: { kind: "principal", userKey: "id", coMemberHelper: "app.is_co_member" },
+        lifecycle: { kind: "mutable" },
+        columns: { id: col.uuid().default(), handle: col.text() },
+        primaryKey: ["id"],
+        grants: { app_web: { select: true } },
+      }),
+      invoices: defineTable("invoices", {
+        scope: { kind: "tenant", tokenPolicy: "share" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), inv_id: col.uuid().default(), subject: col.text() },
+        primaryKey: ["tenant_id", "inv_id"],
+        grants: { app_web: { select: true } },
+      }),
+      invoice_rows: defineTable("invoice_rows", {
+        scope: { kind: "tenant", tokenPolicy: "share" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          row_id: col.uuid().default(),
+          invoice_fk: col.uuid(),
+          memo: col.text(),
+        },
+        primaryKey: ["tenant_id", "row_id"],
+        grants: { app_web: { select: true } },
+        foreignKeys: [
+          {
+            name: "invoice_rows_inv_fk",
+            columns: ["tenant_id", "invoice_fk"],
+            referencesTable: "invoices",
+            referencesColumns: ["tenant_id", "inv_id"],
+            onDelete: "CASCADE",
+          },
+        ],
+      }),
+    });
+
+    const shareChildProj = defineProjection(acmeGraph, {
+      name: "m10.share_rows",
+      from: "invoice_rows",
+      alias: "ir",
+      cardinality: "many",
+      scopes: ["share"],
+      limit: 10,
+      select: ({ cols }) => ({ rowId: cols.row_id, memo: cols.memo }),
+    });
+    const sharePlan = shareChildProj.compile(asShareToken("tok"), {});
+    if (sharePlan.strategy === "lateral") {
+      expect(sharePlan.query.sql).toContain("ir.invoice_fk = ((SELECT app.share_proposal_id()))");
+      expect(sharePlan.query.sql).not.toContain("ir.proposal_id");
+    }
+
+    const userBridgeProj = defineProjection(acmeGraph, {
+      name: "m10.user_memberships",
+      from: "memberships",
+      alias: "m",
+      cardinality: "many",
+      scopes: ["user"],
+      limit: 10,
+      select: ({ cols }) => ({ tenantId: cols.tenant_id, role: cols.role }),
+    });
+    const uPlan = userBridgeProj.compile(asUser(USER_ID), {});
+    if (uPlan.strategy === "lateral") {
+      expect(uPlan.query.sql).toContain("m.account_id = $1::uuid");
+    }
+  });
+
+  it("covers D9 CTE placeholders, D5 SQL-extracted CTE checks & lock strength, D11 reconcile/where guards, and L7 identifier validation", () => {
+    const scope = asTenant(TENANT_ID, USER_ID);
+    const runtime = { tenantId: TENANT_ID, userId: USER_ID };
+
+    // D9: out-of-range $n and any $n in zero-param stage throw; literals/dollar-quotes/comments untouched
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          sampleGraph,
+          "d9.empty_params",
+          [
+            {
+              name: "s",
+              readsTables: ["proposals"],
+              sql: "SELECT id FROM public.proposals WHERE id = $1::uuid",
+            },
+          ],
+          "SELECT id FROM s",
+        ),
+      "PGCANON_CTE_PLACEHOLDER_OUT_OF_RANGE",
+    );
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          sampleGraph,
+          "d9.oob",
+          [
+            {
+              name: "a",
+              readsTables: [],
+              sql: "SELECT $1::text AS x, $2::text AS y",
+              params: [
+                { value: "one", pgType: "text" },
+                { value: "two", pgType: "text" },
+              ],
+            },
+            {
+              name: "b",
+              readsTables: [],
+              sql: "SELECT $2::text AS leaked",
+              params: [{ value: "only-one", pgType: "text" }],
+            },
+          ],
+          "SELECT leaked FROM b",
+        ),
+      "PGCANON_CTE_PLACEHOLDER_OUT_OF_RANGE",
+    );
+    const literalSafe = compileCteStatement(
+      sampleGraph,
+      "d9.literals",
+      [
+        {
+          name: "s",
+          readsTables: [],
+          sql: "SELECT '$1'::text AS lit, $tag$$2$tag$ AS dq, /* $3 */ $1::text AS bound",
+          params: [{ value: "real", pgType: "text" }],
+        },
+      ],
+      "SELECT lit, dq, bound FROM s",
+    );
+    expect(literalSafe.sql).toContain("'$1'::text");
+    expect(literalSafe.sql).toContain("$tag$$2$tag$");
+    expect(literalSafe.sql).toContain("$1::text AS bound");
+
+    // D5: undeclared RETURNING on sink, undeclared sibling RAW, DML in finalSelectSql, appendOnly lock
+    const appendGraph = defineGraph({
+      ledger: defineTable("ledger", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "appendOnly" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), amount: col.bigint() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, insert: true } },
+      }),
+      sink: defineTable("sink", {
+        scope: { kind: "sink" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), topic: col.text() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { insert: true } },
+      }),
+      docs: defineTable("docs", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), id: col.uuid().default(), title: col.text() },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_web: { select: true, update: true, delete: true } },
+        uniques: [{ name: "docs_title_uq", columns: ["tenant_id", "title"] }],
+      }),
+    });
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "d5.sink_ret",
+          [
+            {
+              name: "s",
+              readsTables: [],
+              sql: "INSERT INTO public.sink (tenant_id, topic) VALUES ($1::uuid, 'x') RETURNING id",
+              params: [{ value: TENANT_ID, pgType: "uuid" }],
+            },
+          ],
+          "SELECT 1",
+        ),
+      "PGCANON_SINK_RETURNING",
+    );
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "d5.append_upd",
+          [{ name: "s", readsTables: [], sql: "UPDATE public.ledger SET amount = 0" }],
+          "SELECT 1",
+        ),
+      "PGCANON_APPEND_ONLY_MUTATION",
+    );
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "d5.append_lock",
+          [{ name: "s", readsTables: [], sql: "SELECT id FROM public.ledger FOR UPDATE" }],
+          "SELECT id FROM s",
+        ),
+      "PGCANON_APPEND_ONLY_LOCK",
+    );
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "d5.undeclared_raw",
+          [
+            { name: "w", readsTables: [], sql: "UPDATE public.docs SET title = 'x'" },
+            { name: "r", readsTables: [], sql: "SELECT id FROM public.docs" },
+          ],
+          "SELECT id FROM r",
+        ),
+      "PGCANON_SIBLING_CTE_RAW",
+    );
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "d5.final_dml",
+          [{ name: "s", readsTables: [], sql: "SELECT 1 AS n" }],
+          "DELETE FROM public.docs",
+        ),
+      "PGCANON_FINAL_SELECT_DML",
+    );
+    // Pre-write read/lock + reading CTE alias is allowed!
+    expect(() =>
+      compileCteStatement(
+        appendGraph,
+        "d5.pre_read_ok",
+        [
+          {
+            name: "locked_doc",
+            readsTables: ["docs"],
+            locksTable: "docs",
+            sql: "SELECT id FROM public.docs FOR NO KEY UPDATE",
+          },
+          {
+            name: "upd_doc",
+            writesTable: "docs",
+            readsTables: [],
+            sql: "UPDATE public.docs SET title = 'y' FROM locked_doc WHERE public.docs.id = locked_doc.id RETURNING public.docs.id",
+          },
+        ],
+        "SELECT id FROM upd_doc",
+      ),
+    ).not.toThrow();
+
+    // compile-locks: code-unit sort, deterministic PK ORDER BY on scopeLock, tenant mismatch, deriveLockStrength wired
+    expect(compareCodeUnits("b", "a")).toBe(1);
+    expect(compareCodeUnits("B", "a")).toBe(-1); // strict UTF-16 code unit order (0x42 < 0x61)
+    const lockPlan = planLockOrder(appendGraph, [
+      { kind: "advisoryLock", key: "b" },
+      { kind: "advisoryLock", key: "A" },
+    ]);
+    expect(lockPlan.map((l) => (l.kind === "advisoryLock" ? l.key : ""))).toEqual(["A", "b"]);
+    const sharedAdv = compileLockStatement(
+      appendGraph,
+      { kind: "advisoryLock", key: "k", shared: true },
+      scope,
+      runtime,
+      "lock.shared",
+    );
+    expect(sharedAdv.sql).toContain("pg_catalog.pg_advisory_xact_lock_shared(");
+    const scopeLockQ = compileLockStatement(
+      appendGraph,
+      { kind: "scopeLock", table: "docs", where: { title: "a" } },
+      scope,
+      runtime,
+      "lock.scope",
+    );
+    expect(scopeLockQ.sql).toContain("ORDER BY docs.tenant_id ASC, docs.id ASC");
+    expectInvariantCode(
+      () =>
+        compileLockStatement(
+          appendGraph,
+          {
+            kind: "scopeLock",
+            table: "docs",
+            where: { tenant_id: "01960000-0000-7000-8000-000000009999", id: USER_ID },
+          },
+          scope,
+          runtime,
+          "lock.mismatch",
+        ),
+      "PGCANON_TENANT_MISMATCH",
+    );
+    expect(deriveLockStrength(appendGraph.tables.docs, "update", ["title"])).toBe("FOR UPDATE");
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          appendGraph,
+          { kind: "update", table: "docs", set: { title: "new" }, where: { id: USER_ID } },
+          scope,
+          runtime,
+          "d5.weak_lock",
+          [
+            {
+              kind: "scopeLock",
+              table: "docs",
+              where: { id: USER_ID },
+              strength: "FOR NO KEY UPDATE",
+            },
+          ],
+        ),
+      "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+    );
+
+    // D11: empty where / tenant-only parentKey / duplicate IDs / merge AND src.id IS NULL
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          appendGraph,
+          { kind: "update", table: "docs", set: { title: "x" }, where: {} },
+          scope,
+          runtime,
+          "d11.empty_upd",
+        ),
+      "PGCANON_EMPTY_WHERE",
+    );
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          appendGraph,
+          { kind: "delete", table: "docs", where: {} },
+          scope,
+          runtime,
+          "d11.empty_del",
+        ),
+      "PGCANON_EMPTY_WHERE",
+    );
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          sampleGraph,
+          {
+            kind: "reconcileChildren",
+            table: "proposal_lines",
+            parentKey: {},
+            idColumn: "id",
+            columns: ["position"],
+            rows: [],
+          },
+          scope,
+          runtime,
+          "d11.empty_parent",
+        ),
+      "PGCANON_EMPTY_PARENT_KEY",
+    );
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          sampleGraph,
+          {
+            kind: "reconcileChildren",
+            table: "proposal_lines",
+            parentKey: { proposal_id: USER_ID },
+            idColumn: "id",
+            columns: ["position"],
+            rows: [
+              { id: "01960000-0000-7000-8000-000000000011", values: { position: 1 } },
+              { id: "01960000-0000-7000-8000-000000000011", values: { position: 2 } },
+            ],
+          },
+          scope,
+          runtime,
+          "d11.dup_id",
+        ),
+      "PGCANON_DUPLICATE_RECONCILE_ID",
+    );
+    const mergeQs = compileEffect(
+      sampleGraph,
+      {
+        kind: "reconcileChildren",
+        table: "proposal_lines",
+        parentKey: { proposal_id: USER_ID },
+        idColumn: "id",
+        columns: ["position"],
+        mode: "merge",
+        rows: [{ id: "01960000-0000-7000-8000-000000000011", values: { position: 1 } }],
+      },
+      scope,
+      runtime,
+      "d11.merge_guard",
+    );
+    expect(mergeQs[0]?.sql).toContain("WHEN NOT MATCHED BY TARGET AND src.id IS NULL THEN INSERT");
+
+    // L7: invalid op name (comment injection) rejected
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          appendGraph,
+          "bad */ SELECT 1 /*",
+          [{ name: "s", readsTables: [], sql: "SELECT 1" }],
+          "SELECT 1",
+        ),
+      "PGCANON_INVALID_OPERATION_NAME",
+    );
   });
 });

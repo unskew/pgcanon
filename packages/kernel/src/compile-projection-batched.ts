@@ -3,7 +3,8 @@
  * Emits 1 root query plus 1 `= ANY($n::type[])` query per `many` child branch
  * (intended for `REPEATABLE READ READ ONLY`), stitching child rows onto parents
  * in JS through the exact same `PgCodec`s so `batched` and `lateral` return
- * bit-for-bit identical values.
+ * bit-for-bit identical values — including per-parent branch `limit`s, applied
+ * via `row_number() OVER (PARTITION BY <fk cols> ORDER BY <orderBy | pk>) <= $n`.
  */
 
 import type { ResolvedProjectionTree } from "./compile-projection-lateral.js";
@@ -18,6 +19,7 @@ import {
   formatOrderBy,
   formatProjectedExpr,
   type JsonObjectField,
+  opComment,
   ParamCollector,
   quoteDoubleIdent,
 } from "./format-sql.js";
@@ -26,7 +28,9 @@ import {
   buildTableScopePredicate,
   decodeExprJson,
   decodeExprTopLevel,
+  effectiveBranchOrderBy,
   formatJoinOnClause,
+  isPresenceGroup,
   type ResolvedJoin,
   resolveOneJoins,
   resolveRelation,
@@ -85,18 +89,21 @@ function formatGroupJsonForBatch(
   return `CASE WHEN ${presSql} IS NULL THEN NULL ELSE ${objSql} END`;
 }
 
-function decodeJsonGroup(shape: SelectShape, raw: unknown): unknown {
+function decodeJsonGroup(shape: SelectShape, raw: unknown, presentGroup = false): unknown {
   if (raw === null || raw === undefined) return null;
   const obj = raw as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [key, field] of Object.entries(shape)) {
     const v = obj[key];
     if (field.kind === "group" || field.kind === "one") {
-      out[key] = v === null || v === undefined ? null : decodeJsonGroup(field.fields, v);
+      out[key] =
+        v === null || v === undefined
+          ? null
+          : decodeJsonGroup(field.fields, v, isPresenceGroup(field));
     } else if (field.kind === "many") {
       out[key] = [];
     } else {
-      out[key] = decodeExprJson(field, v);
+      out[key] = decodeExprJson(field, v, presentGroup);
     }
   }
   return out;
@@ -167,6 +174,7 @@ function compileChildBranch(
 
       const whereParts: string[] = [];
       const scopePred = buildTableScopePredicate(
+        tree.graph,
         childTable,
         childAlias,
         tree.scope,
@@ -287,18 +295,49 @@ function compileChildBranch(
       }
 
       const joinClauses = [...keyJoinClauses, ...buildJoinClauses(joins, ctx)];
-      const orderBySql =
-        manyNode.orderBy.length > 0 ? `ORDER BY ${formatOrderBy(manyNode.orderBy, ctx)}` : "";
-
-      const sqlLines = [
-        `/* pgcanon:op=${tree.name}.batched.${fieldKey} */`,
-        "SELECT",
-        `  ${selectParts.join(",\n  ")}`,
+      const branchOrderBy = effectiveBranchOrderBy(manyNode, childTable, childAlias);
+      const orderByList = branchOrderBy.length > 0 ? formatOrderBy(branchOrderBy, ctx) : "";
+      const fromWhere = [
         `FROM ${childTable.schema}.${childTable.name} ${childAlias}`,
         ...joinClauses,
         ...(whereParts.length > 0 ? [`WHERE ${whereParts.join(" AND ")}`] : []),
-        ...(orderBySql !== "" ? [orderBySql] : []),
       ];
+
+      let sqlLines: string[];
+      if (manyNode.limit !== undefined) {
+        // Per-parent limit: rank children inside each parent key partition, exactly
+        // mirroring lateral's `ORDER BY ... LIMIT $n` per parent row.
+        const partitionBy = rel.toColumns
+          .map((tc) => `${childAlias}.${assertSqlIdentifier(tc, "fkCol")}`)
+          .join(", ");
+        const limitParam = params.add(manyNode.limit, "int", false);
+        const rankedAlias = "__pgcanon_ranked";
+        const outerCols = [
+          ...childFkColumnAliases.map((a) => `${rankedAlias}.${quoteDoubleIdent(a)}`),
+          ...colMapping.map((m) => `${rankedAlias}.${quoteDoubleIdent(m.key)}`),
+        ];
+        sqlLines = [
+          opComment(`${tree.name}.batched.${fieldKey}`),
+          "SELECT",
+          `  ${outerCols.join(",\n  ")}`,
+          "FROM (",
+          "  SELECT",
+          `    ${selectParts.join(",\n    ")},`,
+          `    pg_catalog.row_number() OVER (PARTITION BY ${partitionBy}${orderByList !== "" ? ` ORDER BY ${orderByList}` : ""}) AS __pgcanon_rn`,
+          ...fromWhere.map((l) => `  ${l}`),
+          `) ${rankedAlias}`,
+          `WHERE ${rankedAlias}.__pgcanon_rn <= ${limitParam}`,
+          `ORDER BY ${rankedAlias}.__pgcanon_rn`,
+        ];
+      } else {
+        sqlLines = [
+          opComment(`${tree.name}.batched.${fieldKey}`),
+          "SELECT",
+          `  ${selectParts.join(",\n  ")}`,
+          ...fromWhere,
+          ...(orderByList !== "" ? [`ORDER BY ${orderByList}`] : []),
+        ];
+      }
 
       return {
         label: `${tree.name}.batched.${fieldKey}`,
@@ -313,7 +352,10 @@ function compileChildBranch(
       for (const item of colMapping) {
         const raw = row[item.key] ?? null;
         if (item.field.kind === "group") {
-          out[item.key] = raw === null ? null : decodeJsonGroup(item.field.fields, JSON.parse(raw));
+          out[item.key] =
+            raw === null
+              ? null
+              : decodeJsonGroup(item.field.fields, JSON.parse(raw), isPresenceGroup(item.field));
         } else if (item.field.kind !== "many" && item.field.kind !== "one") {
           out[item.key] = decodeExprTopLevel(item.field, raw);
         }
@@ -360,6 +402,7 @@ export function compileBatchedProjection<TOutput>(
   }
 
   const rootScopePred = buildTableScopePredicate(
+    tree.graph,
     tree.rootTable,
     tree.rootAlias,
     tree.scope,
@@ -407,7 +450,7 @@ export function compileBatchedProjection<TOutput>(
   }
 
   const rootSqlLines = [
-    `/* pgcanon:op=${tree.name}.batched.root */`,
+    opComment(`${tree.name}.batched.root`),
     "SELECT",
     `  ${selectClauses.join(",\n  ")}`,
     `FROM ${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`,
@@ -455,7 +498,9 @@ export function compileBatchedProjection<TOutput>(
           const raw = row[item.key] ?? null;
           if (item.field.kind === "group") {
             out[item.key] =
-              raw === null ? null : decodeJsonGroup(item.field.fields, JSON.parse(raw));
+              raw === null
+                ? null
+                : decodeJsonGroup(item.field.fields, JSON.parse(raw), isPresenceGroup(item.field));
           } else if (item.field.kind !== "many" && item.field.kind !== "one") {
             out[item.key] = decodeExprTopLevel(item.field, raw);
           }

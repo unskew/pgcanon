@@ -6,9 +6,14 @@
  * `SET CONSTRAINTS ... DEFERRED / IMMEDIATE` for position swaps.
  */
 
-import { buildTenantWhereForTable, encodeColValue, getTableOrThrow } from "./compile-locks.js";
+import {
+  assertDiscriminatingWhere,
+  buildTenantWhereForTable,
+  encodeColValue,
+  getTableOrThrow,
+} from "./compile-locks.js";
 import { PgCanonInvariantError } from "./errors.js";
-import { assertSqlIdentifier, ParamCollector } from "./format-sql.js";
+import { assertSqlIdentifier, opComment, ParamCollector } from "./format-sql.js";
 import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { CompiledSqlQuery, ScopeRuntimeContext } from "./types/projection-types.js";
@@ -41,6 +46,7 @@ export function compileReconcileChildren(
   }
 
   const fullParent = buildTenantWhereForTable(tbl, effect.parentKey, scope, runtimeCtx);
+  assertDiscriminatingWhere(tbl, fullParent, "reconcileChildren", "PGCANON_EMPTY_PARENT_KEY");
   const idIdent = assertSqlIdentifier(effect.idColumn, "idColumn");
   const idColDef = tbl.columns[effect.idColumn];
   if (idColDef === undefined) {
@@ -48,6 +54,26 @@ export function compileReconcileChildren(
       "PGCANON_UNKNOWN_COLUMN",
       `Unknown id column "${effect.idColumn}"`,
     );
+  }
+
+  // Validate supplied IDs up front: reject undefined and duplicate non-null IDs in both modes.
+  const seenIds = new Set<string>();
+  const encodedIds: (unknown | null)[] = [];
+  for (const row of effect.rows) {
+    if (row.id === null) {
+      encodedIds.push(null);
+      continue;
+    }
+    const { encoded } = encodeColValue(tbl, effect.idColumn, row.id);
+    const key = String(encoded);
+    if (seenIds.has(key)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_DUPLICATE_RECONCILE_ID",
+        `reconcileChildren on "${tbl.name}" received duplicate supplied id "${key}"`,
+      );
+    }
+    seenIds.add(key);
+    encodedIds.push(encoded);
   }
   const mode = effect.mode ?? "three-step";
 
@@ -65,11 +91,7 @@ export function compileReconcileChildren(
       parentInsertParams.push(pSql);
     }
 
-    const idArrayParam = params.add(
-      effect.rows.map((r) => r.id),
-      `${idColDef.codec.pgType}[]`,
-      false,
-    );
+    const idArrayParam = params.add(encodedIds, `${idColDef.codec.pgType}[]`, idColDef.isSensitive);
     const unnestParams = [idArrayParam];
     const incomingCols = [idIdent];
     for (const col of effect.columns) {
@@ -108,7 +130,7 @@ export function compileReconcileChildren(
     queries.push({
       label: `${operation}.reconcile_merge.${tbl.name}`,
       sql: [
-        `/* pgcanon:op=${operation}.reconcile_merge.${tbl.name} */`,
+        opComment(`${operation}.reconcile_merge.${tbl.name}`),
         `WITH incoming (${incomingCols.join(", ")}) AS (`,
         `  SELECT * FROM unnest(${unnestParams.join(", ")})`,
         ")",
@@ -116,7 +138,8 @@ export function compileReconcileChildren(
         "USING incoming AS src",
         `   ON ${parentConds.join(" AND ")} AND src.${idIdent} IS NOT NULL AND target.${idIdent} = src.${idIdent}`,
         `WHEN MATCHED THEN UPDATE SET ${updateAssign}`,
-        `WHEN NOT MATCHED BY TARGET THEN INSERT (${insertCols.join(", ")}) VALUES (${insertVals.join(", ")})`,
+        // Align with three-step: only rows with NULL id insert; unknown/foreign non-null IDs never insert silently.
+        `WHEN NOT MATCHED BY TARGET AND src.${idIdent} IS NULL THEN INSERT (${insertCols.join(", ")}) VALUES (${insertVals.join(", ")})`,
         `WHEN NOT MATCHED BY SOURCE AND ${parentConds.join(" AND ")} THEN DELETE`,
         `RETURNING merge_action(), target.${idIdent}::text AS id`,
       ].join("\n"),
@@ -124,7 +147,7 @@ export function compileReconcileChildren(
       redactedParams: params.redactedParams,
     });
   } else {
-    const keepIds = effect.rows.map((r) => r.id).filter((id): id is string => id !== null);
+    const keepIds = encodedIds.filter((id): id is string => id !== null);
 
     // Step 1: DELETE removed children
     {
@@ -136,12 +159,12 @@ export function compileReconcileChildren(
           `${assertSqlIdentifier(col, "pCol")} = ${delParams.add(encoded, pgType, sensitive)}`,
         );
       }
-      const keepParam = delParams.add(keepIds, `${idColDef.codec.pgType}[]`, false);
+      const keepParam = delParams.add(keepIds, `${idColDef.codec.pgType}[]`, idColDef.isSensitive);
       conds.push(`NOT (${idIdent} = ANY(${keepParam}))`);
       queries.push({
         label: `${operation}.reconcile_3step.delete.${tbl.name}`,
         sql: [
-          `/* pgcanon:op=${operation}.reconcile_3step.delete.${tbl.name} */`,
+          opComment(`${operation}.reconcile_3step.delete.${tbl.name}`),
           `DELETE FROM ${tbl.schema}.${tbl.name}`,
           ` WHERE ${conds.join(" AND ")}`,
         ].join("\n"),
@@ -166,9 +189,9 @@ export function compileReconcileChildren(
       }
       const unnestParams = [
         updParams.add(
-          toUpdate.map((r) => r.id),
+          toUpdate.map((r) => encodeColValue(tbl, effect.idColumn, r.id).encoded),
           `${idColDef.codec.pgType}[]`,
-          false,
+          idColDef.isSensitive,
         ),
       ];
       const srcCols = [idIdent];
@@ -195,7 +218,7 @@ export function compileReconcileChildren(
       queries.push({
         label: `${operation}.reconcile_3step.update.${tbl.name}`,
         sql: [
-          `/* pgcanon:op=${operation}.reconcile_3step.update.${tbl.name} */`,
+          opComment(`${operation}.reconcile_3step.update.${tbl.name}`),
           `UPDATE ${tbl.schema}.${tbl.name} target`,
           `   SET ${setParts.join(", ")}`,
           `  FROM unnest(${unnestParams.join(", ")}) AS src(${srcCols.join(", ")})`,
@@ -242,7 +265,7 @@ export function compileReconcileChildren(
       queries.push({
         label: `${operation}.reconcile_3step.insert.${tbl.name}`,
         sql: [
-          `/* pgcanon:op=${operation}.reconcile_3step.insert.${tbl.name} */`,
+          opComment(`${operation}.reconcile_3step.insert.${tbl.name}`),
           `INSERT INTO ${tbl.schema}.${tbl.name} (${targetCols.join(", ")})`,
           `SELECT ${selectParts.join(", ")}`,
           `  FROM unnest(${unnestParams.join(", ")}) AS src(${srcCols.join(", ")})`,

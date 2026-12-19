@@ -8,6 +8,8 @@ import type { AnyExprNode, ColumnExprNode, ExprNode } from "./ast.js";
 import { PgCanonInvariantError } from "./errors.js";
 import { mintUuidV7 } from "./exec-receipts.js";
 import { expr } from "./expr.js";
+import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";
+import { WORLD_READ_SCOPE_KINDS } from "./projection-scope.js";
 import type { AnyScope } from "./scopes.js";
 import type { PolicyCommand, PolicyDef, RoleName } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
@@ -69,7 +71,24 @@ export function inTenant(colRef: ColumnExprNode<string>, tenantId: string): Expr
 // 2. RLS Policy Combinators (Permissive Paths + AS RESTRICTIVE Ceilings)
 // ---------------------------------------------------------------------------
 
-/** Builds a standard `AS RESTRICTIVE` tenant scope ceiling policy for `Graph.policies(...)`. */
+const SCOPE_KIND_RE = /^[a-z_]+$/;
+
+function scopeKindLiteral(kind: string): string {
+  if (!SCOPE_KIND_RE.test(kind)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_KIND",
+      `Scope kind must match ${SCOPE_KIND_RE.source}: ${JSON.stringify(kind)}`,
+    );
+  }
+  return `'${kind}'`;
+}
+
+/**
+ * Builds a standard `AS RESTRICTIVE` tenant scope ceiling policy for `Graph.policies(...)`.
+ * The `system` scope kind is admitted ONLY together with the audited-entry proof
+ * (`app.system_entry_proven()` by default), so forging `app.scope_kind = 'system'`
+ * without an audit row never opens the ceiling.
+ */
 export function tenantRestrictivePolicy(
   table: string,
   options?: {
@@ -77,19 +96,37 @@ export function tenantRestrictivePolicy(
     readonly roles?: readonly RoleName[];
     readonly tenantColumn?: string;
     readonly allowedScopeKinds?: readonly string[];
+    /** Schema-qualified boolean proof function required for `system` (default `app.system_entry_proven`). */
+    readonly systemProofFunction?: string;
   },
 ): PolicyDef {
-  const col = options?.tenantColumn ?? "tenant_id";
-  const kinds = (options?.allowedScopeKinds ?? ["tenant", "system"])
-    .map((k) => `'${k}'`)
-    .join(", ");
+  assertSqlIdentifier(table, "policy.table");
+  const col = assertSqlIdentifier(options?.tenantColumn ?? "tenant_id", "policy.tenantColumn");
+  const name = assertSqlIdentifier(options?.name ?? `${table}_restrictive_scope`, "policy.name");
+  const proofFn = assertQualifiedFunctionName(
+    options?.systemProofFunction ?? "app.system_entry_proven",
+  );
+  const kinds = options?.allowedScopeKinds ?? ["tenant", "system"];
+  const plain = kinds.filter((k) => k !== "system").map(scopeKindLiteral);
+  const branches: string[] = [];
+  if (plain.length > 0) branches.push(`(SELECT app.scope_kind()) IN (${plain.join(", ")})`);
+  if (kinds.includes("system")) {
+    branches.push(`((SELECT app.scope_kind()) = 'system' AND (SELECT ${proofFn}()))`);
+  }
+  if (branches.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_SCOPE_CEILING",
+      `tenantRestrictivePolicy("${table}") requires at least one allowed scope kind`,
+    );
+  }
+  const scopeSql = branches.length === 1 ? (branches[0] ?? "") : `(${branches.join(" OR ")})`;
   return {
     table,
-    name: options?.name ?? `${table}_restrictive_scope`,
+    name,
     permissive: false,
     command: "ALL",
     roles: options?.roles ?? ["app_web", "app_worker"],
-    using: `(SELECT app.scope_kind()) IN (${kinds}) AND ${col} = (SELECT app.current_tenant_id())`,
+    using: `${scopeSql} AND ${col} = (SELECT app.current_tenant_id())`,
   };
 }
 
@@ -113,7 +150,11 @@ export function tenantPermissivePolicy(
   };
 }
 
-/** Builds a shared-world readable policy pair (`guest`/`actor` permissive SELECT + restrictive ceiling). */
+/**
+ * Builds a shared-world readable policy pair (permissive SELECT + restrictive ceiling).
+ * The ceiling admits exactly the scope kinds the Projection compiler's `world`
+ * visibility predicate admits (`WORLD_READ_SCOPE_KINDS`), so SQL and AST agree.
+ */
 export function worldReadPolicies(
   table: string,
   options?: {
@@ -121,8 +162,10 @@ export function worldReadPolicies(
     readonly roles?: readonly RoleName[];
   },
 ): readonly PolicyDef[] {
+  assertSqlIdentifier(table, "policy.table");
   const roles = options?.roles ?? ["app_web"];
   const predicate = options?.predicate ?? "true";
+  const kindsSql = WORLD_READ_SCOPE_KINDS.map(scopeKindLiteral).join(", ");
   return [
     {
       table,
@@ -130,7 +173,7 @@ export function worldReadPolicies(
       permissive: false,
       command: "SELECT",
       roles,
-      using: `(SELECT app.scope_kind()) IN ('guest', 'actor', 'system', 'worker')`,
+      using: `(SELECT app.scope_kind()) IN (${kindsSql})`,
     },
     {
       table,

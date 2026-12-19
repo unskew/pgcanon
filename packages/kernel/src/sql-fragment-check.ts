@@ -1,8 +1,13 @@
 /**
- * Core invariant: Pure, zero-dependency structural validation for `expr.sql(codec)`
- * and view/function SQL fragments (failing closed on multi-statement separators,
- * unbalanced delimiters, DML/DDL/transaction keywords, and `pg_catalog.`-qualified
- * SQL grammar productions), plus an optional `libpg_query`-compatible AST verifier.
+ * Core invariant: Pure, zero-dependency SQL lexer + structural validation for
+ * `expr.sql(codec)` and view/function SQL fragments (failing closed on
+ * multi-statement separators, unbalanced delimiters, DML/DDL/transaction
+ * keywords, session-mutating / side-channel functions such as `set_config` and
+ * `pg_sleep`, unbound raw `$n` placeholders, `visibleTo`-gated column names, and
+ * `pg_catalog.`-qualified SQL grammar productions), plus an optional
+ * `libpg_query`-compatible AST verifier. The lexer is shared with the CTE write
+ * compiler so placeholder renumbering and table-footprint extraction never look
+ * inside string literals, dollar-quoted bodies, or comments.
  */
 
 import { PgCanonInvariantError } from "./errors.js";
@@ -37,62 +42,114 @@ const DISALLOWED_KEYWORDS = new Set([
   "NOTIFY",
 ]);
 
+/**
+ * Functions that mutate session/transaction state, forge scope GUCs, stall the
+ * backend, touch the server filesystem, or signal other backends. None of them
+ * is ever legitimate inside a read-side expression fragment.
+ */
+const DISALLOWED_FUNCTIONS = new Set([
+  "set_config",
+  "pg_sleep",
+  "pg_sleep_for",
+  "pg_sleep_until",
+  "pg_terminate_backend",
+  "pg_cancel_backend",
+  "pg_reload_conf",
+  "pg_read_file",
+  "pg_read_binary_file",
+  "pg_ls_dir",
+  "pg_stat_file",
+  "lo_import",
+  "lo_export",
+  "dblink",
+  "dblink_exec",
+  "pg_advisory_lock",
+  "pg_advisory_xact_lock",
+  "pg_notify",
+]);
+
 const GRAMMAR_PRODUCTIONS = new Set(["greatest", "least", "coalesce", "nullif", "current_user"]);
+const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export type SqlSegmentKind = "code" | "comment" | "string" | "dollar" | "quotedIdent";
+
+export interface SqlSegment {
+  readonly kind: SqlSegmentKind;
+  readonly text: string;
+}
+
+function unbalanced(message: string): PgCanonInvariantError {
+  return new PgCanonInvariantError("PGCANON_SQL_FRAGMENT_UNBALANCED", message);
+}
+
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
 
 /**
- * Strips SQL string literals, dollar-quoted strings, quoted identifiers, and
- * comments while checking delimiter balance, returning unquoted SQL tokens for
- * structural keyword and grammar validation.
+ * Splits SQL text into code, comment, single-quoted / `E''` string,
+ * dollar-quoted, and double-quoted identifier segments. Throws
+ * `PGCANON_SQL_FRAGMENT_UNBALANCED` on any unterminated delimiter.
  */
-function scanSqlFragment(fragment: string): string {
-  let out = "";
+export function lexSqlSegments(sql: string): readonly SqlSegment[] {
+  const out: SqlSegment[] = [];
+  let code = "";
   let i = 0;
-  let parenDepth = 0;
+  const flushCode = (): void => {
+    if (code !== "") out.push({ kind: "code", text: code });
+    code = "";
+  };
 
-  while (i < fragment.length) {
-    const ch = fragment[i];
-    const next = fragment[i + 1];
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
 
-    // Line comment `-- ... \n`
     if (ch === "-" && next === "-") {
+      const start = i;
       i += 2;
-      while (i < fragment.length && fragment[i] !== "\n") i += 1;
-      out += " ";
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      flushCode();
+      out.push({ kind: "comment", text: sql.slice(start, i) });
       continue;
     }
 
-    // Nested block comment `/* ... */` (PostgreSQL supports nested /* /* */ */)
     if (ch === "/" && next === "*") {
+      const start = i;
       let depth = 1;
       i += 2;
-      while (i < fragment.length && depth > 0) {
-        if (fragment[i] === "/" && fragment[i + 1] === "*") {
+      while (i < sql.length && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
           depth += 1;
           i += 2;
-        } else if (fragment[i] === "*" && fragment[i + 1] === "/") {
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
           depth -= 1;
           i += 2;
         } else {
           i += 1;
         }
       }
-      if (depth !== 0) {
-        throw new PgCanonInvariantError(
-          "PGCANON_SQL_FRAGMENT_UNBALANCED",
-          "Unclosed block comment /* ... */ in SQL fragment",
-        );
-      }
-      out += " ";
+      if (depth !== 0) throw unbalanced("Unclosed block comment /* ... */ in SQL text");
+      flushCode();
+      out.push({ kind: "comment", text: sql.slice(start, i) });
       continue;
     }
 
-    // Single-quoted string literal `'...'` (with `''` escapes)
     if (ch === "'") {
+      // `E'...'` escape strings honor backslash escapes; standard strings only `''`.
+      const prev = code[code.length - 1];
+      const prevPrev = code[code.length - 2];
+      const escapeString = (prev === "E" || prev === "e") && !isIdentChar(prevPrev);
+      const start = i;
       i += 1;
       let closed = false;
-      while (i < fragment.length) {
-        if (fragment[i] === "'") {
-          if (fragment[i + 1] === "'") {
+      while (i < sql.length) {
+        const c = sql[i];
+        if (escapeString && c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (sql[i + 1] === "'") {
             i += 2;
             continue;
           }
@@ -102,23 +159,19 @@ function scanSqlFragment(fragment: string): string {
         }
         i += 1;
       }
-      if (!closed) {
-        throw new PgCanonInvariantError(
-          "PGCANON_SQL_FRAGMENT_UNBALANCED",
-          "Unclosed single-quoted literal in SQL fragment",
-        );
-      }
-      out += " '' ";
+      if (!closed) throw unbalanced("Unclosed single-quoted literal in SQL text");
+      flushCode();
+      out.push({ kind: "string", text: sql.slice(start, i) });
       continue;
     }
 
-    // Double-quoted identifier `"..."` (with `""` escapes)
     if (ch === '"') {
+      const start = i;
       i += 1;
       let closed = false;
-      while (i < fragment.length) {
-        if (fragment[i] === '"') {
-          if (fragment[i + 1] === '"') {
+      while (i < sql.length) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
             i += 2;
             continue;
           }
@@ -128,72 +181,133 @@ function scanSqlFragment(fragment: string): string {
         }
         i += 1;
       }
-      if (!closed) {
-        throw new PgCanonInvariantError(
-          "PGCANON_SQL_FRAGMENT_UNBALANCED",
-          "Unclosed double-quoted identifier in SQL fragment",
-        );
-      }
-      out += ' "" ';
+      if (!closed) throw unbalanced("Unclosed double-quoted identifier in SQL text");
+      flushCode();
+      out.push({ kind: "quotedIdent", text: sql.slice(start, i) });
       continue;
     }
 
-    // Dollar-quoted string `$tag$...$tag$` (distinguished from positional `$1`)
-    if (ch === "$") {
-      const rest = fragment.slice(i);
-      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(rest);
+    // Dollar-quoted string `$tag$...$tag$` (distinguished from positional `$1`
+    // and from identifiers containing `$`).
+    if (ch === "$" && !isIdentChar(code[code.length - 1])) {
+      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
       if (tagMatch !== null) {
         const tag = tagMatch[0];
-        const endIdx = fragment.indexOf(tag, i + tag.length);
-        if (endIdx === -1) {
-          throw new PgCanonInvariantError(
-            "PGCANON_SQL_FRAGMENT_UNBALANCED",
-            `Unclosed dollar-quoted string ${tag} in SQL fragment`,
-          );
-        }
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        if (endIdx === -1) throw unbalanced(`Unclosed dollar-quoted string ${tag} in SQL text`);
+        flushCode();
+        out.push({ kind: "dollar", text: sql.slice(i, endIdx + tag.length) });
         i = endIdx + tag.length;
-        out += " '' ";
         continue;
       }
     }
 
+    code += ch;
+    i += 1;
+  }
+  flushCode();
+  return out;
+}
+
+/**
+ * Returns SQL with comments blanked, string / dollar literals replaced by `''`,
+ * and double-quoted identifiers unquoted (when they are plain identifiers) so
+ * keyword, function, table, and placeholder scans see only executable tokens.
+ */
+export function stripSqlLiterals(sql: string): string {
+  let out = "";
+  for (const seg of lexSqlSegments(sql)) {
+    switch (seg.kind) {
+      case "code":
+        out += seg.text;
+        break;
+      case "comment":
+        out += " ";
+        break;
+      case "string":
+      case "dollar":
+        out += " '' ";
+        break;
+      case "quotedIdent": {
+        const inner = seg.text.slice(1, -1).replaceAll('""', '"');
+        out += SAFE_IDENT_RE.test(inner) ? ` ${inner.toLowerCase()} ` : ' "" ';
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** Rewrites only the executable (code) segments of `sql`, copying literals and comments verbatim. */
+export function mapSqlCodeSegments(sql: string, fn: (code: string) => string): string {
+  return lexSqlSegments(sql)
+    .map((seg) => (seg.kind === "code" ? fn(seg.text) : seg.text))
+    .join("");
+}
+
+function previousNonSpace(text: string, idx: number): string | undefined {
+  for (let j = idx - 1; j >= 0; j -= 1) {
+    const c = text[j];
+    if (c !== undefined && !/\s/.test(c)) return c;
+  }
+  return undefined;
+}
+
+function nextNonSpace(text: string, idx: number): string | undefined {
+  for (let j = idx; j < text.length; j += 1) {
+    const c = text[j];
+    if (c !== undefined && !/\s/.test(c)) return c;
+  }
+  return undefined;
+}
+
+function assertBalancedSingleStatement(stripped: string): void {
+  let depth = 0;
+  for (const ch of stripped) {
     if (ch === ";") {
       throw new PgCanonInvariantError(
         "PGCANON_SQL_FRAGMENT_MULTI_STMT",
         "Statement terminator ';' is forbidden inside an expression SQL fragment",
       );
     }
-
-    if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")") {
-      parenDepth -= 1;
-      if (parenDepth < 0) {
-        throw new PgCanonInvariantError(
-          "PGCANON_SQL_FRAGMENT_UNBALANCED",
-          "Unexpected closing parenthesis ')' in SQL fragment",
-        );
-      }
+    if (ch === "(") depth += 1;
+    if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) throw unbalanced("Unexpected closing parenthesis ')' in SQL fragment");
     }
-
-    out += ch;
-    i += 1;
   }
+  if (depth !== 0) throw unbalanced(`Unbalanced parentheses in SQL fragment (depth ${depth})`);
+}
 
-  if (parenDepth !== 0) {
+/**
+ * Rejects positional `$n` placeholders in author-written (uninterpolated) SQL
+ * text, ignoring string literals, dollar-quoted bodies, and comments.
+ */
+export function assertNoRawPlaceholders(text: string, label = "SQL fragment"): void {
+  if (/\$\d/.test(stripSqlLiterals(text))) {
     throw new PgCanonInvariantError(
-      "PGCANON_SQL_FRAGMENT_UNBALANCED",
-      `Unbalanced parentheses in SQL fragment (depth ${parenDepth})`,
+      "PGCANON_SQL_FRAGMENT_RAW_PLACEHOLDER",
+      `Raw positional placeholder ($n) is forbidden in ${label} text; interpolate expr.param(...) instead`,
     );
   }
-  return out;
+}
+
+export interface SqlFragmentCheckOptions {
+  /**
+   * Allow positional `$n` placeholders. Only set when the fragment was
+   * assembled by the kernel's own `ParamCollector` (bound parameters); raw
+   * author text must never carry unbound placeholders.
+   */
+  readonly allowPlaceholders?: boolean;
+  /** Column names hidden from the current scope by `visibleTo`; any bare or qualified reference fails closed. */
+  readonly gatedColumns?: readonly string[];
 }
 
 /**
  * Validates that a SQL expression fragment is structurally safe and adheres to
  * PostgreSQL 18 grammar rules. Throws `PgCanonInvariantError` on any violation.
  */
-export function assertSafeSqlFragment(fragment: string): void {
+export function assertSafeSqlFragment(fragment: string, options?: SqlFragmentCheckOptions): void {
   const trimmed = fragment.trim();
   if (trimmed === "") {
     throw new PgCanonInvariantError(
@@ -202,7 +316,12 @@ export function assertSafeSqlFragment(fragment: string): void {
     );
   }
 
-  const stripped = scanSqlFragment(trimmed);
+  const stripped = stripSqlLiterals(trimmed);
+  assertBalancedSingleStatement(stripped);
+
+  if (options?.allowPlaceholders !== true) {
+    assertNoRawPlaceholders(trimmed);
+  }
 
   // Ban pg_catalog.-qualified SQL parser productions (PG 18 throws 42883!).
   for (const match of stripped.matchAll(/\bpg_catalog\s*\.\s*([a-z_][a-z0-9_]*)\b/gi)) {
@@ -215,13 +334,33 @@ export function assertSafeSqlFragment(fragment: string): void {
     }
   }
 
-  // Ban DML/DDL/transaction keywords outside quotes/comments.
-  for (const match of stripped.matchAll(/\b([a-z_][a-z0-9_]*)\b/gi)) {
-    const word = (match[1] ?? "").toUpperCase();
-    if (DISALLOWED_KEYWORDS.has(word)) {
+  const gated = new Set((options?.gatedColumns ?? []).map((c) => c.toLowerCase()));
+
+  for (const match of stripped.matchAll(/\b([a-z_][a-z0-9_$]*)\b/gi)) {
+    const raw = match[1] ?? "";
+    const idx = match.index ?? 0;
+    const lower = raw.toLowerCase();
+    const qualifiedMember = previousNonSpace(stripped, idx) === ".";
+
+    if (gated.has(lower)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_SQL_FRAGMENT_GATED_COLUMN",
+        `SQL fragment references visibleTo-gated column "${raw}" that the current scope may not read`,
+      );
+    }
+
+    if (DISALLOWED_FUNCTIONS.has(lower) && nextNonSpace(stripped, idx + raw.length) === "(") {
+      throw new PgCanonInvariantError(
+        "PGCANON_SQL_FRAGMENT_DISALLOWED_FUNCTION",
+        `Function "${lower}" is disallowed inside an expression SQL fragment`,
+      );
+    }
+
+    // `a.do` / `t.set` are column references after a qualifier dot, never statements.
+    if (!qualifiedMember && DISALLOWED_KEYWORDS.has(raw.toUpperCase())) {
       throw new PgCanonInvariantError(
         "PGCANON_SQL_FRAGMENT_DISALLOWED_KEYWORD",
-        `Keyword "${word}" is disallowed inside an expression SQL fragment`,
+        `Keyword "${raw.toUpperCase()}" is disallowed inside an expression SQL fragment`,
       );
     }
   }
@@ -248,8 +387,9 @@ export interface PgQueryParserPort {
 export async function validateSqlFragmentWithParser(
   fragment: string,
   parser?: PgQueryParserPort,
+  options?: SqlFragmentCheckOptions,
 ): Promise<void> {
-  assertSafeSqlFragment(fragment);
+  assertSafeSqlFragment(fragment, options);
   if (parser === undefined) return;
 
   let parsed: {

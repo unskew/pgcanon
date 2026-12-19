@@ -9,9 +9,17 @@
  * `search_owner` GIN).
  */
 
-import { asShareToken, asTenant, type PgDriver, run } from "@pgcanon/kernel";
+import {
+  asShareToken,
+  asTenant,
+  codecs,
+  defineProjection,
+  type PgDriver,
+  run,
+} from "@pgcanon/kernel";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  antiTodoGraph,
   createRawPgOracle,
   ledgerTransactionsProjection,
   proposalDetailProjection,
@@ -638,5 +646,187 @@ describe("Iteration 2 — Live PG 18.7 R1–R5 Projection Parity, Adversarial Pr
         `Expected index-backed outer lookup after search_owner, got: ${JSON.stringify(txScans)}`,
       ).toBe(true);
     }
+  });
+
+  it("D6 + M7 + U10: live PG 18 parity between lateral and batched with per-branch limit & root joins", async () => {
+    const db = await openTestDatabase("iter2_d6_branch_limit");
+    ctx = db;
+
+    const seed = await seedScenario(db.admin, {
+      users: { owner: { email: "d6@acme.test", name: "Owner" } },
+      tenants: {
+        acme: {
+          name: "Acme D6",
+          createdByKey: "owner",
+          members: [{ userKey: "owner", role: "owner" }],
+        },
+      },
+    });
+    const acmeId = seed.tenants.acme.id;
+    const ownerId = seed.users.owner.id;
+
+    // Seed 2 proposals, each with 4 ordered lines (exceeding branch limit: 2)
+    const p1 = (
+      await db.admin.query<{ readonly id: string }>(
+        `INSERT INTO public.proposals (tenant_id, customer_code, title, total_minor, created_by)
+         VALUES ($1::uuid, 'C-1', 'Alpha', 1000, $2::uuid) RETURNING id::text AS id`,
+        [acmeId, ownerId],
+      )
+    ).rows[0]?.id;
+    const p2 = (
+      await db.admin.query<{ readonly id: string }>(
+        `INSERT INTO public.proposals (tenant_id, customer_code, title, total_minor, created_by)
+         VALUES ($1::uuid, 'C-2', 'Beta', 2000, $2::uuid) RETURNING id::text AS id`,
+        [acmeId, ownerId],
+      )
+    ).rows[0]?.id;
+    expect(p1).toBeDefined();
+    expect(p2).toBeDefined();
+
+    for (const pid of [p1, p2]) {
+      for (let pos = 1; pos <= 4; pos += 1) {
+        await db.admin.query(
+          `INSERT INTO public.proposal_lines (tenant_id, proposal_id, position, description, qty_fixed4, unit_price_minor, line_total_minor)
+           VALUES ($1::uuid, $2::uuid, $3::int, $4::text, 10000, 250, 250)`,
+          [acmeId, pid, pos, `Line ${pos}`],
+        );
+      }
+    }
+
+    const limitedProj = defineProjection(antiTodoGraph, {
+      name: "test.d6_limited_branch",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 10,
+      orderBy: ({ cols, expr }) => [expr.asc(cols.customer_code), expr.asc(cols.id)],
+      select: ({ cols, expr, many }) => ({
+        id: cols.id,
+        customerCode: cols.customer_code,
+        topLines: many("lines", {
+          table: antiTodoGraph.tables.proposal_lines,
+          alias: "pl",
+          orderBy: ({ cols: lc }) => [expr.asc(lc.position), expr.asc(lc.id)],
+          limit: 2,
+          select: ({ cols: lc }) => ({
+            id: lc.id,
+            position: lc.position,
+            description: lc.description,
+          }),
+        }),
+      }),
+    });
+
+    const scope = asTenant(acmeId, ownerId);
+    const [latRes, batchRes] = await Promise.all([
+      run(db.web, limitedProj, scope, {}, { strategy: "lateral" }),
+      run(db.web, limitedProj, scope, {}, { strategy: "batched" }),
+    ]);
+
+    expect(latRes.status).toBe("ok");
+    expect(batchRes.status).toBe("ok");
+    if (latRes.status === "ok" && batchRes.status === "ok") {
+      expect(batchRes.value).toEqual(latRes.value);
+      expect(latRes.value).toHaveLength(2);
+      for (const row of batchRes.value) {
+        expect(row.topLines.map((l) => l.position)).toEqual([1, 2]);
+      }
+    }
+
+    // M7: root CTE wraps ORDER BY ... LIMIT even when root has a one-join
+    const joinedRootProj = defineProjection(antiTodoGraph, {
+      name: "test.m7_joined_root_cte",
+      from: "ledger_transactions",
+      alias: "lt",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 2,
+      joins: {
+        reverses: {
+          relation: "reversesTx",
+          table: antiTodoGraph.tables.ledger_transactions,
+          alias: "rt",
+        },
+      },
+      orderBy: ({ cols, expr }) => [expr.desc(cols.created_at), expr.desc(cols.id)],
+      select: ({ cols, joined, many }) => ({
+        id: cols.id,
+        reversesDesc: joined.reverses.description,
+        entries: many("entries", {
+          table: antiTodoGraph.tables.ledger_entries,
+          alias: "le",
+          limit: 1,
+          select: ({ cols: ec }) => ({ id: ec.id }),
+        }),
+      }),
+    });
+    const m7Plan = joinedRootProj.compile(scope, {}, { strategy: "lateral" });
+    expect(m7Plan.strategy).toBe("lateral");
+    if (m7Plan.strategy === "lateral") {
+      expect(m7Plan.query.sql).toContain("WITH root_ledger_transactions AS (");
+      expect(m7Plan.query.sql).toMatch(
+        /WITH root_ledger_transactions AS \([\s\S]*LEFT JOIN public\.ledger_transactions rt ON[\s\S]*LIMIT \$3::int[\s\S]*\)[\s\S]*LEFT JOIN LATERAL/,
+      );
+    }
+
+    // Execute M7 query live on PG 18 (verifies both CTE & outer join execute cleanly)
+    const m7Res = await run(db.web, joinedRootProj, scope, {}, { strategy: "lateral" });
+    expect(m7Res.status).toBe("ok");
+
+    // Verify D6 with no explicit branch orderBy (falls back to PK order identically in lateral & batched)
+    const pkProj = defineProjection(antiTodoGraph, {
+      name: "test.d6_pk_fallback",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 10,
+      orderBy: ({ cols, expr }) => [expr.asc(cols.customer_code)],
+      select: ({ cols, many }) => ({
+        id: cols.id,
+        someLines: many("lines", {
+          table: antiTodoGraph.tables.proposal_lines,
+          alias: "pl",
+          limit: 2,
+          select: ({ cols: lc }) => ({ id: lc.id }),
+        }),
+      }),
+    });
+    const [pkLat, pkBatch] = await Promise.all([
+      run(db.web, pkProj, scope, {}, { strategy: "lateral" }),
+      run(db.web, pkProj, scope, {}, { strategy: "batched" }),
+    ]);
+    expect(pkLat.status).toBe("ok");
+    expect(pkBatch.status).toBe("ok");
+    if (pkLat.status === "ok" && pkBatch.status === "ok") {
+      expect(pkBatch.value).toEqual(pkLat.value);
+      expect(pkBatch.value.every((r) => r.someLines.length === 2)).toBe(true);
+    }
+
+    // U9: .toWire()/.fromWire() on a projection whose select references params
+    const u9Proj = defineProjection(antiTodoGraph, {
+      name: "test.u9_wire_params",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols, params, expr }) => ({
+        id: cols.id,
+        totalMinor: cols.total_minor,
+        isTarget: expr.eq(cols.id, (params as unknown as { readonly targetId: string }).targetId),
+      }),
+    });
+    const sampleOut = {
+      id: p1 ?? "",
+      totalMinor: 9_007_199_254_740_993n,
+      isTarget: true,
+    };
+    const wire = u9Proj.toWire(sampleOut);
+    expect(wire.totalMinor).toBe("9007199254740993");
+    expect(u9Proj.fromWire(wire)).toEqual(sampleOut);
+
+    // Silence unused codec warning check
+    expect(codecs.uuid.pgType).toBe("uuid");
   });
 });

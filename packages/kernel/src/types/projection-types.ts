@@ -68,7 +68,34 @@ export interface JoinSpec<TTable extends AnyTableDef = AnyTableDef> {
   readonly fromJoin?: string | undefined;
   /** Override soft-archive behavior on `one` joins (default: `true`, preserving historical targets). */
   readonly includeArchived?: boolean | undefined;
+  /**
+   * Demand an `INNER JOIN` (non-null joined column types). The compiler verifies the
+   * relation is FK-backed, NOT NULL, tenant-composite, not a companion, not archive-filtered,
+   * and that the target's visibility is implied by the source's; otherwise it throws
+   * `PGCANON_INNER_JOIN_UNSAFE`. Without `inner: true`, joined columns are typed `T | null`.
+   */
+  readonly inner?: true | undefined;
 }
+
+/**
+ * Column references reached through a `LEFT JOIN`: each column is typed `T | null`
+ * (the joined row may be absent) while carrying the declared row-present value type
+ * inline as a phantom so a presence `group(joined.x.id, {...})` can restore declared
+ * nullability (backed by a runtime non-null assertion when decoding a present group).
+ * Inlined (no unexported alias) so `.d.ts` declaration emit remains portable.
+ */
+export type OuterJoinedColumnRefs<
+  TTable extends AnyTableDef,
+  TScopes extends readonly ScopeKind[],
+> = {
+  readonly [K in keyof TTable["columns"]]: [ScopedColumnRefs<TTable, TScopes>[K]] extends [never]
+    ? never
+    : ScopedColumnRefs<TTable, TScopes>[K] extends ColumnExprNode<infer TVal, unknown>
+      ? ColumnExprNode<TVal | null, unknown> & {
+          readonly __pgcanonOuterJoinBase: { readonly base: TVal };
+        }
+      : never;
+};
 
 export interface GroupFieldNode<
   TFields extends Readonly<Record<string, SelectFieldNode>> = Readonly<
@@ -121,10 +148,23 @@ export type SelectFieldNode =
 
 export type SelectShape = Readonly<Record<string, SelectFieldNode>>;
 
+/** Inside a present presence-group, LEFT-joined refs regain their declared nullability. */
+type PresentFieldOutput<F> = F extends {
+  readonly __pgcanonOuterJoinBase: { readonly base: infer TBase };
+}
+  ? TBase
+  : FieldOutput<F>;
+
+type PresentFieldWire<F> = F extends {
+  readonly __pgcanonOuterJoinBase: { readonly base: infer TBase };
+}
+  ? WireOfValue<TBase>
+  : FieldWire<F>;
+
 export type FieldOutput<F> =
   F extends GroupFieldNode<infer TFields, infer TNull>
     ? TNull extends true
-      ? { readonly [K in keyof TFields]: FieldOutput<TFields[K]> } | null
+      ? { readonly [K in keyof TFields]: PresentFieldOutput<TFields[K]> } | null
       : { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }
     : F extends OneFieldNode<infer TFields, infer TNull>
       ? TNull extends true
@@ -147,7 +187,7 @@ type WireOfValue<V> = [V] extends [bigint]
 export type FieldWire<F> =
   F extends GroupFieldNode<infer TFields, infer TNull>
     ? TNull extends true
-      ? { readonly [K in keyof TFields]: FieldWire<TFields[K]> } | null
+      ? { readonly [K in keyof TFields]: PresentFieldWire<TFields[K]> } | null
       : { readonly [K in keyof TFields]: FieldWire<TFields[K]> }
     : F extends OneFieldNode<infer TFields, infer TNull>
       ? TNull extends true

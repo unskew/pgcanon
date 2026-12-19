@@ -14,13 +14,15 @@ import type {
 } from "./codec-shape.js";
 import { PgCanonInvariantError } from "./errors.js";
 import {
+  assertPgTypeName,
   assertQualifiedFunctionName,
   assertSqlIdentifier,
+  opComment,
   ParamCollector,
   quoteDoubleIdent,
 } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
-import { assertSafeSqlFragment } from "./sql-fragment-check.js";
+import { assertNoRawPlaceholders, assertSafeSqlFragment } from "./sql-fragment-check.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
   CompiledLateralPlan,
@@ -66,6 +68,8 @@ export interface DefineFunctionProjectionSpec<
   /** Schema-qualified function name declared in `graph.spec.functions` (e.g. `"app.trace_lineage"`). */
   readonly functionName: string;
   readonly argTypes: readonly string[];
+  /** Per-argument sensitivity flags (true redacts the arg in trace `redactedParams`). */
+  readonly sensitiveArgs?: readonly boolean[];
   readonly cardinality: TCard;
   readonly scopes: TScopes;
   readonly inputSchema?: StandardSchemaV1<unknown, TParams>;
@@ -256,20 +260,36 @@ export function defineViewProjection<
     buildSql(scope, params, runtime) {
       const collector = new ParamCollector();
       const selectSql = buildSelectList(spec.output, "v", spec.columns);
+      const boundPlaceholders: string[] = [];
       const preds =
         spec.where?.({
           params,
           scope,
           runtime,
-          bind: (val, pgType, sensitive = false) => collector.add(val, pgType, sensitive),
+          bind: (val, pgType, sensitive = false) => {
+            const ph = collector.add(val, pgType, sensitive);
+            boundPlaceholders.push(ph);
+            return ph;
+          },
         }) ?? [];
-      for (const p of preds) assertSafeSqlFragment(p);
+      for (const p of preds) {
+        let withoutBound = p;
+        for (const ph of [...boundPlaceholders].sort((a, b) => b.length - a.length)) {
+          const escaped = ph.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          withoutBound = withoutBound.replaceAll(
+            new RegExp(`${escaped}(?![A-Za-z0-9_\\[])`, "g"),
+            " NULL ",
+          );
+        }
+        assertNoRawPlaceholders(withoutBound, "view.where");
+        assertSafeSqlFragment(p, { allowPlaceholders: true });
+      }
       if (spec.orderBy !== undefined) assertSafeSqlFragment(spec.orderBy);
       const limit = resolveLimit(spec.cardinality, spec.limit, params, spec.name);
       const limitParam = collector.add(limit, "integer", false);
 
       const lines = [
-        `/* pgcanon:op=${spec.name} */`,
+        opComment(spec.name),
         `SELECT ${selectSql}`,
         `  FROM ${schema}.${viewName} v`,
         ...(preds.length > 0 ? [` WHERE ${preds.map((p) => `(${p})`).join(" AND ")}`] : []),
@@ -314,6 +334,15 @@ export function defineFunctionProjection<
       `Function "${fnName}" declares ${declared.argTypes.length} argTypes, got ${spec.argTypes.length}`,
     );
   }
+  const validatedArgTypes = spec.argTypes.map((t, idx) =>
+    assertPgTypeName(t, `${fnName}.argTypes[${idx}]`),
+  );
+  if (spec.sensitiveArgs !== undefined && spec.sensitiveArgs.length !== validatedArgTypes.length) {
+    throw new PgCanonInvariantError(
+      "PGCANON_FUNCTION_ARITY",
+      `Function "${fnName}" sensitiveArgs length (${spec.sensitiveArgs.length}) must match argTypes length (${validatedArgTypes.length})`,
+    );
+  }
 
   return buildSourceProjectionObject({
     graph,
@@ -339,7 +368,11 @@ export function defineFunctionProjection<
             `Undefined argument at index ${idx} for ${fnName}`,
           );
         }
-        return collector.add(val, spec.argTypes[idx] ?? "text", false);
+        return collector.add(
+          val,
+          validatedArgTypes[idx] ?? "text",
+          spec.sensitiveArgs?.[idx] === true,
+        );
       });
       if (spec.orderBy !== undefined) assertSafeSqlFragment(spec.orderBy);
       const limit = resolveLimit(spec.cardinality, spec.limit, params, spec.name);
@@ -347,7 +380,7 @@ export function defineFunctionProjection<
       const selectSql = buildSelectList(spec.output, "f", spec.columns);
 
       const lines = [
-        `/* pgcanon:op=${spec.name} */`,
+        opComment(spec.name),
         `SELECT ${selectSql}`,
         `  FROM ${fnName}(${argPlaceholders.join(", ")}) f`,
         ...(spec.orderBy !== undefined ? [` ORDER BY ${spec.orderBy}`] : []),

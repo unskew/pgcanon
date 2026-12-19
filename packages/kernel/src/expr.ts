@@ -51,7 +51,9 @@ export type TableColumnRefs<TTable extends AnyTableDef> = {
 export function makeTableRefs<TTable extends AnyTableDef>(
   table: TTable,
   tableAlias: string,
+  options?: { readonly outerJoined?: boolean },
 ): TableColumnRefs<TTable> {
+  const outerJoined = options?.outerJoined === true;
   const refs: Record<string, ColumnExprNode> = {};
   for (const [colName, colDef] of Object.entries(table.columns)) {
     refs[colName] = Object.freeze({
@@ -60,14 +62,81 @@ export function makeTableRefs<TTable extends AnyTableDef>(
       tableName: table.name,
       columnName: colName,
       codec: colDef.codec,
-      nullable: colDef.isNullable,
+      nullable: colDef.isNullable || outerJoined,
       allowedRoles: colDef.allowedRoles,
+      isSensitive: colDef.isSensitive,
+      outerJoined,
+      columnNullable: colDef.isNullable,
     });
   }
   return Object.freeze(refs) as unknown as TableColumnRefs<TTable>;
 }
 
-function asParamOrExpr(valueOrExpr: AnyExprNode | unknown, fallbackCodec: AnyPgCodec): AnyExprNode {
+// ---------------------------------------------------------------------------
+// Structural (shape-only) evaluation for `.toWire()` / `.fromWire()`
+// ---------------------------------------------------------------------------
+
+let structuralDepth = 0;
+
+/**
+ * Runs `fn` in shape-only mode: parameters bound to `undefined` (unknown
+ * runtime params/scope fields) become inert `NULL` placeholders instead of
+ * throwing `PGCANON_UNDEFINED_PARAM`. Nodes built here only feed codec-shape
+ * extraction and are never formatted into SQL.
+ */
+export function evaluateStructurally<T>(fn: () => T): T {
+  structuralDepth += 1;
+  try {
+    return fn();
+  } finally {
+    structuralDepth -= 1;
+  }
+}
+
+function isStructuralEvaluation(): boolean {
+  return structuralDepth > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Sensitivity propagation (`ColumnDef.sensitive` -> bound parameters)
+// ---------------------------------------------------------------------------
+
+function exprIsSensitive(node: AnyExprNode): boolean {
+  switch (node.kind) {
+    case "col":
+      return node.isSensitive === true;
+    case "collate":
+      return exprIsSensitive(node.target);
+    case "coalesce":
+      return exprIsSensitive(node.target) || exprIsSensitive(node.fallback);
+    default:
+      return false;
+  }
+}
+
+/** Marks every parameter in a value-position expression as sensitive (redacted in traces). */
+function markSensitive(node: AnyExprNode): AnyExprNode {
+  switch (node.kind) {
+    case "param":
+      return node.sensitive ? node : { ...node, sensitive: true };
+    case "collate":
+      return { ...node, target: markSensitive(node.target) };
+    case "coalesce":
+      return {
+        ...node,
+        target: markSensitive(node.target),
+        fallback: markSensitive(node.fallback),
+      };
+    default:
+      return node;
+  }
+}
+
+function asParamOrExpr(
+  valueOrExpr: AnyExprNode | unknown,
+  fallbackCodec: AnyPgCodec,
+  sensitive = false,
+): AnyExprNode {
   if (
     typeof valueOrExpr === "object" &&
     valueOrExpr !== null &&
@@ -77,6 +146,9 @@ function asParamOrExpr(valueOrExpr: AnyExprNode | unknown, fallbackCodec: AnyPgC
     return valueOrExpr as AnyExprNode;
   }
   if (valueOrExpr === undefined) {
+    if (isStructuralEvaluation()) {
+      return { kind: "literal", value: null, codec: fallbackCodec, nullable: true };
+    }
     throw new PgCanonInvariantError(
       "PGCANON_UNDEFINED_PARAM",
       "Undefined parameter passed to expression builder; omit optional predicates instead of binding undefined.",
@@ -89,7 +161,7 @@ function asParamOrExpr(valueOrExpr: AnyExprNode | unknown, fallbackCodec: AnyPgC
     kind: "param",
     value: valueOrExpr,
     codec: fallbackCodec,
-    sensitive: false,
+    sensitive,
     nullable: false,
   };
 }
@@ -99,11 +171,13 @@ function binary(
   left: AnyExprNode,
   right: AnyExprNode | unknown,
 ): BinaryExprNode {
+  const rightNode = asParamOrExpr(right, left.codec);
+  const sensitive = exprIsSensitive(left) || exprIsSensitive(rightNode);
   return {
     kind: "binary",
     op,
-    left,
-    right: asParamOrExpr(right, left.codec),
+    left: sensitive ? markSensitive(left) : left,
+    right: sensitive ? markSensitive(rightNode) : rightNode,
     codec: codecs.boolean,
     nullable: false,
   };
@@ -147,7 +221,7 @@ function buildKeyset(keys: readonly KeysetKeySpec[]): AnyExprNode {
       kind: "tupleCmp",
       op,
       left: keys.map((k) => k.expr),
-      right: keys.map((k) => asParamOrExpr(k.value, k.expr.codec)),
+      right: keys.map((k) => asParamOrExpr(k.value, k.expr.codec, exprIsSensitive(k.expr))),
       codec: codecs.boolean,
       nullable: false,
     };
@@ -266,6 +340,15 @@ export const expr = {
   ): ParamExprNode<TValue, TWire> {
     assertValidCodec(codec, "expr.param");
     if (value === undefined) {
+      if (isStructuralEvaluation()) {
+        return {
+          kind: "param",
+          value: null as TValue,
+          codec,
+          sensitive: options?.sensitive === true,
+          nullable: true,
+        };
+      }
       throw new PgCanonInvariantError(
         "PGCANON_UNDEFINED_PARAM",
         "Cannot bind undefined to expr.param(); omit optional clauses instead.",
@@ -386,7 +469,7 @@ export const expr = {
       left,
       values,
       itemCodec,
-      sensitive: options?.sensitive === true,
+      sensitive: options?.sensitive === true || exprIsSensitive(left),
       codec: codecs.boolean,
       nullable: false,
     };
@@ -418,12 +501,14 @@ export const expr = {
     codec: PgCodec<TValue, TWire>,
   ): CoalesceExprNode<TValue, TWire> {
     assertValidCodec(codec, "expr.coalesce");
+    const sensitive = exprIsSensitive(target);
+    const fallbackNode = asParamOrExpr(fallback, codec, sensitive);
     return {
       kind: "coalesce",
       target,
-      fallback: asParamOrExpr(fallback, codec),
+      fallback: sensitive ? markSensitive(fallbackNode) : fallbackNode,
       codec,
-      nullable: false,
+      nullable: fallbackNode.nullable && target.nullable,
     };
   },
 
