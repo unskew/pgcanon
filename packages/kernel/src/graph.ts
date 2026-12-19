@@ -31,6 +31,7 @@ import type {
   ViewSpec,
 } from "./types/graph-types.js";
 import type { PgInstant } from "./types.js";
+import { allowedDefinerOwners, definerSearchPathProblem } from "./verify-checks-security.js";
 
 // ---------------------------------------------------------------------------
 // Immutable Column Builders (zero Proxy, zero classes)
@@ -209,6 +210,14 @@ export function validateGraph(graph: Graph): void {
             );
           }
         }
+        for (const idx of tbl.indexes) {
+          if (idx.unique === true && idx.columns[0] !== tenantKey) {
+            throw new PgCanonInvariantError(
+              "PGCANON_GRAPH_TENANT_UNIQUE",
+              `Unique index ${idx.name} on tenant table ${tbl.name} must lead with "${tenantKey}"`,
+            );
+          }
+        }
         break;
       }
       case "system": {
@@ -370,25 +379,22 @@ export function validateGraph(graph: Graph): void {
     }
   }
 
-  // SECURITY DEFINER function search_path invariant (`pg_temp` MUST be explicitly last!)
+  // SECURITY DEFINER function hygiene: trusted pg_temp-last search_path & allow-listed NOLOGIN NOBYPASSRLS owner
+  const definerOwners = allowedDefinerOwners(graph);
   for (const fn of graph.spec.functions) {
-    if (fn.securityDefiner) {
-      if (
-        fn.searchPath.length === 0 ||
-        fn.searchPath[fn.searchPath.length - 1] !== "pg_temp" ||
-        !fn.searchPath.includes("pg_catalog")
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_GRAPH_DEFINER_SEARCH_PATH",
-          `SECURITY DEFINER function ${fn.schema}.${fn.name} must pin search_path containing pg_catalog with pg_temp last`,
-        );
-      }
-      if (fn.owner === "migrator" || fn.owner === "postgres" || fn.owner === "app_web") {
-        throw new PgCanonInvariantError(
-          "PGCANON_GRAPH_DEFINER_OWNER",
-          `SECURITY DEFINER function ${fn.schema}.${fn.name} must be owned by a dedicated NOLOGIN definer role, got "${fn.owner}"`,
-        );
-      }
+    if (!fn.securityDefiner) continue;
+    const spProblem = definerSearchPathProblem(`search_path=${fn.searchPath.join(", ")}`);
+    if (spProblem !== null) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GRAPH_DEFINER_SEARCH_PATH",
+        `SECURITY DEFINER function ${fn.schema}.${fn.name} has an unsafe search_path (${spProblem})`,
+      );
+    }
+    if (!definerOwners.has(fn.owner)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GRAPH_DEFINER_OWNER",
+        `SECURITY DEFINER function ${fn.schema}.${fn.name} must be owned by an allow-listed NOLOGIN definer role, got "${fn.owner}"`,
+      );
     }
   }
   // Validate optional orthogonal lockOrder DAG entries

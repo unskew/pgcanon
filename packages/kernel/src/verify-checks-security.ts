@@ -1,12 +1,16 @@
 /**
  * Core invariant: Pure security diagnostic checks over a PG 18 `CatalogSnapshot`
- * for `verifySchema` — covering roles, session settings, memberships, schema
- * `CREATE` leaks, `pg_default_acl`, `pg_parameter_acl`, table/column/PUBLIC
- * privileges, and `app.*` `SECURITY DEFINER` function hygiene.
+ * for `verifySchema` — covering role flags (allow-listed definer owners:
+ * NOLOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE, NOREPLICATION), session
+ * settings, memberships, schema `CREATE` leaks across every non-system schema,
+ * `pg_default_acl`, `pg_parameter_acl`, exact table/column privilege matrices for
+ * every graph-declared role (incl. `TRIGGER`/`REFERENCES`), and `SECURITY DEFINER`
+ * function hygiene (pinned trusted `search_path`, undeclared definers).
  */
 
-import type { CatalogSnapshot } from "./catalog-types.js";
-import type { Graph, RoleTableGrant } from "./types/graph-types.js";
+import { graphRoleSets } from "./catalog-introspect.js";
+import { type CatalogSnapshot, qualifiedName } from "./catalog-types.js";
+import type { AnyTableDef, Graph, RoleTableGrant } from "./types/graph-types.js";
 
 export type VerifySeverity = "error" | "warning";
 export type VerifyCategory = "security" | "integrity" | "drift";
@@ -20,7 +24,8 @@ export interface VerifyDiagnostic {
   readonly remediationSql: string;
 }
 
-function allowedColumnsFor(
+/** Expected effective column set for one privilege of a `RoleTableGrant`. */
+export function expectedColumns(
   grant: boolean | readonly string[] | undefined,
   allColumns: readonly string[],
 ): ReadonlySet<string> {
@@ -29,9 +34,161 @@ function allowedColumnsFor(
   return new Set();
 }
 
-function expectsAnyPriv(grant: boolean | readonly string[] | undefined): boolean {
-  if (grant === true) return true;
-  return Array.isArray(grant) && grant.length > 0;
+/**
+ * Owner roles allowed to own `SECURITY DEFINER` functions: graph-declared `NOLOGIN`
+ * roles (with `NOBYPASSRLS` enforced against each role's declared `bypassRls`, so only
+ * an explicitly declared `NOLOGIN BYPASSRLS` helper like `search_owner` may bypass RLS).
+ */
+export function allowedDefinerOwners(graph: Graph): ReadonlySet<string> {
+  if (graph.spec.roles.length === 0) {
+    return new Set([
+      "invariant_owner",
+      "audit_writer",
+      "retention_owner",
+      "purge_owner",
+      "search_owner",
+    ]);
+  }
+  return new Set(graph.spec.roles.filter((r) => !r.login).map((r) => r.name));
+}
+
+/** True when a `search_path=` proconfig entry pins pg_catalog, trusts no writable/`$user`/public schema, and ends with pg_temp. */
+export function definerSearchPathProblem(spEntry: string | undefined): string | null {
+  if (spEntry === undefined) return "search_path is not pinned";
+  const parts = spEntry
+    .slice("search_path=".length)
+    .split(",")
+    .map((s) => s.trim().replaceAll('"', ""))
+    .filter((s) => s.length > 0);
+  if (!parts.includes("pg_catalog")) return "search_path must include pg_catalog";
+  if (parts[parts.length - 1] !== "pg_temp") return "pg_temp must be the last search_path entry";
+  if (parts.includes("public")) return "public must not appear in a definer search_path";
+  if (parts.includes("$user")) return '"$user" must not appear in a definer search_path';
+  return null;
+}
+
+const TABLE_ONLY_PRIVS = ["DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] as const;
+const COLUMN_PRIVS = [
+  ["SELECT", "select"],
+  ["INSERT", "insert"],
+  ["UPDATE", "update"],
+] as const;
+
+function checkTablePrivilegeMatrix(
+  snap: CatalogSnapshot,
+  graph: Graph,
+  tbl: AnyTableDef,
+  out: VerifyDiagnostic[],
+): void {
+  const key = qualifiedName(tbl.schema, tbl.name);
+  const liveTable = snap.tables.find((t) => t.schema === tbl.schema && t.name === tbl.name);
+  if (liveTable === undefined) return;
+  const liveCols = snap.columns
+    .filter((c) => c.schema === tbl.schema && c.table === tbl.name)
+    .map((c) => c.name);
+  const { tracked } = graphRoleSets(graph);
+  const liveRoleNames = new Set(snap.roles.map((r) => r.name));
+
+  for (const role of tracked) {
+    if (role === liveTable.owner || !liveRoleNames.has(role)) continue;
+    const expected: RoleTableGrant = tbl.grants[role] ?? {};
+    const liveTbl = snap.privileges.tablePrivs[key]?.[role];
+    const liveColPrivs = snap.privileges.columnPrivs[key]?.[role];
+
+    for (const priv of TABLE_ONLY_PRIVS) {
+      const allowed = priv === "DELETE" && expected.delete === true;
+      const held = liveTbl?.[priv] === true;
+      if (held && !allowed) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "FORBIDDEN_TABLE_PRIVILEGE",
+          object: `table:${tbl.name}:${role}`,
+          message: `Role "${role}" holds ${priv === "DELETE" ? "undeclared" : "forbidden"} ${priv} privilege on ${tbl.name}`,
+          remediationSql: `REVOKE ${priv} ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
+        });
+      } else if (allowed && !held) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_TABLE_PRIVILEGE",
+          object: `table:${tbl.name}:${role}`,
+          message: `Role "${role}" is missing declared ${priv} privilege on ${tbl.name}`,
+          remediationSql: `GRANT ${priv} ON TABLE ${tbl.schema}.${tbl.name} TO ${role};`,
+        });
+      }
+    }
+
+    for (const [priv, field] of COLUMN_PRIVS) {
+      const want = expectedColumns(expected[field], liveCols);
+      const have = new Set(liveColPrivs?.[priv] ?? []);
+      const excess = [...have].filter((c) => !want.has(c));
+      const missing = [...want].filter((c) => !have.has(c) && liveCols.includes(c));
+      if (excess.length > 0) {
+        const wholeTable = liveTbl?.[priv] === true;
+        out.push({
+          severity: "error",
+          category: "security",
+          code: wholeTable ? "FORBIDDEN_TABLE_PRIVILEGE" : "FORBIDDEN_COLUMN_PRIVILEGE",
+          object: wholeTable
+            ? `table:${tbl.name}:${role}`
+            : `column:${tbl.name}.${excess.join(",")}:${role}`,
+          message: wholeTable
+            ? `Role "${role}" holds forbidden ${priv} privilege on ${tbl.name} (columns: ${excess.join(", ")})`
+            : `Role "${role}" holds forbidden ${priv} privilege on ${tbl.name}.${excess.join(", ")}`,
+          remediationSql: `REVOKE ${priv} ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};${
+            want.size > 0
+              ? ` GRANT ${priv} (${[...want].join(", ")}) ON TABLE ${tbl.schema}.${tbl.name} TO ${role};`
+              : ""
+          }`,
+        });
+      }
+      if (missing.length > 0) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_TABLE_PRIVILEGE",
+          object: `table:${tbl.name}:${role}`,
+          message: `Role "${role}" is missing declared ${priv} privilege on ${tbl.name} (columns: ${missing.join(", ")})`,
+          remediationSql: `GRANT ${priv} (${missing.join(", ")}) ON TABLE ${tbl.schema}.${tbl.name} TO ${role};`,
+        });
+      }
+    }
+
+    if (tbl.definerOnly === true && role === "app_web") {
+      const anyDml =
+        (liveColPrivs?.INSERT.length ?? 0) > 0 ||
+        (liveColPrivs?.UPDATE.length ?? 0) > 0 ||
+        liveTbl?.["DELETE"] === true;
+      if (anyDml) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "DEFINER_ONLY_DML_LEAK",
+          object: `table:${tbl.name}:${role}`,
+          message: `definerOnly table ${tbl.name} grants direct DML to ${role}`,
+          remediationSql: `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
+        });
+      }
+    }
+
+    if (
+      tbl.lifecycle.kind === "queue" &&
+      tbl.lifecycle.mode === "coalescing" &&
+      tbl.lifecycle.revColumn !== undefined &&
+      snap.runtimeRoles.includes(role) &&
+      (liveColPrivs?.UPDATE ?? []).includes(tbl.lifecycle.revColumn)
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "COALESCING_REV_COLUMN_GRANT",
+        object: `column:${tbl.name}.${tbl.lifecycle.revColumn}:${role}`,
+        message: `Coalescing queue ${tbl.name} must not grant UPDATE on ${tbl.lifecycle.revColumn} to ${role}`,
+        remediationSql: `REVOKE UPDATE (${tbl.lifecycle.revColumn}) ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
+      });
+    }
+  }
 }
 
 export function checkRolesAndPrivileges(
@@ -40,6 +197,7 @@ export function checkRolesAndPrivileges(
   out: VerifyDiagnostic[],
 ): void {
   const liveRoles = new Map(snap.roles.map((r) => [r.name, r]));
+  const definerOwners = allowedDefinerOwners(graph);
 
   for (const spec of graph.spec.roles) {
     const live = liveRoles.get(spec.name);
@@ -54,14 +212,22 @@ export function checkRolesAndPrivileges(
       });
       continue;
     }
-    if (live.login !== spec.login || live.bypassRls !== spec.bypassRls || live.superuser) {
+    // Allow-list: declared login/bypass flags must match; every other escalation flag must be off.
+    if (
+      live.login !== spec.login ||
+      live.bypassRls !== spec.bypassRls ||
+      live.superuser ||
+      live.createRole ||
+      live.replication ||
+      (definerOwners.has(spec.name) && live.createDb)
+    ) {
       out.push({
         severity: "error",
         category: "security",
         code: "ROLE_FLAGS",
         object: `role:${spec.name}`,
-        message: `Role "${spec.name}" flags drifted (login=${live.login}, bypassrls=${live.bypassRls}, super=${live.superuser})`,
-        remediationSql: `ALTER ROLE ${spec.name} WITH NOSUPERUSER ${spec.login ? "LOGIN" : "NOLOGIN"} ${spec.bypassRls ? "BYPASSRLS" : "NOBYPASSRLS"};`,
+        message: `Role "${spec.name}" flags drifted (login=${live.login}, bypassrls=${live.bypassRls}, super=${live.superuser}, createrole=${live.createRole}, replication=${live.replication}, createdb=${live.createDb})`,
+        remediationSql: `ALTER ROLE ${spec.name} WITH NOSUPERUSER NOCREATEROLE NOREPLICATION ${spec.login ? "LOGIN" : "NOLOGIN"} ${spec.bypassRls ? "BYPASSRLS" : "NOBYPASSRLS"};`,
       });
     }
     if (spec.settings !== undefined) {
@@ -92,10 +258,10 @@ export function checkRolesAndPrivileges(
     });
   }
 
-  for (const role of ["app_web", "app_worker"] as const) {
-    const bySchema = snap.privileges.schemaCreate[role];
-    for (const schema of ["public", "app"] as const) {
-      if (bySchema?.[schema] === true) {
+  for (const role of snap.runtimeRoles) {
+    const bySchema = snap.privileges.schemaCreate[role] ?? {};
+    for (const [schema, hasCreate] of Object.entries(bySchema)) {
+      if (hasCreate) {
         out.push({
           severity: "error",
           category: "security",
@@ -131,16 +297,14 @@ export function checkRolesAndPrivileges(
         code: "PARAMETER_ACL_ESCALATION",
         object: `parameter:${param.name}`,
         message: `Forbidden pg_parameter_acl grant detected on ${param.name}: ${param.acl}`,
-        remediationSql:
-          "REVOKE ALL ON PARAMETER session_replication_role FROM app_web, app_worker, PUBLIC;",
+        remediationSql: `REVOKE ALL ON PARAMETER session_replication_role FROM ${[...snap.runtimeRoles, "PUBLIC"].join(", ")};`,
       });
     }
   }
 
-  // Per-table & column-level privilege verification for app_web, app_worker & PUBLIC
-  const liveTableMap = new Map(snap.tables.map((t) => [t.name, t]));
+  // Per-table PUBLIC grants + exact table/column privilege matrix for every graph-declared role
   for (const tbl of Object.values(graph.tables)) {
-    const liveTableInfo = liveTableMap.get(tbl.name);
+    const liveTableInfo = snap.tables.find((t) => t.schema === tbl.schema && t.name === tbl.name);
     if (liveTableInfo === undefined) continue;
     if (liveTableInfo.hasPublicGrants) {
       out.push({
@@ -152,103 +316,7 @@ export function checkRolesAndPrivileges(
         remediationSql: `REVOKE ALL ON TABLE ${tbl.schema}.${tbl.name} FROM PUBLIC;`,
       });
     }
-    const allCols = Object.keys(tbl.columns);
-
-    for (const role of ["app_web", "app_worker"] as const) {
-      const expected: RoleTableGrant = tbl.grants[role] ?? {};
-      const liveTbl = snap.privileges.tablePrivs[tbl.name]?.[role];
-      const liveAnyCol = snap.privileges.anyColumnPrivs[tbl.name]?.[role];
-
-      if (liveTbl?.["TRUNCATE"] === true) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "FORBIDDEN_TABLE_PRIVILEGE",
-          object: `table:${tbl.name}:${role}`,
-          message: `Role "${role}" holds forbidden TRUNCATE privilege on ${tbl.name}`,
-          remediationSql: `REVOKE TRUNCATE ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
-        });
-      }
-      if (liveTbl?.["DELETE"] === true && expected.delete !== true) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "FORBIDDEN_TABLE_PRIVILEGE",
-          object: `table:${tbl.name}:${role}`,
-          message: `Role "${role}" holds undeclared DELETE privilege on ${tbl.name}`,
-          remediationSql: `REVOKE DELETE ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
-        });
-      }
-      if (liveAnyCol?.["SELECT"] === true && !expectsAnyPriv(expected.select)) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "FORBIDDEN_TABLE_PRIVILEGE",
-          object: `table:${tbl.name}:${role}`,
-          message: `Role "${role}" holds forbidden SELECT privilege on ${tbl.name}`,
-          remediationSql: `REVOKE SELECT ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
-        });
-      }
-      if (liveAnyCol?.["INSERT"] === true && !expectsAnyPriv(expected.insert)) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "FORBIDDEN_TABLE_PRIVILEGE",
-          object: `table:${tbl.name}:${role}`,
-          message: `Role "${role}" holds forbidden INSERT privilege on ${tbl.name}`,
-          remediationSql: `REVOKE INSERT ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
-        });
-      }
-
-      const allowedUpdateCols = allowedColumnsFor(expected.update, allCols);
-      const liveUpdateCols = snap.privileges.columnUpdatePrivs[tbl.name]?.[role] ?? [];
-      for (const colName of liveUpdateCols) {
-        if (!allowedUpdateCols.has(colName)) {
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "FORBIDDEN_COLUMN_PRIVILEGE",
-            object: `column:${tbl.name}.${colName}:${role}`,
-            message: `Role "${role}" holds forbidden UPDATE privilege on ${tbl.name}.${colName}`,
-            remediationSql: `REVOKE UPDATE (${colName}) ON TABLE ${tbl.schema}.${tbl.name} FROM ${role};`,
-          });
-        }
-      }
-
-      if (
-        role === "app_web" &&
-        tbl.definerOnly === true &&
-        (liveAnyCol?.["INSERT"] === true ||
-          liveAnyCol?.["UPDATE"] === true ||
-          liveTbl?.["DELETE"] === true)
-      ) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "DEFINER_ONLY_DML_LEAK",
-          object: `table:${tbl.name}:app_web`,
-          message: `definerOnly table ${tbl.name} grants direct DML to app_web`,
-          remediationSql: `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${tbl.schema}.${tbl.name} FROM app_web;`,
-        });
-      }
-
-      if (
-        role === "app_worker" &&
-        tbl.lifecycle.kind === "queue" &&
-        tbl.lifecycle.mode === "coalescing" &&
-        tbl.lifecycle.revColumn !== undefined &&
-        liveUpdateCols.includes(tbl.lifecycle.revColumn)
-      ) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "COALESCING_REV_COLUMN_GRANT",
-          object: `column:${tbl.name}.${tbl.lifecycle.revColumn}:app_worker`,
-          message: `Coalescing queue ${tbl.name} must not grant UPDATE on ${tbl.lifecycle.revColumn} to app_worker`,
-          remediationSql: `REVOKE UPDATE (${tbl.lifecycle.revColumn}) ON TABLE ${tbl.schema}.${tbl.name} FROM app_worker;`,
-        });
-      }
-    }
+    checkTablePrivilegeMatrix(snap, graph, tbl, out);
   }
 
   // Verify declared counterOnAnchor tables grant UPDATE on at least one column so FOR NO KEY UPDATE / FOR SHARE works.
@@ -256,22 +324,25 @@ export function checkRolesAndPrivileges(
     if (inv.kind !== "counterOnAnchor") continue;
     const anchor = graph.tables[inv.anchorTable];
     const source = graph.tables[inv.sourceTable];
-    if (anchor === undefined || source === undefined || !liveTableMap.has(anchor.name)) continue;
-    const webWritesSource =
-      expectsAnyPriv(source.grants["app_web"]?.insert) ||
-      expectsAnyPriv(source.grants["app_web"]?.update) ||
-      source.grants["app_web"]?.delete === true;
-    if (webWritesSource && anchor.definerOnly !== true) {
-      const anchorUpdateCols = snap.privileges.columnUpdatePrivs[anchor.name]?.["app_web"] ?? [];
+    if (anchor === undefined || source === undefined) continue;
+    const anchorKey = qualifiedName(anchor.schema, anchor.name);
+    if (!snap.tables.some((t) => qualifiedName(t.schema, t.name) === anchorKey)) continue;
+    for (const role of snap.runtimeRoles) {
+      const writesSource =
+        expectedColumns(source.grants[role]?.insert, ["*"]).size > 0 ||
+        expectedColumns(source.grants[role]?.update, ["*"]).size > 0 ||
+        source.grants[role]?.delete === true;
+      if (!writesSource || anchor.definerOnly === true) continue;
+      const anchorUpdateCols = snap.privileges.columnPrivs[anchorKey]?.[role]?.UPDATE ?? [];
       if (anchorUpdateCols.length === 0) {
         const pkCol = anchor.primaryKey[0] ?? "id";
         out.push({
           severity: "error",
           category: "integrity",
           code: "LOCK_ANCHOR_MISSING_UPDATE_PRIV",
-          object: `table:${anchor.name}:app_web`,
-          message: `Lock anchor ${anchor.name} grants zero column UPDATE privileges to app_web (FOR NO KEY UPDATE / FOR SHARE will fail with 42501)`,
-          remediationSql: `GRANT UPDATE (${pkCol}) ON TABLE ${anchor.schema}.${anchor.name} TO app_web;`,
+          object: `table:${anchor.name}:${role}`,
+          message: `Lock anchor ${anchor.name} grants zero column UPDATE privileges to ${role} (FOR NO KEY UPDATE / FOR SHARE will fail with 42501)`,
+          remediationSql: `GRANT UPDATE (${pkCol}) ON TABLE ${anchor.schema}.${anchor.name} TO ${role};`,
         });
       }
     }
@@ -279,7 +350,14 @@ export function checkRolesAndPrivileges(
 }
 
 export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyDiagnostic[]): void {
-  // Global sweep: ZERO PUBLIC EXECUTE & valid pg_temp-last search_path on every app.* definer
+  const definerOwners = allowedDefinerOwners(graph);
+  const liveRoles = new Map(snap.roles.map((r) => [r.name, r]));
+  const declaredSigs = new Set(
+    graph.spec.functions.map((f) => `${f.schema}.${f.name}(${f.argTypes.join(", ")})`),
+  );
+
+  // Global sweep over every non-system schema: zero PUBLIC EXECUTE, trusted pinned search_path,
+  // allow-listed definer owners, and no undeclared definer reachable by a runtime role.
   for (const fn of snap.functions) {
     const sig = `${fn.schema}.${fn.name}(${fn.identityArgs})`;
     if (fn.publicExecute) {
@@ -292,43 +370,60 @@ export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyD
         remediationSql: `REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC;`,
       });
     }
-    if (fn.securityDefiner) {
-      const spEntry = fn.proconfig.find((c) => c.startsWith("search_path="));
-      const parts =
-        spEntry === undefined
-          ? []
-          : spEntry
-              .slice("search_path=".length)
-              .split(",")
-              .map((s) => s.trim());
-      if (
-        parts.length === 0 ||
-        !parts.includes("pg_catalog") ||
-        parts[parts.length - 1] !== "pg_temp"
-      ) {
+    if (!fn.securityDefiner) continue;
+
+    const spEntry = fn.proconfig.find((c) => c.startsWith("search_path="));
+    const spProblem = definerSearchPathProblem(spEntry);
+    if (spProblem !== null) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "DEFINER_SEARCH_PATH",
+        object: `function:${sig}`,
+        message: `SECURITY DEFINER function ${sig} has an unsafe search_path (${spProblem}; got "${spEntry ?? "<unset>"}")`,
+        remediationSql: `ALTER FUNCTION ${sig} SET search_path = pg_catalog, ${fn.schema}, pg_temp;`,
+      });
+    }
+
+    const owner = liveRoles.get(fn.owner);
+    const ownerSpec = graph.spec.roles.find((r) => r.name === fn.owner);
+    const expectedBypassRls = ownerSpec?.bypassRls ?? false;
+    const ownerSafe =
+      definerOwners.has(fn.owner) &&
+      owner !== undefined &&
+      !owner.login &&
+      !owner.superuser &&
+      owner.bypassRls === expectedBypassRls &&
+      !owner.createRole &&
+      !owner.replication &&
+      !owner.createDb;
+    if (!ownerSafe) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "DEFINER_OWNER",
+        object: `function:${sig}`,
+        message: `SECURITY DEFINER function ${sig} is owned by "${fn.owner}", which is not an allow-listed NOLOGIN NOSUPERUSER NOCREATEROLE NOREPLICATION definer role matching its declared BYPASSRLS flag (${expectedBypassRls})`,
+        remediationSql: `ALTER FUNCTION ${sig} OWNER TO invariant_owner;`,
+      });
+    }
+
+    if (!declaredSigs.has(sig)) {
+      const reachable = snap.runtimeRoles.filter((r) => fn.executeByRole[r] === true);
+      if (reachable.length > 0 || fn.publicExecute) {
         out.push({
           severity: "error",
           category: "security",
-          code: "DEFINER_SEARCH_PATH",
+          code: "UNDECLARED_DEFINER_FUNCTION",
           object: `function:${sig}`,
-          message: `SECURITY DEFINER function ${sig} missing pg_catalog + pg_temp-last search_path (got "${spEntry ?? "<unset>"}")`,
-          remediationSql: `ALTER FUNCTION ${sig} SET search_path = pg_catalog, app, pg_temp;`,
-        });
-      }
-      if (fn.owner === "migrator" || fn.owner === "postgres" || fn.owner === "app_web") {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "DEFINER_OWNER",
-          object: `function:${sig}`,
-          message: `SECURITY DEFINER function ${sig} must not be owned by "${fn.owner}"`,
-          remediationSql: `ALTER FUNCTION ${sig} OWNER TO invariant_owner;`,
+          message: `Undeclared SECURITY DEFINER function ${sig} is executable by runtime role(s) [${[...reachable, ...(fn.publicExecute ? ["PUBLIC"] : [])].join(", ")}]`,
+          remediationSql: `REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, ${[...snap.runtimeRoles].join(", ")}; -- or declare it in Graph.functions`,
         });
       }
     }
   }
 
-  // Verify all declared graph functions exist with expected owner & runtime execute matrix
+  // Verify all declared graph functions exist with expected owner, definer flag & runtime execute matrix
   const liveBySig = new Map(
     snap.functions.map((f) => [`${f.schema}.${f.name}(${f.identityArgs})`, f]),
   );
@@ -356,7 +451,17 @@ export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyD
         remediationSql: `ALTER FUNCTION ${sig} OWNER TO ${spec.owner};`,
       });
     }
-    for (const runtimeRole of ["app_web", "app_worker"] as const) {
+    if (live.securityDefiner !== spec.securityDefiner) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "FUNCTION_SECURITY_DRIFT",
+        object: `function:${sig}`,
+        message: `Function ${sig} SECURITY ${spec.securityDefiner ? "DEFINER" : "INVOKER"} expected, got SECURITY ${live.securityDefiner ? "DEFINER" : "INVOKER"}`,
+        remediationSql: `ALTER FUNCTION ${sig} SECURITY ${spec.securityDefiner ? "DEFINER" : "INVOKER"};`,
+      });
+    }
+    for (const runtimeRole of snap.runtimeRoles) {
       const shouldExec = spec.executeRoles.includes(runtimeRole);
       const canExec = live.executeByRole[runtimeRole] === true;
       if (canExec !== shouldExec) {

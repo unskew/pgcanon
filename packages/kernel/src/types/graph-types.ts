@@ -133,6 +133,14 @@ export interface TriggerContractSpec {
   readonly timing: "BEFORE" | "AFTER";
   readonly events: readonly ("INSERT" | "UPDATE" | "DELETE" | "TRUNCATE")[];
   readonly deferrable?: "IMMEDIATE" | "DEFERRED";
+  /**
+   * `FOR EACH ROW` / `FOR EACH STATEMENT`. When omitted, `verifySchema` only pins
+   * TRUNCATE triggers to STATEMENT and `emitCatalogGuards` emits ROW (STATEMENT for TRUNCATE).
+   */
+  readonly level?: "ROW" | "STATEMENT";
+  /** Statement-level transition tables (`REFERENCING NEW TABLE AS ... OLD TABLE AS ...`). */
+  readonly referencing?: { readonly newTable?: string; readonly oldTable?: string };
+  /** Constraint names raised by the trigger function (guard triggers must target a raising function). */
   readonly raisedConstraints?: readonly string[];
 }
 

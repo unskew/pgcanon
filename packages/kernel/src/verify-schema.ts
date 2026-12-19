@@ -1,17 +1,23 @@
 /**
  * Core invariant: Deep PostgreSQL 18+ schema & security verifier
  * (`verifySchema(clientOrPool, graph, { mode })`) running under
- * `SET LOCAL search_path = pg_catalog`. Enforces exact or compatible
- * rolling-deploy verification across tables, columns, RLS matrices,
- * partitions, views/matviews, roles, privileges, functions, triggers,
- * PG 18 `conenforced`/`contype='n'` constraints, and indexes.
+ * `SET LOCAL search_path = pg_catalog` inside an always-rolled-back session.
+ * Enforces exact or compatible rolling-deploy verification across tables in every
+ * non-system schema, column types, RLS matrices (policy expressions compared
+ * against PostgreSQL's OWN deparse of the declared `Graph` strings, replayed onto
+ * rolled-back scratch tables — never a self-snapshot), partitions, views/matviews,
+ * roles, privileges, functions, triggers, constraints, and indexes. Fails closed
+ * (security error) whenever independent policy verification cannot run.
  */
 
 import {
   type CatalogPolicyInfo,
   type CatalogSnapshot,
+  type DeparsedDeclaredDefinitions,
   introspectCatalog,
+  introspectCatalogWithDeparse,
 } from "./catalog-introspect.js";
+import { qualifiedName } from "./catalog-types.js";
 import type { PgConnection, PgDriver } from "./driver.js";
 import { expectedTableComment } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
@@ -27,22 +33,50 @@ export type VerifyMode = "exact" | "compatible";
 
 export interface VerifySchemaOptions {
   readonly mode: VerifyMode;
-  /** Optional fresh PG 18 reference catalog snapshot for semantic deparsed policy comparison. */
+  /**
+   * Optional externally produced PG 18 reference snapshot (e.g. a golden catalog of a
+   * fresh migration run). When omitted, declared policies are replayed onto rolled-back
+   * scratch tables and deparsed by the live server itself.
+   */
   readonly referenceCatalog?: CatalogSnapshot;
 }
 
 export interface VerifySchemaReport {
+  /** exact: zero errors. compatible: zero `security` errors (expand-phase drift is tolerated). */
   readonly ok: boolean;
   readonly mode: VerifyMode;
   readonly diagnostics: readonly VerifyDiagnostic[];
   readonly errors: readonly VerifyDiagnostic[];
   readonly warnings: readonly VerifyDiagnostic[];
   readonly snapshot: CatalogSnapshot;
+  /**
+   * Declared policies in PostgreSQL-deparsed form (the independent reference used for
+   * `POLICY_EXPRESSION_DRIFT`). Pass as `emitCatalogGuards(graph, { expectedPolicies })`
+   * so converged policies never produce redundant `ALTER POLICY` statements.
+   */
+  readonly expectedPolicies: readonly CatalogPolicyInfo[];
 }
 
-function normalizeExpr(expr: string | null | undefined): string {
-  if (expr === null || expr === undefined) return "";
-  return expr.trim().replaceAll(/\s+/g, " ").toLowerCase();
+const CANONICAL_PG_TYPES: Readonly<Record<string, string>> = {
+  timestamptz: "timestamp with time zone",
+  timestamp: "timestamp without time zone",
+  timetz: "time with time zone",
+  time: "time without time zone",
+  int: "integer",
+  int2: "smallint",
+  int4: "integer",
+  int8: "bigint",
+  bool: "boolean",
+  varchar: "character varying",
+  float4: "real",
+  float8: "double precision",
+};
+
+/** Compares a declared codec `pgType` with `format_type(atttypid, atttypmod)` (typmods tolerated). */
+export function pgTypeMatches(declared: string, live: string): boolean {
+  const want = CANONICAL_PG_TYPES[declared.toLowerCase()] ?? declared.toLowerCase();
+  const have = live.toLowerCase();
+  return have === want || have.startsWith(`${want}(`);
 }
 
 function sameRoles(a: readonly string[], b: readonly string[]): boolean {
@@ -52,67 +86,93 @@ function sameRoles(a: readonly string[], b: readonly string[]): boolean {
   return sa.every((v, i) => v === sb[i]);
 }
 
-function checkTablesColumnsPoliciesViews(
+function runtimeRoleHasAccess(snap: CatalogSnapshot, key: string): boolean {
+  return snap.runtimeRoles.some((role) => {
+    const tbl = snap.privileges.tablePrivs[key]?.[role] ?? {};
+    const anyCol = snap.privileges.anyColumnPrivs[key]?.[role] ?? {};
+    return Object.values(tbl).some(Boolean) || Object.values(anyCol).some(Boolean);
+  });
+}
+
+function policyAlterSql(tbl: AnyTableDef, decPol: PolicyDef): string {
+  return `ALTER POLICY ${decPol.name} ON ${tbl.schema}.${tbl.name}${decPol.using !== undefined ? ` USING (${decPol.using})` : ""}${decPol.withCheck !== undefined ? ` WITH CHECK (${decPol.withCheck})` : ""};`;
+}
+
+function checkUndeclaredTables(
   snap: CatalogSnapshot,
   graph: Graph,
   mode: VerifyMode,
-  referenceCatalog: CatalogSnapshot | undefined,
   out: VerifyDiagnostic[],
 ): void {
-  const declaredTables = new Map<string, AnyTableDef>(
-    Object.values(graph.tables).map((t) => [t.name, t]),
-  );
-  const liveTables = new Map(snap.tables.map((t) => [t.name, t]));
+  const declared = new Set(Object.values(graph.tables).map((t) => qualifiedName(t.schema, t.name)));
+  const tableSchemas = new Set(Object.values(graph.tables).map((t) => t.schema));
+  const runtimeList = [...snap.runtimeRoles, "PUBLIC"].join(", ");
 
-  // 1. Check undeclared live tables (security breach unless RLS-forced + zero app grants in compatible mode)
   for (const live of snap.tables) {
-    if (!declaredTables.has(live.name)) {
-      const webAny =
-        snap.privileges.anyColumnPrivs[live.name]?.["app_web"]?.["SELECT"] === true ||
-        snap.privileges.anyColumnPrivs[live.name]?.["app_web"]?.["INSERT"] === true ||
-        snap.privileges.anyColumnPrivs[live.name]?.["app_web"]?.["UPDATE"] === true ||
-        snap.privileges.tablePrivs[live.name]?.["app_web"]?.["DELETE"] === true;
-      const workerAny =
-        snap.privileges.anyColumnPrivs[live.name]?.["app_worker"]?.["SELECT"] === true ||
-        snap.privileges.anyColumnPrivs[live.name]?.["app_worker"]?.["INSERT"] === true ||
-        snap.privileges.anyColumnPrivs[live.name]?.["app_worker"]?.["UPDATE"] === true ||
-        snap.privileges.tablePrivs[live.name]?.["app_worker"]?.["DELETE"] === true;
+    const key = qualifiedName(live.schema, live.name);
+    if (declared.has(key)) continue;
+    const runtimeAccess = runtimeRoleHasAccess(snap, key) || live.hasPublicGrants;
+    const remediationSql = `ALTER TABLE ${key} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${key} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${key} FROM ${runtimeList};`;
 
-      if (mode === "compatible" && live.rlsEnabled && live.rlsForced && !webAny && !workerAny) {
-        out.push({
-          severity: "warning",
-          category: "drift",
-          code: "UNDECLARED_LOCKED_TABLE",
-          object: `table:${live.name}`,
-          message: `Undeclared table "${live.name}" has FORCE RLS and zero app grants (tolerated in compatible mode)`,
-          remediationSql: `-- Classify table public.${live.name} in Graph or drop it after migration`,
-        });
-      } else {
+    if (!tableSchemas.has(live.schema)) {
+      // Outside the graph's table schemas, only tables reachable by runtime roles / PUBLIC are a breach
+      // (owner-only secrets such as definer HMAC keys are legitimate).
+      if (runtimeAccess) {
         out.push({
           severity: "error",
           category: "security",
           code: "UNCLASSIFIED_TABLE",
-          object: `table:${live.name}`,
-          message: `Unclassified table "${live.name}" found in public schema (rlsForced=${live.rlsForced}, appGrants=${webAny || workerAny})`,
-          remediationSql: `ALTER TABLE public.${live.name} ENABLE ROW LEVEL SECURITY; ALTER TABLE public.${live.name} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE public.${live.name} FROM PUBLIC, app_web, app_worker;`,
+          object: `table:${key}`,
+          message: `Unclassified table "${key}" outside the Graph's schemas is reachable by runtime roles or PUBLIC`,
+          remediationSql,
         });
       }
+      continue;
+    }
+
+    if (mode === "compatible" && live.rlsEnabled && live.rlsForced && !runtimeAccess) {
+      out.push({
+        severity: "warning",
+        category: "drift",
+        code: "UNDECLARED_LOCKED_TABLE",
+        object: `table:${live.name}`,
+        message: `Undeclared table "${key}" has FORCE RLS and zero app grants (tolerated in compatible mode)`,
+        remediationSql: `-- Classify table ${key} in Graph or drop it after migration`,
+      });
+    } else {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "UNCLASSIFIED_TABLE",
+        object: `table:${live.name}`,
+        message: `Unclassified table "${live.name}" found in ${live.schema} schema (rlsForced=${live.rlsForced}, appGrants=${runtimeAccess})`,
+        remediationSql,
+      });
     }
   }
+}
 
-  // 2. Check declared tables: existence, ownership, COMMENT, FORCE RLS, columns
+function checkDeclaredTablesAndColumns(
+  snap: CatalogSnapshot,
+  graph: Graph,
+  mode: VerifyMode,
+  out: VerifyDiagnostic[],
+): void {
+  const liveTables = new Map(snap.tables.map((t) => [qualifiedName(t.schema, t.name), t]));
   const liveColsByTable = new Map<string, Map<string, (typeof snap.columns)[number]>>();
   for (const col of snap.columns) {
-    let map = liveColsByTable.get(col.table);
+    const key = qualifiedName(col.schema, col.table);
+    let map = liveColsByTable.get(key);
     if (map === undefined) {
       map = new Map();
-      liveColsByTable.set(col.table, map);
+      liveColsByTable.set(key, map);
     }
     map.set(col.name, col);
   }
 
-  for (const tbl of declaredTables.values()) {
-    const live = liveTables.get(tbl.name);
+  for (const tbl of Object.values(graph.tables)) {
+    const key = qualifiedName(tbl.schema, tbl.name);
+    const live = liveTables.get(key);
     if (live === undefined) {
       out.push({
         severity: "error",
@@ -120,7 +180,7 @@ function checkTablesColumnsPoliciesViews(
         code: "MISSING_TABLE",
         object: `table:${tbl.name}`,
         message: `Declared table "${tbl.name}" is missing from database`,
-        remediationSql: `-- Run SQL migration creating ${tbl.schema}.${tbl.name}`,
+        remediationSql: `-- Run SQL migration creating ${key}`,
       });
       continue;
     }
@@ -132,7 +192,7 @@ function checkTablesColumnsPoliciesViews(
         code: "WRONG_TABLE_OWNER",
         object: `table:${tbl.name}`,
         message: `Table ${tbl.name} owner expected "${tbl.owner}", got "${live.owner}"`,
-        remediationSql: `ALTER TABLE ${tbl.schema}.${tbl.name} OWNER TO ${tbl.owner};`,
+        remediationSql: `ALTER TABLE ${key} OWNER TO ${tbl.owner};`,
       });
     }
 
@@ -144,7 +204,7 @@ function checkTablesColumnsPoliciesViews(
         code: "TABLE_COMMENT_DRIFT",
         object: `table:${tbl.name}`,
         message: `Table ${tbl.name} comment expected "${wantComment}", got "${live.comment ?? "<none>"}"`,
-        remediationSql: `COMMENT ON TABLE ${tbl.schema}.${tbl.name} IS '${wantComment.replaceAll("'", "''")}';`,
+        remediationSql: `COMMENT ON TABLE ${key} IS '${wantComment.replaceAll("'", "''")}';`,
       });
     }
 
@@ -156,20 +216,30 @@ function checkTablesColumnsPoliciesViews(
         code: "MISSING_FORCE_RLS",
         object: `table:${tbl.name}`,
         message: `Table ${tbl.name} must have ENABLE + FORCE ROW LEVEL SECURITY (enabled=${live.rlsEnabled}, forced=${live.rlsForced})`,
-        remediationSql: `ALTER TABLE ${tbl.schema}.${tbl.name} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${tbl.schema}.${tbl.name} FORCE ROW LEVEL SECURITY;`,
+        remediationSql: `ALTER TABLE ${key} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${key} FORCE ROW LEVEL SECURITY;`,
       });
     }
 
-    const liveCols = liveColsByTable.get(tbl.name) ?? new Map();
-    for (const colName of Object.keys(tbl.columns)) {
-      if (!liveCols.has(colName)) {
+    const liveCols = liveColsByTable.get(key) ?? new Map();
+    for (const [colName, colDef] of Object.entries(tbl.columns)) {
+      const liveCol = liveCols.get(colName);
+      if (liveCol === undefined) {
         out.push({
           severity: "error",
           category: "integrity",
           code: "MISSING_COLUMN",
           object: `column:${tbl.name}.${colName}`,
           message: `Declared column ${tbl.name}.${colName} does not exist`,
-          remediationSql: `-- Add missing column ${colName} to ${tbl.schema}.${tbl.name}`,
+          remediationSql: `-- Add missing column ${colName} to ${key}`,
+        });
+      } else if (!pgTypeMatches(colDef.codec.pgType, liveCol.pgType)) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "COLUMN_TYPE_MISMATCH",
+          object: `column:${tbl.name}.${colName}`,
+          message: `Column ${tbl.name}.${colName} type expected "${colDef.codec.pgType}", got "${liveCol.pgType}"`,
+          remediationSql: `ALTER TABLE ${key} ALTER COLUMN ${colName} TYPE ${colDef.codec.pgType};`,
         });
       }
     }
@@ -193,66 +263,60 @@ function checkTablesColumnsPoliciesViews(
             code: isSafeExpand ? "EXTRA_COLUMN" : "BREAKING_EXTRA_COLUMN",
             object: `column:${tbl.name}.${liveColName}`,
             message: `Undeclared column ${tbl.name}.${liveColName} (notNull=${liveCol.notNull}, hasDefault=${liveCol.hasDefault})`,
-            remediationSql: `ALTER TABLE ${tbl.schema}.${tbl.name} DROP COLUMN ${liveColName};`,
+            remediationSql: `ALTER TABLE ${key} DROP COLUMN ${liveColName};`,
           });
         }
       }
     }
   }
+}
 
-  // 3. Complete RLS policy matrix verification (missing, extra/rogue, missing WITH CHECK, ref diff)
-  const livePolsByTable = new Map<string, Map<string, CatalogPolicyInfo>>();
-  for (const pol of snap.policies) {
-    let byName = livePolsByTable.get(pol.table);
-    if (byName === undefined) {
-      byName = new Map();
-      livePolsByTable.set(pol.table, byName);
-    }
-    byName.set(pol.name, pol);
+function checkPolicies(
+  snap: CatalogSnapshot,
+  graph: Graph,
+  expected: readonly CatalogPolicyInfo[],
+  deparsed: DeparsedDeclaredDefinitions | undefined,
+  out: VerifyDiagnostic[],
+): void {
+  if (deparsed?.unavailable !== undefined && deparsed.unavailable !== null) {
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "POLICY_VERIFICATION_UNAVAILABLE",
+      object: "policies:*",
+      message: `Independent policy expression verification could not run (${deparsed.unavailable}); failing closed`,
+      remediationSql:
+        "-- Grant the verifying role TEMP on the database (or CREATE on a non-graph schema), or pass an external referenceCatalog",
+    });
   }
-  const refPolsByTable = new Map<string, Map<string, CatalogPolicyInfo>>();
-  for (const pol of referenceCatalog?.policies ?? []) {
-    let byName = refPolsByTable.get(pol.table);
-    if (byName === undefined) {
-      byName = new Map();
-      refPolsByTable.set(pol.table, byName);
-    }
-    byName.set(pol.name, pol);
+  const failedObjects = new Set<string>();
+  for (const failure of deparsed?.failures ?? []) {
+    failedObjects.add(failure.object);
+    out.push({
+      severity: "error",
+      category: "security",
+      code: failure.object.startsWith("policy:")
+        ? "POLICY_EXPRESSION_UNVERIFIABLE"
+        : "CHECK_EXPRESSION_UNVERIFIABLE",
+      object: failure.object,
+      message: `PostgreSQL rejected the declared definition of ${failure.object} during scratch replay: ${failure.message}`,
+      remediationSql: `-- Fix the declared Graph expression for ${failure.object}`,
+    });
   }
 
-  const declaredPolsByTable = new Map<string, Map<string, PolicyDef>>();
-  for (const pol of graph.spec.policies) {
-    let byName = declaredPolsByTable.get(pol.table);
-    if (byName === undefined) {
-      byName = new Map();
-      declaredPolsByTable.set(pol.table, byName);
-    }
-    byName.set(pol.name, pol);
-  }
+  const livePols = new Map(
+    snap.policies.map((p) => [`${qualifiedName(p.schema, p.table)}.${p.name}`, p]),
+  );
+  const expectedPols = new Map(expected.map((p) => [`${p.table}.${p.name}`, p]));
+  const declaredKeys = new Set<string>();
+  const liveTables = new Set(snap.tables.map((t) => qualifiedName(t.schema, t.name)));
 
-  for (const tbl of declaredTables.values()) {
-    if (!liveTables.has(tbl.name)) continue;
-    const declared = declaredPolsByTable.get(tbl.name) ?? new Map<string, PolicyDef>();
-    const live = livePolsByTable.get(tbl.name) ?? new Map<string, CatalogPolicyInfo>();
-    const ref = refPolsByTable.get(tbl.name);
-
-    // Extra / rogue policies
-    for (const livePol of live.values()) {
-      if (!declared.has(livePol.name)) {
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "EXTRA_POLICY",
-          object: `policy:${tbl.name}.${livePol.name}`,
-          message: `Undeclared policy "${livePol.name}" (${livePol.permissive ? "PERMISSIVE" : "RESTRICTIVE"} FOR ${livePol.command}) exists on ${tbl.name}`,
-          remediationSql: `DROP POLICY ${livePol.name} ON ${tbl.schema}.${tbl.name};`,
-        });
-      }
-    }
-
-    // Missing or drifted policies
-    for (const decPol of declared.values()) {
-      const livePol = live.get(decPol.name);
+  for (const tbl of Object.values(graph.tables)) {
+    const tkey = qualifiedName(tbl.schema, tbl.name);
+    if (!liveTables.has(tkey)) continue;
+    for (const decPol of graph.spec.policies.filter((p) => p.table === tbl.name)) {
+      declaredKeys.add(`${tkey}.${decPol.name}`);
+      const livePol = livePols.get(`${tkey}.${decPol.name}`);
       if (livePol === undefined) {
         out.push({
           severity: "error",
@@ -260,7 +324,7 @@ function checkTablesColumnsPoliciesViews(
           code: "MISSING_POLICY",
           object: `policy:${tbl.name}.${decPol.name}`,
           message: `Declared policy "${decPol.name}" is missing on ${tbl.name}`,
-          remediationSql: `-- Re-emit via emitCatalogGuards(graph) for ${tbl.schema}.${tbl.name}`,
+          remediationSql: `-- Re-emit via emitCatalogGuards(graph) for ${tkey}`,
         });
         continue;
       }
@@ -276,7 +340,7 @@ function checkTablesColumnsPoliciesViews(
           code: "POLICY_DRIFT",
           object: `policy:${tbl.name}.${decPol.name}`,
           message: `Policy "${decPol.name}" on ${tbl.name} header drifted (permissive=${livePol.permissive}, cmd=${livePol.command}, roles=[${livePol.roles.join(",")}])`,
-          remediationSql: `DROP POLICY ${decPol.name} ON ${tbl.schema}.${tbl.name}; -- Recreate from emitCatalogGuards(graph)`,
+          remediationSql: `DROP POLICY ${decPol.name} ON ${tkey}; -- Recreate from emitCatalogGuards(graph)`,
         });
         continue;
       }
@@ -288,7 +352,7 @@ function checkTablesColumnsPoliciesViews(
           code: "MISSING_WITH_CHECK",
           object: `policy:${tbl.name}.${decPol.name}`,
           message: `Policy "${decPol.name}" on ${tbl.name} is missing its WITH CHECK expression`,
-          remediationSql: `ALTER POLICY ${decPol.name} ON ${tbl.schema}.${tbl.name} WITH CHECK (${decPol.withCheck});`,
+          remediationSql: `ALTER POLICY ${decPol.name} ON ${tkey} WITH CHECK (${decPol.withCheck});`,
         });
       }
       if (decPol.using !== undefined && livePol.qual === null) {
@@ -298,82 +362,130 @@ function checkTablesColumnsPoliciesViews(
           code: "MISSING_USING",
           object: `policy:${tbl.name}.${decPol.name}`,
           message: `Policy "${decPol.name}" on ${tbl.name} is missing its USING expression`,
-          remediationSql: `ALTER POLICY ${decPol.name} ON ${tbl.schema}.${tbl.name} USING (${decPol.using});`,
+          remediationSql: `ALTER POLICY ${decPol.name} ON ${tkey} USING (${decPol.using});`,
         });
       }
 
-      // When a fresh PG 18 reference snapshot is provided, compare deparsed expressions identically!
-      const refPol = ref?.get(decPol.name);
-      if (refPol !== undefined) {
+      // Independent expression comparison against PostgreSQL's own deparse of the declared strings.
+      const objectKey = `policy:${tbl.name}.${decPol.name}`;
+      const refPol = expectedPols.get(`${tbl.name}.${decPol.name}`);
+      if (refPol === undefined) {
         if (
-          normalizeExpr(livePol.qual) !== normalizeExpr(refPol.qual) ||
-          normalizeExpr(livePol.withCheck) !== normalizeExpr(refPol.withCheck)
+          deparsed !== undefined &&
+          deparsed.unavailable === null &&
+          !failedObjects.has(objectKey)
         ) {
           out.push({
             severity: "error",
             category: "security",
-            code: "POLICY_EXPRESSION_DRIFT",
-            object: `policy:${tbl.name}.${decPol.name}`,
-            message: `Policy "${decPol.name}" on ${tbl.name} expression drifted from PG 18 reference`,
-            remediationSql: `ALTER POLICY ${decPol.name} ON ${tbl.schema}.${tbl.name}${decPol.using ? ` USING (${decPol.using})` : ""}${decPol.withCheck ? ` WITH CHECK (${decPol.withCheck})` : ""};`,
+            code: "POLICY_EXPRESSION_UNVERIFIABLE",
+            object: objectKey,
+            message: `No PostgreSQL-deparsed reference was produced for policy "${decPol.name}" on ${tbl.name}`,
+            remediationSql: policyAlterSql(tbl, decPol),
+          });
+        } else if (deparsed === undefined) {
+          out.push({
+            severity: "error",
+            category: "security",
+            code: "POLICY_EXPRESSION_UNVERIFIABLE",
+            object: objectKey,
+            message: `referenceCatalog has no entry for declared policy "${decPol.name}" on ${tbl.name}`,
+            remediationSql: policyAlterSql(tbl, decPol),
           });
         }
+        continue;
+      }
+      if (livePol.qual !== refPol.qual || livePol.withCheck !== refPol.withCheck) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "POLICY_EXPRESSION_DRIFT",
+          object: objectKey,
+          message: `Policy "${decPol.name}" on ${tbl.name} expression drifted from the PostgreSQL-deparsed Graph declaration (live USING ${livePol.qual ?? "<none>"} WITH CHECK ${livePol.withCheck ?? "<none>"}; expected USING ${refPol.qual ?? "<none>"} WITH CHECK ${refPol.withCheck ?? "<none>"})`,
+          remediationSql: policyAlterSql(tbl, decPol),
+        });
       }
     }
   }
 
-  // 4. Child partitions: must enforce RLS and hold zero direct app role grants.
+  // Extra / rogue policies on any declared table
+  const declaredTableKeys = new Set(
+    Object.values(graph.tables).map((t) => qualifiedName(t.schema, t.name)),
+  );
+  for (const livePol of snap.policies) {
+    const tkey = qualifiedName(livePol.schema, livePol.table);
+    if (!declaredTableKeys.has(tkey) || declaredKeys.has(`${tkey}.${livePol.name}`)) continue;
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "EXTRA_POLICY",
+      object: `policy:${livePol.table}.${livePol.name}`,
+      message: `Undeclared policy "${livePol.name}" (${livePol.permissive ? "PERMISSIVE" : "RESTRICTIVE"} FOR ${livePol.command}) exists on ${livePol.table}`,
+      remediationSql: `DROP POLICY ${livePol.name} ON ${tkey};`,
+    });
+  }
+}
+
+function checkPartitionsMatviewsViews(
+  snap: CatalogSnapshot,
+  graph: Graph,
+  out: VerifyDiagnostic[],
+): void {
+  const runtimeList = [...snap.runtimeRoles, "PUBLIC"].join(", ");
+  // Child partitions: must enforce RLS and hold zero direct runtime role grants.
   for (const part of snap.partitions) {
     if (!part.rlsEnabled || !part.rlsForced || part.directAppGrants.length > 0) {
+      const key = qualifiedName(part.schema, part.name);
       out.push({
         severity: "error",
         category: "security",
         code: "PARTITION_RLS_OR_GRANT",
         object: `partition:${part.name}`,
-        message: `Partition ${part.name} of ${part.parentName} violates RLS/grant hygiene (rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(",")}])`,
-        remediationSql: `ALTER TABLE public.${part.name} ENABLE ROW LEVEL SECURITY; ALTER TABLE public.${part.name} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE public.${part.name} FROM PUBLIC, app_web, app_worker;`,
+        message: `Partition ${key} of ${qualifiedName(part.parentSchema, part.parentName)} violates RLS/grant hygiene (rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(",")}])`,
+        remediationSql: `ALTER TABLE ${key} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${key} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${key} FROM ${runtimeList};`,
       });
     }
   }
 
-  // 5. Materialized views over tenant / principal / sink tables are forbidden (bypass RLS!).
+  // Materialized views reaching RLS-protected tables (directly or through views) bypass RLS.
+  const protectedTables = new Set(
+    Object.values(graph.tables)
+      .filter((t) => !(t.scope.kind === "global" && t.scope.public))
+      .map((t) => qualifiedName(t.schema, t.name)),
+  );
   for (const mv of snap.matviews) {
-    const protectedRefs = mv.referencedTables.filter((refName) => {
-      const refTbl = declaredTables.get(refName);
-      return refTbl !== undefined && !(refTbl.scope.kind === "global" && refTbl.scope.public);
-    });
+    const protectedRefs = mv.referencedTables.filter((ref) => protectedTables.has(ref));
     if (protectedRefs.length > 0) {
       out.push({
         severity: "error",
         category: "security",
         code: "TENANT_MATVIEW",
         object: `matview:${mv.name}`,
-        message: `Materialized view ${mv.name} references RLS-protected table(s) [${protectedRefs.join(", ")}]`,
-        remediationSql: `DROP MATERIALIZED VIEW public.${mv.name};`,
+        message: `Materialized view ${qualifiedName(mv.schema, mv.name)} references RLS-protected table(s) [${protectedRefs.join(", ")}]`,
+        remediationSql: `DROP MATERIALIZED VIEW ${qualifiedName(mv.schema, mv.name)};`,
       });
     }
   }
 
-  // 6. Views: every live view must enforce `security_invoker=true`, and declared views must match owner.
-  const liveViews = new Map(snap.views.map((v) => [v.name, v]));
-  const declaredViewNames = new Set(graph.spec.views.map((v) => v.name));
+  // Views: every live view must enforce `security_invoker=true`, and declared views must match owner.
+  const liveViews = new Map(snap.views.map((v) => [qualifiedName(v.schema, v.name), v]));
+  const declaredViews = new Set(graph.spec.views.map((v) => qualifiedName(v.schema, v.name)));
   for (const liveView of snap.views) {
-    if (
-      !declaredViewNames.has(liveView.name) &&
-      !liveView.reloptions.includes("security_invoker=true")
-    ) {
+    const key = qualifiedName(liveView.schema, liveView.name);
+    if (!declaredViews.has(key) && !liveView.reloptions.includes("security_invoker=true")) {
       out.push({
         severity: "error",
         category: "security",
         code: "VIEW_SECURITY_INVOKER",
         object: `view:${liveView.name}`,
-        message: `Undeclared view ${liveView.name} is missing security_invoker=true in pg_class.reloptions`,
-        remediationSql: `ALTER VIEW ${liveView.schema}.${liveView.name} SET (security_invoker = true);`,
+        message: `Undeclared view ${key} is missing security_invoker=true in pg_class.reloptions`,
+        remediationSql: `ALTER VIEW ${key} SET (security_invoker = true);`,
       });
     }
   }
   for (const viewSpec of graph.spec.views) {
-    const liveView = liveViews.get(viewSpec.name);
+    const key = qualifiedName(viewSpec.schema, viewSpec.name);
+    const liveView = liveViews.get(key);
     if (liveView === undefined) {
       out.push({
         severity: "error",
@@ -381,7 +493,7 @@ function checkTablesColumnsPoliciesViews(
         code: "MISSING_VIEW",
         object: `view:${viewSpec.name}`,
         message: `Declared view "${viewSpec.name}" is missing`,
-        remediationSql: `-- Re-create view ${viewSpec.schema}.${viewSpec.name} WITH (security_invoker = true)`,
+        remediationSql: `-- Re-create view ${key} WITH (security_invoker = true)`,
       });
       continue;
     }
@@ -392,7 +504,7 @@ function checkTablesColumnsPoliciesViews(
         code: "WRONG_VIEW_OWNER",
         object: `view:${viewSpec.name}`,
         message: `View ${viewSpec.name} owner expected "${viewSpec.owner}", got "${liveView.owner}"`,
-        remediationSql: `ALTER VIEW ${viewSpec.schema}.${viewSpec.name} OWNER TO ${viewSpec.owner};`,
+        remediationSql: `ALTER VIEW ${key} OWNER TO ${viewSpec.owner};`,
       });
     }
     if (!liveView.reloptions.includes("security_invoker=true")) {
@@ -402,7 +514,7 @@ function checkTablesColumnsPoliciesViews(
         code: "VIEW_SECURITY_INVOKER",
         object: `view:${viewSpec.name}`,
         message: `View ${viewSpec.name} is missing security_invoker=true in pg_class.reloptions`,
-        remediationSql: `ALTER VIEW ${viewSpec.schema}.${viewSpec.name} SET (security_invoker = true);`,
+        remediationSql: `ALTER VIEW ${key} SET (security_invoker = true);`,
       });
     }
   }
@@ -414,29 +526,50 @@ export async function verifySchema(
   options: VerifySchemaOptions,
 ): Promise<VerifySchemaReport> {
   validateGraph(graph);
-  const snapshot = await introspectCatalog(clientOrPool, graph);
-  const diagnostics: VerifyDiagnostic[] = [];
 
-  checkTablesColumnsPoliciesViews(
+  let snapshot: CatalogSnapshot;
+  let expectedPolicies: readonly CatalogPolicyInfo[];
+  let deparsed: DeparsedDeclaredDefinitions | undefined;
+  if (options.referenceCatalog !== undefined) {
+    snapshot = await introspectCatalog(clientOrPool, graph);
+    const declared = new Set(graph.spec.policies.map((p) => `${p.table}.${p.name}`));
+    expectedPolicies = options.referenceCatalog.policies.filter((p) =>
+      declared.has(`${p.table}.${p.name}`),
+    );
+  } else {
+    const result = await introspectCatalogWithDeparse(clientOrPool, graph);
+    snapshot = result.snapshot;
+    deparsed = result.deparsed;
+    expectedPolicies = deparsed.policies;
+  }
+
+  const diagnostics: VerifyDiagnostic[] = [];
+  checkUndeclaredTables(snapshot, graph, options.mode, diagnostics);
+  checkDeclaredTablesAndColumns(snapshot, graph, options.mode, diagnostics);
+  checkPolicies(snapshot, graph, expectedPolicies, deparsed, diagnostics);
+  checkPartitionsMatviewsViews(snapshot, graph, diagnostics);
+  checkRolesAndPrivileges(snapshot, graph, diagnostics);
+  checkFunctions(snapshot, graph, diagnostics);
+  checkConstraintsTriggersIndexes(
     snapshot,
     graph,
     options.mode,
-    options.referenceCatalog,
+    deparsed?.checks ?? [],
     diagnostics,
   );
-  checkRolesAndPrivileges(snapshot, graph, diagnostics);
-  checkFunctions(snapshot, graph, diagnostics);
-  checkConstraintsTriggersIndexes(snapshot, graph, diagnostics);
 
   const errors = diagnostics.filter((d) => d.severity === "error");
   const warnings = diagnostics.filter((d) => d.severity === "warning");
+  const ok =
+    options.mode === "exact" ? errors.length === 0 : errors.every((d) => d.category !== "security");
 
   return {
-    ok: errors.length === 0,
+    ok,
     mode: options.mode,
     diagnostics,
     errors,
     warnings,
     snapshot,
+    expectedPolicies,
   };
 }

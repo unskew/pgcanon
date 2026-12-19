@@ -297,6 +297,8 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(fresh.batches[0]?.sql).toContain("CREATE POLICY items_web_select");
 
     const driftedSnap: CatalogSnapshot = {
+      schemas: ["public", "app"],
+      runtimeRoles: ["app_web", "app_worker"],
       tables: [
         {
           schema: "public",
@@ -312,9 +314,29 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
       partitions: [],
       views: [],
       matviews: [],
-      columns: [],
+      columns: [
+        {
+          schema: "public",
+          table: "items",
+          name: "tenant_id",
+          pgType: "uuid",
+          notNull: true,
+          hasDefault: false,
+          generated: false,
+        },
+        {
+          schema: "public",
+          table: "items",
+          name: "id",
+          pgType: "uuid",
+          notNull: true,
+          hasDefault: true,
+          generated: false,
+        },
+      ],
       policies: [
         {
+          schema: "public",
           table: "items",
           name: "items_web_select",
           permissive: true,
@@ -324,6 +346,7 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
           withCheck: null,
         },
         {
+          schema: "public",
           table: "items",
           name: "rogue_open",
           permissive: true,
@@ -341,7 +364,32 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
       functions: [],
       defaultAcls: [],
       parameterAcls: [],
-      privileges: { schemaCreate: {}, tablePrivs: {}, columnUpdatePrivs: {}, anyColumnPrivs: {} },
+      privileges: {
+        schemaCreate: {},
+        tablePrivs: {
+          "public.items": {
+            app_web: {
+              SELECT: true,
+              INSERT: false,
+              UPDATE: false,
+              DELETE: true,
+              TRUNCATE: false,
+              REFERENCES: true,
+              TRIGGER: false,
+            },
+          },
+        },
+        columnPrivs: {
+          "public.items": {
+            app_web: {
+              SELECT: ["tenant_id", "id"],
+              INSERT: [],
+              UPDATE: ["id"],
+            },
+          },
+        },
+        anyColumnPrivs: {},
+      },
     };
 
     const diffed = emitCatalogGuards(graph, { existingCatalog: driftedSnap });
@@ -349,6 +397,10 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(sql).toContain("DROP POLICY rogue_open ON public.items;");
     expect(sql).toContain("ALTER POLICY items_web_select ON public.items TO app_web");
     expect(sql).not.toContain("CREATE POLICY items_web_select");
+    expect(sql).toContain("REVOKE DELETE ON TABLE public.items FROM app_web;");
+    expect(sql).toContain("REVOKE REFERENCES ON TABLE public.items FROM app_web;");
+    expect(sql).toContain("REVOKE UPDATE ON TABLE public.items FROM app_web;");
+    expect(sql).not.toContain("GRANT SELECT ON TABLE public.items TO app_web;");
   });
 
   it("supports scope: 'world', asGuest/asActor, definerOnly, companionOf, coalescing queue, freezePayload, and lockOrder", () => {
@@ -436,6 +488,60 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     );
     expect(guardsSql).toContain(
       "pgcanon:scope=world lifecycle=queue readPolicy=custom retentionDays=7 mode=coalescing",
+    );
+    expect(guardsSql).toContain("CREATE OR REPLACE FUNCTION app.pgcanon_state_chunks_biome()");
+    expect(guardsSql).toContain("payload columns on");
+    expect(guardsSql).toContain("CREATE OR REPLACE TRIGGER chunks_freeze_delete");
+    expect(guardsSql).toContain("CREATE OR REPLACE TRIGGER chunks_freeze_truncate");
+
+    // Unique index not leading with tenant_id fails closed at Graph definition time
+    expectInvariantCode(
+      () =>
+        defineGraph({
+          bad_uq_idx: defineTable("bad_uq_idx", {
+            scope: { kind: "tenant" },
+            lifecycle: { kind: "mutable" },
+            columns: { tenant_id: col.uuid(), id: col.uuid(), title: col.text() },
+            primaryKey: ["tenant_id", "id"],
+            indexes: [{ name: "bad_title_uq", columns: ["title"], unique: true }],
+            grants: { app_web: { select: true } },
+          }),
+        }),
+      "PGCANON_GRAPH_TENANT_UNIQUE",
+    );
+
+    // Definer search_path containing `public` before `pg_temp` fails closed
+    expectInvariantCode(
+      () =>
+        defineGraph({}).functions([
+          {
+            schema: "app",
+            name: "bad_sp_public",
+            argTypes: [],
+            owner: "invariant_owner",
+            securityDefiner: true,
+            searchPath: ["pg_catalog", "public", "pg_temp"],
+            executeRoles: [],
+          },
+        ]),
+      "PGCANON_GRAPH_DEFINER_SEARCH_PATH",
+    );
+
+    // Allow-list rejects undeclared custom role as definer owner
+    expectInvariantCode(
+      () =>
+        defineGraph({}).functions([
+          {
+            schema: "app",
+            name: "bad_custom_owner",
+            argTypes: [],
+            owner: "unlisted_role",
+            securityDefiner: true,
+            searchPath: ["pg_catalog", "app", "pg_temp"],
+            executeRoles: [],
+          },
+        ]),
+      "PGCANON_GRAPH_DEFINER_OWNER",
     );
 
     // Fail-closed checks: definerOnly with app_web DML, coalescing revColumn writable by app_worker, invalid lockOrder

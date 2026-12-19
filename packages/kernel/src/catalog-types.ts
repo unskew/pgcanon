@@ -2,6 +2,9 @@
  * Core invariant: Pure catalog snapshot data structures and deterministic
  * PostgreSQL wire-value parsers shared by `introspectCatalog`, `verifySchema`,
  * and `emitCatalogGuards`. Zero I/O or `pg` imports.
+ *
+ * Relations are keyed by schema-qualified names (`qualifiedName(schema, name)`)
+ * in every privilege matrix so multi-schema catalogs never collide.
  */
 
 import type { PolicyCommand } from "./types/graph-types.js";
@@ -20,6 +23,7 @@ export interface CatalogTableInfo {
 export interface CatalogPartitionInfo {
   readonly schema: string;
   readonly name: string;
+  readonly parentSchema: string;
   readonly parentName: string;
   readonly rlsEnabled: boolean;
   readonly rlsForced: boolean;
@@ -36,12 +40,15 @@ export interface CatalogViewInfo {
 export interface CatalogMatviewInfo {
   readonly schema: string;
   readonly name: string;
+  /** Schema-qualified base tables reached directly or transitively through views/matviews. */
   readonly referencedTables: readonly string[];
 }
 
 export interface CatalogColumnInfo {
+  readonly schema: string;
   readonly table: string;
   readonly name: string;
+  /** `format_type(atttypid, atttypmod)` rendered under `search_path = pg_catalog`. */
   readonly pgType: string;
   readonly notNull: boolean;
   readonly hasDefault: boolean;
@@ -49,6 +56,7 @@ export interface CatalogColumnInfo {
 }
 
 export interface CatalogPolicyInfo {
+  readonly schema: string;
   readonly table: string;
   readonly name: string;
   readonly permissive: boolean;
@@ -59,6 +67,7 @@ export interface CatalogPolicyInfo {
 }
 
 export interface CatalogConstraintInfo {
+  readonly schema: string;
   readonly table: string;
   readonly name: string;
   /** 'p' | 'f' | 'u' | 'c' | 'x' | 'n' (PG 18 NOT NULL) */
@@ -69,26 +78,44 @@ export interface CatalogConstraintInfo {
   readonly initDeferred: boolean;
   readonly deleteAction: string;
   readonly columns: readonly string[];
+  readonly refSchema: string | null;
   readonly refTable: string | null;
   readonly refColumns: readonly string[];
   readonly definition: string;
 }
 
 export interface CatalogIndexInfo {
+  readonly schema: string;
   readonly table: string;
   readonly name: string;
   readonly valid: boolean;
   readonly ready: boolean;
   readonly unique: boolean;
+  /** Access method (`btree`, `gin`, ...). */
+  readonly method: string;
+  /** Key columns in order (`""` for expression keys; INCLUDE columns excluded). */
+  readonly columns: readonly string[];
+  /** Deparsed partial-index predicate, or null. */
+  readonly predicate: string | null;
   readonly definition: string;
 }
 
+export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";
+
 export interface CatalogTriggerInfo {
+  readonly schema: string;
   readonly table: string;
   readonly name: string;
   readonly enabled: string;
   readonly deferrable: boolean;
   readonly initDeferred: boolean;
+  readonly isConstraintTrigger: boolean;
+  readonly timing: "BEFORE" | "AFTER" | "INSTEAD OF";
+  readonly level: "ROW" | "STATEMENT";
+  readonly events: readonly TriggerEvent[];
+  readonly newTable: string | null;
+  readonly oldTable: string | null;
+  /** Schema-qualified trigger function name (`app.forbid_mutation`). */
   readonly functionName: string;
 }
 
@@ -97,6 +124,9 @@ export interface CatalogRoleInfo {
   readonly login: boolean;
   readonly bypassRls: boolean;
   readonly superuser: boolean;
+  readonly createRole: boolean;
+  readonly createDb: boolean;
+  readonly replication: boolean;
   readonly settings: Readonly<Record<string, string>>;
 }
 
@@ -106,23 +136,40 @@ export interface CatalogFunctionInfo {
   readonly identityArgs: string;
   readonly owner: string;
   readonly securityDefiner: boolean;
+  readonly language: string;
+  /** Function body source (`prosrc`), used for neutered-guard detection. */
+  readonly source: string;
   readonly proconfig: readonly string[];
   readonly publicExecute: boolean;
   readonly executeByRole: Readonly<Record<string, boolean>>;
 }
 
+/** Table-level privileges for one role (keys: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER). */
+export type TablePrivilegeFlags = Readonly<Record<string, boolean>>;
+
+/** Effective per-column privileges (table-level grants imply every column). */
+export interface ColumnPrivilegeSets {
+  readonly SELECT: readonly string[];
+  readonly INSERT: readonly string[];
+  readonly UPDATE: readonly string[];
+}
+
 export interface CatalogPrivilegeMatrix {
+  /** role -> schema -> holds CREATE */
   readonly schemaCreate: Readonly<Record<string, Readonly<Record<string, boolean>>>>;
-  readonly tablePrivs: Readonly<
-    Record<string, Readonly<Record<string, Readonly<Record<string, boolean>>>>>
-  >;
-  readonly columnUpdatePrivs: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>;
-  readonly anyColumnPrivs: Readonly<
-    Record<string, Readonly<Record<string, Readonly<Record<string, boolean>>>>>
-  >;
+  /** qualified table -> role -> table-level privilege flags */
+  readonly tablePrivs: Readonly<Record<string, Readonly<Record<string, TablePrivilegeFlags>>>>;
+  /** qualified table -> role -> effective column privilege sets */
+  readonly columnPrivs: Readonly<Record<string, Readonly<Record<string, ColumnPrivilegeSets>>>>;
+  /** qualified table -> role -> any-column privilege flags (SELECT, INSERT, UPDATE) */
+  readonly anyColumnPrivs: Readonly<Record<string, Readonly<Record<string, TablePrivilegeFlags>>>>;
 }
 
 export interface CatalogSnapshot {
+  /** Non-system schemas present in the database (extension/temp/toast schemas excluded). */
+  readonly schemas: readonly string[];
+  /** Graph-declared runtime roles (LOGIN + NOBYPASSRLS) the privilege matrices were computed for. */
+  readonly runtimeRoles: readonly string[];
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];
   readonly views: readonly CatalogViewInfo[];
@@ -143,6 +190,16 @@ export interface CatalogSnapshot {
   }[];
   readonly parameterAcls: readonly { readonly name: string; readonly acl: string }[];
   readonly privileges: CatalogPrivilegeMatrix;
+}
+
+/** Schema-qualified relation key used by every snapshot lookup map. */
+export function qualifiedName(schema: string, name: string): string {
+  return `${schema}.${name}`;
+}
+
+/** Always double-quotes an identifier (safe for keywords like `position`). */
+export function quoteIdent(ident: string): string {
+  return `"${ident.replaceAll('"', '""')}"`;
 }
 
 export function parsePgBool(raw: string): boolean {
@@ -192,4 +249,19 @@ export function mapPgPolicyCmd(cmd: string): PolicyCommand {
     default:
       return "ALL";
   }
+}
+
+/** Decodes `pg_trigger.tgtype` bit flags (see `pg_trigger.h`). */
+export function decodeTriggerType(tgtype: number): {
+  readonly timing: "BEFORE" | "AFTER" | "INSTEAD OF";
+  readonly level: "ROW" | "STATEMENT";
+  readonly events: readonly TriggerEvent[];
+} {
+  const events: TriggerEvent[] = [];
+  if ((tgtype & 4) !== 0) events.push("INSERT");
+  if ((tgtype & 16) !== 0) events.push("UPDATE");
+  if ((tgtype & 8) !== 0) events.push("DELETE");
+  if ((tgtype & 32) !== 0) events.push("TRUNCATE");
+  const timing = (tgtype & 64) !== 0 ? "INSTEAD OF" : (tgtype & 2) !== 0 ? "BEFORE" : "AFTER";
+  return { timing, level: (tgtype & 1) !== 0 ? "ROW" : "STATEMENT", events };
 }

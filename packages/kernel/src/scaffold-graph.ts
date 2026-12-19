@@ -137,6 +137,7 @@ export async function scaffoldGraph(
 
   const colsByTable = new Map<string, CatalogColumnInfo[]>();
   for (const c of snapshot.columns) {
+    if (c.schema !== targetSchema) continue;
     const arr = colsByTable.get(c.table) ?? [];
     arr.push(c);
     colsByTable.set(c.table, arr);
@@ -144,7 +145,7 @@ export async function scaffoldGraph(
 
   const pkByTable = new Map<string, readonly string[]>();
   for (const con of snapshot.constraints) {
-    if (con.type === "p") pkByTable.set(con.table, con.columns);
+    if (con.schema === targetSchema && con.type === "p") pkByTable.set(con.table, con.columns);
   }
 
   const tables = snapshot.tables.filter(
@@ -165,7 +166,9 @@ export async function scaffoldGraph(
     const cols = colsByTable.get(tbl.name) ?? [];
     const colNames = new Set(cols.map((c) => c.name));
     const pk = pkByTable.get(tbl.name) ?? [];
-    const tableConstraints = snapshot.constraints.filter((c) => c.table === tbl.name);
+    const tableConstraints = snapshot.constraints.filter(
+      (c) => c.schema === tbl.schema && c.table === tbl.name,
+    );
 
     lines.push(`  ${tbl.name}: defineTable(${JSON.stringify(tbl.name)}, {`);
     if (tbl.schema !== "public") {
