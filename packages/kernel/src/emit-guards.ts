@@ -34,8 +34,14 @@ export function expectedTableComment(tbl: AnyTableDef): string {
   if (tbl.scope.kind === "global" && tbl.scope.public) {
     parts.push("public=true");
   }
+  if (tbl.scope.kind === "world") {
+    parts.push(`readPolicy=${tbl.scope.readPolicy}`);
+  }
   if (tbl.scope.kind === "tenant" && tbl.scope.tenantKey === "id") {
     parts.push("tenantKey=id");
+  }
+  if (tbl.definerOnly === true) {
+    parts.push("definerOnly=true");
   }
   if (tbl.lifecycle.kind === "softArchivable") {
     parts.push(`archivedAtColumn=${tbl.lifecycle.archivedAtColumn}`);
@@ -45,6 +51,9 @@ export function expectedTableComment(tbl: AnyTableDef): string {
   }
   if (tbl.lifecycle.kind === "queue") {
     parts.push(`retentionDays=${tbl.lifecycle.retentionDays}`);
+    if (tbl.lifecycle.mode === "coalescing") {
+      parts.push("mode=coalescing");
+    }
   }
   return `pgcanon:${parts.join(" ")}`;
 }

@@ -214,6 +214,66 @@ export function checkRolesAndPrivileges(
           });
         }
       }
+
+      if (
+        role === "app_web" &&
+        tbl.definerOnly === true &&
+        (liveAnyCol?.["INSERT"] === true ||
+          liveAnyCol?.["UPDATE"] === true ||
+          liveTbl?.["DELETE"] === true)
+      ) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "DEFINER_ONLY_DML_LEAK",
+          object: `table:${tbl.name}:app_web`,
+          message: `definerOnly table ${tbl.name} grants direct DML to app_web`,
+          remediationSql: `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${tbl.schema}.${tbl.name} FROM app_web;`,
+        });
+      }
+
+      if (
+        role === "app_worker" &&
+        tbl.lifecycle.kind === "queue" &&
+        tbl.lifecycle.mode === "coalescing" &&
+        tbl.lifecycle.revColumn !== undefined &&
+        liveUpdateCols.includes(tbl.lifecycle.revColumn)
+      ) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "COALESCING_REV_COLUMN_GRANT",
+          object: `column:${tbl.name}.${tbl.lifecycle.revColumn}:app_worker`,
+          message: `Coalescing queue ${tbl.name} must not grant UPDATE on ${tbl.lifecycle.revColumn} to app_worker`,
+          remediationSql: `REVOKE UPDATE (${tbl.lifecycle.revColumn}) ON TABLE ${tbl.schema}.${tbl.name} FROM app_worker;`,
+        });
+      }
+    }
+  }
+
+  // Verify declared counterOnAnchor tables grant UPDATE on at least one column so FOR NO KEY UPDATE / FOR SHARE works.
+  for (const inv of graph.spec.invariants) {
+    if (inv.kind !== "counterOnAnchor") continue;
+    const anchor = graph.tables[inv.anchorTable];
+    const source = graph.tables[inv.sourceTable];
+    if (anchor === undefined || source === undefined || !liveTableMap.has(anchor.name)) continue;
+    const webWritesSource =
+      expectsAnyPriv(source.grants["app_web"]?.insert) ||
+      expectsAnyPriv(source.grants["app_web"]?.update) ||
+      source.grants["app_web"]?.delete === true;
+    if (webWritesSource && anchor.definerOnly !== true) {
+      const anchorUpdateCols = snap.privileges.columnUpdatePrivs[anchor.name]?.["app_web"] ?? [];
+      if (anchorUpdateCols.length === 0) {
+        const pkCol = anchor.primaryKey[0] ?? "id";
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "LOCK_ANCHOR_MISSING_UPDATE_PRIV",
+          object: `table:${anchor.name}:app_web`,
+          message: `Lock anchor ${anchor.name} grants zero column UPDATE privileges to app_web (FOR NO KEY UPDATE / FOR SHARE will fail with 42501)`,
+          remediationSql: `GRANT UPDATE (${pkCol}) ON TABLE ${anchor.schema}.${anchor.name} TO app_web;`,
+        });
+      }
     }
   }
 }

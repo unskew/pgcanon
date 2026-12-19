@@ -54,13 +54,26 @@ export interface SystemTenantScope {
   readonly reason: string;
 }
 
+export interface GuestScope {
+  readonly kind: "guest";
+  readonly roleTier: "app_web";
+}
+
+export interface ActorScope {
+  readonly kind: "actor";
+  readonly roleTier: "app_web";
+  readonly actorId: string;
+}
+
 export type AnyScope =
   | UserScope
   | InviteScope
   | TenantScope<readonly string[] | undefined>
   | ShareTokenScope
   | WorkerScope
-  | SystemTenantScope;
+  | SystemTenantScope
+  | GuestScope
+  | ActorScope;
 
 function assertNonEmpty(value: string, field: string): string {
   const trimmed = value.trim();
@@ -154,6 +167,21 @@ export function asSystem(actor: string): WorkerScope {
         reason: assertNonEmpty(reason, "reason"),
       });
     },
+  });
+}
+
+export function asGuest(): GuestScope {
+  return brandScope<GuestScope>({
+    kind: "guest",
+    roleTier: "app_web",
+  });
+}
+
+export function asActor(actorId: string): ActorScope {
+  return brandScope<ActorScope>({
+    kind: "actor",
+    roleTier: "app_web",
+    actorId: assertNonEmpty(actorId, "actorId"),
   });
 }
 

@@ -232,6 +232,33 @@ export async function enterScopeOnConn(
       };
     }
 
+    case "guest": {
+      const res = await conn.query<{ readonly now_utc: string }>(
+        `/* pgcanon:op=${operation}.enter_guest */
+         SELECT now_utc FROM app.enter_guest()`,
+      );
+      const row = res.rows[0];
+      if (row === undefined) return null;
+      return {
+        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_guest.now_utc"),
+        runtimeContext: {},
+      };
+    }
+
+    case "actor": {
+      const res = await conn.query<{ readonly now_utc: string }>(
+        `/* pgcanon:op=${operation}.enter_actor */
+         SELECT now_utc FROM app.enter_actor($1::uuid)`,
+        [scope.actorId],
+      );
+      const row = res.rows[0];
+      if (row === undefined) return null;
+      return {
+        nowUtc: assertCanonicalPgInstant(row.now_utc, "enter_actor.now_utc"),
+        runtimeContext: { actor: scope.actorId, userId: scope.actorId },
+      };
+    }
+
     default:
       return assertNever(scope);
   }

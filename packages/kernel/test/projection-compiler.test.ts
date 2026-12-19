@@ -10,6 +10,8 @@
 
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
+  asActor,
+  asGuest,
   asShareToken,
   asSystem,
   asTenant,
@@ -587,5 +589,129 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
         { id: "01960000-0000-7000-8000-000000000111", provider: "stripe" },
       ]);
     }
+  });
+
+  it("uses multi-column unnest(...) JOIN in batched projections for natural composite PKs and forces LEFT JOIN on companionOf secrets", () => {
+    const worldGraph = defineGraph({
+      chunks: defineTable("chunks", {
+        scope: { kind: "world", readPolicy: "public" },
+        lifecycle: { kind: "mutable" },
+        definerOnly: true,
+        columns: { chunk_x: col.integer(), chunk_y: col.integer(), biome: col.text() },
+        primaryKey: ["chunk_x", "chunk_y"],
+        grants: { app_web: { select: true } },
+      }),
+      chunk_secrets: defineTable("chunk_secrets", {
+        scope: { kind: "world", readPolicy: "custom" },
+        lifecycle: { kind: "mutable" },
+        definerOnly: true,
+        companionOf: { table: "chunks" },
+        columns: { chunk_x: col.integer(), chunk_y: col.integer(), seed_hash: col.text() },
+        primaryKey: ["chunk_x", "chunk_y"],
+        grants: { app_web: { select: true } },
+        foreignKeys: [
+          {
+            name: "chunk_secrets_fk",
+            columns: ["chunk_x", "chunk_y"],
+            referencesTable: "chunks",
+            referencesColumns: ["chunk_x", "chunk_y"],
+            onDelete: "RESTRICT",
+          },
+        ],
+      }),
+      strata: defineTable("strata", {
+        scope: { kind: "world", readPolicy: "public" },
+        lifecycle: { kind: "appendOnly" },
+        columns: {
+          chunk_x: col.integer(),
+          chunk_y: col.integer(),
+          depth: col.integer(),
+          mineral: col.text(),
+        },
+        primaryKey: ["chunk_x", "chunk_y", "depth"],
+        grants: { app_web: { select: true } },
+      }),
+    }).relations({
+      chunks: {
+        secret: {
+          kind: "one",
+          fromTable: "chunks",
+          fromColumns: ["chunk_x", "chunk_y"],
+          toTable: "chunk_secrets",
+          toColumns: ["chunk_x", "chunk_y"],
+          innerJoinSafe: true, // Even if marked safe, companionOf MUST force LEFT JOIN!
+        },
+        layers: {
+          kind: "many",
+          fromTable: "chunks",
+          fromColumns: ["chunk_x", "chunk_y"],
+          toTable: "strata",
+          toColumns: ["chunk_x", "chunk_y"],
+        },
+      },
+    });
+
+    const proj = defineProjection(worldGraph, {
+      name: "world.chunk_batched",
+      from: "chunks",
+      alias: "c",
+      cardinality: "many",
+      strategy: "batched",
+      scopes: ["guest", "actor"],
+      limit: 10,
+      joins: {
+        secret: { relation: "secret", table: worldGraph.tables.chunk_secrets, alias: "cs" },
+      },
+      select: ({ cols, joined, many }) => ({
+        chunkX: cols.chunk_x,
+        chunkY: cols.chunk_y,
+        seedHash: joined.secret.seed_hash,
+        layers: many("layers", {
+          table: worldGraph.tables.strata,
+          alias: "s",
+          orderBy: ({ cols: sc }) => [expr.asc(sc.depth)],
+          select: ({ cols: sc }) => ({ depth: sc.depth, mineral: sc.mineral }),
+        }),
+      }),
+    });
+
+    const plan = proj.compile(asGuest(), {}, { strategy: "batched" });
+    expect(plan.strategy).toBe("batched");
+    if (plan.strategy === "batched") {
+      expect(plan.rootQuery.sql).toContain("LEFT JOIN public.chunk_secrets cs ON");
+      const childQ = plan.branches[0]?.buildChildQuery([
+        { __pgcanon_pk_0: "1", __pgcanon_pk_1: "1" },
+        { __pgcanon_pk_0: "2", __pgcanon_pk_1: "2" },
+        { __pgcanon_pk_0: "1", __pgcanon_pk_1: "1" }, // Duplicate deduplicated!
+      ]);
+      expect(childQ?.sql).toContain(
+        "INNER JOIN unnest($1::integer[], $2::integer[]) AS __pgcanon_k(k0, k1) ON s.chunk_x = __pgcanon_k.k0 AND s.chunk_y = __pgcanon_k.k1",
+      );
+      expect(childQ?.params).toEqual([
+        ["1", "2"],
+        ["1", "2"],
+      ]);
+
+      // Verify exact tuple stitching separates (1,1) from (2,2) cleanly
+      const stitched = plan.stitch(
+        [
+          { __pgcanon_pk_0: "1", __pgcanon_pk_1: "1", chunkX: "1", chunkY: "1", seedHash: null },
+          { __pgcanon_pk_0: "2", __pgcanon_pk_1: "2", chunkX: "2", chunkY: "2", seedHash: "abc" },
+        ],
+        {
+          layers: [
+            { __pgcanon_fk_0: "1", __pgcanon_fk_1: "1", depth: "0", mineral: "granite" },
+            { __pgcanon_fk_0: "2", __pgcanon_fk_1: "2", depth: "1", mineral: "basalt" },
+          ],
+        },
+      );
+      expect(stitched).toEqual([
+        { chunkX: 1, chunkY: 1, seedHash: null, layers: [{ depth: 0, mineral: "granite" }] },
+        { chunkX: 2, chunkY: 2, seedHash: "abc", layers: [{ depth: 1, mineral: "basalt" }] },
+      ]);
+    }
+
+    // Actor scope also compiles cleanly
+    expect(proj.compile(asActor(USER_ID), {}).strategy).toBe("batched");
   });
 });

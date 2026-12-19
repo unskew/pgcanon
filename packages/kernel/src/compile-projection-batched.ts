@@ -189,12 +189,19 @@ function compileChildBranch(
         );
       }
 
-      // Bind distinct parent join key values using `= ANY($n::<type>[])` on the discriminating key column(s).
+      // Bind distinct parent join key values:
+      // - 1 discriminating column -> `col = ANY($n::<type>[])`
+      // - 2+ columns (natural composite PKs) -> `INNER JOIN unnest($n::t1[], $m::t2[], ...) AS __pgcanon_k(k0, k1, ...)`
+      //   to prevent cross-pair Cartesian false matches!
+      const activeKeys: {
+        readonly toCol: string;
+        readonly parentKeyIdx: number;
+        readonly pgType: string;
+      }[] = [];
       for (let i = 0; i < rel.toColumns.length; i += 1) {
         const toCol = rel.toColumns[i];
         const parentKeyIdx = parentJoinKeyIndices[i];
         if (toCol === undefined || parentKeyIdx === undefined) continue;
-        // Skip redundant tenant_id ANY when tenant_id = $1::uuid is already woven for single-tenant scopes.
         if (
           toCol === "tenant_id" &&
           (tree.scope.kind === "tenant" ||
@@ -210,7 +217,13 @@ function compileChildBranch(
             `Unknown child FK column "${childTable.name}.${toCol}"`,
           );
         }
-        const pColAlias = `__pgcanon_pk_${parentKeyIdx}`;
+        activeKeys.push({ toCol, parentKeyIdx, pgType: colDef.codec.pgType });
+      }
+
+      const keyJoinClauses: string[] = [];
+      if (activeKeys.length === 1 && activeKeys[0] !== undefined) {
+        const only = activeKeys[0];
+        const pColAlias = `__pgcanon_pk_${only.parentKeyIdx}`;
         const distinctValues = [
           ...new Set(
             parentRows
@@ -219,8 +232,38 @@ function compileChildBranch(
           ),
         ];
         if (distinctValues.length === 0) return null;
-        const paramSql = params.add(distinctValues, `${colDef.codec.pgType}[]`, false);
-        whereParts.push(`${childAlias}.${assertSqlIdentifier(toCol, "fkCol")} = ANY(${paramSql})`);
+        const paramSql = params.add(distinctValues, `${only.pgType}[]`, false);
+        whereParts.push(
+          `${childAlias}.${assertSqlIdentifier(only.toCol, "fkCol")} = ANY(${paramSql})`,
+        );
+      } else if (activeKeys.length >= 2) {
+        const seenTuples = new Set<string>();
+        const colArrays: string[][] = activeKeys.map(() => []);
+        for (const r of parentRows) {
+          const vals = activeKeys.map((k) => r[`__pgcanon_pk_${k.parentKeyIdx}`]);
+          if (vals.some((v) => v === null || v === undefined)) continue;
+          const tupleStr = vals.join("\u0000");
+          if (seenTuples.has(tupleStr)) continue;
+          seenTuples.add(tupleStr);
+          for (let kIdx = 0; kIdx < vals.length; kIdx += 1) {
+            const val = vals[kIdx];
+            if (val !== null && val !== undefined) {
+              colArrays[kIdx]?.push(val);
+            }
+          }
+        }
+        if (seenTuples.size === 0) return null;
+        const unnestArgs = activeKeys.map((k, kIdx) =>
+          params.add(colArrays[kIdx] ?? [], `${k.pgType}[]`, false),
+        );
+        const keyColAliases = activeKeys.map((_k, kIdx) => `k${kIdx}`);
+        const onParts = activeKeys.map(
+          (k, kIdx) =>
+            `${childAlias}.${assertSqlIdentifier(k.toCol, "fkCol")} = __pgcanon_k.k${kIdx}`,
+        );
+        keyJoinClauses.push(
+          `INNER JOIN unnest(${unnestArgs.join(", ")}) AS __pgcanon_k(${keyColAliases.join(", ")}) ON ${onParts.join(" AND ")}`,
+        );
       }
 
       const selectParts: string[] = [];
@@ -243,7 +286,7 @@ function compileChildBranch(
         }
       }
 
-      const joinClauses = buildJoinClauses(joins, ctx);
+      const joinClauses = [...keyJoinClauses, ...buildJoinClauses(joins, ctx)];
       const orderBySql =
         manyNode.orderBy.length > 0 ? `ORDER BY ${formatOrderBy(manyNode.orderBy, ctx)}` : "";
 
@@ -253,7 +296,7 @@ function compileChildBranch(
         `  ${selectParts.join(",\n  ")}`,
         `FROM ${childTable.schema}.${childTable.name} ${childAlias}`,
         ...joinClauses,
-        `WHERE ${whereParts.join(" AND ")}`,
+        ...(whereParts.length > 0 ? [`WHERE ${whereParts.join(" AND ")}`] : []),
         ...(orderBySql !== "" ? [orderBySql] : []),
       ];
 

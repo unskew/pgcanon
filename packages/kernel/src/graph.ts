@@ -121,6 +121,8 @@ export interface DefineTableInput<
   readonly checks?: readonly CheckConstraintSpec[];
   readonly indexes?: readonly IndexContractSpec[];
   readonly triggers?: readonly TriggerContractSpec[];
+  readonly definerOnly?: boolean;
+  readonly companionOf?: { readonly table: string };
 }
 
 export function defineTable<
@@ -146,6 +148,10 @@ export function defineTable<
     checks: Object.freeze([...(input.checks ?? [])]),
     indexes: Object.freeze([...(input.indexes ?? [])]),
     triggers: Object.freeze([...(input.triggers ?? [])]),
+    ...(input.definerOnly !== undefined ? { definerOnly: input.definerOnly } : {}),
+    ...(input.companionOf !== undefined
+      ? { companionOf: Object.freeze({ ...input.companionOf }) }
+      : {}),
   });
 }
 
@@ -236,7 +242,59 @@ export function validateGraph(graph: Graph): void {
       }
       case "principal":
       case "global":
+      case "world":
         break;
+    }
+
+    // definerOnly tables must grant zero direct DML to app_web
+    if (tbl.definerOnly === true) {
+      const wg = tbl.grants["app_web"];
+      if (wg !== undefined && (wg.insert || wg.update || wg.delete)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_DEFINER_ONLY_DML",
+          `definerOnly table ${tbl.name} must grant zero INSERT/UPDATE/DELETE to app_web`,
+        );
+      }
+    }
+
+    // companionOf 1:1 secret tables must match parent PK and declare a 1:1 FK to parent
+    if (tbl.companionOf !== undefined) {
+      const parent = tableMap.get(tbl.companionOf.table);
+      if (parent === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_COMPANION_SHAPE",
+          `Companion table ${tbl.name} references unknown parent table "${tbl.companionOf.table}"`,
+        );
+      }
+      const hasMatchingFk = tbl.foreignKeys.some(
+        (fk) =>
+          fk.referencesTable === parent.name &&
+          fk.columns.join(",") === tbl.primaryKey.join(",") &&
+          fk.referencesColumns.join(",") === parent.primaryKey.join(","),
+      );
+      if (!hasMatchingFk) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_COMPANION_SHAPE",
+          `Companion table ${tbl.name} must declare a 1:1 PK=FK referencing ${parent.name} (${parent.primaryKey.join(", ")})`,
+        );
+      }
+    }
+
+    // Coalescing queue invariants
+    if (tbl.lifecycle.kind === "queue" && tbl.lifecycle.mode === "coalescing") {
+      const revCol = tbl.lifecycle.revColumn;
+      if (revCol === undefined || !colNames.has(revCol)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_COALESCING_REV",
+          `Coalescing queue table ${tbl.name} must declare an existing revColumn`,
+        );
+      }
+      if (hasColumnGrant(tbl.grants["app_worker"]?.update, revCol)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_COALESCING_REV_FORGERY",
+          `Coalescing queue table ${tbl.name} must not grant UPDATE on revColumn "${revCol}" to app_worker`,
+        );
+      }
     }
 
     // Lifecycle-specific invariants
@@ -333,6 +391,17 @@ export function validateGraph(graph: Graph): void {
       }
     }
   }
+  // Validate optional orthogonal lockOrder DAG entries
+  const seenLockOrder = new Set<string>();
+  for (const tblName of graph.spec.lockOrder) {
+    if (!tableMap.has(tblName) || seenLockOrder.has(tblName)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GRAPH_LOCK_ORDER",
+        `lockOrder entry "${tblName}" is unknown or duplicated in Graph`,
+      );
+    }
+    seenLockOrder.add(tblName);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +414,7 @@ export interface GraphBuilder<TTables extends GraphTables> extends Graph<TTables
   roles(roles: readonly RoleSpec[]): GraphBuilder<TTables>;
   functions(functions: readonly FunctionSpec[]): GraphBuilder<TTables>;
   views(views: readonly ViewSpec[]): GraphBuilder<TTables>;
+  lockOrder(tables: readonly string[]): GraphBuilder<TTables>;
 }
 
 function collectTriggerConstraints(tables: GraphTables): readonly {
@@ -423,6 +493,14 @@ function makeGraphBuilder<TTables extends GraphTables>(
           views: Object.freeze([...state.spec.views, ...views]),
         }),
       }),
+    lockOrder: (tables: readonly string[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          lockOrder: Object.freeze([...tables]),
+        }),
+      }),
   });
 }
 
@@ -439,6 +517,7 @@ export function defineGraph<const TTables extends GraphTables>(
       roles: Object.freeze([]),
       functions: Object.freeze([]),
       views: Object.freeze([]),
+      lockOrder: Object.freeze([]),
       triggerConstraints: collectTriggerConstraints(frozenTables),
     }),
   });

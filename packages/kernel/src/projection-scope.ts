@@ -66,6 +66,13 @@ export function resolveRuntimeContext(
         tenantId: runtimeContext?.tenantId ?? scope.tenantId,
         actor: runtimeContext?.actor ?? scope.actor,
       };
+    case "guest":
+      return {};
+    case "actor":
+      return {
+        actor: runtimeContext?.actor ?? scope.actorId,
+        userId: runtimeContext?.userId ?? scope.actorId,
+      };
     default:
       return assertNever(scope);
   }
@@ -114,11 +121,17 @@ export function assertTableReadableInScope(table: AnyTableDef, scope: AnyScope):
         `Tenant table "${table.name}" requires asSystem(actor).forTenant(tenantId, reason), not unscoped asSystem(actor)`,
       );
     }
+    if (scope.kind === "guest" || scope.kind === "actor") {
+      throw new PgCanonInvariantError(
+        "PGCANON_SCOPE_TABLE_FORBIDDEN",
+        `Tenant table "${table.name}" cannot be read under "${scope.kind}" scope`,
+      );
+    }
   }
-  if (table.scope.kind === "principal" && scope.kind === "share") {
+  if (table.scope.kind === "principal" && (scope.kind === "share" || scope.kind === "guest")) {
     throw new PgCanonInvariantError(
       "PGCANON_SCOPE_TABLE_FORBIDDEN",
-      `Principal table "${table.name}" cannot be read under share scope`,
+      `Principal table "${table.name}" cannot be read under "${scope.kind}" scope`,
     );
   }
 }
@@ -139,6 +152,12 @@ export function buildTableScopePredicate(
   switch (table.scope.kind) {
     case "global":
       return null;
+
+    case "world": {
+      return expr.sql(
+        codecs.boolean,
+      )`(SELECT app.scope_kind()) IN ('guest', 'actor', 'user', 'tenant', 'worker', 'system')`;
+    }
 
     case "system": {
       return expr.sql(codecs.boolean)`(SELECT app.scope_kind()) = 'worker'`;
@@ -453,8 +472,11 @@ export function resolveOneJoins(
 
     const alias = aliases.register(spec.alias, `join:${key}`);
     const isParentLeft = parentLeftJoined || parentJoin?.joinType === "LEFT";
+    // 1:1 secret companions (`companionOf`) have narrower RLS than their parent -> always LEFT JOIN!
     const joinType: "INNER" | "LEFT" =
-      rel.innerJoinSafe === true && !isParentLeft ? "INNER" : "LEFT";
+      rel.innerJoinSafe === true && !isParentLeft && targetTable.companionOf === undefined
+        ? "INNER"
+        : "LEFT";
     // `one` preserves historical soft-archived targets by default unless includeArchived: false!
     const includeArchived = spec.includeArchived ?? true;
     const scopePred = buildTableScopePredicate(targetTable, alias, scope, runtimeCtx);

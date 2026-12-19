@@ -134,6 +134,29 @@ export function checkConstraintsTriggersIndexes(
       });
     }
 
+    if (tbl.companionOf !== undefined) {
+      const parentTbl = tableMap.get(tbl.companionOf.table);
+      const hasLive1to1Fk =
+        parentTbl !== undefined &&
+        [...liveCons.values()].some(
+          (c) =>
+            c.type === "f" &&
+            c.refTable === parentTbl.name &&
+            c.columns.join(",") === tbl.primaryKey.join(",") &&
+            c.refColumns.join(",") === parentTbl.primaryKey.join(","),
+        );
+      if (!hasLive1to1Fk) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "COMPANION_SECRET_SHAPE",
+          object: `table:${tbl.name}`,
+          message: `Companion secret table ${tbl.name} is missing live 1:1 PK=FK referencing ${tbl.companionOf.table}`,
+          remediationSql: `ALTER TABLE ${tbl.schema}.${tbl.name} ADD CONSTRAINT ${tbl.name}_parent_fk FOREIGN KEY (${tbl.primaryKey.join(", ")}) REFERENCES ${tbl.schema}.${tbl.companionOf.table} (${parentTbl?.primaryKey.join(", ") ?? tbl.primaryKey.join(", ")}) ON DELETE RESTRICT;`,
+        });
+      }
+    }
+
     for (const fk of tbl.foreignKeys) {
       if (!liveCons.has(fk.name)) {
         out.push({

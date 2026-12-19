@@ -13,6 +13,8 @@ import type {
   WriteSurfaceOf,
 } from "../src/index.js";
 import {
+  asActor,
+  asGuest,
   asShareToken,
   asSystem,
   assertValidScope,
@@ -347,5 +349,142 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(sql).toContain("DROP POLICY rogue_open ON public.items;");
     expect(sql).toContain("ALTER POLICY items_web_select ON public.items TO app_web");
     expect(sql).not.toContain("CREATE POLICY items_web_select");
+  });
+
+  it("supports scope: 'world', asGuest/asActor, definerOnly, companionOf, coalescing queue, freezePayload, and lockOrder", () => {
+    const guest = asGuest();
+    const actor = asActor("01960000-0000-7000-8000-000000000077");
+    expect(isValidScope(guest)).toBe(true);
+    expect(isValidScope(actor)).toBe(true);
+    expect(guest.kind).toBe("guest");
+    expect(actor.kind).toBe("actor");
+
+    const worldGraph = defineGraph({
+      chunks: defineTable("chunks", {
+        scope: { kind: "world", readPolicy: "public" },
+        lifecycle: { kind: "mutable" },
+        definerOnly: true,
+        columns: { chunk_x: col.integer(), chunk_y: col.integer(), biome: col.text() },
+        primaryKey: ["chunk_x", "chunk_y"],
+        grants: {
+          app_web: { select: true },
+          invariant_owner: { select: true, insert: true, update: true },
+        },
+      }),
+      chunk_secrets: defineTable("chunk_secrets", {
+        scope: { kind: "world", readPolicy: "custom" },
+        lifecycle: { kind: "mutable" },
+        definerOnly: true,
+        companionOf: { table: "chunks" },
+        columns: { chunk_x: col.integer(), chunk_y: col.integer(), hidden_seed: col.text() },
+        primaryKey: ["chunk_x", "chunk_y"],
+        grants: { app_web: { select: true } },
+        foreignKeys: [
+          {
+            name: "chunk_secrets_parent_fk",
+            columns: ["chunk_x", "chunk_y"],
+            referencesTable: "chunks",
+            referencesColumns: ["chunk_x", "chunk_y"],
+            onDelete: "RESTRICT",
+          },
+        ],
+      }),
+      tile_dirty_outbox: defineTable("tile_dirty_outbox", {
+        scope: { kind: "world", readPolicy: "custom" },
+        lifecycle: {
+          kind: "queue",
+          claimable: true,
+          mode: "coalescing",
+          revColumn: "dirty_rev",
+          retentionDays: 7,
+          ageColumn: "updated_at",
+          mutableDeliveryColumns: ["status", "available_at", "updated_at"],
+          pruneFunction: "app.prune_tile_outbox",
+        },
+        columns: {
+          chunk_x: col.integer(),
+          chunk_y: col.integer(),
+          dirty_rev: col.bigint().default(),
+          status: col.text().default(),
+          available_at: col.timestamptz().default(),
+          updated_at: col.timestamptz().default(),
+        },
+        primaryKey: ["chunk_x", "chunk_y"],
+        grants: {
+          app_worker: { select: true, update: ["status", "available_at", "updated_at"] },
+        },
+      }),
+    })
+      .invariants([
+        {
+          kind: "states",
+          table: "chunks",
+          column: "biome",
+          initial: ["active"],
+          transitions: { active: ["sealed"], sealed: [] },
+          freezePayload: true,
+          constraintName: "chunks_state",
+          triggerName: "chunks_state_trg",
+        },
+      ])
+      .lockOrder(["chunks", "chunk_secrets"]);
+
+    expect(worldGraph.spec.lockOrder).toEqual(["chunks", "chunk_secrets"]);
+    const guardsSql = emitCatalogGuards(worldGraph).toSql();
+    expect(guardsSql).toContain(
+      "pgcanon:scope=world lifecycle=mutable readPolicy=public definerOnly=true",
+    );
+    expect(guardsSql).toContain(
+      "pgcanon:scope=world lifecycle=queue readPolicy=custom retentionDays=7 mode=coalescing",
+    );
+
+    // Fail-closed checks: definerOnly with app_web DML, coalescing revColumn writable by app_worker, invalid lockOrder
+    expectInvariantCode(
+      () =>
+        defineGraph({
+          bad_definer: defineTable("bad_definer", {
+            scope: { kind: "world", readPolicy: "public" },
+            lifecycle: { kind: "mutable" },
+            definerOnly: true,
+            columns: { id: col.uuid() },
+            primaryKey: ["id"],
+            grants: { app_web: { select: true, insert: true } },
+          }),
+        }),
+      "PGCANON_GRAPH_DEFINER_ONLY_DML",
+    );
+
+    expectInvariantCode(
+      () =>
+        defineGraph({
+          bad_coal: defineTable("bad_coal", {
+            scope: { kind: "world", readPolicy: "custom" },
+            lifecycle: {
+              kind: "queue",
+              claimable: true,
+              mode: "coalescing",
+              revColumn: "dirty_rev",
+              retentionDays: 7,
+              ageColumn: "updated_at",
+              mutableDeliveryColumns: ["status"],
+              pruneFunction: "app.prune",
+            },
+            columns: {
+              id: col.integer(),
+              dirty_rev: col.bigint(),
+              status: col.text(),
+              updated_at: col.timestamptz(),
+            },
+            primaryKey: ["id"],
+            grants: { app_worker: { select: true, update: ["status", "dirty_rev"] } },
+          }),
+        }),
+      "PGCANON_GRAPH_COALESCING_REV_FORGERY",
+    );
+
+    expectInvariantCode(
+      () => worldGraph.lockOrder(["chunks", "nonexistent"]),
+      "PGCANON_GRAPH_LOCK_ORDER",
+    );
   });
 });

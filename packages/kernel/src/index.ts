@@ -94,7 +94,9 @@ export type {
 } from "./projection.js";
 export { defineProjection } from "./projection.js";
 export type {
+  ActorScope,
   AnyScope,
+  GuestScope,
   InviteScope,
   ShareTokenScope,
   SystemTenantScope,
@@ -103,6 +105,8 @@ export type {
   WorkerScope,
 } from "./scopes.js";
 export {
+  asActor,
+  asGuest,
   asShareToken,
   asSystem,
   assertValidScope,

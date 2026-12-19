@@ -18,7 +18,8 @@ export type RoleName =
   | "search_owner"
   | (string & {});
 
-export type ScopeKind = "user" | "tenant" | "invite" | "share" | "worker" | "system";
+export type ScopeKind =
+  "user" | "tenant" | "invite" | "share" | "worker" | "system" | "guest" | "actor";
 
 export type TableScope =
   | {
@@ -35,7 +36,8 @@ export type TableScope =
     }
   | { readonly kind: "system" }
   | { readonly kind: "sink" }
-  | { readonly kind: "global"; readonly public: boolean };
+  | { readonly kind: "global"; readonly public: boolean }
+  | { readonly kind: "world"; readonly readPolicy: "public" | "custom" };
 
 export type TableLifecycle =
   | { readonly kind: "mutable" }
@@ -51,6 +53,8 @@ export type TableLifecycle =
   | {
       readonly kind: "queue";
       readonly claimable: true;
+      readonly mode?: "appendOnly" | "coalescing";
+      readonly revColumn?: string;
       readonly retentionDays: number;
       readonly ageColumn: string;
       readonly mutableDeliveryColumns: readonly string[];
@@ -151,6 +155,10 @@ export interface TableDef<
   readonly checks: readonly CheckConstraintSpec[];
   readonly indexes: readonly IndexContractSpec[];
   readonly triggers: readonly TriggerContractSpec[];
+  /** True when `app_web` holds zero direct DML (mutations strictly via `definerTransition` RPCs). */
+  readonly definerOnly?: boolean;
+  /** Declares a 1:1 secret companion table (PK=FK to parent, narrower FORCE RLS, LEFT JOIN in Projection). */
+  readonly companionOf?: { readonly table: string };
 }
 
 export type AnyTableDef = TableDef<
@@ -181,6 +189,8 @@ export interface StateMachineInvariant {
   readonly initial: readonly string[];
   readonly transitions: Readonly<Record<string, readonly string[]>>;
   readonly freezeAfter?: readonly string[];
+  /** When true, forbids updating any non-state column from creation and forbids DELETE/TRUNCATE. */
+  readonly freezePayload?: boolean;
   readonly constraintName: string;
   readonly triggerName: string;
 }
@@ -262,6 +272,8 @@ export interface GraphSpec {
   readonly roles: readonly RoleSpec[];
   readonly functions: readonly FunctionSpec[];
   readonly views: readonly ViewSpec[];
+  /** Optional explicit lock-rank DAG across orthogonal root tables (checked by Transition compiler). */
+  readonly lockOrder: readonly string[];
   readonly triggerConstraints: readonly {
     readonly constraint: string;
     readonly table: string;
