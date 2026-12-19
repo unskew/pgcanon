@@ -135,17 +135,14 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
         [acmeId, cashId],
       );
 
-      const blockerPid = pids[0];
-      expect(blockerPid).toBeDefined();
-      if (blockerPid !== undefined) {
-        const blockers = await waitUntilBlockedBy({
-          observer: db.admin,
-          blockedPid: archPid,
-          expectedBlockerPid: blockerPid,
-          racingPromise: archUpdatePromise,
-        });
-        expect(blockers.length).toBeGreaterThanOrEqual(1);
-      }
+      // MultiXactIdWait blocks on whichever FOR SHARE member appears first in the MultiXact.
+      const blockers = await waitUntilBlockedBy({
+        observer: db.admin,
+        blockedPid: archPid,
+        expectedBlockerPid: pids,
+        racingPromise: archUpdatePromise,
+      });
+      expect(blockers.length).toBeGreaterThanOrEqual(1);
 
       releaseBoth.resolve();
       const [resA, resB] = await Promise.all([txA, txB]);

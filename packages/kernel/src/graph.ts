@@ -1,0 +1,442 @@
+/**
+ * Core invariant: Pure, zero-I/O two-phase composable `Graph` DSL (`defineGraph(tables)
+ * .relations(...).invariants(...).policies(...)`). Fails closed on every structural
+ * security invariant (missing classification, `system` with `tenant_id`, `sink` with
+ * `app_web` SELECT, counter column writable by app roles, `CASCADE` into `appendOnly`,
+ * `SECURITY DEFINER` missing `pg_temp`-last `search_path`).
+ */
+
+import { codecs, type PgCodec, type PgNumeric } from "./codecs.js";
+import { PgCanonInvariantError } from "./errors.js";
+import type {
+  AnyColumnDef,
+  CheckConstraintSpec,
+  ColumnDef,
+  ForeignKeySpec,
+  FunctionSpec,
+  Graph,
+  GraphInvariant,
+  GraphRelations,
+  GraphTables,
+  IndexContractSpec,
+  PolicyDef,
+  RoleName,
+  RoleSpec,
+  TableDef,
+  TableGrantMatrix,
+  TableLifecycle,
+  TableScope,
+  TriggerContractSpec,
+  UniqueConstraintSpec,
+  ViewSpec,
+} from "./types/graph-types.js";
+import type { PgInstant } from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Immutable Column Builders (zero Proxy, zero classes)
+// ---------------------------------------------------------------------------
+export interface ColumnBuilder<
+  TValue,
+  TNullable extends boolean = false,
+  THasDefault extends boolean = false,
+  TVisibleTo extends readonly string[] | undefined = undefined,
+  TSensitive extends boolean = false,
+> extends ColumnDef<TValue, TNullable, THasDefault, TVisibleTo, TSensitive> {
+  nullable(): ColumnBuilder<TValue, true, THasDefault, TVisibleTo, TSensitive>;
+  notNull(): ColumnBuilder<TValue, false, THasDefault, TVisibleTo, TSensitive>;
+  default(): ColumnBuilder<TValue, TNullable, true, TVisibleTo, TSensitive>;
+  generated(): ColumnBuilder<TValue, TNullable, true, TVisibleTo, TSensitive>;
+  visibleTo<const TRoles extends readonly string[]>(
+    roles: TRoles,
+  ): ColumnBuilder<TValue, TNullable, THasDefault, TRoles, TSensitive>;
+  sensitive(): ColumnBuilder<TValue, TNullable, THasDefault, TVisibleTo, true>;
+}
+
+function makeColumnBuilder<
+  TValue,
+  TNullable extends boolean = false,
+  THasDefault extends boolean = false,
+  TVisibleTo extends readonly string[] | undefined = undefined,
+  TSensitive extends boolean = false,
+>(
+  def: ColumnDef<TValue, TNullable, THasDefault, TVisibleTo, TSensitive>,
+): ColumnBuilder<TValue, TNullable, THasDefault, TVisibleTo, TSensitive> {
+  return Object.freeze({
+    ...def,
+    nullable: () => makeColumnBuilder({ ...def, isNullable: true }),
+    notNull: () => makeColumnBuilder({ ...def, isNullable: false }),
+    default: () => makeColumnBuilder({ ...def, hasDefault: true }),
+    generated: () => makeColumnBuilder({ ...def, hasDefault: true, isGenerated: true }),
+    visibleTo: <const TRoles extends readonly string[]>(roles: TRoles) =>
+      makeColumnBuilder({ ...def, allowedRoles: roles }),
+    sensitive: () => makeColumnBuilder({ ...def, isSensitive: true }),
+  });
+}
+
+function baseCol<TValue>(codec: PgCodec<TValue, unknown>): ColumnBuilder<TValue> {
+  return makeColumnBuilder<TValue>({
+    codec,
+    isNullable: false,
+    hasDefault: false,
+    isGenerated: false,
+    allowedRoles: undefined,
+    isSensitive: false,
+  });
+}
+
+export const col = Object.freeze({
+  uuid: (): ColumnBuilder<string> => baseCol(codecs.uuid),
+  text: (): ColumnBuilder<string> => baseCol(codecs.text),
+  integer: (): ColumnBuilder<number> => baseCol(codecs.integer),
+  smallint: (): ColumnBuilder<number> => baseCol(codecs.smallint),
+  bigint: (): ColumnBuilder<bigint> => baseCol(codecs.bigint),
+  boolean: (): ColumnBuilder<boolean> => baseCol(codecs.boolean),
+  timestamptz: (): ColumnBuilder<PgInstant> => baseCol(codecs.timestamptz),
+  numeric: (): ColumnBuilder<PgNumeric> => baseCol(codecs.numeric),
+  jsonb: (): ColumnBuilder<unknown> => baseCol(codecs.jsonb),
+  xid8: (): ColumnBuilder<string> => baseCol(codecs.xid8),
+  tsvector: (): ColumnBuilder<string> => baseCol(codecs.tsvector),
+});
+
+// ---------------------------------------------------------------------------
+// Table Definition Helper
+// ---------------------------------------------------------------------------
+export interface DefineTableInput<
+  TColumns extends Readonly<Record<string, AnyColumnDef>>,
+  TScope extends TableScope,
+  TLifecycle extends TableLifecycle,
+> {
+  readonly schema?: string;
+  readonly owner?: RoleName;
+  readonly scope: TScope;
+  readonly lifecycle: TLifecycle;
+  readonly columns: TColumns;
+  readonly primaryKey: readonly (keyof TColumns & string)[];
+  readonly grants: TableGrantMatrix;
+  readonly foreignKeys?: readonly ForeignKeySpec[];
+  readonly uniques?: readonly UniqueConstraintSpec[];
+  readonly checks?: readonly CheckConstraintSpec[];
+  readonly indexes?: readonly IndexContractSpec[];
+  readonly triggers?: readonly TriggerContractSpec[];
+}
+
+export function defineTable<
+  const TName extends string,
+  const TColumns extends Readonly<Record<string, AnyColumnDef>>,
+  const TScope extends TableScope,
+  const TLifecycle extends TableLifecycle,
+>(
+  name: TName,
+  input: DefineTableInput<TColumns, TScope, TLifecycle>,
+): TableDef<TName, TColumns, TScope, TLifecycle> {
+  return Object.freeze({
+    name,
+    schema: input.schema ?? "public",
+    owner: input.owner ?? "migrator",
+    scope: input.scope,
+    lifecycle: input.lifecycle,
+    columns: Object.freeze({ ...input.columns }),
+    primaryKey: Object.freeze([...input.primaryKey]),
+    grants: Object.freeze({ ...input.grants }),
+    foreignKeys: Object.freeze([...(input.foreignKeys ?? [])]),
+    uniques: Object.freeze([...(input.uniques ?? [])]),
+    checks: Object.freeze([...(input.checks ?? [])]),
+    indexes: Object.freeze([...(input.indexes ?? [])]),
+    triggers: Object.freeze([...(input.triggers ?? [])]),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Fail-Closed Graph Structural & Security Validation
+// ---------------------------------------------------------------------------
+function hasColumnGrant(grant: boolean | readonly string[] | undefined, column: string): boolean {
+  if (grant === true) return true;
+  if (Array.isArray(grant)) return grant.includes(column);
+  return false;
+}
+
+export function validateGraph(graph: Graph): void {
+  const tableMap = new Map(Object.values(graph.tables).map((t) => [t.name, t]));
+
+  for (const tbl of tableMap.values()) {
+    const colNames = new Set(Object.keys(tbl.columns));
+
+    if (tbl.primaryKey.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GRAPH_MISSING_PK",
+        `Table ${tbl.name} must declare a primaryKey`,
+      );
+    }
+    for (const pkCol of tbl.primaryKey) {
+      if (!colNames.has(pkCol)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_UNKNOWN_PK_COL",
+          `Table ${tbl.name} primaryKey references unknown column "${pkCol}"`,
+        );
+      }
+    }
+
+    // Scope-specific structural invariants
+    switch (tbl.scope.kind) {
+      case "tenant": {
+        const tenantKey = tbl.scope.tenantKey ?? "tenant_id";
+        if (!colNames.has(tenantKey)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_TENANT_KEY",
+            `Tenant table ${tbl.name} must define tenant key column "${tenantKey}"`,
+          );
+        }
+        if (tbl.primaryKey[0] !== tenantKey) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_TENANT_PK",
+            `Tenant table ${tbl.name} primaryKey must lead with "${tenantKey}" (got [${tbl.primaryKey.join(", ")}])`,
+          );
+        }
+        for (const uq of tbl.uniques) {
+          if (uq.columns[0] !== tenantKey) {
+            throw new PgCanonInvariantError(
+              "PGCANON_GRAPH_TENANT_UNIQUE",
+              `Unique constraint ${uq.name} on tenant table ${tbl.name} must lead with "${tenantKey}"`,
+            );
+          }
+        }
+        break;
+      }
+      case "system": {
+        if (colNames.has("tenant_id")) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_SYSTEM_TENANT_ID",
+            `System table ${tbl.name} must not carry a tenant_id column`,
+          );
+        }
+        const webGrant = tbl.grants["app_web"];
+        if (
+          webGrant !== undefined &&
+          (webGrant.select || webGrant.insert || webGrant.update || webGrant.delete)
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_SYSTEM_WEB_GRANT",
+            `System table ${tbl.name} must grant zero privileges to app_web`,
+          );
+        }
+        break;
+      }
+      case "sink": {
+        const webGrant = tbl.grants["app_web"];
+        if (webGrant?.select || webGrant?.update || webGrant?.delete) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_SINK_WEB_SELECT",
+            `Sink table ${tbl.name} allows INSERT only for app_web (no SELECT/UPDATE/DELETE)`,
+          );
+        }
+        break;
+      }
+      case "principal":
+      case "global":
+        break;
+    }
+
+    // Lifecycle-specific invariants
+    if (tbl.lifecycle.kind === "appendOnly" || tbl.lifecycle.kind === "appendOnlyWithRetention") {
+      for (const runtimeRole of ["app_web", "app_worker"] as const) {
+        const rg = tbl.grants[runtimeRole];
+        if (rg?.update || rg?.delete) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_APPEND_ONLY_GRANT",
+            `Append-only table ${tbl.name} must not grant UPDATE or DELETE to ${runtimeRole}`,
+          );
+        }
+      }
+    }
+
+    if (tbl.lifecycle.kind === "softArchivable" && !colNames.has(tbl.lifecycle.archivedAtColumn)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GRAPH_ARCHIVED_COL",
+        `softArchivable table ${tbl.name} is missing column "${tbl.lifecycle.archivedAtColumn}"`,
+      );
+    }
+
+    // Foreign key invariants (tenant-composite FKs + no CASCADE/SET NULL into appendOnly)
+    for (const fk of tbl.foreignKeys) {
+      const target = tableMap.get(fk.referencesTable);
+      if (target === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_FK_TARGET",
+          `Foreign key ${fk.name} on ${tbl.name} references undeclared table "${fk.referencesTable}"`,
+        );
+      }
+      if (
+        (tbl.scope.kind === "tenant" || tbl.scope.kind === "sink") &&
+        target.scope.kind === "tenant" &&
+        (target.scope.tenantKey ?? "tenant_id") === "tenant_id" &&
+        fk.columns[0] !== "tenant_id"
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_TENANT_FK",
+          `Tenant FK ${fk.name} on ${tbl.name} -> ${target.name} must be composite leading with tenant_id`,
+        );
+      }
+      if (
+        (tbl.lifecycle.kind === "appendOnly" || tbl.lifecycle.kind === "appendOnlyWithRetention") &&
+        (fk.onDelete === "CASCADE" || fk.onDelete === "SET NULL")
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_APPEND_ONLY_CASCADE",
+          `Append-only table ${tbl.name} FK ${fk.name} cannot use ON DELETE ${fk.onDelete}`,
+        );
+      }
+    }
+  }
+
+  // Invariant checks: counter columns must NEVER be writable by app_web or app_worker!
+  for (const inv of graph.spec.invariants) {
+    if (inv.kind === "counterOnAnchor") {
+      const anchor = tableMap.get(inv.anchorTable);
+      if (anchor === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_COUNTER_ANCHOR",
+          `Counter invariant ${inv.name} references unknown anchor table "${inv.anchorTable}"`,
+        );
+      }
+      for (const appRole of ["app_web", "app_worker"] as const) {
+        if (hasColumnGrant(anchor.grants[appRole]?.update, inv.counterColumn)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_GRAPH_COUNTER_FORGERY",
+            `Counter column ${inv.anchorTable}.${inv.counterColumn} must never grant UPDATE to ${appRole}`,
+          );
+        }
+      }
+    }
+  }
+
+  // SECURITY DEFINER function search_path invariant (`pg_temp` MUST be explicitly last!)
+  for (const fn of graph.spec.functions) {
+    if (fn.securityDefiner) {
+      if (
+        fn.searchPath.length === 0 ||
+        fn.searchPath[fn.searchPath.length - 1] !== "pg_temp" ||
+        !fn.searchPath.includes("pg_catalog")
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_DEFINER_SEARCH_PATH",
+          `SECURITY DEFINER function ${fn.schema}.${fn.name} must pin search_path containing pg_catalog with pg_temp last`,
+        );
+      }
+      if (fn.owner === "migrator" || fn.owner === "postgres" || fn.owner === "app_web") {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_DEFINER_OWNER",
+          `SECURITY DEFINER function ${fn.schema}.${fn.name} must be owned by a dedicated NOLOGIN definer role, got "${fn.owner}"`,
+        );
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Two-Phase Composable Graph Builder
+// ---------------------------------------------------------------------------
+export interface GraphBuilder<TTables extends GraphTables> extends Graph<TTables> {
+  relations(relations: GraphRelations): GraphBuilder<TTables>;
+  invariants(invariants: readonly GraphInvariant[]): GraphBuilder<TTables>;
+  policies(policies: readonly PolicyDef[]): GraphBuilder<TTables>;
+  roles(roles: readonly RoleSpec[]): GraphBuilder<TTables>;
+  functions(functions: readonly FunctionSpec[]): GraphBuilder<TTables>;
+  views(views: readonly ViewSpec[]): GraphBuilder<TTables>;
+}
+
+function collectTriggerConstraints(tables: GraphTables): readonly {
+  readonly constraint: string;
+  readonly table: string;
+  readonly triggerName: string;
+}[] {
+  const list: {
+    readonly constraint: string;
+    readonly table: string;
+    readonly triggerName: string;
+  }[] = [];
+  for (const tbl of Object.values(tables)) {
+    for (const trig of tbl.triggers) {
+      for (const c of trig.raisedConstraints ?? []) {
+        list.push({ constraint: c, table: tbl.name, triggerName: trig.name });
+      }
+    }
+  }
+  return Object.freeze(list);
+}
+
+function makeGraphBuilder<TTables extends GraphTables>(
+  state: Graph<TTables>,
+): GraphBuilder<TTables> {
+  validateGraph(state);
+
+  return Object.freeze({
+    tables: state.tables,
+    spec: state.spec,
+    relations: (relations: GraphRelations) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          relations: Object.freeze({ ...state.spec.relations, ...relations }),
+        }),
+      }),
+    invariants: (invariants: readonly GraphInvariant[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          invariants: Object.freeze([...state.spec.invariants, ...invariants]),
+        }),
+      }),
+    policies: (policies: readonly PolicyDef[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          policies: Object.freeze([...state.spec.policies, ...policies]),
+        }),
+      }),
+    roles: (roles: readonly RoleSpec[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          roles: Object.freeze([...state.spec.roles, ...roles]),
+        }),
+      }),
+    functions: (functions: readonly FunctionSpec[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          functions: Object.freeze([...state.spec.functions, ...functions]),
+        }),
+      }),
+    views: (views: readonly ViewSpec[]) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          views: Object.freeze([...state.spec.views, ...views]),
+        }),
+      }),
+  });
+}
+
+export function defineGraph<const TTables extends GraphTables>(
+  tables: TTables,
+): GraphBuilder<TTables> {
+  const frozenTables = Object.freeze({ ...tables }) as TTables;
+  return makeGraphBuilder<TTables>({
+    tables: frozenTables,
+    spec: Object.freeze({
+      relations: Object.freeze({}),
+      invariants: Object.freeze([]),
+      policies: Object.freeze([]),
+      roles: Object.freeze([]),
+      functions: Object.freeze([]),
+      views: Object.freeze([]),
+      triggerConstraints: collectTriggerConstraints(frozenTables),
+    }),
+  });
+}

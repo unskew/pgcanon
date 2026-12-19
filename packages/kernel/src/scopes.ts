@@ -1,0 +1,176 @@
+/**
+ * Core invariant: Scope/capability descriptors (`asUser`, `asTenant`, `asSystem`,
+ * `asShareToken`) are pure immutable values branded strictly via a module-private
+ * `WeakSet` (never `Symbol.for`), making forged plain objects or duplicate kernel
+ * bundle copies fail closed loudly before touching the database.
+ */
+
+import { PgCanonInvariantError } from "./errors.js";
+
+/** Module-private brand registry — unforgeable outside this kernel module instance. */
+const VALID_SCOPES = new WeakSet<object>();
+
+export interface UserScope {
+  readonly kind: "user";
+  readonly roleTier: "app_web";
+  readonly userId: string;
+  withInvitation(token: string): InviteScope;
+}
+
+export interface InviteScope {
+  readonly kind: "invite";
+  readonly roleTier: "app_web";
+  readonly userId: string;
+  readonly token: string;
+}
+
+export interface TenantScope<TRequiredRoles extends readonly string[] | undefined = undefined> {
+  readonly kind: "tenant";
+  readonly roleTier: "app_web";
+  readonly tenantId: string;
+  readonly userId: string;
+  readonly requiredRoles: TRequiredRoles;
+  requireRole<const TRoles extends readonly string[]>(...roles: TRoles): TenantScope<TRoles>;
+}
+
+export interface ShareTokenScope {
+  readonly kind: "share";
+  readonly roleTier: "app_web";
+  readonly token: string;
+}
+
+export interface WorkerScope {
+  readonly kind: "worker";
+  readonly roleTier: "app_worker";
+  readonly actor: string;
+  forTenant(tenantId: string, reason: string): SystemTenantScope;
+}
+
+export interface SystemTenantScope {
+  readonly kind: "system";
+  readonly roleTier: "app_worker";
+  readonly tenantId: string;
+  readonly actor: string;
+  readonly reason: string;
+}
+
+export type AnyScope =
+  | UserScope
+  | InviteScope
+  | TenantScope<readonly string[] | undefined>
+  | ShareTokenScope
+  | WorkerScope
+  | SystemTenantScope;
+
+function assertNonEmpty(value: string, field: string): string {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must be a non-empty string`,
+    );
+  }
+  return trimmed;
+}
+
+function brandScope<T extends object>(descriptor: T): T {
+  const frozen = Object.freeze(descriptor);
+  VALID_SCOPES.add(frozen);
+  return frozen;
+}
+
+export function asUser(userId: string): UserScope {
+  const cleanUserId = assertNonEmpty(userId, "userId");
+  return brandScope<UserScope>({
+    kind: "user",
+    roleTier: "app_web",
+    userId: cleanUserId,
+    withInvitation(token: string): InviteScope {
+      const cleanToken = assertNonEmpty(token, "token");
+      return brandScope<InviteScope>({
+        kind: "invite",
+        roleTier: "app_web",
+        userId: cleanUserId,
+        token: cleanToken,
+      });
+    },
+  });
+}
+
+function createTenantScope<TRoles extends readonly string[] | undefined>(
+  tenantId: string,
+  userId: string,
+  requiredRoles: TRoles,
+): TenantScope<TRoles> {
+  return brandScope<TenantScope<TRoles>>({
+    kind: "tenant",
+    roleTier: "app_web",
+    tenantId,
+    userId,
+    requiredRoles,
+    requireRole<const TNext extends readonly string[]>(...roles: TNext): TenantScope<TNext> {
+      if (roles.length === 0) {
+        throw new PgCanonInvariantError(
+          "PGCANON_EMPTY_REQUIRED_ROLES",
+          "requireRole(...) requires at least one role name",
+        );
+      }
+      const frozenRoles = Object.freeze(
+        roles.map((r) => assertNonEmpty(r, "role")),
+      ) as unknown as TNext;
+      return createTenantScope(tenantId, userId, frozenRoles);
+    },
+  });
+}
+
+export function asTenant(tenantId: string, userId: string): TenantScope<undefined> {
+  return createTenantScope(
+    assertNonEmpty(tenantId, "tenantId"),
+    assertNonEmpty(userId, "userId"),
+    undefined,
+  );
+}
+
+export function asShareToken(token: string): ShareTokenScope {
+  return brandScope<ShareTokenScope>({
+    kind: "share",
+    roleTier: "app_web",
+    token: assertNonEmpty(token, "token"),
+  });
+}
+
+export function asSystem(actor: string): WorkerScope {
+  const cleanActor = assertNonEmpty(actor, "actor");
+  return brandScope<WorkerScope>({
+    kind: "worker",
+    roleTier: "app_worker",
+    actor: cleanActor,
+    forTenant(tenantId: string, reason: string): SystemTenantScope {
+      return brandScope<SystemTenantScope>({
+        kind: "system",
+        roleTier: "app_worker",
+        tenantId: assertNonEmpty(tenantId, "tenantId"),
+        actor: cleanActor,
+        reason: assertNonEmpty(reason, "reason"),
+      });
+    },
+  });
+}
+
+export function isValidScope(value: unknown): value is AnyScope {
+  return typeof value === "object" && value !== null && VALID_SCOPES.has(value);
+}
+
+export function assertValidScope(value: unknown): AnyScope {
+  if (!isValidScope(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_FORGED_SCOPE",
+      "Invalid or forged scope descriptor: construct scopes exclusively via asUser/asTenant/asSystem/asShareToken from the active @pgcanon/kernel instance.",
+      {
+        remediation:
+          "Never pass plain object literals as scopes, and ensure no duplicate @pgcanon/kernel bundles are loaded.",
+      },
+    );
+  }
+  return value;
+}

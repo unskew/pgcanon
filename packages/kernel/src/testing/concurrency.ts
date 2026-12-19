@@ -83,18 +83,23 @@ function parseIntArray(pgArrayText: string): readonly number[] {
 export interface WaitBlockedOptions {
   readonly observer: PgDriver | PgConnection;
   readonly blockedPid: number;
-  readonly expectedBlockerPid: number;
+  readonly expectedBlockerPid: number | readonly number[];
   readonly racingPromise: Promise<unknown>;
   readonly timeoutMs?: number;
 }
 
 /**
- * Waits until PostgreSQL reports `expectedBlockerPid` in `pg_blocking_pids(blockedPid)`.
+ * Waits until PostgreSQL reports `expectedBlockerPid` (or any PID in the array, e.g. MultiXact
+ * `FOR SHARE` holders) in `pg_blocking_pids(blockedPid)`.
  * Immediately fails if `racingPromise` settles before entering the lock queue.
  */
 export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<readonly number[]> {
   const timeoutMs = options.timeoutMs ?? 5_000;
   const deadline = Date.now() + timeoutMs;
+  const expectedPids = Array.isArray(options.expectedBlockerPid)
+    ? options.expectedBlockerPid
+    : [options.expectedBlockerPid];
+  const expectedDesc = expectedPids.join(" or ");
 
   let settledEarly = false;
   let earlyError: unknown;
@@ -117,8 +122,8 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
       throw new PgCanonInvariantError(
         "PGCANON_DID_NOT_BLOCK",
         earlyError !== undefined
-          ? `Expected pid ${options.blockedPid} to block on ${options.expectedBlockerPid}, but it failed early: ${earlyError instanceof Error ? earlyError.message : String(earlyError)}`
-          : `Expected pid ${options.blockedPid} to block on ${options.expectedBlockerPid}, but it completed early with: ${JSON.stringify(earlyResult)}`,
+          ? `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it failed early: ${earlyError instanceof Error ? earlyError.message : String(earlyError)}`
+          : `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it completed early with: ${JSON.stringify(earlyResult)}`,
         { cause: earlyError },
       );
     }
@@ -128,7 +133,7 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
       [options.blockedPid],
     );
     const blockers = parseIntArray(res.rows[0]?.blockers ?? "{}");
-    if (blockers.includes(options.expectedBlockerPid)) {
+    if (expectedPids.some((pid) => blockers.includes(pid))) {
       return blockers;
     }
 
@@ -137,7 +142,7 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
 
   throw new PgCanonInvariantError(
     "PGCANON_BLOCK_TIMEOUT",
-    `Timed out after ${timeoutMs}ms waiting for pid ${options.blockedPid} to be blocked by pid ${options.expectedBlockerPid}`,
+    `Timed out after ${timeoutMs}ms waiting for pid ${options.blockedPid} to be blocked by pid ${expectedDesc}`,
   );
 }
 
