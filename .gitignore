@@ -3,7 +3,7 @@ dist/
 build/
 coverage/
 .turbo/
-.tsbuildinfo
+*.tsbuildinfo
 *.log
 .env
 .env.*

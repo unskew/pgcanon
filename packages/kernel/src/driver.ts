@@ -1,0 +1,157 @@
+/**
+ * Core invariant: All database I/O flows through the thin `PgDriver` port.
+ * The default `pg` adapter uses per-pool raw-text `types` overrides (forbidding
+ * global `pg.types.setTypeParser`) and fails closed on `undefined` parameters.
+ */
+
+import pg from "pg";
+import { PgCanonInvariantError } from "./errors.js";
+
+export interface PgQueryResult<TRow = Record<string, unknown>> {
+  readonly rows: readonly TRow[];
+  readonly rowCount: number | null;
+}
+
+export interface PgStatement {
+  readonly sql: string;
+  readonly params?: readonly unknown[];
+}
+
+export interface PgConnection {
+  query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PgQueryResult<TRow>>;
+  pipeline?(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]>;
+}
+
+export interface PgLeasedConnection extends PgConnection {
+  release(destroy?: boolean): void;
+}
+
+export interface PgDriver {
+  connect(): Promise<PgLeasedConnection>;
+  query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PgQueryResult<TRow>>;
+  close(): Promise<void>;
+}
+
+export interface PgDriverConfig {
+  readonly connectionString: string;
+  readonly max?: number;
+  readonly applicationName?: string;
+  readonly idleTimeoutMillis?: number;
+  readonly connectionTimeoutMillis?: number;
+}
+
+/**
+ * Per-pool raw-text parser config: preserves lossless wire text for every OID
+ * (avoiding JS Date microsecond truncation and int8 precision loss) without ever
+ * mutating `pg.types.setTypeParser`.
+ */
+const RAW_TEXT_PG_TYPES: pg.CustomTypesConfig = {
+  getTypeParser: (_oid, format) => {
+    if (format === "binary") {
+      return ((val: Buffer) => val) as unknown as (val: string) => unknown;
+    }
+    return (val: string) => val;
+  },
+};
+
+function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: string): void {
+  if (params === undefined) {
+    return;
+  }
+  for (let i = 0; i < params.length; i += 1) {
+    if (params[i] === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNDEFINED_PARAM",
+        `Bind parameter $${i + 1} is undefined in SQL: ${sql.slice(0, 160)}`,
+        {
+          remediation:
+            "Omit optional properties before compilation or pass SQL null explicitly; never bind JS undefined.",
+        },
+      );
+    }
+  }
+}
+
+export function createPgDriver(config: PgDriverConfig): PgDriver {
+  const poolConfig: pg.PoolConfig = {
+    connectionString: config.connectionString,
+    types: RAW_TEXT_PG_TYPES,
+  };
+  if (config.max !== undefined) {
+    poolConfig.max = config.max;
+  }
+  if (config.applicationName !== undefined) {
+    poolConfig.application_name = config.applicationName;
+  }
+  if (config.idleTimeoutMillis !== undefined) {
+    poolConfig.idleTimeoutMillis = config.idleTimeoutMillis;
+  }
+  if (config.connectionTimeoutMillis !== undefined) {
+    poolConfig.connectionTimeoutMillis = config.connectionTimeoutMillis;
+  }
+
+  const pool = new pg.Pool(poolConfig);
+  // Prevent unhandled EventEmitter errors on idle client disconnects / FATAL timeouts.
+  pool.on("error", () => {});
+
+  return {
+    async connect(): Promise<PgLeasedConnection> {
+      const client = await pool.connect();
+      // Swallow asynchronous backend-termination errors (e.g. 25P03/25P04 FATAL)
+      // because the active query promise surfaces them directly to the caller.
+      const onClientError = (): void => {};
+      client.on("error", onClientError);
+
+      let released = false;
+      return {
+        async query<TRow = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ): Promise<PgQueryResult<TRow>> {
+          if (released) {
+            throw new PgCanonInvariantError(
+              "PGCANON_RELEASED_CONNECTION",
+              "Attempted to execute SQL on an already released PgLeasedConnection.",
+            );
+          }
+          assertNoUndefinedParams(params, sql);
+          const result = await client.query(sql, params === undefined ? undefined : [...params]);
+          return {
+            rows: result.rows as readonly TRow[],
+            rowCount: result.rowCount,
+          };
+        },
+        release(destroy = false): void {
+          if (released) {
+            return;
+          }
+          released = true;
+          client.off("error", onClientError);
+          client.release(destroy);
+        },
+      };
+    },
+
+    async query<TRow = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<PgQueryResult<TRow>> {
+      assertNoUndefinedParams(params, sql);
+      const result = await pool.query(sql, params === undefined ? undefined : [...params]);
+      return {
+        rows: result.rows as readonly TRow[],
+        rowCount: result.rowCount,
+      };
+    },
+
+    async close(): Promise<void> {
+      await pool.end();
+    },
+  };
+}

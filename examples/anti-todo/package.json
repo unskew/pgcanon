@@ -1,0 +1,13 @@
+{
+  "name": "@pgcanon/example-anti-todo",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@pgcanon/kernel": "workspace:*"
+  }
+}

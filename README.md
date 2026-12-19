@@ -30,5 +30,5 @@ The dominant ORM mental model fails because it pretends a remote relational data
 
 ## Status
 
-**Current phase:** Pre-Iteration 0a (North Star, PG 18+ ontology spec, house style, and iteration plan finalized after two rounds of independent architectural audits).
-**Next milestone:** Iteration 0a — PG 18+ role bootstrap, RLS policy matrix, entry/retention/bootstrap definers, W0/W1/R3/R5 SQL oracles, cloned template-DB harness (`STRATEGY FILE_COPY`), and catalog self-tests.
+**Current phase:** Iteration 0a complete — pnpm/TS/Biome/Vitest workspace, thin `PgDriver` port (per-pool raw-text `types`, zero global `setTypeParser`), PG 18+ `STRATEGY FILE_COPY` (`file_copy_method = clone`) template-DB harness, 8-role security DDL + permissive/`AS RESTRICTIVE` RLS matrix, `R3`/`R5`/`W0`/`W1`/`W2` PG 18 SQL oracles, catalog self-tests, and deterministic `pg_blocking_pids()` concurrency + negative-control + 50-worker burst suites verified live on PostgreSQL 18.7.
+**Next milestone:** Iteration 0b — Ledger, proposals, `command_receipts`, remaining 7 oracles (`R1`, `R2`, `R4`, `W3`, `W4`, `W5`, `W6`), PG 18 `MERGE` vs. 3-step `EXPLAIN` verification, canonical `bigint`/`PgInstant` probes, and PgBouncer transaction-mode lane.
