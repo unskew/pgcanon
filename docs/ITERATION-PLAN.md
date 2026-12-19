@@ -1,16 +1,16 @@
-# Iteration Plan (Iterations 0–5)
+# Iteration Plan (Iterations 0a/0b–5)
 
-`pgcanon` is built in **six vertical slices (Iterations 0–5)** targeting **PostgreSQL 18+**, designed to retire technical risk early, verify every claim against real multi-connection PostgreSQL, and keep every module compact and readable.
+`pgcanon` is built in **seven vertical slices (Iterations 0a, 0b, and 1–5)** targeting **PostgreSQL 18+**, designed to retire technical risk early, verify every claim against real multi-connection PostgreSQL, and keep every module compact and readable.
 
 ---
 
 ## Toolchain & Verification Strategy
 
-- **Language & Runtime:** TypeScript (strict ESM, Node 24+, `pnpm` workspaces, `vitest`, `biome`).
+- **Language & Runtime:** TypeScript (strict ESM, Node 24+, `pnpm` workspaces, `vitest`, `biome`). Kernel carries zero runtime validation dependency (Standard Schema is type-only).
 - **PostgreSQL 18+ Test Velocity (Single Authoritative Engine — No PGlite):**
-  - **Pure unit & compiler loop (<1ms):** `lockedTransition.decide()` unit tests, codec unit tests, and pure `.sql` golden snapshots with zero DB connection.
-  - **Fast real-Postgres integration (`CREATE DATABASE ... TEMPLATE` clones):** One migrated template DB per test run (with `migrator`, `app_web`, `app_worker`, and `retention_owner` roles) cloned per worker/suite in milliseconds — giving real commits, real `now()` progression, real deferred constraints, real RLS/privileges, and zero `SET LOCAL` savepoint leakage. *(Savepoint `withTestRollback` is reserved strictly for read-only single-statement tests.)*
-  - **Deterministic Concurrency & Pooler Lane:** Deterministic 2-connection schedules synchronized via `pg_blocking_pids()` (with **negative controls** proving unanchored naive variants fail!), `pg_stat_database.deadlocks = 0` checks with retries **off**, 50-worker smoke bursts, realistic skewed-volume `EXPLAIN` plan checks under `app_web`, and a transaction-mode PgBouncer verification lane.
+  - **Pure unit & compiler loop (<1ms):** `lockedTransition.decide()` unit tests, canonical JSON & codec unit tests, and pure `.sql` golden snapshots with zero DB connection.
+  - **Fast real-Postgres integration (`CREATE DATABASE ... STRATEGY FILE_COPY`):** One migrated template DB per test run (disconnected before cloning, using PG 18 `file_copy_method = clone` on APFS, with distinct runtime and `NOLOGIN NOBYPASSRLS` definer roles) cloned per worker/suite — giving real commits, real `now()` progression, real deferred constraints, and zero `SET LOCAL` savepoint leakage. *(Savepoint `withTestRollback` is reserved strictly for read-only single-statement tests; throwaway clones handle non-transactional DDL plants like `CREATE INDEX CONCURRENTLY`.)*
+  - **Deterministic Concurrency & Pooler Lane:** Deterministic 2-connection schedules on **direct connections** synchronized via `pg_blocking_pids()` (with **negative controls** proving unanchored naive variants fail!), asserting **zero `40P01` client errors** (retries **off**), `pg_locks` non-blocking proof for `FOR SHARE`, 50-worker smoke bursts, realistic skewed-volume `EXPLAIN` checks under `app_web`, and a transaction-mode PgBouncer lane.
 
 ---
 
@@ -30,121 +30,126 @@ pgcanon/
 │   └── kernel/                 # Modular compiler core, thin PgDriver shell, verifySchema, emitCatalogGuards, codecs, testing helpers
 ├── examples/
 │   └── anti-todo/              # Iteration 0 PG 18 DDL, 12 SQL oracles, scenario port, pgcanon impl & torture suite
-└── rosetta/                    # Iteration 5 unbiased 4-way comparison (Classic ORM vs Drizzle+Triggers vs Raw pg vs pgcanon)
+└── rosetta/                    # Iteration 5 fair 3-tier, 4-way comparison (Classic ORM vs Drizzle+Triggers vs Raw pg vs pgcanon)
 ```
 
 ---
 
-## Iteration 0 — The "Anti-Todo" Domain, PG 18 DDL, SQL Oracles & Adversarial Harness
+## Iteration 0a — Roles, RLS Matrix, Envelopes, Tenancy/System Oracles & Harness
 
-**Goal:** Lock in every protocol decision and establish an executable ground-truth oracle on real PostgreSQL 18+ before writing compiler code.
+**Goal:** Prove the entire PostgreSQL 18+ security foundation, role separation, policy matrix, bootstrap/entry definers, and template-DB harness before adding financial/proposal complexity.
 
 **Deliverables:**
-1. **Protocol & Scenario Port Specification:**
-   - Typed 12-operation scenario port (`R1–R5`, `W0–W6`) shared identically by the SQL oracles and all Iteration 5 Rosetta baselines (the Iteration 0 oracle driver becomes `rosetta/raw-pg`).
-   - Settled envelope functions (`app.current_tenant_id()`, `app.current_user_id()`, `app.current_token_hash()`, `app.enter_tenant_user()`, `SECURITY DEFINER` `app.enter_tenant_system()`, `retention_owner` retention definer).
-2. **Complete PostgreSQL 18+ DDL (`migrations/`):**
-   - Role bootstrap (`migrator` `BYPASSRLS`, `app_web` `NOBYPASSRLS`, `app_worker` `NOBYPASSRLS`, `retention_owner` `NOLOGIN`).
-   - All 16 tables across all 5 scopes (`tenant`, `principal`, `system`, `sink`, `global`) and 5 lifecycles (`mutable`, `softArchivable`, `appendOnly`, `appendOnlyWithRetention`, `queue`), using `uuidv7()` keys and tenant-composite FKs.
-   - Complete DB-authoritative invariants: `AS RESTRICTIVE` + bridge/token RLS policies, `app_forbid_mutation()` + retention triggers, state-machine triggers (`ERRCODE = '23514'`), counter-on-anchor `CHECK`s (`tenants.owner_count`, `proposals.credited_minor`), statement-level `AFTER INSERT REFERENCING NEW TABLE` ledger zero-sum + `entry_count` trigger, `DEFERRABLE` unique on `(tenant_id, proposal_id, position)`, required composite/partial indexes, and `security_invoker = true` view (`proposal_credit_balances`).
-3. **Cloned Template-DB Test Harness & `seedScenario` Builders** (needed from Day 1, not deferred to Iteration 4).
-4. **Hand-written ideal PG 18 SQL oracles** (using raw-text codecs, `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING`, `RETURNING OLD/NEW`, advisory-locked receipts) for all **12 scenarios (`R1–R5`, `W0–W6`)**.
-5. **Adversarial, Codec, Plan & Deterministic Concurrency Suite:**
-   - Read + write-side FK/unique cross-tenant enumeration probes.
-   - Role-tier isolation probes (`app_web` attempting `set_config` escalation into `system` tables, `system_access_log`, or retention).
-   - Symmetric lossless `bigint > 2^53 - 1` and microsecond `PgInstant` (including same-millisecond keyset pagination!) codec probes.
-   - Deterministic 2-connection concurrency schedules (`pg_blocking_pids()`) + **negative controls** (proving naive unanchored variants fail) + `pg_stat_database.deadlocks = 0` (retries off) + 50-worker smoke bursts (covering 3-owner W1, W2, W3 lock ordering + `FOR SHARE`, W4 vs. W6 credit cap/total lowering, W5 concurrent different-batch seals, W6 OCC `StaleVersion` + position swap + foreign line-id injection).
-   - Realistic skewed-volume `EXPLAIN` plan assertions under `app_web` (both `force_custom_plan` and `force_generic_plan`) + transaction-mode PgBouncer GUC-leak lane.
+1. Workspace bootstrap (`pnpm`, `tsconfig.base.json`, `vitest`, `biome`, `pg`) + cloned PostgreSQL 18+ template-DB harness (`STRATEGY FILE_COPY` + `seedScenario` + deterministic 2-connection `pg_blocking_pids()` helper).
+2. **Role & Security DDL (`0001_roles_and_helpers.sql`, `0002_tenancy_and_system.sql`):**
+   - Full role bootstrap (`migrator`, `app_web`, `app_worker`, `invariant_owner`, `audit_writer`, `retention_owner`, `purge_owner`, `search_owner`), `ALTER DEFAULT PRIVILEGES ... REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`, and `ALTER ROLE ... SET` session/timeout pinning.
+   - Tables: `currencies` (`global`), `users` (`principal`), `tenants` (`owner_count CHECK (>= 0)` + `DEFERRABLE INITIALLY IMMEDIATE` `tenants_last_owner` trigger), `tenant_members`, `tenant_invitations`, `system_access_log` (`appendOnlyWithRetention`), `outbox_messages` (`sink`/`queue`), `webhook_events` (`system`/`appendOnlyWithRetention`).
+   - Complete permissive-paths + `AS RESTRICTIVE` `scope_kind` policy matrix, `app.enter_user()`, `app.enter_tenant_user()`, `app.enter_tenant_system()` + `app.system_entry_proven()`, `app.enter_invitation()`, `app.create_tenant()`, retention definers, and `app.forbid_mutation()`.
+3. **Hand-written PG 18 SQL oracles for `R3`, `R5`, `W0`, `W1`, `W2`** + hand-run catalog self-tests (proving public `EXECUTE` revocation, role isolation, `system_entry_proven()`, `42P17` recursion freedom, `tenants_last_owner` bootstrap/race, and W1 3-owner pre-locked anchor race + negative control).
 
 **Exit Criteria:**
-- All 12 hand-written PG 18 SQL oracles pass the full functional, security, codec, plan-property, PgBouncer, and deterministic concurrency suite (and every negative control reliably fails its unanchored variant).
+- `R3`, `R5`, `W0`, `W1`, and `W2` pass all functional, role-escalation, `system_entry_proven`, and deterministic 2-connection concurrency + negative-control probes on real PostgreSQL 18+.
+
+---
+
+## Iteration 0b — Ledger, Proposals, `MERGE`, Codecs, `EXPLAIN` & PgBouncer Lane
+
+**Goal:** Complete the remaining 7 oracles (`R1`, `R2`, `R4`, `W3`, `W4`, `W5`, `W6`), verify every PG 18+ mechanic empirically (especially `MERGE` cost, canonical `PgInstant`, `search_owner` plans, and FATAL timeouts under PgBouncer), and lock the 12-scenario Rosetta port.
+
+**Deliverables:**
+1. **Ledger & Proposals DDL (`0003_ledger_and_receipts.sql`, `0004_proposals_and_credits.sql`):**
+   - `ledger_accounts` (`softArchivable` + archived-parent child trigger), `ledger_transactions` (deferred `entry_count` trigger + `num_nonnulls`), `ledger_entries` (statement-level `REFERENCING NEW TABLE` zero-sum trigger + composite currency FK), `command_receipts` (`appendOnlyWithRetention`, `UNIQUE NULLS NOT DISTINCT`, scope-polymorphic policy), `proposals` (`credited_minor CHECK (<= total_minor)` via `invariant_owner` + `states` freeze trigger), `proposal_lines` (`DEFERRABLE INITIALLY IMMEDIATE` position unique), `export_batches`, `credit_adjustments` (`(tenant_id, proposal_id, supersedes_id)` FK), `export_batch_items`, plus `app.enter_share_token()`.
+2. **Typed 12-scenario port** (`examples/anti-todo/port.ts`) shared identically by the SQL oracles (`rosetta/raw-pg`) and all Iteration 5 baselines, plus the remaining 7 hand-written PG 18 SQL oracles (`R1`, `R2`, `R4`, `W3`, `W4`, `W5`, `W6`).
+3. **Empirical PG 18 verification probes:**
+   - Canonical `PgInstant` (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) + large `bigint > 2^53 - 1` + same-ms keyset cursor probes.
+   - `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.tenant_id = $t AND t.proposal_id = $p THEN DELETE` `EXPLAIN` cost vs. 3-step `DELETE` + `UPDATE ... FROM unnest` + `INSERT` under realistic volume (locking in the winning pattern for Iteration 3!).
+   - Skewed-volume `EXPLAIN` under `app_web` (both `force_custom_plan` and `force_generic_plan`) + `search_owner` R4 search probe.
+   - Deterministic 2-connection schedules + negative controls for W3 (`FOR SHARE` verified via `pg_locks` + reverse-order lock pairs + zero-leg header rejection), W4 vs. W6 (`draft | sent` credit cap vs. `total_minor` reduction), W5 (concurrent different-batch seals), W6 (OCC `StaleVersion`, position swap, foreign line-id injection, empty patch), and `REPEATABLE READ` isolation-override probe.
+   - Transaction-mode PgBouncer lane testing GUC non-leakage and FATAL timeout (`25P03`/`25P04`) surfacing.
+
+**Exit Criteria:**
+- All 12 scenarios (`R1–R5`, `W0–W6`) and every adversarial, codec, `EXPLAIN`, PgBouncer, and deterministic concurrency (+ negative-control) probe pass 100% green on PostgreSQL 18+.
 
 ---
 
 ## Iteration 1 — `Graph`, DB-Authoritative Invariants, Scopes, `emitCatalogGuards` & `verifySchema`
 
-**Goal:** Prove fail-closed schema governance, two-phase composable `Graph`, distinct role tiers, idempotent guard generation, and deep catalog verification.
+**Goal:** Prove fail-closed schema governance, two-phase composable `Graph`, distinct role tiers, catalog-diffed guard emission, and deep PG 18 catalog verification.
 
 **Deliverables:**
-1. Two-phase composable `defineGraph(tables).relations(...).invariants(...).policies(...)` supporting named relations, all 5 scopes, all 5 lifecycles, type-level `visibleTo`, `sensitive`, named constraints (with `deferrable` flag), index contracts, declarative `states`, counter-on-anchor `CHECK` invariants, and aggregate footprints.
-2. Pure immutable scope descriptors (`asUser`, `asTenant`, `asSystem`, `asInvitationToken`, `asShareToken`) branded via a module-private `WeakSet`, plus the thin ~25-line `PgDriver` port (with default `pg` adapter using per-pool raw-text `types` overrides).
-3. Idempotent `emitCatalogGuards(graph)` generating `AS RESTRICTIVE` + bridge/token RLS policies, role grants, `appendOnly`/retention triggers, state-machine and counter-on-anchor triggers, and `COMMENT ON TABLE` metadata — verified to match Iteration 0's hand-written guard DDL semantically.
-4. Hardened `verifySchema(clientOrPool, graph, { mode: "exact" | "compatible" })` checking every catalog security and integrity class (exact deparsed policies, `tgenabled IN ('O','A')`, `indisvalid AND indisready` + index defs, `convalidated` + PG 18 `conenforced` + `contype = 'n'`, tenant-composite FKs + `confdeltype`, `has_table_privilege`/`has_any_column_privilege`, `relowner`, `rolbypassrls`, schema `CREATE`, `SECURITY DEFINER` `search_path`, `pg_class.reloptions` `security_invoker`, partitions, no tenant matviews) with actionable remediation SQL diagnostics.
-5. Comprehensive planted-violation self-tests (via `verifySchema(client, ...)` inside rolled-back transactions) proving every weakened-schema class fails `exact`, while expand-migration nullable/defaulted columns and ungranted RLS tables pass `compatible`.
+1. Two-phase composable `defineGraph(tables).relations(...).invariants(...).policies(...)` supporting named relations, all 5 scopes separated from per-table role grant matrices, all 5 lifecycles, type-level `visibleTo`, `sensitive`, named constraints (`deferrable` + trigger-declared constraint registry), index contracts, declarative `states`, counter-on-anchor invariants (with derived read-side predicates + recompute SQL), and aggregate footprints.
+2. Pure immutable scope descriptors (`asUser`, `asTenant`, `asSystem`, `asShareToken`, `asUser(u).withInvitation(token)`) branded via a module-private `WeakSet`, plus the thin ~25-line `PgDriver` port (shipping default `pg` adapter with per-pool raw-text `types` overrides).
+3. Lock-safe, catalog-diffed `emitCatalogGuards(graph)` (`lock_timeout`, `ALTER POLICY` where possible, 1 table per tx, `COMMENT ON TABLE`, full permissive/`AS RESTRICTIVE` matrix, role grants, `REVOKE EXECUTE FROM PUBLIC`, triggers) matching Iteration 0a/0b guards semantically.
+4. Deep `verifySchema(clientOrPool, graph, { mode: "exact" | "compatible" })` running under `SET LOCAL search_path = pg_catalog` against a fresh PG 18 template reference, verifying every security and integrity class (complete policy matrix, `has_table_privilege`/`has_any_column_privilege`/`has_function_privilege`, `pg_default_acl`, `pg_parameter_acl`, `pg_get_acl()`, `tgenabled IN ('O','A')`, `indisvalid AND indisready`, `convalidated` + PG 18 `conenforced` + `contype = 'n'`, tenant PKs `(tenant_id, id)` + composite FKs + `confdeltype`, `ALTER ROLE ... SET`, `SECURITY DEFINER` `pg_temp`-last `search_path`, `pg_class.reloptions` `security_invoker`, partitions, no tenant matviews, extension/temp exclusions) with actionable remediation SQL.
+5. Comprehensive planted-violation self-tests (rolled-back `verifySchema(client, ...)` plus throwaway clones for `CREATE INDEX CONCURRENTLY`), plus synthetic 200-table graph `tsc --extendedDiagnostics` benchmark (`<= 250k` instantiations / `<= 2.5s`).
 
 **Exit Criteria:**
-- Zero entity classes; `emitCatalogGuards(graph)` reproduces Iteration 0's full security/lifecycle/invariant catalog cleanly and passes `verifySchema(pool, graph, { mode: "exact" })`.
-- Every planted violation class fails with actionable remediation diagnostics; synthetic 200-table graph meets the `tsc --extendedDiagnostics` type-instantiation budget.
+- Zero entity classes; `emitCatalogGuards(graph)` reproduces Iteration 0's full catalog and passes `verifySchema(pool, graph, { mode: "exact" })`; every planted violation fails with remediation SQL; expand-migration nullable/defaulted columns and ungranted RLS tables pass `mode: "compatible"`.
 
 ---
 
-## Iteration 2 — `Projection` Compiler (Nested Read Algebra, Symmetric Codecs & Batched Strategy)
+## Iteration 2 — `Projection` Compiler (Nested Read Algebra, Canonical Codecs, `batched` & `runAll`)
 
-**Goal:** Prove single-query `lateral` (`json_agg`) and opt-in `batched` reads in `BEGIN READ ONLY`, lossless symmetric codecs + `.toWire()`, column visibility, and realistic planner behavior.
+**Goal:** Prove `lateral` (`json_agg`) and `batched` reads, declarative `runAll`, canonical lossless codecs + `.toWire()`, 2-layer `visibleTo`, and realistic planner behavior.
 
 **Deliverables:**
-1. Compact typed expression AST (`eq`, `neq`, `gt`, `lt`, `in`/`any`, `and`, `or`, `not`, `isNull`, `exists`, aggregates) + `expr.sql(codec)` (explicit codec required, never untyped `sql<T>`).
-2. Whitelist symmetric codec system (`bigint`, microsecond `PgInstant`, `PgNumeric`, `count({ as: "number" })`, honest `sum(bigint)` codec, `encode` for JSONB arrays, auto-derived `.toWire()`).
+1. Compact typed expression AST + `expr.sql(codec)` (explicit codec required, never untyped `sql<T>`).
+2. Whitelist canonical codec pipeline: `to_char(... 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')` `PgInstant` (identical top-level & nested), `bigint`, `PgNumeric`, `count({ as: "number" })`, `count(*)::text` in JSON, honest `sum(bigint)` codec, `encode` for JSONB arrays, and auto-derived `.toWire()`/`.fromWire()`.
 3. `defineProjection` compiling per call (zero `Proxy`, full Standard Schema support, `$n::type` casts everywhere) to:
-   - `strategy: "lateral"` (default): root-limited subquery first → `LEFT JOIN LATERAL` + `json_agg` (splitting > 100 args cleanly), `INNER JOIN` vs `LEFT JOIN` sound `one` nullability.
-   - `strategy: "batched"` (opt-in): 1 root query + 1 `= ANY($ids)` per child branch stitched through the same decoders.
-4. Automatic `readPolicy` weaving at every level, `softArchivable` weaving on root and `many` (preserving `one` historical targets unless opted out), and 2-layer `visibleTo` enforcement (blocking gated columns from `WHERE`/`ORDER BY`/`GROUP BY`/aggregates/cursors/unmasked selects).
-5. `run(projection, scope, params)` in `BEGIN READ ONLY` + `withReadSnapshot(scope, fn)` (`REPEATABLE READ READ ONLY`), composable dynamic filters, and lossless microsecond / `uuidv7()` keyset pagination (handling nullable & mixed-direction sort keys).
+   - `strategy: "lateral"` (`BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`, or `READ WRITE` on primary for audited `asSystem` reads): root-limited subquery first → `LEFT JOIN LATERAL` + `coalesce(json_agg(... ORDER BY ...), '[]')`, `to_json(subselect)` for wide objects (> 50 fields), sound `INNER JOIN` vs `LEFT JOIN` on `one`.
+   - `strategy: "batched"` (`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`): 1 root query + 1 `= ANY($ids)` per child branch stitched through the same codecs.
+4. `run(projection, scope, params, { minLsn? })` + declarative **`runAll(scope, { a: p1, b: p2 })`** (`REPEATABLE READ READ ONLY`), automatic `40001` read retry, typed operational read failures, `readPolicy` + `softArchivable` (root & `many`) weaving, `visibleTo` enforcement (authorized roles may filter/sort/aggregate; unauthorized roles blocked everywhere outside SQL-masked selects), and lossless microsecond keyset pagination.
 
 **Exit Criteria:**
-- All 5 read scenarios (`R1–R5`) match Iteration 0 oracle results over generated datasets, pass golden `.sql` compiler snapshots, meet `envelope` + `body` round-trip budgets, pass all nested tenant-leak / soft-archive / `visibleTo` / same-ms keyset / large-`bigint` codec probes, and pass skewed-volume `EXPLAIN` plan assertions under `app_web` (including explicit non-`LEAKPROOF` search handling).
+- All 5 read scenarios (`R1–R5`) match Iteration 0 oracle results over generated datasets, pass golden `.sql` snapshots, pass nested tenant-leak / soft-archive / `visibleTo` / same-ms keyset / large-`bigint` probes, and pass skewed-volume `EXPLAIN` assertions under `app_web` (including `search_owner` R4 search).
 
 ---
 
-## Iteration 3 — Operation-Owned `Transition` Compiler (`sqlTransition`, `lockedTransition`, Receipts, OCC & PG 18 `MERGE`)
+## Iteration 3 — Operation-Owned `Transition` Compiler (`sqlTransition`, `lockedTransition`, Receipts, OCC & `MERGE`)
 
-**Goal:** Prove the complete write algebra — operation-owned transactions, DB-authoritative invariants, advisory-locked receipts, OCC + PG 18 `MERGE` draft edits, bulk `unnest` writes, and `apply` / `can` / `canApply` / `preview`.
+**Goal:** Prove the complete write algebra — operation-owned transactions, fixed statement order, DB-authoritative invariants, advisory-locked receipts, OCC + scoped `MERGE` (or 3-step) draft edits, `unnest` bulk writes, and `apply` / `can` / `canApply` / `preview`.
 
 **Deliverables:**
-1. **Operation-owned executor:** `apply`, `can` (availability guards, `BEGIN READ ONLY`), `canApply` (full input + guards, `BEGIN READ ONLY`), `preview` (`SAVEPOINT` + `SET CONSTRAINTS ALL IMMEDIATE` + `lock_timeout` + skips receipt insert), `atomic(scope, [...])`, and traced `unsafeSql(scope, sql, codec)` — with default timeouts (`lock_timeout`, `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout`), bounded `40001`/`40P01` retries from `BEGIN`, and typed operational rejections (`Contended`, `TimedOut`, `CommitUnknown`).
-2. **`sqlTransition`:** Row-local 4-stage writable CTE (`FOR NO KEY UPDATE` default, `RETURNING OLD/NEW`, re-deriving actor role inside the locked statement), anchored aggregate path (`BEGIN ISOLATION LEVEL READ COMMITTED` + `scopeLock` or advisory anchor), and `unnest(...)` bulk transitions (supporting W5 directly in Iteration 3).
-3. **`lockedTransition`:** FK/anchor topological lock ordering (`ORDER BY key COLLATE "C"`, supporting `forNoKeyUpdate`, `forUpdate`, `forShare`, `forKeyShare`, `nowait`, `skipLocked`, forbidding locks on `appendOnly`), under-lock `Projection`, pure deterministic `decide({ state, input, actor, now, newId })`, and atomic effect commit.
-4. **OCC (`StaleVersion`), patch semantics & PG 18 `MERGE` reconciliation:** Runtime `undefined`-omit (asserting zero `undefined` params), optional stable-text `CASE` patch SQL, `version` CAS, and scoped `MERGE ... WHEN NOT MATCHED BY SOURCE THEN DELETE ... RETURNING` for W6.
-5. **Advisory-locked Idempotency (`Applied | Replayed | IdempotencyConflict`, applied-only, principal-scoped default + shared opt-in)** + **Verified `onConstraint` mapping** (statement-time + commit-time) + **Compiler AST assertions** (`appendOnly` write/lock ban, `visibleTo` leak ban, 63-byte alias check, `$n::type` check).
+1. **Operation-owned executor:** Pre-`BEGIN` input validation, fixed phase order (entry returning `now` → advisory idempotency lock(s) → receipt lookup → anchor pre-locks → dedicated `SELECT ... ORDER BY ... FOR ...` row locks → body/effects → receipt insert → `COMMIT` returning `commitLsn`), phase-aware socket/FATAL timeout handling (`57014`/`25P03`/`25P04` → `TimedOut`, pre-commit drop → retry, post-commit drop → `CommitUnknown`), bounded `40001`/`40P01` retries, `atomic(scope, [...])` with lock hoisting, and traced `unsafeSql(scope, sql, codec)`.
+2. **`sqlTransition` & `lockedTransition`:** Lock strength derived from `Graph` unique indexes (`FOR NO KEY UPDATE` default, `FOR SHARE` / opt-in `pg_advisory_xact_lock_shared` for hot rows, `FOR NO KEY UPDATE SKIP LOCKED` for queues), FK-topological lock order (`COLLATE "C"` on text keys only), mandatory anchor pre-lock for counter-covered tables, PG 18 `RETURNING OLD/NEW`, `unnest(...)` bulk transitions (W5), pure deterministic `decide({ state, input, actor, now, newId })`, and zero `RETURNING` on `sink` inserts.
+3. **OCC (`StaleVersion`), patch semantics & W6 child reconciliation:** `version: integer` CAS, runtime `undefined`-omit (asserting zero `undefined` params, empty-patch defined, optional stable-text `CASE` SQL), scoped PG 18 `MERGE` (or 3-step per Iteration 0b `EXPLAIN` verdict) + `DEFERRABLE INITIALLY IMMEDIATE` position unique.
+4. **Advisory-locked Applied-Only Receipts** (principal-scoped default + shared opt-in, codec-backed `Transition` output shape, `fingerprint_version` + `outcome_schema_version`) + **Verified `onConstraint` mapping** (statement-time + commit-time + trigger-declared registry + `42501` → `Forbidden`) + **Derived verbs:** `apply`, `can` (derived counter predicates, no locks, `READ ONLY`), `canApply`, and `preview` (`BEGIN ... ROLLBACK`, `pg_try_advisory_xact_lock`, `SET CONSTRAINTS ALL IMMEDIATE`).
 
 **Exit Criteria:**
-- All 7 write scenarios (`W0–W6`) match Iteration 0 oracle behavior, pass all deterministic 2-connection schedules + negative controls + 50-worker bursts + `pg_stat_database.deadlocks = 0` (retries off), pass `onConstraint` + `StaleVersion` + `IdempotencyConflict` + PG 18 `MERGE` swap/hijack probes, and satisfy the scoped `can` / `canApply` / `preview` / `apply` agreement contract.
-- Static TS + compiler AST tests confirm `update`/`delete`/`ON CONFLICT DO UPDATE`/`MERGE`/row-lock cannot target `appendOnly` or `appendOnlyWithRetention` tables.
+- All 7 write scenarios (`W0–W6`) match Iteration 0 oracle behavior, pass all deterministic 2-connection schedules + negative controls + 50-worker smoke bursts + zero `40P01` client errors (retries off) + `pg_locks` checks, satisfy the `can`/`canApply`/`preview`/`apply` contract, and fail compile-time + AST assertions on any `appendOnly` mutation/lock or `sink` `RETURNING`.
 
 ---
 
-## Iteration 4 — Combinators, Observability, `libpg_query` Checks & Readability Audit
+## Iteration 4 — Combinators, Observability, `libpg_query` Checks & Ergonomics Audit
 
-**Goal:** Round out day-to-day ergonomic composition, operational observability, and compiler-core readability.
+**Goal:** Round out ergonomic composition, operational observability, and compiler-core readability.
 
 **Deliverables:**
-1. Reusable policy, filter, and guard combinators + generalized bulk-transition helpers (per-row vs. atomic all-or-nothing outcomes) + `queue` claiming (`FOR UPDATE SKIP LOCKED`) and `pg_logical_emit_message` helpers.
-2. Observability & diagnostics polish: `/* pgcanon:op=... */` SQL attribution, `SET LOCAL application_name`, `sensitive: true` trace redaction, structured `envelopeRoundTrips` vs. `bodyRoundTrips` tracing, `explain()` helper, and optional `libpg_query` structural validation for `expr.sql(codec)` fragments.
-3. Optional `scaffoldGraph(pool)` one-off source generator for existing Postgres databases (writes readable TS source, never runtime codegen).
-4. Per-module readability & type-performance audit (`tsc --extendedDiagnostics` on 200-table synthetic graph, golden `.sql` snapshot review).
+1. Reusable policy, filter, and guard combinators + generalized bulk-transition helpers + `queue` lease-claiming helpers (`available_at` lease committed before delivery I/O) + pure `decide()` dry-run helper for UIs.
+2. Observability & diagnostics polish: `/* pgcanon:op=... */` attribution, `SET LOCAL application_name`, `sensitive: true` trace redaction, structured `envelopeRoundTrips` vs. `bodyRoundTrips` tracing, `explain()` helper, and optional `libpg_query` structural validation for `expr.sql(codec)` fragments.
+3. Optional `scaffoldGraph(pool)` one-off source generator for existing Postgres databases (emits readable TS source, never runtime codegen).
+4. Per-module readability & 200-table `tsc --extendedDiagnostics` type-performance audit.
 
 **Exit Criteria:**
-- Pure `decide()` tests run in <1ms; cloned template-DB integration tests run fast with zero repository mocks; every trace redacts `sensitive` params; every emitted SQL query passes formatting, alias-length, and semantic-name snapshot tests.
+- Pure `decide()` tests run in <1ms; template-DB integration tests run cleanly with zero repository mocks; traces redact all `sensitive` params; every emitted SQL query passes golden snapshot, alias-length, and semantic-name assertions.
 
 ---
 
-## Iteration 5 — Unbiased 4-Way Rosetta Suite & Publication
+## Iteration 5 — Fair 3-Tier, 4-Way Rosetta Suite & Publication
 
-**Goal:** Prove the ontology's value without strawmen by requiring **every** baseline to pass the exact same adversarial PostgreSQL 18+ suite and measuring real cost-to-pass.
+**Goal:** Prove the ontology's value without strawmen by requiring **every** baseline to pass the exact same black-box PostgreSQL 18+ suite and measuring real cost-to-pass.
 
 **Deliverables:**
-1. **Four implementations of the exact same 12-scenario port (`R1–R5`, `W0–W6`)** running the identical functional, security, codec, PgBouncer, and deterministic concurrency suite:
-   - `rosetta/classic-orm` — A named, idiomatic Entity-Graph ORM (e.g., Prisma or TypeORM) given every fair chance to pass the exact same rubric.
+1. **Four implementations of the exact same 12-scenario port (`R1–R5`, `W0–W6`)**, all given equal access to the shared role/RLS/trigger SQL migrations for fairness:
+   - `rosetta/classic-orm` — A named, idiomatic Entity-Graph ORM (e.g., Prisma or TypeORM).
    - `rosetta/drizzle-triggers` — Well-engineered **Drizzle + hand-written PL/pgSQL triggers + catalog meta-tests**.
    - `rosetta/raw-pg` — Clean hand-written `pg` SQL (the Iteration 0 oracle driver).
    - `rosetta/pgcanon` — Reference Kernel implementation.
-2. **Objective Comparison Report** comparing *cost-to-pass* across all four baselines:
-   - `envelope` + `body` round trips per scenario,
-   - lines of domain code + boilerplate/glue + SQL triggers + catalog meta-tests,
-   - number of places each invariant is stated (dual-enforcement count),
-   - which layer catches a planted deleted guard, renamed constraint, or leaked column,
-   - `EXPLAIN` buffer/plan parity under `app_web` and type-check latency.
-3. Finalized language-agnostic [ONTOLOGY.md](ONTOLOGY.md) + one-command `docker compose up` (PostgreSQL 18 + PgBouncer) verification runner.
+2. **3-Tier Test Partitioning:**
+   - *Tier 1 (All 4 Baselines):* Identical black-box functional, security, role-escalation, codec, PgBouncer, and deterministic concurrency (+ negative-control) probes through the 12-scenario port.
+   - *Tier 2 (Scored per Baseline Mechanism):* Catalog-drift, constraint-rename, and planted-violation probes documenting which layer catches each planted fault.
+   - *Tier 3 (`pgcanon`-Only):* Kernel compile-time/AST unit probes (excluded from cross-baseline pass/fail comparison).
+3. **Objective Cost-to-Pass Report:** `envelope` + `body` round trips, lines of domain + glue + trigger + meta-test code, number of places each invariant is authored, `EXPLAIN` plan/buffer parity under `app_web`, and type-check latency — plus finalized language-agnostic [ONTOLOGY.md](ONTOLOGY.md) and one-command `docker compose up` (PostgreSQL 18 + PgBouncer) runner.
 
 **Exit Criteria:**
-- Fresh clone + one command boots PostgreSQL 18 + PgBouncer and runs the full 4-way Rosetta suite cleanly with reproducible metrics.
+- Fresh clone + one command boots PostgreSQL 18 + PgBouncer and runs the complete 4-way Rosetta suite cleanly with reproducible metrics.

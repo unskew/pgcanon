@@ -16,26 +16,26 @@ What is *less* widely recognized is what happens **after** experienced teams gra
 Auditing real production-grade PostgreSQL repositories that already abandoned classic ORMs reveals the exact same brittle subsystems being hand-rolled over and over again:
 
 1. **Table Classification, Role Separation, Data Lifecycles & Catalog Meta-Tests**
-   - Every table must be classified (`tenant`, `principal`, `system`, `sink`, `global`), governed by an explicit mutation lifecycle (`mutable`, `softArchivable`, strictly `appendOnly`, `appendOnlyWithRetention`, or `queue` for outboxes), protected by real PostgreSQL roles + `RESTRICTIVE` RLS + tenant-composite FKs, and audited with hand-written CI meta-tests querying `pg_catalog`.
-   - Background work without a human user requires a separate database trust tier (`app_worker` + `SECURITY DEFINER` `enter_tenant()` writing `system_access_log`), while user entrypoints need anti-enumeration `404` guarantees across both reads and FK/unique writes.
+   - Every table must be classified (`tenant`, `principal`, `system`, `sink`, `global`), paired with explicit role grants and an explicit mutation lifecycle (`mutable`, `softArchivable`, strictly `appendOnly`, `appendOnlyWithRetention`, or `queue` for outboxes), protected by real PostgreSQL roles + permissive/`RESTRICTIVE` RLS matrices + tenant-composite PKs/FKs, and audited with hand-written CI meta-tests querying `pg_catalog`.
+   - Background work without a human user requires a separate database trust tier (`app_worker` + `SECURITY DEFINER` `app.enter_tenant_system()` writing `system_access_log` proven by `system_entry_proven()`), while user entrypoints need anti-enumeration `404` guarantees across both reads and FK/unique writes.
 
 2. **Dual-Enforced State Machines, Aggregate Invariants & Fragile Constraint Mapping**
    - Business invariants like *"never remove or demote the last owner"*, *"invitations transition linearly without reuse"*, *"proposals only edit in draft"*, or *"double-entry ledger transactions must balance per currency and stay sealed"* are written **twice**: once in TypeScript for typed domain errors, and again in hand-written PL/pgSQL triggers — where counting triggers often quietly inherit the very MVCC write-skew races they were meant to stop.
-   - Database constraint rejections (`23505`, `23503`, `23514`, `23P01`) are caught via scattered, unverified string-matching switches that silently regress into HTTP 500s when constraints are renamed.
+   - Database constraint rejections (`23505`, `23503`, `23514`) are caught via scattered, unverified string-matching switches that silently regress into HTTP 500s when constraints are renamed.
    - Even `preview` vs. `apply` logic has to be manually factored into shared wrappers so UI availability/previews and mutations do not drift apart.
 
 3. **Transaction Ownership, Concurrency, Lock Ordering & Draft-Edit Clobbering**
    - Callback-scoped transaction wrappers (`withTenant(fn)`) break down the moment an inner write hits a constraint error (`25P02` aborted transaction poisoning the rest of the callback), needs a `40001`/`40P01` retry from `BEGIN`, or triggers a commit-time deferred error.
-   - Preventing write skew and deadlocks forces repetitive imperative plumbing: anchor locks (`FOR NO KEY UPDATE`), read locks (`FOR SHARE`) to avoid serializing hot accounts, FK-topological lock ordering, `40001`/`40P01` retry loops, and optimistic concurrency (`StaleVersion`) + `undefined`-vs-`null` patch discipline on everyday draft edits.
+   - Preventing write skew and deadlocks forces repetitive imperative plumbing: anchor pre-locks (`FOR NO KEY UPDATE`), read locks (`FOR SHARE`) to avoid serializing hot accounts, FK-topological lock ordering, `40001`/`40P01` retry loops, and optimistic concurrency (`StaleVersion`) + `undefined`-vs-`null` patch discipline on everyday draft edits.
 
 4. **Idempotent Command Receipts & Append-Only Ledgers / Outboxes**
-   - Real financial and workflow mutations require concurrency-safe idempotency with canonical command fingerprinting (`Applied` | `Replayed` | `IdempotencyConflict`) that survives simultaneous duplicate requests under `READ COMMITTED`, preserves exact codecs on replay, scopes keys by principal, and expires cleanly under retention.
+   - Real financial and workflow mutations require concurrency-safe idempotency with canonical command fingerprinting (`Applied` | `Replayed` | `IdempotencyConflict`) that survives simultaneous duplicate requests under `READ COMMITTED`, restores exact codecs on replay, scopes keys by principal, and expires cleanly under retention.
 
 5. **Nested Projection Codecs, Planner Reality & No-Mock Testing Friction**
-   - Reaching for Postgres JSON aggregation without a unified codec layer silently corrupts `bigint > 2^53 - 1`, truncates `timestamptz` microseconds in JS `Date` (breaking `(created_at, id)` keyset cursors), crashes `JSON.stringify` at HTTP boundaries, and hides RLS non-`LEAKPROOF` index cliffs.
+   - Reaching for Postgres JSON aggregation without a unified canonical codec layer silently corrupts `bigint > 2^53 - 1`, emits mismatched timestamp formats top-level vs. nested (or truncates microseconds in JS `Date`, breaking `(created_at, id)` keyset cursors), crashes `JSON.stringify` at HTTP boundaries, and hides RLS non-`LEAKPROOF` index cliffs.
    - Single-transaction savepoint test wrappers freeze `now()`, skip deferred checks, and leak `SET LOCAL` across savepoints — while mocked repositories test nothing real.
 
-**Conclusion:** The post-ORM wave improved *query syntax*, not the *data-access ontology*. Reads became cleaner SQL builders, while **trust tiers, DB-authoritative invariants, transaction ownership, lock discipline, lossless codecs, lifecycles, and idempotent writes** remained ad-hoc imperative glue.
+**Conclusion:** The post-ORM wave improved *query syntax*, not the *data-access ontology*. Reads became cleaner SQL builders, while **trust tiers, DB-authoritative invariants, transaction ownership, lock discipline, canonical codecs, lifecycles, and idempotent writes** remained ad-hoc imperative glue.
 
 ---
 
@@ -62,10 +62,10 @@ Across the broader database landscape, three adjacent paths each captured part o
 
 Build a **legible, principled architectural replacement for OLTP data access on PostgreSQL 18+** proven by three tightly coupled artifacts:
 
-1. **A Language-Agnostic Ontology Specification** (`docs/ONTOLOGY.md`) establishing a concrete counter-vocabulary — **`Graph`** (with first-class invariants, scopes, and 5-state lifecycles), **`Projection`**, and **`Transition`** (operation-owned, two-tier, composable via `atomic`) — grounded in PostgreSQL 18+ as it actually works.
-2. **A Compact, Readable Reference Kernel in TypeScript** targeting vanilla PostgreSQL 18+: readable in an afternoon (governed by per-module readability budgets, quarantined type helpers, and a thin `PgDriver` port), zero codegen required for full structural return-type inference, emitting clean glass-box SQL.
-3. **An Unbiased "Anti-Todo" Rosetta Benchmark Suite** built on real-world multi-tenant, ledger, visibility-shaping, draft-edit OCC, and concurrency-sensitive workflows — requiring **every** baseline to pass the exact same adversarial, security, codec, and deterministic concurrency suite, then comparing real cost-to-pass across:
-   - a classic Entity-Graph ORM baseline (named, non-strawman),
+1. **A Language-Agnostic Ontology Specification** (`docs/ONTOLOGY.md`) establishing a concrete counter-vocabulary — **`Graph`** (with first-class invariants, scopes, grant matrices, and 5-state lifecycles), **`Projection`**, and **`Transition`** (operation-owned, two-tier, composable via `atomic`) — grounded in PostgreSQL 18+ as it actually works.
+2. **A Compact, Readable Reference Kernel in TypeScript** targeting vanilla PostgreSQL 18+: readable in an afternoon (governed by per-module readability budgets, quarantined type helpers, zero runtime validation deps, and a thin `PgDriver` port), zero codegen required for full structural return-type inference, emitting clean glass-box SQL.
+3. **A Fair, Unbiased 3-Tier "Anti-Todo" Rosetta Benchmark Suite** built on real-world multi-tenant, ledger, visibility-shaping, draft-edit OCC, and concurrency-sensitive workflows — requiring **every** baseline (given equal access to the shared role/RLS SQL migrations) to pass the exact same black-box adversarial, security, codec, and deterministic concurrency suite, then comparing real cost-to-pass across:
+   - a named Entity-Graph ORM baseline (non-strawman),
    - a well-engineered **Drizzle + SQL triggers** baseline,
    - a raw `pg` SQL baseline (the Iteration 0 oracle runner),
    - and `pgcanon`.
@@ -73,7 +73,7 @@ Build a **legible, principled architectural replacement for OLTP data access on 
 ### Target Host Language & Test Velocity
 - **Primary Reference Kernel:** TypeScript (strict ESM, zero-codegen structural type inference for ephemeral `Projection` shapes and discriminated-union `Transition` outcomes).
 - **Portability:** The ontology, catalog metadata (`COMMENT ON TABLE`), and SQL compilation rules are strictly language-agnostic so Go (`pgx`), Rust (`sqlx`), or Python ports can implement the exact same spec and pass the exact same PostgreSQL test suite.
-- **Real-PostgreSQL 18+ Verification:** Fast local isolation via **`CREATE DATABASE ... TEMPLATE` clones** on real PostgreSQL 18+ (distinct `migrator`, `app_web`, `app_worker`, and `retention_owner` roles; no PGlite), paired with deterministic 2-connection concurrency schedules (`pg_blocking_pids()`), negative controls proving unanchored variants fail, 50-worker smoke bursts, and a transaction-mode PgBouncer test lane.
+- **Real-PostgreSQL 18+ Verification:** Fast local isolation via **`CREATE DATABASE ... STRATEGY FILE_COPY`** (using PG 18 `file_copy_method = clone` on APFS) against real PostgreSQL 18+ (distinct runtime and definer-owner roles; no PGlite), paired with deterministic 2-connection concurrency schedules (`pg_blocking_pids()` on direct connections), negative controls proving unanchored variants fail, 50-worker smoke bursts, and a transaction-mode PgBouncer test lane.
 
 ---
 
@@ -82,21 +82,24 @@ Build a **legible, principled architectural replacement for OLTP data access on 
 `pgcanon` succeeds if a senior PostgreSQL engineer can inspect the repo for 30 minutes and verify all seven claims against live PostgreSQL 18+:
 
 1. **Zero Entity Layer:** No mutable row classes, no identity map, no dirty tracking, no `save()`, no hand-written DTO layer.
-2. **Honest Defense-in-Depth (App + DB Roles + Deep `verifySchema`):** Distinct roles enforce unforgeable web/worker/audit/retention boundaries; `AS RESTRICTIVE` RLS + tenant-composite FKs prevent cross-tenant leaks across reads and writes; `verifySchema(clientOrPool, graph, { mode })` catches weakened policies, replica-only triggers, invalid concurrent indexes, renamed constraints, `NOT ENFORCED`/`NOT VALID` constraints, and privilege/ownership leaks — with rolling-deploy `compatible` mode that never crash-loops on harmless expand migrations.
-3. **DB-Authoritative Invariants (No Dual-Enforcement Drift):** State machines, counter-on-anchor `CHECK`s, composite FKs, statement-level `REFERENCING NEW TABLE` triggers, and footprint-checked anchors turn multi-row invariants into a single declaration in `Graph` verified across every writer (including raw SQL and cascades).
-4. **Operation-Owned Atomic Writes (Workflows AND Draft Edits):** Pure-SQL `sqlTransition`, compute-bearing `lockedTransition`, `atomic([...])`, and PG 18 `MERGE` draft edits with OCC (`StaleVersion`) + `undefined`-vs-`null` patch semantics own `BEGIN ... COMMIT`, bounded retries, timeout envelopes, verified `onConstraint` mapping, and advisory-locked idempotency receipts (`Applied` | `Replayed` | `IdempotencyConflict`).
-5. **Single-Query Nested Reads with Lossless Codecs & Planner Respect:** `BEGIN READ ONLY` projections (`LATERAL` + `json_agg`, mandatory root `limit`, plus opt-in `strategy: "batched"` for wide fan-outs) deliver symmetric `bigint` / microsecond `PgInstant` codecs, auto-derived `.toWire()` serialization, and verified index plans under `app_web` (including explicit handling of RLS non-`LEAKPROOF` operators).
-6. **Single Source of Truth for `apply`, `can`, `canApply`, and `preview`:** One `Transition` powers UI availability (`can`), input validation (`canApply`), speculative savepoint previews (`preview` with `SET CONSTRAINTS ALL IMMEDIATE`), and atomic execution (`apply`).
+2. **Honest Defense-in-Depth (DB Roles + Policy Matrix + Deep `verifySchema`):** Distinct runtime and `NOLOGIN NOBYPASSRLS` definer-owner roles enforce unforgeable web/worker/audit/retention/counter boundaries; permissive access-path policies + `AS RESTRICTIVE` scope ceilings + tenant-composite PKs/FKs prevent cross-tenant leaks across reads and writes; `verifySchema(clientOrPool, graph, { mode })` catches weakened policies, public `EXECUTE` leaks, replica-only triggers, invalid concurrent indexes, renamed constraints, `NOT ENFORCED`/`NOT VALID` constraints, `pg_parameter_acl` escalations, and privilege/ownership leaks — with rolling-deploy `compatible` mode that never crash-loops on harmless expand migrations.
+3. **DB-Authoritative Invariants (Clearly Separated from Compiler Footprints):** State machines, counter-on-anchor `CHECK`/constraint triggers (protected by `invariant_owner`), composite FKs, and statement+deferred ledger triggers are enforced by PostgreSQL across every writer (including raw SQL and cascades), while non-materializable aggregate footprints (like W5 export sealing) are explicitly distinguished and enforced by the compiler + advisory locks.
+4. **Operation-Owned Atomic Writes (Workflows AND Draft Edits):** Pure-SQL `sqlTransition`, compute-bearing `lockedTransition`, `atomic([...])`, and scoped PG 18 `MERGE` (or 3-step) draft edits with OCC (`StaleVersion`) + `undefined`-vs-`null` patch semantics own `BEGIN ... COMMIT`, bounded retries, timeout envelopes (`57014`/`25P03`/`25P04`), verified `onConstraint` mapping, and advisory-locked applied-only idempotency receipts (`Applied` | `Replayed` | `IdempotencyConflict`).
+5. **Single-Query Nested Reads with Canonical Codecs & Planner Respect:** `READ ONLY` projections (`LATERAL` + `json_agg`, mandatory root `limit`, plus opt-in `strategy: "batched"` and declarative `runAll` in `REPEATABLE READ READ ONLY`) deliver identical `bigint` / canonical microsecond `PgInstant` codecs at top level and nested depth, auto-derived `.toWire()` serialization, and verified index plans under `app_web` (including explicit handling of RLS non-`LEAKPROOF` operators via `search_owner`).
+6. **Single Source of Truth for `apply`, `can`, `canApply`, and `preview`:** One `Transition` powers UI availability (`can` using derived counter predicates), input validation (`canApply`), speculative previews (`preview` with `SET CONSTRAINTS ALL IMMEDIATE`), and atomic execution (`apply`).
 7. **Glass-Box SQL & Deterministic Proof:** Clean semantic SQL with `/* pgcanon:... */` attribution, honest envelope-vs-body round-trip reporting, zero repository mocks, and deterministic concurrency tests with negative controls.
 
 ---
 
-## 5. Explicit Non-Goals
+## 5. Explicit Non-Goals & Deferred v0 Surface
 
 To keep the ontology sharp and the reference kernel readable, `pgcanon` will **not**:
 
-- **Support multiple SQL dialects or legacy Postgres versions.** **PostgreSQL 18+ only.** Targeting PG 18+ lets us rely cleanly on `uuidv7()`, `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING`, `RETURNING OLD/NEW`, `transaction_timeout`, `WITHOUT OVERLAPS`, `UNIQUE NULLS NOT DISTINCT`, and PG 18 `pg_constraint` (`conenforced`, `contype = 'n'`).
-- **Own DDL migration lifecycle.** Users author and run plain SQL migrations. `pgcanon` ships idempotent `emitCatalogGuards(graph)` (re-runnable security/lifecycle/invariant DDL) and `verifySchema(clientOrPool, graph, { mode })` (with actionable remediation SQL in diagnostics) without becoming a migration runner.
+- **Support multiple SQL dialects or legacy Postgres versions.** **PostgreSQL 18+ only.** Targeting PG 18+ lets us rely cleanly on `uuidv7()`, `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING`, `RETURNING OLD/NEW`, `transaction_timeout`, `UNIQUE NULLS NOT DISTINCT`, `file_copy_method = clone`, `pg_get_acl()`, and PG 18 `pg_constraint` (`conenforced`, `contype = 'n'`).
+- **Own DDL migration lifecycle.** Users author and run plain SQL migrations. `pgcanon` ships diffed, lock-safe `emitCatalogGuards(graph)` and `verifySchema(clientOrPool, graph, { mode })` (with actionable remediation SQL in diagnostics) without becoming a migration runner.
 - **Wrap 100% of PostgreSQL syntax.** Keep the typed expression AST intentionally compact (~80% algebraic core) and offer typed `expr.sql(codec)` for reads and traced `unsafeSql(scope, sql, codec)` for rare imperative writes inside the capability envelope.
 - **Run a proxy server or custom wire protocol.** It is a plain library over a thin `PgDriver` port (shipping a `pg` adapter by default, pipelining-ready), tested behind transaction-mode PgBouncer.
-- **Replace streaming IVM or local-first sync engines.** `pgcanon` owns transactional OLTP reads, writes, invariants, and `queue` outbox / `pg_logical_emit_message` emission — cleanly feeding downstream CDC/sync consumers without pretending to be one.
+- **Replace streaming IVM or local-first sync engines.** `pgcanon` owns transactional OLTP reads, writes, invariants, and `queue` outbox emission.
+
+**Explicitly deferred past v0 (API kept forward-compatible, not claimed until exercised by a scenario):**
+- Temporal `WITHOUT OVERLAPS` / `23P01` exclusion constraints, time-partitioned retention DDL (partition detection in `verifySchema` stays in v0), `pg_logical_emit_message` tableless outbox, and full read-replica routing (API reserves `commitLsn` / `minLsn` hooks and `run` retries `40001` cleanly so replica routing is non-breaking later).
