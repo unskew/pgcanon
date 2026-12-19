@@ -1,0 +1,191 @@
+/**
+ * Core invariant: Advisory-locked, applied-only command receipt protocol plus
+ * kernel RFC 9562 UUIDv7 generator. Uses `pg_advisory_xact_lock` in `apply`
+ * and non-blocking `pg_try_advisory_xact_lock` in `preview`, fingerprints via
+ * pure canonical JSON + SHA-256, and restores exact codec types on replay.
+ */
+
+import { createHash, randomBytes } from "node:crypto";
+import { CANONICAL_FINGERPRINT_VERSION, canonicalJsonStringify } from "./canonical-json.js";
+import type { PgConnection } from "./driver.js";
+import { PgCanonInvariantError } from "./errors.js";
+
+/** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
+export function mintUuidV7(nowMs = Date.now()): string {
+  const bytes = randomBytes(16);
+  const ts = BigInt(nowMs);
+  bytes[0] = Number((ts >> 40n) & 0xffn);
+  bytes[1] = Number((ts >> 32n) & 0xffn);
+  bytes[2] = Number((ts >> 24n) & 0xffn);
+  bytes[3] = Number((ts >> 16n) & 0xffn);
+  bytes[4] = Number((ts >> 8n) & 0xffn);
+  bytes[5] = Number(ts & 0xffn);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x70;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function computeCommandFingerprint(canonicalInput: unknown): string {
+  const canonicalJson = canonicalJsonStringify(canonicalInput);
+  return createHash("sha256")
+    .update(`v${CANONICAL_FINGERPRINT_VERSION}:${canonicalJson}`, "utf8")
+    .digest("hex");
+}
+
+export interface KernelReceiptDescriptor {
+  readonly tenantId: string;
+  readonly scopeKind: "tenant" | "system";
+  readonly principalKey: string | null;
+  readonly transitionName: string;
+  readonly idempotencyKey: string;
+  readonly canonicalInput: unknown;
+  readonly outcomeSchemaVersion?: number | undefined;
+}
+
+export type KernelReceiptLookup<TValue> =
+  | { readonly kind: "miss"; readonly fingerprint: string }
+  | { readonly kind: "replay"; readonly receiptId: string; readonly value: TValue }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "contended" };
+
+export function receiptAdvisoryKey(desc: KernelReceiptDescriptor): string {
+  return [
+    "pgcanon:receipt",
+    desc.tenantId,
+    desc.scopeKind,
+    desc.principalKey ?? "*",
+    desc.transitionName,
+    desc.idempotencyKey,
+  ].join("|");
+}
+
+export async function lockAndLookupReceipt<TValue>(
+  conn: PgConnection,
+  desc: KernelReceiptDescriptor,
+  decodeWire: (wire: unknown) => TValue,
+  options: {
+    readonly preview: boolean;
+    readonly onEnvelopeQuery: () => void;
+    readonly onBodyQuery: () => void;
+  },
+): Promise<KernelReceiptLookup<TValue>> {
+  const fingerprint = computeCommandFingerprint(desc.canonicalInput);
+  const lockKey = receiptAdvisoryKey(desc);
+
+  options.onEnvelopeQuery();
+  if (options.preview) {
+    const tryRes = await conn.query<{ readonly acquired: string }>(
+      `/* pgcanon:op=receipt.try_advisory_lock */
+       SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))::text AS acquired`,
+      [lockKey],
+    );
+    const acquired = tryRes.rows[0]?.acquired;
+    if (acquired !== "t" && acquired !== "true") {
+      return { kind: "contended" };
+    }
+  } else {
+    await conn.query(
+      `/* pgcanon:op=receipt.advisory_lock */
+       SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))`,
+      [lockKey],
+    );
+  }
+
+  options.onBodyQuery();
+  const existing = await conn.query<{
+    readonly id: string;
+    readonly command_fingerprint: string;
+    readonly fingerprint_version: string;
+    readonly outcome_json: string;
+  }>(
+    `/* pgcanon:op=receipt.lookup */
+     SELECT
+       id::text AS id,
+       command_fingerprint,
+       fingerprint_version::text AS fingerprint_version,
+       outcome_json::text AS outcome_json
+     FROM public.command_receipts
+     WHERE tenant_id = $1::uuid
+       AND scope_kind = $2::text
+       AND principal_key IS NOT DISTINCT FROM $3::text
+       AND transition_name = $4::text
+       AND idempotency_key = $5::text
+     LIMIT 1`,
+    [desc.tenantId, desc.scopeKind, desc.principalKey, desc.transitionName, desc.idempotencyKey],
+  );
+
+  const row = existing.rows[0];
+  if (row === undefined) {
+    return { kind: "miss", fingerprint };
+  }
+
+  if (
+    row.command_fingerprint !== fingerprint ||
+    Number.parseInt(row.fingerprint_version, 10) !== CANONICAL_FINGERPRINT_VERSION
+  ) {
+    return { kind: "conflict" };
+  }
+
+  const wire = JSON.parse(row.outcome_json) as unknown;
+  return {
+    kind: "replay",
+    receiptId: row.id,
+    value: decodeWire(wire),
+  };
+}
+
+export async function insertCommandReceipt(
+  conn: PgConnection,
+  desc: KernelReceiptDescriptor,
+  fingerprint: string,
+  wireOutcome: unknown,
+  onBodyQuery: () => void,
+): Promise<string> {
+  onBodyQuery();
+  const res = await conn.query<{ readonly id: string }>(
+    `/* pgcanon:op=receipt.insert */
+     INSERT INTO public.command_receipts (
+       tenant_id,
+       scope_kind,
+       principal_key,
+       transition_name,
+       idempotency_key,
+       command_fingerprint,
+       fingerprint_version,
+       outcome_schema_version,
+       outcome_json
+     )
+     VALUES (
+       $1::uuid,
+       $2::text,
+       $3::text,
+       $4::text,
+       $5::text,
+       $6::text,
+       $7::int,
+       $8::int,
+       $9::jsonb
+     )
+     RETURNING id::text AS id`,
+    [
+      desc.tenantId,
+      desc.scopeKind,
+      desc.principalKey,
+      desc.transitionName,
+      desc.idempotencyKey,
+      fingerprint,
+      CANONICAL_FINGERPRINT_VERSION,
+      desc.outcomeSchemaVersion ?? 1,
+      JSON.stringify(wireOutcome),
+    ],
+  );
+  const id = res.rows[0]?.id;
+  if (id === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_RECEIPT_INSERT_FAILED",
+      "INSERT into command_receipts returned zero rows",
+    );
+  }
+  return id;
+}

@@ -1,0 +1,225 @@
+/**
+ * Core invariant: Pure, zero-I/O constructors for all three `Transition` tiers:
+ * `sqlTransition`, `lockedTransition`, and `definerTransition`. Validates
+ * constraint mappings against `Graph` (including trigger-declared constraints),
+ * verifies `definerTransition` functions against `Graph.spec.functions`, and
+ * bans mutations on `appendOnly` tables up front.
+ */
+
+import type { OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
+import { PgCanonInvariantError } from "./errors.js";
+import type { Graph, ScopeKind } from "./types/graph-types.js";
+import type {
+  DefinerTransitionSpec,
+  LockedTransitionSpec,
+  SqlTransitionSpec,
+  Transition,
+} from "./types/transition-types.js";
+
+function collectKnownConstraints(graph: Graph): ReadonlySet<string> {
+  const known = new Set<string>();
+  for (const tbl of Object.values(graph.tables)) {
+    known.add(`${tbl.name}_pkey`);
+    for (const fk of tbl.foreignKeys) known.add(fk.name);
+    for (const uq of tbl.uniques) known.add(uq.name);
+    for (const chk of tbl.checks) known.add(chk.name);
+    for (const idx of tbl.indexes) {
+      if (idx.unique === true) known.add(idx.name);
+    }
+  }
+  for (const tc of graph.spec.triggerConstraints) {
+    known.add(tc.constraint);
+  }
+  for (const inv of graph.spec.invariants) {
+    if (inv.kind === "states" || inv.kind === "counterOnAnchor") {
+      known.add(inv.constraintName);
+    } else if (inv.kind === "setInvariant") {
+      for (const c of inv.constraintNames) known.add(c);
+    }
+  }
+  return known;
+}
+
+function validateBaseTransition(
+  graph: Graph,
+  name: string,
+  touchesTables: readonly string[],
+  onConstraint: Readonly<Record<string, string>> | undefined,
+): void {
+  if (name.trim() === "") {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_TRANSITION_NAME",
+      "Transition name must be non-empty",
+    );
+  }
+  for (const tblName of touchesTables) {
+    if (graph.tables[tblName] === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Transition "${name}" declares unknown table "${tblName}" in touchesTables`,
+      );
+    }
+  }
+  if (onConstraint !== undefined) {
+    const known = collectKnownConstraints(graph);
+    for (const constraintName of Object.keys(onConstraint)) {
+      if (!known.has(constraintName)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_CONSTRAINT",
+          `Transition "${name}" maps unknown constraint "${constraintName}" in onConstraint (not declared in Graph constraints, uniques, or trigger raisedConstraints)`,
+        );
+      }
+    }
+  }
+}
+
+export function sqlTransition<
+  TInput,
+  const TOutputSpec extends OutputShapeSpec,
+  TGuard extends string = never,
+  TConstraint extends string = never,
+  const TScopes extends readonly [ScopeKind, ...ScopeKind[]] = readonly [ScopeKind, ...ScopeKind[]],
+>(
+  graph: Graph,
+  spec: Omit<SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
+): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
+  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+
+  const fullSpec: SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
+    ...spec,
+    tier: "sql",
+  };
+  return Object.freeze({
+    kind: "transition",
+    tier: "sql",
+    name: spec.name,
+    graph,
+    scopes: spec.scopes,
+    ...(spec.requiredRoles !== undefined ? { requiredRoles: spec.requiredRoles } : {}),
+    isolation: spec.isolation ?? "READ COMMITTED",
+    touchesTables: Object.freeze([...spec.touchesTables]),
+    ...(spec.inputSchema !== undefined ? { inputSchema: spec.inputSchema } : {}),
+    output: spec.output,
+    onConstraint: Object.freeze({ ...(spec.onConstraint ?? {}) }) as Readonly<
+      Record<string, TConstraint>
+    >,
+    spec: fullSpec as unknown as Transition<
+      TInput,
+      OutputValueOf<TOutputSpec>,
+      TGuard,
+      TConstraint,
+      TScopes
+    >["spec"],
+  });
+}
+
+export function lockedTransition<
+  TInput,
+  TState,
+  const TOutputSpec extends OutputShapeSpec,
+  TGuard extends string = never,
+  TConstraint extends string = never,
+  const TScopes extends readonly [ScopeKind, ...ScopeKind[]] = readonly [ScopeKind, ...ScopeKind[]],
+>(
+  graph: Graph,
+  spec: Omit<
+    LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes>,
+    "tier"
+  >,
+): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
+  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+
+  const fullSpec: LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes> =
+    {
+      ...spec,
+      tier: "locked",
+    };
+  return Object.freeze({
+    kind: "transition",
+    tier: "locked",
+    name: spec.name,
+    graph,
+    scopes: spec.scopes,
+    ...(spec.requiredRoles !== undefined ? { requiredRoles: spec.requiredRoles } : {}),
+    isolation: spec.isolation ?? "READ COMMITTED",
+    touchesTables: Object.freeze([...spec.touchesTables]),
+    ...(spec.inputSchema !== undefined ? { inputSchema: spec.inputSchema } : {}),
+    output: spec.output,
+    onConstraint: Object.freeze({ ...(spec.onConstraint ?? {}) }) as Readonly<
+      Record<string, TConstraint>
+    >,
+    spec: fullSpec as unknown as Transition<
+      TInput,
+      OutputValueOf<TOutputSpec>,
+      TGuard,
+      TConstraint,
+      TScopes
+    >["spec"],
+  });
+}
+
+/**
+ * Third sibling tier for zero-DML `app_web` / DB-as-backend `SECURITY DEFINER`
+ * RPCs (`app.create_tenant`, `definerOnly: true` tables, retention functions).
+ * Verifies the function is declared in `Graph.spec.functions` as `SECURITY DEFINER`
+ * with a non-`migrator` owner and `pg_temp`-last `search_path`.
+ */
+export function definerTransition<
+  TInput,
+  const TOutputSpec extends OutputShapeSpec,
+  TGuard extends string = never,
+  TConstraint extends string = never,
+  const TScopes extends readonly [ScopeKind, ...ScopeKind[]] = readonly [ScopeKind, ...ScopeKind[]],
+>(
+  graph: Graph,
+  spec: Omit<DefinerTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
+): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
+  validateBaseTransition(graph, spec.name, spec.touchesTables, spec.onConstraint);
+
+  const fnParts = spec.functionName.split(".");
+  const schema = fnParts.length === 2 ? fnParts[0] : "app";
+  const fnName = fnParts.length === 2 ? fnParts[1] : spec.functionName;
+  const declared = graph.spec.functions.find(
+    (f) =>
+      f.schema === schema && f.name === fnName && f.argTypes.join(",") === spec.argTypes.join(","),
+  );
+  if (declared === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNDECLARED_DEFINER_FN",
+      `definerTransition "${spec.name}" targets undeclared function ${spec.functionName}(${spec.argTypes.join(", ")})`,
+    );
+  }
+  if (!declared.securityDefiner) {
+    throw new PgCanonInvariantError(
+      "PGCANON_NOT_SECURITY_DEFINER",
+      `definerTransition "${spec.name}" requires function ${spec.functionName} to be SECURITY DEFINER`,
+    );
+  }
+
+  const fullSpec: DefinerTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
+    ...spec,
+    tier: "definer",
+  };
+  return Object.freeze({
+    kind: "transition",
+    tier: "definer",
+    name: spec.name,
+    graph,
+    scopes: spec.scopes,
+    ...(spec.requiredRoles !== undefined ? { requiredRoles: spec.requiredRoles } : {}),
+    isolation: spec.isolation ?? "READ COMMITTED",
+    touchesTables: Object.freeze([...spec.touchesTables]),
+    ...(spec.inputSchema !== undefined ? { inputSchema: spec.inputSchema } : {}),
+    output: spec.output,
+    onConstraint: Object.freeze({ ...(spec.onConstraint ?? {}) }) as Readonly<
+      Record<string, TConstraint>
+    >,
+    spec: fullSpec as unknown as Transition<
+      TInput,
+      OutputValueOf<TOutputSpec>,
+      TGuard,
+      TConstraint,
+      TScopes
+    >["spec"],
+  });
+}

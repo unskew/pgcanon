@@ -41,8 +41,24 @@ export type {
   CatalogViewInfo,
 } from "./catalog-introspect.js";
 export { introspectCatalog } from "./catalog-introspect.js";
+export type {
+  AnyOutputFieldSpec,
+  CodecObjectShape,
+  OutputFieldSpec,
+  OutputShapeSpec,
+  OutputValueOf,
+  OutputWireOf,
+} from "./codec-shape.js";
+export { nullableField, outputShape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, isPgCodec } from "./codecs.js";
+export {
+  compileCteStatement,
+  compileEffect,
+  compileLockStatement,
+  deriveLockStrength,
+  planLockOrder,
+} from "./compile-write.js";
 export type {
   PgConnection,
   PgDriver,
@@ -75,6 +91,16 @@ export type {
   ScopeEntryResult,
 } from "./exec-read.js";
 export { enterScopeOnConn, run, runAll } from "./exec-read.js";
+export type { KernelReceiptDescriptor, KernelReceiptLookup } from "./exec-receipts.js";
+export {
+  computeCommandFingerprint,
+  insertCommandReceipt,
+  lockAndLookupReceipt,
+  mintUuidV7,
+  receiptAdvisoryKey,
+} from "./exec-receipts.js";
+export type { AtomicStep } from "./exec-transition.js";
+export { apply, atomic, can, canApply, preview, unsafeSql } from "./exec-transition.js";
 export type { KeysetKeySpec, TableColumnRefs } from "./expr.js";
 export { expr, makeTableRefs } from "./expr.js";
 export {
@@ -114,6 +140,7 @@ export {
   asUser,
   isValidScope,
 } from "./scopes.js";
+export { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 export type {
   AggregateFootprintInvariant,
   AnyColumnDef,
@@ -185,6 +212,37 @@ export type {
   StandardSchemaV1,
 } from "./types/standard-schema.js";
 export { validateStandardSchema } from "./types/standard-schema.js";
+export type {
+  AdvisoryLockSpec,
+  AnyTransition,
+  BaseTransitionSpec,
+  CanEvaluationResult,
+  CanReadExecutor,
+  CteStageSpec,
+  DecideOutcome,
+  DefinerTransitionSpec,
+  DeleteEffectNode,
+  EffectNode,
+  IdempotencyDescriptor,
+  InsertEffectNode,
+  InsertManyEffectNode,
+  LockedTransitionSpec,
+  LockPeersSpec,
+  LockSpec,
+  LockStrength,
+  ReconcileChildRow,
+  ReconcileChildrenEffectNode,
+  ScopeLockSpec,
+  SqlTransitionSpec,
+  Transition,
+  TransitionContext,
+  TransitionIsolation,
+  TransitionRunOptions,
+  TransitionRunResult,
+  TransitionTestHookContext,
+  TransitionTestHooks,
+  UpdateEffectNode,
+} from "./types/transition-types.js";
 export type {
   PgInstant,
   ReadFailure,

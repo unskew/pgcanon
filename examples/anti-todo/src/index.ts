@@ -100,3 +100,40 @@ export type {
   SeedWebhookSpec,
 } from "./seed.js";
 export { seedScenario } from "./seed.js";
+export type {
+  EditDraftProposalInput,
+  IssueCreditInput,
+  PostLedgerInput,
+  SealExportBatchInput,
+} from "./transitions/ledger-proposal-transitions.js";
+export {
+  editDraftProposalTransition,
+  issueCreditAdjustmentTransition,
+  postLedgerTransactionTransition,
+  runW3Transition,
+  runW4CanApplyIssueCredit,
+  runW4CanIssueCredit,
+  runW4Transition,
+  runW5Transition,
+  runW6Transition,
+  sealExportBatchTransition,
+} from "./transitions/ledger-proposal-transitions.js";
+export type {
+  ChangeMemberRoleInput,
+  CreateInvitationInput,
+  CreateTenantInput,
+} from "./transitions/tenancy-transitions.js";
+export {
+  acceptInvitationTransition,
+  changeMemberRoleTransition,
+  createInvitationTransition,
+  createTenantTransition,
+  removeMemberTransition,
+  runW0Transition,
+  runW1CanApplyChangeRole,
+  runW1CanChangeRole,
+  runW1ChangeRoleTransition,
+  runW1RemoveMemberTransition,
+  runW2AcceptTransition,
+  runW2PreviewTransition,
+} from "./transitions/tenancy-transitions.js";

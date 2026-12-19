@@ -1,0 +1,1244 @@
+/**
+ * Core invariant: Live PostgreSQL 18.7 verification of all 7 Iteration 3
+ * declarative `Transition` scenarios (`W0–W6`), all 4 derived verbs (`apply`,
+ * `can`, `canApply`, `preview`), `atomic([...])` lock hoisting & rollback,
+ * `unsafeSql`, `includeCommitLsn`, deterministic 2-connection `pg_blocking_pids()`
+ * concurrency schedules + `pg_locks` `FOR SHARE` non-blocking, and a 50-worker
+ * smoke burst (`maxRetries: 0`, asserting zero `40P01`).
+ */
+
+import {
+  apply,
+  asTenant,
+  atomic,
+  codecs,
+  createPgDriver,
+  type PgInstant,
+  unsafeSql,
+} from "@pgcanon/kernel";
+import { createBarrier, inspectActiveLocks, waitUntilBlockedBy } from "@pgcanon/kernel/testing";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createInvitationTransition,
+  editDraftProposalTransition,
+  issueCreditAdjustmentTransition,
+  runR1Projection,
+  runW0Transition,
+  runW1CanApplyChangeRole,
+  runW1CanChangeRole,
+  runW1ChangeRoleTransition,
+  runW1RemoveMemberTransition,
+  runW2AcceptTransition,
+  runW2PreviewTransition,
+  runW3Transition,
+  runW4CanApplyIssueCredit,
+  runW4CanIssueCredit,
+  runW4Transition,
+  runW5Transition,
+  runW6Transition,
+  seedScenario,
+} from "../src/index.js";
+import type { TestDbContext } from "./helpers.js";
+import { openTestDatabase } from "./helpers.js";
+
+function createDeferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolveFn: (() => void) | undefined;
+  const promise = new Promise<void>((resolve) => {
+    resolveFn = resolve;
+  });
+  return { promise, resolve: () => resolveFn?.() };
+}
+
+describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & Concurrency", () => {
+  let ctx: TestDbContext | undefined;
+
+  afterEach(async () => {
+    if (ctx !== undefined) {
+      await ctx.cleanup();
+      ctx = undefined;
+    }
+  });
+
+  it("W0 definerTransition: creates tenant + owner, maps DuplicateTenantId, validates pre-BEGIN (0 RTs), and returns commitLsn", async () => {
+    const db = await openTestDatabase("it3_w0");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: { alice: { email: "alice@example.com", name: "Alice" } },
+    });
+    const aliceId = seeded.users.alice.id;
+
+    // 1. Pre-BEGIN validation fails with 0 DB round-trips
+    const bad = await runW0Transition(db.web, { userId: aliceId, name: "   " });
+    expect(bad.status).toBe("rejected");
+    if (bad.status === "rejected") expect(bad.reason.kind).toBe("InvalidInput");
+    expect(bad.metrics).toEqual({ envelopeRoundTrips: 0, bodyRoundTrips: 0 });
+
+    // 2. Successful tenant creation via SECURITY DEFINER RPC + includeCommitLsn
+    const fixedTenantId = "01950000-0000-7000-8000-000000000099";
+    const created = await runW0Transition(
+      db.web,
+      { userId: aliceId, name: "Northstar Labs", tenantId: fixedTenantId },
+      { includeCommitLsn: true },
+    );
+    expect(created.status).toBe("applied");
+    if (created.status !== "applied") return;
+    expect(created.value.tenantId).toBe(fixedTenantId);
+    expect(created.value.name).toBe("Northstar Labs");
+    expect(created.value.ownerCount).toBe(1);
+    expect(created.commitLsn).toMatch(/^[0-9A-F]+\/[0-9A-F]+$/i);
+
+    // 3. Duplicate tenant ID maps tenants_pkey -> ConstraintViolation("DuplicateTenantId")
+    const dup = await runW0Transition(db.web, {
+      userId: aliceId,
+      name: "Dup Labs",
+      tenantId: fixedTenantId,
+    });
+    expect(dup.status).toBe("rejected");
+    if (dup.status === "rejected") {
+      expect(dup.reason).toEqual({
+        kind: "ConstraintViolation",
+        code: "DuplicateTenantId",
+        constraint: "tenants_pkey",
+      });
+    }
+  });
+
+  it("W1 sqlTransition: can/canApply/apply parity, anchor pre-lock, lastOwner guard, and removeMember", async () => {
+    const db = await openTestDatabase("it3_w1");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+        carol: { email: "carol@example.com", name: "Carol" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [
+            { userKey: "alice", role: "owner" },
+            { userKey: "bob", role: "member" },
+          ],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const carolId = seeded.users.carol.id;
+
+    // Derived `can` / `canApply` catches lastOwner before any write lock is acquired
+    const canDemoteSelf = await runW1CanChangeRole(db.web, {
+      tenantId: acmeId,
+      actorUserId: aliceId,
+      targetUserId: aliceId,
+      newRole: "member",
+    });
+    expect(canDemoteSelf.status).toBe("ok");
+    if (canDemoteSelf.status === "ok") {
+      expect(canDemoteSelf.value).toEqual({
+        allowed: false,
+        reason: { kind: "GuardFailed", guard: "lastOwner" },
+      });
+    }
+
+    const canApplyAsMember = await runW1CanApplyChangeRole(db.web, {
+      tenantId: acmeId,
+      actorUserId: bobId,
+      targetUserId: aliceId,
+      newRole: "member",
+    });
+    expect(canApplyAsMember.allowed).toBe(false);
+    expect(canApplyAsMember.reasons).toEqual([{ kind: "Forbidden" }]);
+
+    // Actual apply matches can: lastOwner rejected
+    const demoteLast = await runW1ChangeRoleTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: aliceId,
+      targetUserId: aliceId,
+      newRole: "member",
+    });
+    expect(demoteLast.status).toBe("rejected");
+    if (demoteLast.status === "rejected") {
+      expect(demoteLast.reason).toEqual({ kind: "GuardFailed", guard: "lastOwner" });
+    }
+
+    // Promote Bob -> owner (owner_count becomes 2), then demote Alice -> member (owner_count becomes 1)
+    const promoted = await runW1ChangeRoleTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: aliceId,
+      targetUserId: bobId,
+      newRole: "owner",
+    });
+    expect(promoted.status).toBe("applied");
+    if (promoted.status === "applied") {
+      expect(promoted.value).toEqual({
+        tenantId: acmeId,
+        targetUserId: bobId,
+        previousRole: "member",
+        newRole: "owner",
+      });
+    }
+
+    const demotedAlice = await runW1ChangeRoleTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: bobId,
+      targetUserId: aliceId,
+      newRole: "member",
+    });
+    expect(demotedAlice.status).toBe("applied");
+
+    // Non-member target -> NotFound; sameRole -> GuardFailed
+    const missing = await runW1ChangeRoleTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: bobId,
+      targetUserId: carolId,
+      newRole: "viewer",
+    });
+    expect(missing.status).toBe("rejected");
+    if (missing.status === "rejected") expect(missing.reason).toEqual({ kind: "NotFound" });
+
+    // Remove Alice cleanly; removing last owner Bob rejected
+    const removedAlice = await runW1RemoveMemberTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: bobId,
+      targetUserId: aliceId,
+    });
+    expect(removedAlice.status).toBe("applied");
+    if (removedAlice.status === "applied") {
+      expect(removedAlice.value.previousRole).toBe("member");
+    }
+
+    const removeLastOwner = await runW1RemoveMemberTransition(db.web, {
+      tenantId: acmeId,
+      actorUserId: bobId,
+      targetUserId: bobId,
+    });
+    expect(removeLastOwner.status).toBe("rejected");
+    if (removeLastOwner.status === "rejected") {
+      expect(removeLastOwner.reason).toEqual({ kind: "GuardFailed", guard: "lastOwner" });
+    }
+  });
+
+  it("W2 sqlTransition: preview() rolls back all rows & apply() commits membership + sink outbox from 1 spec", async () => {
+    const db = await openTestDatabase("it3_w2");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+
+    // Create invitation via createInvitationTransition
+    const future = "2099-01-01T00:00:00.000000Z" as PgInstant;
+    const createdInv = await apply(db.web, createInvitationTransition, asTenant(acmeId, aliceId), {
+      email: "bob@example.com",
+      role: "member",
+      token: "secret-inv-token-1",
+      expiresAt: future,
+    });
+    expect(createdInv.status).toBe("applied");
+
+    // Duplicate token maps cleanly
+    const dupInv = await apply(db.web, createInvitationTransition, asTenant(acmeId, aliceId), {
+      email: "bob2@example.com",
+      role: "viewer",
+      token: "secret-inv-token-1",
+      expiresAt: future,
+    });
+    expect(dupInv.status).toBe("rejected");
+    if (dupInv.status === "rejected") {
+      expect(dupInv.reason.kind).toBe("ConstraintViolation");
+    }
+
+    // 1. preview() runs the exact transition body & rolls back completely
+    const prev = await runW2PreviewTransition(db.web, {
+      userId: bobId,
+      token: "secret-inv-token-1",
+    });
+    expect(prev.status).toBe("applied");
+    if (prev.status === "applied") {
+      expect(prev.value.preview).toBe(true);
+      expect(prev.value.tenantId).toBe(acmeId);
+      expect(prev.value.role).toBe("member");
+    }
+
+    // Verify zero persisted rows after preview()
+    const memberCountAfterPreview = await db.migrator.query<{ readonly cnt: string }>(
+      "SELECT count(*)::text AS cnt FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
+      [acmeId, bobId],
+    );
+    expect(memberCountAfterPreview.rows[0]?.cnt).toBe("0");
+    const outboxAfterPreview = await db.migrator.query<{ readonly cnt: string }>(
+      "SELECT count(*)::text AS cnt FROM public.outbox_messages WHERE tenant_id = $1::uuid",
+      [acmeId],
+    );
+    expect(outboxAfterPreview.rows[0]?.cnt).toBe("0");
+
+    // 2. apply() commits membership + invitation status + sink outbox row
+    const accepted = await runW2AcceptTransition(db.web, {
+      userId: bobId,
+      token: "secret-inv-token-1",
+    });
+    expect(accepted.status).toBe("applied");
+    if (accepted.status === "applied") {
+      expect(accepted.value.preview).toBe(false);
+      expect(accepted.value.tenantName).toBe("Acme");
+      expect(accepted.value.role).toBe("member");
+    }
+
+    const outboxAfterApply = await db.migrator.query<{ readonly topic: string }>(
+      "SELECT topic FROM public.outbox_messages WHERE tenant_id = $1::uuid",
+      [acmeId],
+    );
+    expect(outboxAfterApply.rows.map((r) => r.topic)).toEqual(["tenant.invitation.accepted"]);
+
+    // 3. Re-accepting returns GuardFailed("alreadyAccepted")
+    const again = await runW2AcceptTransition(db.web, {
+      userId: bobId,
+      token: "secret-inv-token-1",
+    });
+    expect(again.status).toBe("rejected");
+    if (again.status === "rejected") {
+      expect(again.reason).toEqual({ kind: "GuardFailed", guard: "alreadyAccepted" });
+    }
+  });
+
+  it("W3 lockedTransition: tenant & system scopes, unnest bulk entries, lossless receipts (replay/conflict/shared), and constraints", async () => {
+    const db = await openTestDatabase("it3_w3");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [
+            { userKey: "alice", role: "owner" },
+            { userKey: "bob", role: "member" },
+          ],
+        },
+      },
+      ledgerAccounts: {
+        cash: { tenantKey: "acme", code: "1000", name: "Cash", type: "asset", currency: "USD" },
+        rev: { tenantKey: "acme", code: "4000", name: "Rev", type: "revenue", currency: "USD" },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const cashId = seeded.ledgerAccounts.cash.id;
+    const revId = seeded.ledgerAccounts.rev.id;
+
+    // 1. Large bigint (> 2^53 - 1) double-entry post with principal-scoped idempotencyKey
+    const huge = 9_007_199_254_740_993_123n;
+    const first = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+        description: "Big settlement",
+        externalRef: "ext-001",
+        idempotencyKey: "idem-w3-1",
+        legs: [
+          { accountId: cashId, amountMinor: huge, currency: "USD" },
+          { accountId: revId, amountMinor: -huge, currency: "USD" },
+        ],
+      },
+    );
+    expect(first.status).toBe("applied");
+    if (first.status !== "applied") return;
+    expect(first.value.totalDebitMinor).toBe(huge);
+    expect(first.receiptId).toBeDefined();
+
+    // 2. Replay with same key & input -> exact replayed receipt with lossless bigint!
+    const replay = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+        description: "Big settlement",
+        externalRef: "ext-001",
+        idempotencyKey: "idem-w3-1",
+        legs: [
+          { accountId: cashId, amountMinor: huge, currency: "USD" },
+          { accountId: revId, amountMinor: -huge, currency: "USD" },
+        ],
+      },
+    );
+    expect(replay.status).toBe("replayed");
+    if (replay.status === "replayed") {
+      expect(replay.receiptId).toBe(first.receiptId);
+      expect(replay.value).toEqual(first.value);
+    }
+
+    // 3. Same key with DIFFERENT payload -> IdempotencyConflict!
+    const conflict = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+        description: "Changed description",
+        externalRef: "ext-001",
+        idempotencyKey: "idem-w3-1",
+        legs: [
+          { accountId: cashId, amountMinor: huge, currency: "USD" },
+          { accountId: revId, amountMinor: -huge, currency: "USD" },
+        ],
+      },
+    );
+    expect(conflict.status).toBe("rejected");
+    if (conflict.status === "rejected") {
+      expect(conflict.reason).toEqual({ kind: "IdempotencyConflict", key: "idem-w3-1" });
+    }
+
+    // 4. Shared idempotencyKey replayed across two different users (Alice -> Bob)
+    const shared1 = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+        description: "Shared post",
+        idempotencyKey: "idem-shared-1",
+        idempotencyScope: "shared",
+        legs: [
+          { accountId: cashId, amountMinor: 500n, currency: "USD" },
+          { accountId: revId, amountMinor: -500n, currency: "USD" },
+        ],
+      },
+    );
+    expect(shared1.status).toBe("applied");
+
+    const shared2 = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: bobId },
+        description: "Shared post",
+        idempotencyKey: "idem-shared-1",
+        idempotencyScope: "shared",
+        legs: [
+          { accountId: cashId, amountMinor: 500n, currency: "USD" },
+          { accountId: revId, amountMinor: -500n, currency: "USD" },
+        ],
+      },
+    );
+    expect(shared2.status).toBe("replayed");
+    if (shared1.status === "applied" && shared2.status === "replayed") {
+      expect(shared2.value.transactionId).toBe(shared1.value.transactionId);
+    }
+
+    // 5. System scope via worker driver + DuplicateExternalRef constraint mapping
+    const sysPost = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "system", tenantId: acmeId, actor: "reconciler", reason: "nightly-sync" },
+        description: "Worker adjustment",
+        externalRef: "sys-001",
+        legs: [
+          { accountId: cashId, amountMinor: 100n, currency: "USD" },
+          { accountId: revId, amountMinor: -100n, currency: "USD" },
+        ],
+      },
+    );
+    expect(sysPost.status).toBe("applied");
+
+    const dupExt = await runW3Transition(
+      { web: db.web, worker: db.worker },
+      {
+        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+        description: "Duplicate extRef",
+        externalRef: "ext-001",
+        legs: [
+          { accountId: cashId, amountMinor: 100n, currency: "USD" },
+          { accountId: revId, amountMinor: -100n, currency: "USD" },
+        ],
+      },
+    );
+    expect(dupExt.status).toBe("rejected");
+    if (dupExt.status === "rejected") {
+      expect(dupExt.reason.kind).toBe("ConstraintViolation");
+      if (dupExt.reason.kind === "ConstraintViolation") {
+        expect(dupExt.reason.code).toBe("DuplicateExternalRef");
+      }
+    }
+  });
+
+  it("W4 + W5 + W6: credits (can/canApply/apply/supersede), batch seal + outbox, and draft edit (OCC + 3-step & PG 18 MERGE)", async () => {
+    const db = await openTestDatabase("it3_w4_w5_w6");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: { alice: { email: "alice@example.com", name: "Alice" } },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-1",
+          title: "Initial Proposal",
+          notes: "Keep me until cleared",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [
+            { position: 1, description: "Line A", qtyFixed4: 10_000n, unitPriceMinor: 1_000n },
+            { position: 2, description: "Line B", qtyFixed4: 10_000n, unitPriceMinor: 2_000n },
+          ],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const p1 = seeded.proposals.p1;
+
+    // --- W4: can / canApply / apply / supersede ---
+    const canW4 = await runW4CanIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+    });
+    expect(canW4.status).toBe("ok");
+    if (canW4.status === "ok") {
+      expect(canW4.value.allowed).toBe(true);
+      expect(canW4.value.detail?.["remainingCreditMinor"]).toBe(3_000n);
+    }
+
+    const canApplyTooMuch = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 3_500n,
+      reason: "Over cap",
+    });
+    expect(canApplyTooMuch.allowed).toBe(false);
+    expect(canApplyTooMuch.reasons[0]).toEqual({
+      kind: "GuardFailed",
+      guard: "exceedsProposalTotal",
+    });
+
+    const credit1 = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 1_000n,
+      reason: "Initial credit",
+      idempotencyKey: "cred-1",
+    });
+    expect(credit1.status).toBe("applied");
+    if (credit1.status !== "applied") return;
+    expect(credit1.value.creditedMinorAfter).toBe(1_000n);
+
+    // Supersede credit1 (1000 -> 1500 net credited = 1500)
+    const credit2 = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 1_500n,
+      reason: "Corrected credit",
+      supersedesId: credit1.value.adjustmentId,
+    });
+    expect(credit2.status).toBe("applied");
+    if (credit2.status === "applied") {
+      expect(credit2.value.creditedMinorAfter).toBe(1_500n);
+    }
+
+    // --- W5: seal export batch + zero-RETURNING outbox + nothingToSeal ---
+    const sealed = await runW5Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      batchCode: "BATCH-2026-01",
+      idempotencyKey: "seal-1",
+    });
+    expect(sealed.status).toBe("applied");
+    if (sealed.status !== "applied") return;
+    expect(sealed.value.itemCount).toBe(2);
+    expect(sealed.value.totalAmountMinor).toBe(2_500n);
+
+    const sealReplay = await runW5Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      batchCode: "BATCH-2026-01",
+      idempotencyKey: "seal-1",
+    });
+    expect(sealReplay.status).toBe("replayed");
+
+    const sealEmpty = await runW5Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      batchCode: "BATCH-2026-02",
+    });
+    expect(sealEmpty.status).toBe("rejected");
+    if (sealEmpty.status === "rejected") {
+      expect(sealEmpty.reason.kind).toBe("GuardFailed");
+      if (sealEmpty.reason.kind === "GuardFailed") {
+        expect(sealEmpty.reason.guard).toBe("nothingToSeal");
+      }
+    }
+
+    // --- W6: undefined-omit, null-clear, empty patch, OCC StaleVersion, 3-step AND PG 18 MERGE ---
+    // Empty patch: keeps version=1 and notes intact
+    const emptyEdit = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 1,
+    });
+    expect(emptyEdit.status).toBe("applied");
+    if (emptyEdit.status === "applied") {
+      expect(emptyEdit.value.version).toBe(1);
+      expect(emptyEdit.value.notes).toBe("Keep me until cleared");
+    }
+
+    // Header edit with undefined notes (preserves notes) -> version=2
+    const titleOnly = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 1,
+      title: "Renamed Proposal",
+    });
+    expect(titleOnly.status).toBe("applied");
+    if (titleOnly.status === "applied") {
+      expect(titleOnly.value.version).toBe(2);
+      expect(titleOnly.value.notes).toBe("Keep me until cleared");
+    }
+
+    // Stale version rejected cleanly
+    const stale = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 1,
+      title: "Stale write",
+    });
+    expect(stale.status).toBe("rejected");
+    if (stale.status === "rejected") {
+      expect(stale.reason).toEqual({ kind: "StaleVersion", expected: 1, current: 2 });
+    }
+
+    // Position swap + explicit null clear + new line via `three-step` (version 2 -> 3)
+    const lineAId = p1.lineIds[0] ?? "";
+    const lineBId = p1.lineIds[1] ?? "";
+    const swapThreeStep = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 2,
+      notes: null,
+      reconcileMode: "three-step",
+      lines: [
+        {
+          id: lineBId,
+          position: 1,
+          description: "Line B swapped to 1",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 2_000n,
+        },
+        {
+          id: lineAId,
+          position: 2,
+          description: "Line A swapped to 2",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 1_000n,
+        },
+        {
+          position: 3,
+          description: "Line C new",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 500n,
+        },
+      ],
+    });
+    expect(swapThreeStep.status).toBe("applied");
+    if (swapThreeStep.status === "applied") {
+      expect(swapThreeStep.value.notes).toBeNull();
+      expect(swapThreeStep.value.totalMinor).toBe(3_500n);
+      expect(swapThreeStep.value.lineCount).toBe(3);
+      expect(swapThreeStep.value.version).toBe(3);
+    }
+
+    // Reconcile again via PG 18 `merge` mode (drop Line C, swap back, update price) (version 3 -> 4)
+    const swapMerge = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 3,
+      reconcileMode: "merge",
+      lines: [
+        {
+          id: lineAId,
+          position: 1,
+          description: "Line A merged back",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 1_200n,
+        },
+        {
+          id: lineBId,
+          position: 2,
+          description: "Line B merged back",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 2_000n,
+        },
+      ],
+    });
+    expect(swapMerge.status).toBe("applied");
+    if (swapMerge.status === "applied") {
+      expect(swapMerge.value.totalMinor).toBe(3_200n);
+      expect(swapMerge.value.lineCount).toBe(2);
+      expect(swapMerge.value.version).toBe(4);
+    }
+
+    // Verify DB state via R1 Projection
+    const detail = await runR1Projection(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+    });
+    expect(detail.status).toBe("ok");
+    if (detail.status === "ok" && detail.value !== null) {
+      expect(detail.value.notes).toBeNull();
+      expect(detail.value.totalMinor).toBe(3_200n);
+      expect(detail.value.lines.map((l) => [l.position, l.description])).toEqual([
+        [1, "Line A merged back"],
+        [2, "Line B merged back"],
+      ]);
+    }
+
+    // Below credited_minor (1500) rejected cleanly
+    const tooLow = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 4,
+      lines: [
+        {
+          id: lineAId,
+          position: 1,
+          description: "Too cheap",
+          qtyFixed4: 10_000n,
+          unitPriceMinor: 500n,
+        },
+      ],
+    });
+    expect(tooLow.status).toBe("rejected");
+    if (tooLow.status === "rejected") {
+      expect(tooLow.reason.kind).toBe("GuardFailed");
+      if (tooLow.reason.kind === "GuardFailed") {
+        expect(tooLow.reason.guard).toBe("belowCreditedAmount");
+      }
+    }
+  });
+
+  it("atomic([...]) hoists locks, refreshes intra-tx snapshots, rolls back all on step-2 rejection; unsafeSql works inside scope", async () => {
+    const db = await openTestDatabase("it3_atomic");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: { alice: { email: "alice@example.com", name: "Alice" } },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-1",
+          title: "Atomic Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Item", qtyFixed4: 10_000n, unitPriceMinor: 1_000n }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const p1 = seeded.proposals.p1;
+    const line1Id = p1.lineIds[0] ?? "";
+    const scope = asTenant(acmeId, aliceId);
+
+    // 1. Atomic rollback: Step 1 raises total to 2000, Step 2 asks for 5000 (> 2000) -> BOTH roll back!
+    const aborted = await atomic(db.web, scope, [
+      [
+        editDraftProposalTransition as never,
+        {
+          proposalId: p1.id,
+          expectedVersion: 1,
+          lines: [
+            {
+              id: line1Id,
+              position: 1,
+              description: "Raised to 2000",
+              qtyFixed4: 10_000n,
+              unitPriceMinor: 2_000n,
+            },
+          ],
+        },
+      ],
+      [
+        issueCreditAdjustmentTransition as never,
+        { proposalId: p1.id, amountMinor: 5_000n, reason: "Too big" },
+      ],
+    ]);
+    expect(aborted.status).toBe("rejected");
+    if (aborted.status === "rejected") {
+      expect(aborted.reason.kind).toBe("GuardFailed");
+    }
+
+    // Confirm Step 1 rolled back (still version 1, total 1000)
+    const afterAbort = await runR1Projection(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+    });
+    expect(afterAbort.status).toBe("ok");
+    if (afterAbort.status === "ok" && afterAbort.value !== null) {
+      expect(afterAbort.value.version).toBe(1);
+      expect(afterAbort.value.totalMinor).toBe(1_000n);
+    }
+
+    // 2. Atomic commit: Step 1 raises total to 2000, Step 2 credits 1800 (only legal because Step 2 sees Step 1's new total!)
+    const committed = await atomic(db.web, scope, [
+      [
+        editDraftProposalTransition as never,
+        {
+          proposalId: p1.id,
+          expectedVersion: 1,
+          lines: [
+            {
+              id: line1Id,
+              position: 1,
+              description: "Raised to 2000",
+              qtyFixed4: 10_000n,
+              unitPriceMinor: 2_000n,
+            },
+          ],
+        },
+      ],
+      [
+        issueCreditAdjustmentTransition as never,
+        { proposalId: p1.id, amountMinor: 1_800n, reason: "Fits under new 2000 total" },
+      ],
+    ]);
+    expect(committed.status).toBe("applied");
+
+    // 3. Traced unsafeSql inside tenant scope with whitelist codec
+    const unsafeRes = await unsafeSql(
+      db.web,
+      scope,
+      "SELECT total_minor::text FROM public.proposals WHERE id = $1::uuid",
+      [p1.id],
+      codecs.bigint,
+      { operation: "it3.unsafe_check" },
+    );
+    expect(unsafeRes.status).toBe("applied");
+    if (unsafeRes.status === "applied") {
+      expect(unsafeRes.value).toEqual([2_000n]);
+    }
+  });
+
+  it("Deterministic 2-connection concurrency schedules (retries OFF, zero 40P01): W1, W3 FOR SHARE, W4 vs W6, W5, + 50-worker burst", async () => {
+    const db = await openTestDatabase("it3_concurrency");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+        bob: { email: "bob@example.com", name: "Bob" },
+        carol: { email: "carol@example.com", name: "Carol" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [
+            { userKey: "alice", role: "owner" },
+            { userKey: "bob", role: "owner" },
+            { userKey: "carol", role: "owner" },
+          ],
+        },
+      },
+      ledgerAccounts: {
+        cash: { tenantKey: "acme", code: "1000", name: "Cash", type: "asset", currency: "USD" },
+        rev: { tenantKey: "acme", code: "4000", name: "Rev", type: "revenue", currency: "USD" },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-1",
+          title: "Race Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Line", qtyFixed4: 10_000n, unitPriceMinor: 1_000n }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const bobId = seeded.users.bob.id;
+    const carolId = seeded.users.carol.id;
+    const cashId = seeded.ledgerAccounts.cash.id;
+    const revId = seeded.ledgerAccounts.rev.id;
+    const p1 = seeded.proposals.p1;
+    const line1Id = p1.lineIds[0] ?? "";
+
+    // 1. W1 3-owner stale-role race: Alice demotes Bob while Bob tries to demote Carol!
+    {
+      const aliceLocked = createDeferred();
+      const releaseAlice = createDeferred();
+      let alicePid = 0;
+      let bobPid = 0;
+
+      const aliceTx = runW1ChangeRoleTransition(
+        db.web,
+        { tenantId: acmeId, actorUserId: aliceId, targetUserId: bobId, newRole: "member" },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterAnchorLock: async (h) => {
+              alicePid = await h.getBackendPid();
+              aliceLocked.resolve();
+              await releaseAlice.promise;
+            },
+          },
+        },
+      );
+      await aliceLocked.promise;
+
+      const bobEntered = createDeferred();
+      const bobTx = runW1ChangeRoleTransition(
+        db.web,
+        { tenantId: acmeId, actorUserId: bobId, targetUserId: carolId, newRole: "member" },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterEntry: async (h) => {
+              bobPid = await h.getBackendPid();
+              bobEntered.resolve();
+            },
+          },
+        },
+      );
+      await bobEntered.promise;
+      try {
+        await waitUntilBlockedBy({
+          observer: db.migrator,
+          blockedPid: bobPid,
+          expectedBlockerPid: alicePid,
+          racingPromise: bobTx,
+        });
+      } finally {
+        releaseAlice.resolve();
+      }
+
+      const [resA, resB] = await Promise.all([aliceTx, bobTx]);
+      expect(resA.status).toBe("applied");
+      expect(resB.status).toBe("rejected");
+      if (resB.status === "rejected") expect(resB.reason).toEqual({ kind: "Forbidden" });
+    }
+
+    // 2. W3 FOR SHARE non-blocking proof (pg_locks) + reverse-order account pairs (zero 40P01!)
+    {
+      const bothLocked = createBarrier(3);
+      const releaseBoth = createDeferred();
+      const pids: number[] = [];
+
+      const txA = runW3Transition(
+        { web: db.web, worker: db.worker },
+        {
+          scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+          description: "Concurrent A",
+          legs: [
+            { accountId: cashId, amountMinor: 100n, currency: "USD" },
+            { accountId: revId, amountMinor: -100n, currency: "USD" },
+          ],
+        },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterAnchorLock: async (h) => {
+              pids.push(await h.getBackendPid());
+              await bothLocked.arrive();
+              await releaseBoth.promise;
+            },
+          },
+        },
+      );
+      const txB = runW3Transition(
+        { web: db.web, worker: db.worker },
+        {
+          scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+          description: "Concurrent B reversed",
+          legs: [
+            { accountId: revId, amountMinor: -200n, currency: "USD" },
+            { accountId: cashId, amountMinor: 200n, currency: "USD" },
+          ],
+        },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterAnchorLock: async (h) => {
+              pids.push(await h.getBackendPid());
+              await bothLocked.arrive();
+              await releaseBoth.promise;
+            },
+          },
+        },
+      );
+
+      try {
+        await bothLocked.arrive();
+        const locks = await inspectActiveLocks(db.migrator, pids);
+        const grantedSharePids = new Set(
+          locks
+            .filter(
+              (l) => l.relation === "ledger_accounts" && l.mode === "RowShareLock" && l.granted,
+            )
+            .map((l) => l.pid),
+        );
+        expect(grantedSharePids.size).toBe(2);
+      } finally {
+        releaseBoth.resolve();
+      }
+
+      const [rA, rB] = await Promise.all([txA, txB]);
+      expect(rA.status).toBe("applied");
+      expect(rB.status).toBe("applied");
+    }
+
+    // 3. W4 vs W6 concurrent race on same proposal anchor (retries OFF, zero 40P01!)
+    {
+      const w4Locked = createDeferred();
+      const releaseW4 = createDeferred();
+      let w4Pid = 0;
+      let w6Pid = 0;
+
+      const w4Tx = runW4Transition(
+        db.web,
+        {
+          tenantId: acmeId,
+          userId: aliceId,
+          proposalId: p1.id,
+          amountMinor: 800n,
+          reason: "Racing credit",
+        },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterAnchorLock: async (h) => {
+              w4Pid = await h.getBackendPid();
+              w4Locked.resolve();
+              await releaseW4.promise;
+            },
+          },
+        },
+      );
+      await w4Locked.promise;
+
+      const w6Entered = createDeferred();
+      const w6Tx = runW6Transition(
+        db.web,
+        {
+          tenantId: acmeId,
+          userId: aliceId,
+          proposalId: p1.id,
+          expectedVersion: 1,
+          lines: [
+            {
+              id: line1Id,
+              position: 1,
+              description: "Reduced below credit",
+              qtyFixed4: 10_000n,
+              unitPriceMinor: 500n,
+            },
+          ],
+        },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterEntry: async (h) => {
+              w6Pid = await h.getBackendPid();
+              w6Entered.resolve();
+            },
+          },
+        },
+      );
+      await w6Entered.promise;
+      try {
+        await waitUntilBlockedBy({
+          observer: db.migrator,
+          blockedPid: w6Pid,
+          expectedBlockerPid: w4Pid,
+          racingPromise: w6Tx,
+        });
+      } finally {
+        releaseW4.resolve();
+      }
+
+      const [res4, res6] = await Promise.all([w4Tx, w6Tx]);
+      expect(res4.status).toBe("applied");
+      expect(res6.status).toBe("rejected");
+      if (res6.status === "rejected") {
+        expect(res6.reason.kind).toBe("GuardFailed");
+        if (res6.reason.kind === "GuardFailed") {
+          expect(res6.reason.guard).toBe("belowCreditedAmount");
+        }
+      }
+    }
+
+    // 4. W5 concurrent seals of 2 different batch codes (retries OFF: 1 applied, 1 nothingToSeal, zero 23505/40P01!)
+    {
+      const s1Locked = createDeferred();
+      const releaseS1 = createDeferred();
+      let s1Pid = 0;
+      let s2Pid = 0;
+
+      const s1 = runW5Transition(
+        db.web,
+        { tenantId: acmeId, userId: aliceId, batchCode: "CONC-A" },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterAnchorLock: async (h) => {
+              s1Pid = await h.getBackendPid();
+              s1Locked.resolve();
+              await releaseS1.promise;
+            },
+          },
+        },
+      );
+      await s1Locked.promise;
+
+      const s2Entered = createDeferred();
+      const s2 = runW5Transition(
+        db.web,
+        { tenantId: acmeId, userId: aliceId, batchCode: "CONC-B" },
+        {
+          maxRetries: 0,
+          testHooks: {
+            afterEntry: async (h) => {
+              s2Pid = await h.getBackendPid();
+              s2Entered.resolve();
+            },
+          },
+        },
+      );
+      await s2Entered.promise;
+      try {
+        await waitUntilBlockedBy({
+          observer: db.migrator,
+          blockedPid: s2Pid,
+          expectedBlockerPid: s1Pid,
+          racingPromise: s2,
+        });
+      } finally {
+        releaseS1.resolve();
+      }
+
+      const [r1, r2] = await Promise.all([s1, s2]);
+      expect(r1.status).toBe("applied");
+      expect(r2.status).toBe("rejected");
+      if (r2.status === "rejected") {
+        expect(r2.reason.kind).toBe("GuardFailed");
+        if (r2.reason.kind === "GuardFailed") expect(r2.reason.guard).toBe("nothingToSeal");
+      }
+    }
+
+    // 5. 50-worker concurrent smoke burst (`maxRetries: 0`) asserting ZERO 40P01 deadlocks!
+    {
+      const tasks = Array.from({ length: 50 }, (_, idx) => {
+        if (idx % 2 === 0) {
+          return runW1ChangeRoleTransition(
+            db.web,
+            {
+              tenantId: acmeId,
+              actorUserId: aliceId,
+              targetUserId: carolId,
+              newRole: idx % 4 === 0 ? "member" : "owner",
+            },
+            { maxRetries: 0 },
+          );
+        }
+        return runW3Transition(
+          { web: db.web, worker: db.worker },
+          {
+            scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
+            description: `Burst ${idx}`,
+            legs:
+              idx % 3 === 0
+                ? [
+                    { accountId: cashId, amountMinor: 10n, currency: "USD" },
+                    { accountId: revId, amountMinor: -10n, currency: "USD" },
+                  ]
+                : [
+                    { accountId: revId, amountMinor: -10n, currency: "USD" },
+                    { accountId: cashId, amountMinor: 10n, currency: "USD" },
+                  ],
+          },
+          { maxRetries: 0 },
+        );
+      });
+
+      const results = await Promise.all(tasks);
+      for (const r of results) {
+        if (r.status === "rejected" && r.reason.kind === "Contended") {
+          expect(r.reason.code, "Unexpected deadlock under retries OFF").not.toBe("40P01");
+        }
+      }
+      // Verify tenants.owner_count remains strictly synchronized with actual owner rows!
+      const check = await db.migrator.query<{
+        readonly owner_count: string;
+        readonly actual: string;
+      }>(
+        `SELECT t.owner_count::text AS owner_count,
+                (SELECT count(*)::text FROM public.tenant_members tm WHERE tm.tenant_id = t.id AND tm.role = 'owner') AS actual
+           FROM public.tenants t
+          WHERE t.id = $1::uuid`,
+        [acmeId],
+      );
+      expect(check.rows[0]?.owner_count).toBe(check.rows[0]?.actual);
+      expect(Number(check.rows[0]?.owner_count)).toBeGreaterThanOrEqual(1);
+    }
+    await db.admin.query(
+      `ALTER ROLE app_web IN DATABASE "${db.dbName}" SET default_transaction_isolation = 'repeatable read'`,
+    );
+    const freshWeb = createPgDriver({
+      connectionString: db.clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 4,
+    });
+    try {
+      // Fresh connection inherits `repeatable read` role default, yet our explicit
+      // `BEGIN ISOLATION LEVEL READ COMMITTED` overrides it cleanly!
+      const res = await runW1ChangeRoleTransition(
+        freshWeb,
+        { tenantId: acmeId, actorUserId: aliceId, targetUserId: carolId, newRole: "owner" },
+        { maxRetries: 0 },
+      );
+      expect(
+        res.status === "applied" ||
+          (res.status === "rejected" &&
+            res.reason.kind === "GuardFailed" &&
+            res.reason.guard === "sameRole"),
+      ).toBe(true);
+    } finally {
+      await freshWeb.close();
+      await db.admin.query(
+        `ALTER ROLE app_web IN DATABASE "${db.dbName}" RESET default_transaction_isolation`,
+      );
+    }
+  });
+});
