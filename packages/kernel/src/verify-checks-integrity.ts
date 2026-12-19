@@ -50,6 +50,34 @@ export function checkConstraintsTriggersIndexes(
     }
   }
 
+  for (const inv of graph.spec.invariants) {
+    if (
+      inv.kind === "counterOnAnchor" &&
+      !liveTriggerKeys.has(`${inv.sourceTable}.${inv.triggerName}`)
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "MISSING_TRIGGER",
+        object: `trigger:${inv.sourceTable}.${inv.triggerName}`,
+        message: `Counter-on-anchor trigger ${inv.triggerName} is missing on ${inv.sourceTable}`,
+        remediationSql: `-- Re-create counter trigger ${inv.triggerName} ON public.${inv.sourceTable}`,
+      });
+    } else if (
+      (inv.kind === "states" || inv.kind === "setInvariant") &&
+      !liveTriggerKeys.has(`${inv.table}.${inv.triggerName}`)
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "MISSING_TRIGGER",
+        object: `trigger:${inv.table}.${inv.triggerName}`,
+        message: `Invariant trigger ${inv.triggerName} is missing on ${inv.table}`,
+        remediationSql: `-- Re-create invariant trigger ${inv.triggerName} ON public.${inv.table}`,
+      });
+    }
+  }
+
   // 2. Constraints: convalidated, PG 18 conenforced, appendOnly CASCADE ban, tenant PK/FK shape, mapped names.
   const liveConstraintsByTable = new Map<string, Map<string, (typeof snap.constraints)[number]>>();
   for (const con of snap.constraints) {
@@ -193,6 +221,27 @@ export function checkConstraintsTriggersIndexes(
         });
       }
     }
+  }
+
+  for (const inv of graph.spec.invariants) {
+    if (inv.kind === "counterOnAnchor") {
+      const anchorCons = liveConstraintsByTable.get(inv.anchorTable);
+      if (anchorCons === undefined || !anchorCons.has(inv.constraintName)) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_OR_RENAMED_CONSTRAINT",
+          object: `constraint:${inv.anchorTable}.${inv.constraintName}`,
+          message: `Counter-on-anchor constraint ${inv.constraintName} is missing or renamed on ${inv.anchorTable}`,
+          remediationSql: `-- Restore counter CHECK constraint ${inv.constraintName} on public.${inv.anchorTable}`,
+        });
+      }
+    }
+  }
+
+  for (const tbl of tableMap.values()) {
+    const liveCons = liveConstraintsByTable.get(tbl.name);
+    if (liveCons === undefined) continue;
 
     // Verify PG 18 NOT NULL constraints (contype = 'n') exist for declared non-null columns
     const notNullCols = new Set(
