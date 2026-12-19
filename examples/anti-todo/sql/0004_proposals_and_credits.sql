@@ -533,6 +533,10 @@ BEGIN
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
+  -- Mint the per-transaction web-scope proof over the GUC values set above.
+  PERFORM pg_catalog.set_config('app.web_scope_proof', app._web_scope_mac(), true);
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_prop.tenant_id, v_prop.id;
@@ -615,7 +619,8 @@ CREATE POLICY proposals_purge_delete ON public.proposals
 CREATE POLICY proposals_web_scope_ceiling ON public.proposals
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share'  THEN tenant_id = (SELECT app.current_tenant_id())
                          AND id = (SELECT app.share_proposal_id())
@@ -623,7 +628,8 @@ CREATE POLICY proposals_web_scope_ceiling ON public.proposals
     END
   )
   WITH CHECK (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       ELSE false
     END
@@ -695,7 +701,8 @@ CREATE POLICY proposal_lines_purge_delete ON public.proposal_lines
 CREATE POLICY proposal_lines_web_scope_ceiling ON public.proposal_lines
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share'  THEN tenant_id = (SELECT app.current_tenant_id())
                          AND proposal_id = (SELECT app.share_proposal_id())
@@ -703,7 +710,8 @@ CREATE POLICY proposal_lines_web_scope_ceiling ON public.proposal_lines
     END
   )
   WITH CHECK (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       ELSE false
     END
@@ -767,8 +775,8 @@ CREATE POLICY export_batches_purge_delete ON public.export_batches
 
 CREATE POLICY export_batches_web_scope_ceiling ON public.export_batches
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY export_batches_worker_scope_ceiling ON public.export_batches
   AS RESTRICTIVE FOR ALL TO app_worker
@@ -814,8 +822,8 @@ CREATE POLICY credit_adjustments_purge_delete ON public.credit_adjustments
 
 CREATE POLICY credit_adjustments_web_scope_ceiling ON public.credit_adjustments
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY credit_adjustments_worker_scope_ceiling ON public.credit_adjustments
   AS RESTRICTIVE FOR ALL TO app_worker
@@ -857,8 +865,8 @@ CREATE POLICY export_batch_items_purge_delete ON public.export_batch_items
 
 CREATE POLICY export_batch_items_web_scope_ceiling ON public.export_batch_items
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY export_batch_items_worker_scope_ceiling ON public.export_batch_items
   AS RESTRICTIVE FOR ALL TO app_worker

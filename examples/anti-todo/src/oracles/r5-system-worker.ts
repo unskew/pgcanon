@@ -1,8 +1,9 @@
 /**
  * Core invariant: R5 executes strictly as `app_worker`: cross-tenant system/queue
- * operations run under `app.enter_worker()`, audited single-tenant reads run in
- * `READ COMMITTED READ WRITE` via `app.enter_tenant_system()` (logging `xid8`,
- * proven by `app.system_entry_proven()`), outbox leases commit `FOR NO KEY UPDATE
+ * operations run under `app.enter_worker()`, audited single-tenant reads commit their
+ * `system_access_log` row via `app.issue_system_audit()` before `BEGIN` and then run
+ * `READ COMMITTED READ ONLY` after `app.attach_system_audit()` (proven by
+ * `app.system_entry_proven()`, surviving ROLLBACK), outbox leases commit `FOR NO KEY UPDATE
  * SKIP LOCKED` before delivery I/O, and retention delegates to `retention_owner`.
  */
 
@@ -159,21 +160,17 @@ export async function runR5ReadTenantSystemOverview(
   workerDriver: PgDriver,
   input: { readonly tenantId: string; readonly actor: string; readonly reason: string },
 ): Promise<ReadResult<TenantSystemOverview> & WithMetrics> {
-  // Audited system reads MUST run READ WRITE on primary so enter_tenant_system writes system_access_log.
+  // Rollback-proof audited read: the audit row is committed by app.issue_system_audit
+  // before BEGIN, so the tenant read itself runs READ ONLY (replica-safe body).
   return await runReadTx(
     workerDriver,
-    { operation: "r5.read_tenant_system_overview", accessMode: "READ WRITE" },
+    {
+      operation: "r5.read_tenant_system_overview",
+      accessMode: "READ ONLY",
+      systemAudit: { tenantId: input.tenantId, actor: input.actor, reason: input.reason },
+    },
     async (ctx) => {
-      const entry = await ctx.envelopeQuery<{
-        readonly now_utc: string;
-        readonly audit_id: string;
-      }>(
-        `/* pgcanon:op=r5.enter_tenant_system */
-         SELECT now_utc, audit_id::text AS audit_id
-           FROM app.enter_tenant_system($1::uuid, $2::text, $3::text)`,
-        [input.tenantId, input.actor, input.reason],
-      );
-      const auditId = entry.rows[0]?.audit_id;
+      const auditId = ctx.systemAuditId;
       if (auditId === undefined) {
         return { status: "failed", reason: { kind: "NotFound" } };
       }

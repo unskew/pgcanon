@@ -44,6 +44,55 @@ export interface DrizzleTxContext {
   ): Promise<pg.QueryResult<TRow>>;
   countBodyQuery(): void;
   getBackendPid(): Promise<number>;
+  /** Committed `system_access_log` id when opened with `systemAudit`. */
+  readonly systemAuditId: string | undefined;
+}
+
+/**
+ * Rollback-proof audited system scope: `app.issue_system_audit` commits the audit row
+ * in its own autocommit statement BEFORE `BEGIN`, then `app.attach_system_audit` (READ
+ * ONLY safe) pins the transaction to the tenant, so the audit survives any ROLLBACK.
+ */
+export interface SystemAuditRequest {
+  readonly tenantId: string;
+  readonly actor: string;
+  readonly reason: string;
+}
+
+const ISSUE_SYSTEM_AUDIT_SQL =
+  "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, $2::text, $3::text)";
+const ATTACH_SYSTEM_AUDIT_SQL =
+  "SELECT tenant_id::text AS tenant_id FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text)";
+
+interface IssuedSystemAudit {
+  readonly auditId: string;
+  readonly proof: string;
+}
+
+async function issueSystemAudit(
+  client: pg.PoolClient,
+  request: SystemAuditRequest,
+): Promise<IssuedSystemAudit> {
+  const res = await client.query<{ readonly audit_id: string; readonly proof: string }>(
+    ISSUE_SYSTEM_AUDIT_SQL,
+    [request.tenantId, request.actor, request.reason],
+  );
+  const row = res.rows[0];
+  if (row === undefined) throw new Error("app.issue_system_audit returned no row");
+  return { auditId: row.audit_id, proof: row.proof };
+}
+
+async function attachSystemAudit(
+  client: pg.PoolClient,
+  request: SystemAuditRequest,
+  issued: IssuedSystemAudit,
+): Promise<void> {
+  await client.query(ATTACH_SYSTEM_AUDIT_SQL, [
+    request.tenantId,
+    request.actor,
+    issued.auditId,
+    issued.proof,
+  ]);
 }
 
 const FATAL_CODES = new Set(["25P03", "25P04"]);
@@ -85,6 +134,7 @@ export async function withDrizzleRead<TValue>(
   opts: {
     readonly isolation?: "READ COMMITTED" | "REPEATABLE READ";
     readonly accessMode?: "READ ONLY" | "READ WRITE";
+    readonly systemAudit?: SystemAuditRequest;
   },
   fn: (ctx: DrizzleTxContext) => Promise<ReadResult<TValue>>,
 ): Promise<ReadResult<TValue> & WithMetrics> {
@@ -95,16 +145,26 @@ export async function withDrizzleRead<TValue>(
   let destroy = false;
 
   try {
+    let issued: IssuedSystemAudit | undefined;
+    if (opts.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(client, opts.systemAudit);
+    }
     envelopeRoundTrips += 1;
     await client.query(
       `BEGIN ISOLATION LEVEL ${opts.isolation ?? "READ COMMITTED"} ${opts.accessMode ?? "READ ONLY"}`,
     );
     txOpen = true;
+    if (opts.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(client, opts.systemAudit, issued);
+    }
 
     const db = drizzle(client, { schema: drizzleSchema });
     const ctx: DrizzleTxContext = {
       db,
       client,
+      systemAuditId: issued?.auditId,
       async envelopeQuery<TRow extends pg.QueryResultRow = Record<string, string | null>>(
         sqlText: string,
         params?: readonly unknown[],
@@ -184,6 +244,7 @@ export async function withDrizzleWrite<
   opts: {
     readonly constraintMap?: Readonly<Record<string, TConstraint>>;
     readonly rollbackOnly?: boolean;
+    readonly systemAudit?: SystemAuditRequest;
   },
   fn: (ctx: DrizzleTxContext) => Promise<TransitionResult<TValue, TGuard, TConstraint>>,
 ): Promise<TransitionResult<TValue, TGuard, TConstraint> & WithMetrics> {
@@ -194,14 +255,24 @@ export async function withDrizzleWrite<
   let destroy = false;
 
   try {
+    let issued: IssuedSystemAudit | undefined;
+    if (opts.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(client, opts.systemAudit);
+    }
     envelopeRoundTrips += 1;
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
     txOpen = true;
+    if (opts.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(client, opts.systemAudit, issued);
+    }
 
     const db = drizzle(client, { schema: drizzleSchema });
     const ctx: DrizzleTxContext = {
       db,
       client,
+      systemAuditId: issued?.auditId,
       async envelopeQuery<TRow extends pg.QueryResultRow = Record<string, string | null>>(
         sqlText: string,
         params?: readonly unknown[],

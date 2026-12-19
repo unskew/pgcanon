@@ -255,7 +255,8 @@ BEGIN
        WHERE e.tenant_id = v_bad_tx.tenant_id
          AND e.transaction_id = v_bad_tx.transaction_id;
 
-      IF v_total <> v_declared THEN
+      -- IS DISTINCT FROM: a missing header (NULL v_declared) must fail closed.
+      IF v_total IS DISTINCT FROM v_declared THEN
         RAISE EXCEPTION 'Ledger transaction % sealed at % entries, got % total',
           v_bad_tx.transaction_id, v_declared, v_total
           USING ERRCODE = '23514',
@@ -426,16 +427,24 @@ BEGIN
   v_scope := app.scope_kind();
   v_tenant_id := app.current_tenant_id();
 
-  IF v_tenant_id IS NULL THEN
+  -- Explicit allowlist: an unset (NULL) or unknown scope_kind returns zero rows. Plain
+  -- `v_scope = 'system' ... ELSIF v_scope <> 'tenant'` would let NULL skip both branches.
+  -- Each allowed scope must also carry its unforgeable entry proof.
+  IF v_tenant_id IS NULL OR v_scope IS NULL THEN
     RETURN;
   END IF;
-  IF v_scope = 'system' THEN
-    IF NOT app.system_entry_proven() THEN
+  CASE v_scope
+    WHEN 'system' THEN
+      IF NOT coalesce(app.system_entry_proven(), false) THEN
+        RETURN;
+      END IF;
+    WHEN 'tenant' THEN
+      IF NOT coalesce(app.web_scope_proven(), false) THEN
+        RETURN;
+      END IF;
+    ELSE
       RETURN;
-    END IF;
-  ELSIF v_scope <> 'tenant' THEN
-    RETURN;
-  END IF;
+  END CASE;
 
   IF p_query IS NULL OR pg_catalog.btrim(p_query) = '' THEN
     RETURN;
@@ -561,8 +570,8 @@ CREATE POLICY ledger_accounts_purge_delete ON public.ledger_accounts
 
 CREATE POLICY ledger_accounts_web_scope_ceiling ON public.ledger_accounts
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY ledger_accounts_worker_scope_ceiling ON public.ledger_accounts
   AS RESTRICTIVE FOR ALL TO app_worker
@@ -625,8 +634,8 @@ CREATE POLICY ledger_transactions_purge_delete ON public.ledger_transactions
 
 CREATE POLICY ledger_transactions_web_scope_ceiling ON public.ledger_transactions
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY ledger_transactions_worker_scope_ceiling ON public.ledger_transactions
   AS RESTRICTIVE FOR ALL TO app_worker
@@ -684,8 +693,8 @@ CREATE POLICY ledger_entries_purge_delete ON public.ledger_entries
 
 CREATE POLICY ledger_entries_web_scope_ceiling ON public.ledger_entries
   AS RESTRICTIVE FOR ALL TO app_web
-  USING ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
-  WITH CHECK ((SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
+  USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()))
+  WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()));
 
 CREATE POLICY ledger_entries_worker_scope_ceiling ON public.ledger_entries
   AS RESTRICTIVE FOR ALL TO app_worker
@@ -758,13 +767,15 @@ CREATE POLICY command_receipts_purge_delete ON public.command_receipts
 CREATE POLICY command_receipts_web_scope_ceiling ON public.command_receipts
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    (SELECT app.scope_kind()) = 'tenant'
+    (SELECT app.web_scope_proven())
+    AND (SELECT app.scope_kind()) = 'tenant'
     AND tenant_id = (SELECT app.current_tenant_id())
     AND scope_kind = 'tenant'
     AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)
   )
   WITH CHECK (
-    (SELECT app.scope_kind()) = 'tenant'
+    (SELECT app.web_scope_proven())
+    AND (SELECT app.scope_kind()) = 'tenant'
     AND tenant_id = (SELECT app.current_tenant_id())
     AND scope_kind = 'tenant'
     AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)

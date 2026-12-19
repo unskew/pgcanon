@@ -11,6 +11,8 @@ const TENANT_EQ =
   "(SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id())";
 const SYSTEM_EQ =
   "(SELECT app.scope_kind()) = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven())";
+/** Unforgeable per-transaction web-scope proof minted by every app_web entry function. */
+const WEB_PROVEN = "(SELECT app.web_scope_proven())";
 const ROLE_WRITER = "(SELECT app.actor_role()) IN ('owner', 'member')";
 const PURGE_EQ = "tenant_id = (SELECT app.current_tenant_id())";
 
@@ -128,8 +130,8 @@ function standardTenantPolicies(
       permissive: false,
       command: "ALL",
       roles: ["app_web"],
-      using: TENANT_EQ,
-      withCheck: TENANT_EQ,
+      using: `${WEB_PROVEN} AND ${TENANT_EQ}`,
+      withCheck: `${WEB_PROVEN} AND ${TENANT_EQ}`,
     },
     {
       name: `${table}_worker_scope_ceiling`,
@@ -185,7 +187,7 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'user' THEN id = (SELECT app.current_user_id())
       WHEN 'invite' THEN id = (SELECT app.current_user_id())
       WHEN 'tenant' THEN id = (SELECT app.current_user_id()) OR app.is_user_in_current_tenant(id)
@@ -307,14 +309,14 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN id = (SELECT app.current_tenant_id())
       WHEN 'user' THEN EXISTS (SELECT 1 FROM public.tenant_members tm WHERE tm.tenant_id = tenants.id AND tm.user_id = (SELECT app.current_user_id()))
         OR EXISTS (SELECT 1 FROM public.tenant_invitations ti WHERE ti.tenant_id = tenants.id AND ti.status = 'pending' AND ti.email = (SELECT u.email FROM public.users u WHERE u.id = (SELECT app.current_user_id())))
       WHEN 'invite' THEN id = (SELECT app.current_tenant_id())
       ELSE false
     END`,
-    withCheck: `CASE (SELECT app.scope_kind())
+    withCheck: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN id = (SELECT app.current_tenant_id())
       ELSE false
     END`,
@@ -389,8 +391,10 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: true,
     command: "INSERT",
     roles: ["app_web"],
-    withCheck:
-      "(SELECT app.scope_kind()) = 'invite' AND tenant_id = (SELECT app.current_tenant_id()) AND user_id = (SELECT app.current_user_id())",
+    // The inserted role is bound to the verified, live invitation's role (no member -> owner escalation).
+    withCheck: `(SELECT app.scope_kind()) = 'invite' AND tenant_id = (SELECT app.current_tenant_id()) AND user_id = (SELECT app.current_user_id())
+      AND EXISTS (SELECT 1 FROM public.tenant_invitations ti WHERE ti.tenant_id = tenant_members.tenant_id AND ti.id = (SELECT app.invite_id()) AND ti.role = tenant_members.role AND ti.expires_at > pg_catalog.now()
+        AND (ti.status = 'pending' OR (ti.status = 'accepted' AND ti.accepted_at = pg_catalog.now())))`,
   },
   {
     name: "tenant_members_worker_system_select",
@@ -438,13 +442,13 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'user' THEN user_id = (SELECT app.current_user_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id()) AND user_id = (SELECT app.current_user_id())
       ELSE false
     END`,
-    withCheck: `CASE (SELECT app.scope_kind())
+    withCheck: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id()) AND user_id = (SELECT app.current_user_id())
       ELSE false
@@ -555,13 +559,13 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'user' THEN status = 'pending' AND EXISTS (SELECT 1 FROM public.users u WHERE u.id = (SELECT app.current_user_id()) AND u.email = tenant_invitations.email)
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.invite_id())
       ELSE false
     END`,
-    withCheck: `CASE (SELECT app.scope_kind())
+    withCheck: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.invite_id())
       ELSE false
@@ -735,8 +739,7 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     command: "ALL",
     roles: ["app_web"],
     using: "false",
-    withCheck:
-      "(SELECT app.scope_kind()) IN ('tenant', 'invite') AND tenant_id = (SELECT app.current_tenant_id())",
+    withCheck: `${WEB_PROVEN} AND (SELECT app.scope_kind()) IN ('tenant', 'invite') AND tenant_id = (SELECT app.current_tenant_id())`,
   },
   {
     name: "outbox_messages_worker_scope_ceiling",
@@ -897,8 +900,8 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: TENANT_EQ,
-    withCheck: TENANT_EQ,
+    using: `${WEB_PROVEN} AND ${TENANT_EQ}`,
+    withCheck: `${WEB_PROVEN} AND ${TENANT_EQ}`,
   },
   {
     name: "ledger_transactions_worker_scope_ceiling",
@@ -988,8 +991,8 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `${TENANT_EQ} AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)`,
-    withCheck: `${TENANT_EQ} AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)`,
+    using: `${WEB_PROVEN} AND ${TENANT_EQ} AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)`,
+    withCheck: `${WEB_PROVEN} AND ${TENANT_EQ} AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text)`,
   },
   {
     name: "command_receipts_worker_scope_ceiling",
@@ -1083,12 +1086,12 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share' THEN tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.share_proposal_id())
       ELSE false
     END`,
-    withCheck: `CASE (SELECT app.scope_kind())
+    withCheck: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       ELSE false
     END`,
@@ -1176,12 +1179,12 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
     permissive: false,
     command: "ALL",
     roles: ["app_web"],
-    using: `CASE (SELECT app.scope_kind())
+    using: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share' THEN tenant_id = (SELECT app.current_tenant_id()) AND proposal_id = (SELECT app.share_proposal_id())
       ELSE false
     END`,
-    withCheck: `CASE (SELECT app.scope_kind())
+    withCheck: `${WEB_PROVEN} AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       ELSE false
     END`,

@@ -44,6 +44,56 @@ export interface OrmTxContext {
   ): Promise<readonly TRow[]>;
   countBodyQuery(): void;
   getBackendPid(): Promise<number>;
+  /** Committed `system_access_log` id when opened with `systemAudit`. */
+  readonly systemAuditId: string | undefined;
+}
+
+/**
+ * Rollback-proof audited system scope: `app.issue_system_audit` commits the audit row
+ * in its own autocommit statement BEFORE `BEGIN`, then `app.attach_system_audit` (READ
+ * ONLY safe) pins the transaction to the tenant, so the audit survives any ROLLBACK.
+ */
+export interface SystemAuditRequest {
+  readonly tenantId: string;
+  readonly actor: string;
+  readonly reason: string;
+}
+
+const ISSUE_SYSTEM_AUDIT_SQL =
+  "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, $2::text, $3::text)";
+const ATTACH_SYSTEM_AUDIT_SQL =
+  "SELECT tenant_id::text AS tenant_id FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text)";
+
+interface IssuedSystemAudit {
+  readonly auditId: string;
+  readonly proof: string;
+}
+
+async function issueSystemAudit(
+  qr: QueryRunner,
+  request: SystemAuditRequest,
+): Promise<IssuedSystemAudit> {
+  const rows = (await qr.query(ISSUE_SYSTEM_AUDIT_SQL, [
+    request.tenantId,
+    request.actor,
+    request.reason,
+  ])) as readonly { readonly audit_id: string; readonly proof: string }[];
+  const row = rows[0];
+  if (row === undefined) throw new Error("app.issue_system_audit returned no row");
+  return { auditId: row.audit_id, proof: row.proof };
+}
+
+async function attachSystemAudit(
+  qr: QueryRunner,
+  request: SystemAuditRequest,
+  issued: IssuedSystemAudit,
+): Promise<void> {
+  await qr.query(ATTACH_SYSTEM_AUDIT_SQL, [
+    request.tenantId,
+    request.actor,
+    issued.auditId,
+    issued.proof,
+  ]);
 }
 
 function unwrapPgError(err: unknown): unknown {
@@ -93,6 +143,7 @@ export async function withOrmRead<TValue>(
   opts: {
     readonly isolation?: "READ COMMITTED" | "REPEATABLE READ";
     readonly accessMode?: "READ ONLY" | "READ WRITE";
+    readonly systemAudit?: SystemAuditRequest;
   },
   fn: (ctx: OrmTxContext) => Promise<ReadResult<TValue>>,
 ): Promise<ReadResult<TValue> & WithMetrics> {
@@ -103,15 +154,25 @@ export async function withOrmRead<TValue>(
   let txOpen = false;
 
   try {
+    let issued: IssuedSystemAudit | undefined;
+    if (opts.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(qr, opts.systemAudit);
+    }
     envelopeRoundTrips += 1;
     await qr.query(
       `BEGIN ISOLATION LEVEL ${opts.isolation ?? "READ COMMITTED"} ${opts.accessMode ?? "READ ONLY"}`,
     );
     txOpen = true;
+    if (opts.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(qr, opts.systemAudit, issued);
+    }
 
     const ctx: OrmTxContext = {
       qr,
       manager: qr.manager,
+      systemAuditId: issued?.auditId,
       async envelopeQuery<TRow = Record<string, unknown>>(
         sql: string,
         params?: readonly unknown[],
@@ -185,6 +246,7 @@ export async function withOrmWrite<
   opts: {
     readonly constraintMap?: Readonly<Record<string, TConstraint>>;
     readonly rollbackOnly?: boolean;
+    readonly systemAudit?: SystemAuditRequest;
   },
   fn: (ctx: OrmTxContext) => Promise<TransitionResult<TValue, TGuard, TConstraint>>,
 ): Promise<TransitionResult<TValue, TGuard, TConstraint> & WithMetrics> {
@@ -195,13 +257,23 @@ export async function withOrmWrite<
   let txOpen = false;
 
   try {
+    let issued: IssuedSystemAudit | undefined;
+    if (opts.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(qr, opts.systemAudit);
+    }
     envelopeRoundTrips += 1;
     await qr.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
     txOpen = true;
+    if (opts.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(qr, opts.systemAudit, issued);
+    }
 
     const ctx: OrmTxContext = {
       qr,
       manager: qr.manager,
+      systemAuditId: issued?.auditId,
       async envelopeQuery<TRow = Record<string, unknown>>(
         sql: string,
         params?: readonly unknown[],

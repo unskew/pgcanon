@@ -567,6 +567,11 @@ AS $$
 $$;
 
 -- 4.2 System audit proof helper (STABLE SECURITY DEFINER, owned by audit_writer)
+-- Proven iff the transaction-bound proof written by app.attach_system_audit (or the
+-- legacy app.enter_tenant_system) matches the current GUCs AND the referenced
+-- system_access_log row exists. The row must be COMMITTED by an earlier transaction
+-- (app.issue_system_audit), so the audit record survives any ROLLBACK of the reading
+-- transaction and the check needs no XID (works inside BEGIN ... READ ONLY).
 CREATE OR REPLACE FUNCTION app.system_entry_proven()
 RETURNS boolean
 LANGUAGE sql
@@ -574,15 +579,47 @@ STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, app, pg_temp
 AS $$
-  SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL
-     AND app.scope_kind() = 'system'
-     AND app.current_tenant_id() IS NOT NULL
-     AND EXISTS (
-       SELECT 1
-         FROM public.system_access_log l
-        WHERE l.tenant_id = app.current_tenant_id()
-          AND l.xid = pg_catalog.pg_current_xact_id_if_assigned()
-     );
+  SELECT coalesce(
+    app.scope_kind() = 'system'
+    AND nullif(pg_catalog.current_setting('app.system_tx_proof', true), '')
+        = app._system_audit_mac('tx', app.system_audit_id(), app.current_tenant_id(), app.system_actor())
+    AND EXISTS (
+      SELECT 1
+        FROM public.system_access_log l
+       WHERE l.tenant_id = app.current_tenant_id()
+         AND l.id = app.system_audit_id()
+         AND l.actor = app.system_actor()
+         AND (
+           pg_catalog.pg_xact_status(l.xid) = 'committed'
+           -- LEGACY (delete together with app.enter_tenant_system): audit row written
+           -- inside the current transaction, which a ROLLBACK erases.
+           OR l.xid = pg_catalog.pg_current_xact_id_if_assigned()
+         )
+    ),
+    false
+  );
+$$;
+
+-- 4.2b Single-tenant system pin: a transaction-level advisory lock keyed on
+-- (0x70676331 'pgc1', backend pid) taken by every system entry. Transaction-level
+-- advisory locks cannot be released before COMMIT/ROLLBACK, so unlike a GUC the pin
+-- cannot be reset with set_config. Works inside BEGIN ... READ ONLY.
+CREATE OR REPLACE FUNCTION app.system_scope_pinned()
+RETURNS boolean
+LANGUAGE sql
+VOLATILE
+SET search_path = pg_catalog, app, pg_temp
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_locks lk
+     WHERE lk.locktype = 'advisory'
+       AND lk.pid = pg_catalog.pg_backend_pid()
+       AND lk.classid = 1885823793::oid
+       AND lk.objid = pg_catalog.pg_backend_pid()::oid
+       AND lk.objsubid = 2
+       AND lk.granted
+  );
 $$;
 
 -- 4.3 app.enter_user(user_id) (SECURITY DEFINER, owned by invariant_owner)
@@ -611,6 +648,10 @@ BEGIN
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
+  -- Mint the per-transaction web-scope proof over the GUC values set above.
+  PERFORM pg_catalog.set_config('app.web_scope_proof', app._web_scope_mac(), true);
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_user.id, v_user.email;
@@ -642,7 +683,9 @@ BEGIN
     RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF p_required_roles IS NOT NULL AND NOT (v_role = ANY(p_required_roles)) THEN
+  -- coalesce(..., false): a NULL element in p_required_roles must never turn a role
+  -- mismatch into an unknown (NULL) result that skips the rejection.
+  IF p_required_roles IS NOT NULL AND NOT coalesce(v_role = ANY(p_required_roles), false) THEN
     RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';
   END IF;
 
@@ -653,6 +696,10 @@ BEGIN
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
+  -- Mint the per-transaction web-scope proof over the GUC values set above.
+  PERFORM pg_catalog.set_config('app.web_scope_proof', app._web_scope_mac(), true);
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_role;
@@ -712,6 +759,10 @@ BEGIN
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
+  -- Mint the per-transaction web-scope proof over the GUC values set above.
+  PERFORM pg_catalog.set_config('app.web_scope_proof', app._web_scope_mac(), true);
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_inv.tenant_id, v_inv.id;
@@ -729,7 +780,7 @@ BEGIN
     RAISE EXCEPTION 'Worker actor must be non-empty' USING ERRCODE = '22023';
   END IF;
 
-  IF app.scope_kind() = 'system' THEN
+  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
     RAISE EXCEPTION 'Tenant system scope already entered in this transaction'
       USING ERRCODE = 'PGC01';
   END IF;
@@ -741,13 +792,129 @@ BEGIN
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
+  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp());
 END;
 $$;
 
--- 4.7 app.enter_tenant_system(tenant_id, actor, reason) (SECURITY DEFINER, owned by audit_writer)
+-- 4.7 app.issue_system_audit(tenant_id, actor, reason) (SECURITY DEFINER, owned by audit_writer)
+-- Step 1 of rollback-proof system entry. Runs in its OWN short READ WRITE transaction
+-- (autocommit, before the reading transaction's BEGIN) so the audit row is committed
+-- independently of whatever the system-scope transaction later does. Returns the
+-- audit id plus a keyed token binding (audit_id, tenant_id, actor).
+CREATE OR REPLACE FUNCTION app.issue_system_audit(
+  p_tenant_id uuid,
+  p_actor text,
+  p_reason text
+)
+RETURNS TABLE (audit_id uuid, proof text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, app, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+  v_actor text := pg_catalog.btrim(p_actor);
+  v_reason text := pg_catalog.btrim(p_reason);
+  v_audit_id uuid;
+BEGIN
+  IF v_actor IS NULL OR v_actor = '' THEN
+    RAISE EXCEPTION 'System actor must be non-empty' USING ERRCODE = '22023';
+  END IF;
+  IF v_reason IS NULL OR v_reason = '' THEN
+    RAISE EXCEPTION 'System reason must be non-empty' USING ERRCODE = '22023';
+  END IF;
+  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = p_tenant_id) THEN
+    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';
+  END IF;
+
+  INSERT INTO public.system_access_log (tenant_id, xid, actor, reason)
+  VALUES (p_tenant_id, pg_catalog.pg_current_xact_id(), v_actor, v_reason)
+  RETURNING id INTO v_audit_id;
+
+  RETURN QUERY
+  SELECT v_audit_id, app._system_audit_mac('issue', v_audit_id, p_tenant_id, v_actor);
+END;
+$$;
+
+-- 4.8 app.attach_system_audit(tenant_id, actor, audit_id, proof) (SECURITY DEFINER, owned by audit_writer)
+-- Step 2 of rollback-proof system entry, called as the first statement inside the
+-- reading/writing transaction. Performs no writes, so it is safe inside
+-- BEGIN ... READ ONLY. Verifies the issue token, requires the referenced audit row to
+-- be COMMITTED by another transaction (pg_xact_status), fresh (15 minutes), and
+-- matching (tenant_id, actor); then pins the transaction to the tenant and writes a
+-- per-transaction proof bound to (backend pid, transaction_timestamp()).
+CREATE OR REPLACE FUNCTION app.attach_system_audit(
+  p_tenant_id uuid,
+  p_actor text,
+  p_audit_id uuid,
+  p_proof text
+)
+RETURNS TABLE (tenant_id uuid, actor text, audit_id uuid)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, app, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+  v_actor text := pg_catalog.btrim(p_actor);
+  v_xid xid8;
+BEGIN
+  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
+    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to a system tenant scope'
+      USING ERRCODE = 'PGC01';
+  END IF;
+
+  IF p_tenant_id IS NULL OR p_audit_id IS NULL OR v_actor IS NULL OR v_actor = ''
+     OR p_proof IS NULL
+     OR p_proof IS DISTINCT FROM app._system_audit_mac('issue', p_audit_id, p_tenant_id, v_actor) THEN
+    RAISE EXCEPTION 'System audit proof rejected' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT l.xid
+    INTO v_xid
+    FROM public.system_access_log l
+   WHERE l.tenant_id = p_tenant_id
+     AND l.id = p_audit_id
+     AND l.actor = v_actor
+     AND l.entered_at >= pg_catalog.now() - interval '15 minutes';
+
+  IF NOT FOUND OR pg_catalog.pg_xact_status(v_xid) IS DISTINCT FROM 'committed' THEN
+    RAISE EXCEPTION 'System audit record is missing, expired, or not committed by an earlier transaction'
+      USING ERRCODE = '42501';
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823793, pg_catalog.pg_backend_pid());
+
+  PERFORM pg_catalog.set_config('app.scope_kind', 'system', true);
+  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
+  PERFORM pg_catalog.set_config('app.system_actor', v_actor, true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', p_audit_id::text, true);
+  PERFORM pg_catalog.set_config('app.user_id', '', true);
+  PERFORM pg_catalog.set_config('app.actor_role', '', true);
+  PERFORM pg_catalog.set_config('app.invite_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
+  PERFORM pg_catalog.set_config(
+    'app.system_tx_proof',
+    app._system_audit_mac('tx', p_audit_id, p_tenant_id, v_actor),
+    true
+  );
+
+  RETURN QUERY
+  SELECT p_tenant_id, v_actor, p_audit_id;
+END;
+$$;
+
+-- 4.9 LEGACY app.enter_tenant_system(tenant_id, actor, reason) (SECURITY DEFINER, owned by audit_writer)
+-- Writes the audit row INSIDE the caller's transaction, so a ROLLBACK erases it.
+-- Kept only until every caller has moved to app.issue_system_audit +
+-- app.attach_system_audit; delete it together with the LEGACY clause in
+-- app.system_entry_proven().
 CREATE OR REPLACE FUNCTION app.enter_tenant_system(
   p_tenant_id uuid,
   p_actor text,
@@ -759,57 +926,55 @@ SECURITY DEFINER
 SET search_path = pg_catalog, app, pg_temp
 AS $$
 DECLARE
-  v_xid xid8;
+  v_actor text := pg_catalog.btrim(p_actor);
+  v_reason text := pg_catalog.btrim(p_reason);
   v_audit_id uuid;
 BEGIN
-  IF p_actor IS NULL OR pg_catalog.btrim(p_actor) = '' THEN
+  IF v_actor IS NULL OR v_actor = '' THEN
     RAISE EXCEPTION 'System actor must be non-empty' USING ERRCODE = '22023';
   END IF;
-  IF p_reason IS NULL OR pg_catalog.btrim(p_reason) = '' THEN
+  IF v_reason IS NULL OR v_reason = '' THEN
     RAISE EXCEPTION 'System reason must be non-empty' USING ERRCODE = '22023';
   END IF;
 
   -- Enforce strict single-tenant pin per transaction (PGC01 = TENANT_ALREADY_ENTERED).
-  IF app.scope_kind() = 'system' THEN
+  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
     RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to tenant %',
       app.current_tenant_id()
       USING ERRCODE = 'PGC01';
   END IF;
 
-  IF pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL
-     AND EXISTS (
-       SELECT 1
-         FROM public.system_access_log l
-        WHERE l.xid = pg_catalog.pg_current_xact_id_if_assigned()
-     ) THEN
-    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: system_access_log already recorded for this transaction'
-      USING ERRCODE = 'PGC01';
-  END IF;
-
-  IF NOT EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = p_tenant_id) THEN
+  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = p_tenant_id) THEN
     RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';
   END IF;
 
-  v_xid := pg_catalog.pg_current_xact_id();
-
   INSERT INTO public.system_access_log (tenant_id, xid, actor, reason)
-  VALUES (p_tenant_id, v_xid, pg_catalog.btrim(p_actor), pg_catalog.btrim(p_reason))
+  VALUES (p_tenant_id, pg_catalog.pg_current_xact_id(), v_actor, v_reason)
   RETURNING id INTO v_audit_id;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823793, pg_catalog.pg_backend_pid());
 
   PERFORM pg_catalog.set_config('app.scope_kind', 'system', true);
   PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
-  PERFORM pg_catalog.set_config('app.system_actor', pg_catalog.btrim(p_actor), true);
+  PERFORM pg_catalog.set_config('app.system_actor', v_actor, true);
+  PERFORM pg_catalog.set_config('app.system_audit_id', v_audit_id::text, true);
   PERFORM pg_catalog.set_config('app.user_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
+  PERFORM pg_catalog.set_config(
+    'app.system_tx_proof',
+    app._system_audit_mac('tx', v_audit_id, p_tenant_id, v_actor),
+    true
+  );
 
   RETURN QUERY
   SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_audit_id;
 END;
 $$;
 
--- 4.8 app.create_tenant(name, tenant_id?) (W0 bootstrap; SECURITY DEFINER owned by invariant_owner)
+-- 4.10 app.create_tenant(name, tenant_id?) (W0 bootstrap; SECURITY DEFINER owned by invariant_owner)
 CREATE OR REPLACE FUNCTION app.create_tenant(
   p_name text,
   p_tenant_id uuid DEFAULT NULL
@@ -824,7 +989,11 @@ DECLARE
   v_tenant_id uuid;
   v_row record;
 BEGIN
-  IF app.scope_kind() <> 'user' OR app.current_user_id() IS NULL THEN
+  -- IS DISTINCT FROM: an unset (NULL) scope_kind must reject, never fall through, and
+  -- the user scope must carry a valid web-scope proof minted by app.enter_user().
+  IF app.scope_kind() IS DISTINCT FROM 'user'
+     OR app.current_user_id() IS NULL
+     OR NOT app.web_scope_proven() THEN
     RAISE EXCEPTION 'app.create_tenant requires active user scope' USING ERRCODE = '42501';
   END IF;
   IF p_name IS NULL OR pg_catalog.btrim(p_name) = '' THEN
@@ -859,7 +1028,7 @@ BEGIN
 END;
 $$;
 
--- 4.9 Retention definers (SECURITY DEFINER, owned by retention_owner, app_worker only)
+-- 4.11 Retention definers (SECURITY DEFINER, owned by retention_owner, app_worker only)
 CREATE OR REPLACE FUNCTION app.prune_webhook_events(p_batch_limit integer DEFAULT 1000)
 RETURNS integer
 LANGUAGE plpgsql
@@ -998,7 +1167,8 @@ CREATE POLICY users_invariant_select ON public.users
 CREATE POLICY users_web_scope_ceiling ON public.users
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'user'   THEN id = (SELECT app.current_user_id())
       WHEN 'invite' THEN id = (SELECT app.current_user_id())
       WHEN 'tenant' THEN id = (SELECT app.current_user_id())
@@ -1094,7 +1264,8 @@ CREATE POLICY tenants_purge_delete ON public.tenants
 CREATE POLICY tenants_web_scope_ceiling ON public.tenants
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN id = (SELECT app.current_tenant_id())
       WHEN 'user'   THEN EXISTS (
         SELECT 1
@@ -1117,7 +1288,8 @@ CREATE POLICY tenants_web_scope_ceiling ON public.tenants
     END
   )
   WITH CHECK (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN id = (SELECT app.current_tenant_id())
       ELSE false
     END
@@ -1176,12 +1348,27 @@ CREATE POLICY tenant_members_web_invite_select ON public.tenant_members
     AND user_id = (SELECT app.current_user_id())
   );
 
+-- The inserted role is bound to the verified invitation's role (a 'member' invite can
+-- never self-insert as 'owner'), and only while that invitation is live: still pending
+-- (sibling-CTE snapshot) or accepted by this very transaction (sequential flow).
 CREATE POLICY tenant_members_web_invite_insert ON public.tenant_members
   AS PERMISSIVE FOR INSERT TO app_web
   WITH CHECK (
     (SELECT app.scope_kind()) = 'invite'
     AND tenant_id = (SELECT app.current_tenant_id())
     AND user_id = (SELECT app.current_user_id())
+    AND EXISTS (
+      SELECT 1
+        FROM public.tenant_invitations ti
+       WHERE ti.tenant_id = tenant_members.tenant_id
+         AND ti.id = (SELECT app.invite_id())
+         AND ti.role = tenant_members.role
+         AND ti.expires_at > pg_catalog.now()
+         AND (
+           ti.status = 'pending'
+           OR (ti.status = 'accepted' AND ti.accepted_at = pg_catalog.now())
+         )
+    )
   );
 
 CREATE POLICY tenant_members_worker_system_select ON public.tenant_members
@@ -1211,7 +1398,8 @@ CREATE POLICY tenant_members_purge_delete ON public.tenant_members
 CREATE POLICY tenant_members_web_scope_ceiling ON public.tenant_members
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'user'   THEN user_id = (SELECT app.current_user_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id())
@@ -1220,7 +1408,8 @@ CREATE POLICY tenant_members_web_scope_ceiling ON public.tenant_members
     END
   )
   WITH CHECK (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id())
                          AND user_id = (SELECT app.current_user_id())
@@ -1317,7 +1506,8 @@ CREATE POLICY tenant_invitations_purge_delete ON public.tenant_invitations
 CREATE POLICY tenant_invitations_web_scope_ceiling ON public.tenant_invitations
   AS RESTRICTIVE FOR ALL TO app_web
   USING (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'user'   THEN status = 'pending'
                          AND EXISTS (
@@ -1332,7 +1522,8 @@ CREATE POLICY tenant_invitations_web_scope_ceiling ON public.tenant_invitations
     END
   )
   WITH CHECK (
-    CASE (SELECT app.scope_kind())
+    (SELECT app.web_scope_proven())
+    AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'invite' THEN tenant_id = (SELECT app.current_tenant_id())
                          AND id = (SELECT app.invite_id())
@@ -1472,7 +1663,8 @@ CREATE POLICY outbox_messages_web_scope_ceiling ON public.outbox_messages
   AS RESTRICTIVE FOR ALL TO app_web
   USING (false)
   WITH CHECK (
-    (SELECT app.scope_kind()) IN ('tenant', 'invite')
+    (SELECT app.web_scope_proven())
+    AND (SELECT app.scope_kind()) IN ('tenant', 'invite')
     AND tenant_id = (SELECT app.current_tenant_id())
   );
 
@@ -1536,6 +1728,8 @@ ALTER FUNCTION app.enter_invitation(uuid, text) OWNER TO invariant_owner;
 ALTER FUNCTION app.create_tenant(text, uuid) OWNER TO invariant_owner;
 
 ALTER FUNCTION app.system_entry_proven() OWNER TO audit_writer;
+ALTER FUNCTION app.issue_system_audit(uuid, text, text) OWNER TO audit_writer;
+ALTER FUNCTION app.attach_system_audit(uuid, text, uuid, text) OWNER TO audit_writer;
 ALTER FUNCTION app.enter_tenant_system(uuid, text, text) OWNER TO audit_writer;
 
 ALTER FUNCTION app.prune_webhook_events(integer) OWNER TO retention_owner;
@@ -1555,6 +1749,9 @@ REVOKE ALL ON FUNCTION app.stamp_webhook_received_at() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.guard_webhook_retention_delete() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.is_user_in_current_tenant(uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.system_entry_proven() FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.system_scope_pinned() FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.issue_system_audit(uuid, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.attach_system_audit(uuid, text, uuid, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_user(uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.enter_invitation(uuid, text) FROM PUBLIC;
@@ -1574,6 +1771,9 @@ GRANT EXECUTE ON FUNCTION app.create_tenant(text, uuid) TO app_web;
 
 GRANT EXECUTE ON FUNCTION app.system_entry_proven() TO app_worker, audit_writer;
 GRANT EXECUTE ON FUNCTION app.enter_worker(text) TO app_worker;
+GRANT EXECUTE ON FUNCTION app.system_scope_pinned() TO app_worker, audit_writer;
+GRANT EXECUTE ON FUNCTION app.issue_system_audit(uuid, text, text) TO app_worker;
+GRANT EXECUTE ON FUNCTION app.attach_system_audit(uuid, text, uuid, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.enter_tenant_system(uuid, text, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_webhook_events(integer) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_system_access_log(integer) TO app_worker;

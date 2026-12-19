@@ -30,6 +30,20 @@ export interface TxContext {
     sql: string,
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
+  /** Committed `system_access_log` id when the transaction was opened with `systemAudit`. */
+  readonly systemAuditId: string | undefined;
+}
+
+/**
+ * Rollback-proof audited system scope: `app.issue_system_audit` commits the audit row
+ * in its own autocommit statement BEFORE `BEGIN`, then `app.attach_system_audit` (READ
+ * ONLY safe) pins the transaction to the tenant. The audit record survives any
+ * ROLLBACK of the reading/writing transaction.
+ */
+export interface SystemAuditRequest {
+  readonly tenantId: string;
+  readonly actor: string;
+  readonly reason: string;
 }
 
 export interface TxOptions {
@@ -38,6 +52,47 @@ export interface TxOptions {
   readonly isolationLevel?: "READ COMMITTED" | "REPEATABLE READ";
   readonly rollbackOnly?: boolean;
   readonly lockTimeoutMs?: number;
+  readonly systemAudit?: SystemAuditRequest;
+}
+
+interface IssuedSystemAudit {
+  readonly auditId: string;
+  readonly proof: string;
+}
+
+async function issueSystemAudit(
+  conn: PgConnection,
+  operation: string,
+  request: SystemAuditRequest,
+): Promise<IssuedSystemAudit> {
+  const res = await conn.query<{ readonly audit_id: string; readonly proof: string }>(
+    `/* pgcanon:op=${operation}.issue_system_audit */
+     SELECT audit_id::text AS audit_id, proof
+       FROM app.issue_system_audit($1::uuid, $2::text, $3::text)`,
+    [request.tenantId, request.actor, request.reason],
+  );
+  const row = res.rows[0];
+  if (row === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_SYSTEM_AUDIT_MISSING",
+      "app.issue_system_audit returned no row",
+    );
+  }
+  return { auditId: row.audit_id, proof: row.proof };
+}
+
+async function attachSystemAudit(
+  conn: PgConnection,
+  operation: string,
+  request: SystemAuditRequest,
+  issued: IssuedSystemAudit,
+): Promise<void> {
+  await conn.query(
+    `/* pgcanon:op=${operation}.attach_system_audit */
+     SELECT tenant_id, actor, audit_id
+       FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text)`,
+    [request.tenantId, request.actor, issued.auditId, issued.proof],
+  );
 }
 
 const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
@@ -90,8 +145,10 @@ export async function runReadTx<TValue>(
   let destroyOnRelease = false;
   let txOpen = false;
 
-  const ctx: TxContext = {
+  let issued: IssuedSystemAudit | undefined;
+  const makeCtx = (): TxContext => ({
     conn,
+    systemAuditId: issued?.auditId,
     async envelopeQuery<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
@@ -106,15 +163,26 @@ export async function runReadTx<TValue>(
       bodyRoundTrips += 1;
       return await conn.query<TRow>(sql, params);
     },
-  };
+  });
 
   try {
+    if (options.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(conn, options.operation, options.systemAudit);
+    }
+
     const isolation = options.isolationLevel ?? "READ COMMITTED";
     envelopeRoundTrips += 1;
     await conn.query(
       `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL ${isolation} ${options.accessMode}`,
     );
     txOpen = true;
+
+    if (options.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(conn, options.operation, options.systemAudit, issued);
+    }
+    const ctx = makeCtx();
 
     const outcome = await fn(ctx);
 
@@ -178,8 +246,10 @@ export async function runWriteTx<TValue, TGuard extends string, TConstraint exte
   let destroyOnRelease = false;
   let txOpen = false;
 
-  const ctx: TxContext = {
+  let issued: IssuedSystemAudit | undefined;
+  const makeCtx = (): TxContext => ({
     conn,
+    systemAuditId: issued?.auditId,
     async envelopeQuery<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
@@ -194,15 +264,26 @@ export async function runWriteTx<TValue, TGuard extends string, TConstraint exte
       bodyRoundTrips += 1;
       return await conn.query<TRow>(sql, params);
     },
-  };
+  });
 
   try {
+    if (options.systemAudit !== undefined) {
+      envelopeRoundTrips += 1;
+      issued = await issueSystemAudit(conn, options.operation, options.systemAudit);
+    }
+
     const isolation = options.isolationLevel ?? "READ COMMITTED";
     envelopeRoundTrips += 1;
     await conn.query(
       `/* pgcanon:op=${options.operation} */ BEGIN ISOLATION LEVEL ${isolation} ${options.accessMode}`,
     );
     txOpen = true;
+
+    if (options.systemAudit !== undefined && issued !== undefined) {
+      envelopeRoundTrips += 1;
+      await attachSystemAudit(conn, options.operation, options.systemAudit, issued);
+    }
+    const ctx = makeCtx();
 
     if (options.lockTimeoutMs !== undefined) {
       envelopeRoundTrips += 1;

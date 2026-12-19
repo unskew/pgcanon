@@ -7,7 +7,7 @@
 
 import { isPgCanonInvariantError, isPgDatabaseError } from "@pgcanon/kernel";
 import { afterEach, describe, expect, it } from "vitest";
-import { seedScenario } from "../src/index.js";
+import { antiTodoGraph, seedScenario } from "../src/index.js";
 import type { TestDbContext } from "./helpers.js";
 import { openTestDatabase } from "./helpers.js";
 
@@ -721,3 +721,608 @@ describe("Iteration 0a — PG 18+ Catalog & Security Self-Tests", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Audit remediation red-team probes (Fable M15, Opus H1, Fable H5) on live PG 18.
+// ---------------------------------------------------------------------------
+
+type Conn = Awaited<ReturnType<TestDbContext["web"]["connect"]>>;
+
+async function expectSqlState(
+  conn: Conn,
+  code: string,
+  sql: string,
+  params?: readonly unknown[],
+): Promise<void> {
+  await conn.query("SAVEPOINT red_team_probe");
+  let caught: unknown;
+  try {
+    await conn.query(sql, params);
+  } catch (err) {
+    caught = err;
+  }
+  await conn.query("ROLLBACK TO SAVEPOINT red_team_probe");
+  expect(
+    isPgDatabaseError(caught) && caught.code === code,
+    `Expected SQLSTATE ${code} for: ${sql}\n got: ${String(caught)}`,
+  ).toBe(true);
+}
+
+async function countRows(conn: Conn, sql: string, params?: readonly unknown[]): Promise<number> {
+  const res = await conn.query<{ readonly n: string }>(
+    `SELECT pg_catalog.count(*)::text AS n FROM (${sql}) q`,
+    params,
+  );
+  return Number.parseInt(res.rows[0]?.n ?? "-1", 10);
+}
+
+async function seedRedTeamWorld(ctx: TestDbContext) {
+  const seeded = await seedScenario(ctx.migrator, {
+    users: {
+      alice: { email: "alice@example.com", name: "Alice" },
+      carol: { email: "carol@example.com", name: "Carol" },
+      mallory: { email: "mallory@example.com", name: "Mallory" },
+    },
+    tenants: {
+      acme: {
+        name: "Acme",
+        createdByKey: "alice",
+        members: [
+          { userKey: "alice", role: "owner" },
+          { userKey: "carol", role: "member" },
+        ],
+      },
+    },
+    invitations: {
+      malloryInvite: {
+        tenantKey: "acme",
+        email: "mallory@example.com",
+        role: "member",
+        token: "tok-mallory-member",
+        createdByKey: "alice",
+        expiresInSeconds: 3600,
+      },
+    },
+    ledgerAccounts: {
+      cash: { tenantKey: "acme", code: "1000", name: "Cash", type: "asset", currency: "USD" },
+      revenue: {
+        tenantKey: "acme",
+        code: "4000",
+        name: "Revenue",
+        type: "revenue",
+        currency: "USD",
+      },
+    },
+  });
+
+  // One posted, balanced ledger transaction whose description the search helper can match.
+  const migratorConn = await ctx.migrator.connect();
+  try {
+    await migratorConn.query("BEGIN");
+    const tx = await migratorConn.query<{ readonly id: string }>(
+      `INSERT INTO public.ledger_transactions (tenant_id, description, entry_count, recorded_by_actor)
+       VALUES ($1::uuid, 'Invoice zebrafish consulting', 2, 'seed')
+       RETURNING id::text AS id`,
+      [seeded.tenants.acme.id],
+    );
+    await migratorConn.query(
+      `INSERT INTO public.ledger_entries (tenant_id, transaction_id, account_id, amount_minor, currency)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, 500, 'USD'), ($1::uuid, $2::uuid, $4::uuid, -500, 'USD')`,
+      [
+        seeded.tenants.acme.id,
+        tx.rows[0]?.id,
+        seeded.ledgerAccounts.cash.id,
+        seeded.ledgerAccounts.revenue.id,
+      ],
+    );
+    await migratorConn.query("COMMIT");
+  } finally {
+    migratorConn.release();
+  }
+  return seeded;
+}
+
+describe("Audit remediation — unforgeable scope proofs & rollback-proof system audit (PG 18)", () => {
+  let ctx: TestDbContext | undefined;
+
+  afterEach(async () => {
+    if (ctx !== undefined) {
+      await ctx.cleanup();
+      ctx = undefined;
+    }
+  });
+
+  it("M15: search_ledger_transaction_ids returns 0 rows for unset or forged scope_kind (positive controls find the row)", async () => {
+    ctx = await openTestDatabase("redteam_search_null_scope");
+    const seeded = await seedRedTeamWorld(ctx);
+    const acmeId = seeded.tenants.acme.id;
+    const search = "SELECT id FROM app.search_ledger_transaction_ids('zebrafish', 50)";
+
+    const worker = await ctx.worker.connect();
+    try {
+      // NULL scope_kind + tenant_id only: previously fell through both IF branches.
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await worker.query("SELECT pg_catalog.set_config('app.tenant_id', $1::text, true)", [acmeId]);
+      expect(await countRows(worker, search)).toBe(0);
+
+      // Unknown scope kind, forged 'tenant' (no web proof), forged 'system' (no audit proof).
+      for (const forged of ["worker", "tenant", "system", "share"]) {
+        await worker.query("SELECT pg_catalog.set_config('app.scope_kind', $1::text, true)", [
+          forged,
+        ]);
+        expect(await countRows(worker, search), `forged scope ${forged}`).toBe(0);
+      }
+      await worker.query("ROLLBACK");
+
+      // Positive control: a properly audited system scope finds the transaction.
+      const issued = await worker.query<{ readonly audit_id: string; readonly proof: string }>(
+        "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, 'job:search', 'search probe')",
+        [acmeId],
+      );
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await worker.query(
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:search', $2::uuid, $3::text)",
+        [acmeId, issued.rows[0]?.audit_id, issued.rows[0]?.proof],
+      );
+      expect(await countRows(worker, search)).toBe(1);
+      await worker.query("ROLLBACK");
+    } finally {
+      worker.release();
+    }
+
+    const web = await ctx.web.connect();
+    try {
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await web.query("SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, NULL::text[])", [
+        acmeId,
+        seeded.users.carol.id,
+      ]);
+      expect(await countRows(web, search)).toBe(1);
+      // Re-pointing the proven scope GUCs invalidates the web proof for the search helper too.
+      await web.query("SELECT pg_catalog.set_config('app.actor_role', 'owner', true)");
+      expect(await countRows(web, search)).toBe(0);
+      await web.query("ROLLBACK");
+    } finally {
+      web.release();
+    }
+  });
+
+  it("H1: app_web forging set_config tenant scope (actor_role = owner) sees 0 rows and cannot write", async () => {
+    ctx = await openTestDatabase("redteam_forged_web_scope");
+    const seeded = await seedRedTeamWorld(ctx);
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const malloryId = seeded.users.mallory.id;
+
+    const web = await ctx.web.connect();
+    try {
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+      await web.query(
+        `SELECT pg_catalog.set_config('app.scope_kind', 'tenant', true),
+                pg_catalog.set_config('app.tenant_id', $1::text, true),
+                pg_catalog.set_config('app.user_id', $2::text, true),
+                pg_catalog.set_config('app.actor_role', 'owner', true)`,
+        [acmeId, aliceId],
+      );
+      const proven = await web.query<{ readonly p: string }>(
+        "SELECT app.web_scope_proven()::text AS p",
+      );
+      expect(proven.rows[0]?.p).toBe("false");
+
+      for (const tbl of [
+        "users",
+        "tenants",
+        "tenant_members",
+        "tenant_invitations",
+        "ledger_accounts",
+        "ledger_transactions",
+        "ledger_entries",
+        "command_receipts",
+        "proposals",
+        "proposal_lines",
+        "export_batches",
+        "credit_adjustments",
+        "export_batch_items",
+        "proposal_credit_summary",
+      ] as const) {
+        expect(await countRows(web, `SELECT 1 FROM public.${tbl}`), `forged read of ${tbl}`).toBe(
+          0,
+        );
+      }
+
+      // Escalation writes fail WITH CHECK (42501).
+      await expectSqlState(
+        web,
+        "42501",
+        "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner')",
+        [acmeId, malloryId],
+      );
+      await expectSqlState(
+        web,
+        "42501",
+        "INSERT INTO public.ledger_accounts (tenant_id, code, name, type, currency) VALUES ($1::uuid, '9999', 'Rogue', 'asset', 'USD')",
+        [acmeId],
+      );
+      await expectSqlState(
+        web,
+        "42501",
+        "INSERT INTO public.outbox_messages (tenant_id, topic, payload_json) VALUES ($1::uuid, 'rogue', '{}'::jsonb)",
+        [acmeId],
+      );
+      await expectSqlState(
+        web,
+        "42501",
+        "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner') ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = 'owner'",
+        [acmeId, seeded.users.carol.id],
+      );
+      // UPDATEs see zero target rows under the forged scope (RLS USING filters them out).
+      const upd = await web.query(
+        "UPDATE public.tenant_members SET role = 'owner' WHERE tenant_id = $1::uuid",
+        [acmeId],
+      );
+      expect(upd.rowCount).toBe(0);
+      const updTenant = await web.query(
+        "UPDATE public.tenants SET name = 'pwned' WHERE id = $1::uuid",
+        [acmeId],
+      );
+      expect(updTenant.rowCount).toBe(0);
+
+      // Forged user scope cannot bootstrap tenants as the victim either.
+      await web.query("SELECT pg_catalog.set_config('app.scope_kind', 'user', true)");
+      await expectSqlState(web, "42501", "SELECT * FROM app.create_tenant('Rogue Co')");
+      await web.query("ROLLBACK");
+
+      // Tampering after a legitimate entry: Carol (member) relabels herself owner.
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+      await web.query("SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, NULL::text[])", [
+        acmeId,
+        seeded.users.carol.id,
+      ]);
+      expect(await countRows(web, "SELECT 1 FROM public.tenant_members")).toBe(2);
+      await web.query("SELECT pg_catalog.set_config('app.actor_role', 'owner', true)");
+      expect(await countRows(web, "SELECT 1 FROM public.tenant_members")).toBe(0);
+      await expectSqlState(
+        web,
+        "42501",
+        "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner')",
+        [acmeId, malloryId],
+      );
+      const demote = await web.query(
+        "UPDATE public.tenant_members SET role = 'viewer' WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
+        [acmeId, aliceId],
+      );
+      expect(demote.rowCount).toBe(0);
+
+      // A NULL element in required_roles can no longer turn a mismatch into a pass.
+      await web.query("SELECT * FROM app.enter_user($1::uuid)", [aliceId]);
+      await expectSqlState(
+        web,
+        "42501",
+        "SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, ARRAY['owner', NULL]::text[])",
+        [acmeId, seeded.users.carol.id],
+      );
+      await web.query("ROLLBACK");
+
+      // A proof captured in one transaction cannot be replayed into another one.
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await web.query("SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, NULL::text[])", [
+        acmeId,
+        aliceId,
+      ]);
+      const captured = await web.query<{ readonly proof: string }>(
+        "SELECT pg_catalog.current_setting('app.web_scope_proof') AS proof",
+      );
+      expect(await countRows(web, "SELECT 1 FROM public.tenants")).toBe(1);
+      await web.query("COMMIT");
+
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await web.query(
+        `SELECT pg_catalog.set_config('app.scope_kind', 'tenant', true),
+                pg_catalog.set_config('app.tenant_id', $1::text, true),
+                pg_catalog.set_config('app.user_id', $2::text, true),
+                pg_catalog.set_config('app.actor_role', 'owner', true),
+                pg_catalog.set_config('app.web_scope_proof', $3::text, true)`,
+        [acmeId, aliceId, captured.rows[0]?.proof],
+      );
+      expect(await countRows(web, "SELECT 1 FROM public.tenants")).toBe(0);
+      await web.query("ROLLBACK");
+    } finally {
+      web.release();
+    }
+
+    // Digest helpers and secrets are unreachable from both runtime roles.
+    const privs = await ctx.admin.query<{
+      readonly web_mac: string;
+      readonly worker_mac: string;
+      readonly web_secret: string;
+      readonly worker_secret: string;
+      readonly worker_sys_mac: string;
+      readonly web_sys_mac: string;
+      readonly worker_sys_secret: string;
+    }>(
+      `SELECT
+         pg_catalog.has_function_privilege('app_web', 'app._web_scope_mac()', 'EXECUTE')::text AS web_mac,
+         pg_catalog.has_function_privilege('app_worker', 'app._web_scope_mac()', 'EXECUTE')::text AS worker_mac,
+         pg_catalog.has_table_privilege('app_web', 'app._scope_secret', 'SELECT')::text AS web_secret,
+         pg_catalog.has_table_privilege('app_worker', 'app._scope_secret', 'SELECT')::text AS worker_secret,
+         pg_catalog.has_function_privilege('app_worker', 'app._system_audit_mac(text, uuid, uuid, text)', 'EXECUTE')::text AS worker_sys_mac,
+         pg_catalog.has_function_privilege('app_web', 'app._system_audit_mac(text, uuid, uuid, text)', 'EXECUTE')::text AS web_sys_mac,
+         pg_catalog.has_table_privilege('app_worker', 'app._system_audit_secret', 'SELECT')::text AS worker_sys_secret`,
+    );
+    expect(privs.rows[0]).toEqual({
+      web_mac: "false",
+      worker_mac: "false",
+      web_secret: "false",
+      worker_secret: "false",
+      worker_sys_mac: "false",
+      web_sys_mac: "false",
+      worker_sys_secret: "false",
+    });
+  });
+
+  it("H1: invite scope cannot self-insert an escalated role (member invite -> owner fails 42501)", async () => {
+    ctx = await openTestDatabase("redteam_invite_escalation");
+    const seeded = await seedRedTeamWorld(ctx);
+    const acmeId = seeded.tenants.acme.id;
+    const malloryId = seeded.users.mallory.id;
+
+    const web = await ctx.web.connect();
+    try {
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+      await web.query("SELECT * FROM app.enter_invitation($1::uuid, $2::text)", [
+        malloryId,
+        "tok-mallory-member",
+      ]);
+      for (const escalated of ["owner", "viewer"]) {
+        await expectSqlState(
+          web,
+          "42501",
+          "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, $3::text)",
+          [acmeId, malloryId, escalated],
+        );
+      }
+      // Positive control: the invitation's own role is accepted.
+      await web.query(
+        "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'member')",
+        [acmeId, malloryId],
+      );
+      await web.query("ROLLBACK");
+    } finally {
+      web.release();
+    }
+  });
+
+  it("H5: issue_system_audit + attach_system_audit works inside BEGIN READ ONLY and the audit row survives ROLLBACK", async () => {
+    ctx = await openTestDatabase("redteam_system_audit");
+    const seeded = await seedRedTeamWorld(ctx);
+    const acmeId = seeded.tenants.acme.id;
+
+    const worker = await ctx.worker.connect();
+    try {
+      // Step 1 (autocommit): committed audit row + issue token.
+      const issued = await worker.query<{ readonly audit_id: string; readonly proof: string }>(
+        "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, ' job:support ', 'ticket 42')",
+        [acmeId],
+      );
+      const auditId = issued.rows[0]?.audit_id;
+      const proof = issued.rows[0]?.proof;
+      expect(auditId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(proof).toMatch(/^[0-9a-f]{64}$/);
+
+      // Step 2: attach inside a READ ONLY transaction, read tenant data, then ROLLBACK.
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      const attached = await worker.query<{
+        readonly tenant_id: string;
+        readonly actor: string;
+        readonly audit_id: string;
+      }>(
+        "SELECT tenant_id::text AS tenant_id, actor, audit_id::text AS audit_id FROM app.attach_system_audit($1::uuid, 'job:support', $2::uuid, $3::text)",
+        [acmeId, auditId, proof],
+      );
+      expect(attached.rows[0]).toEqual({
+        tenant_id: acmeId,
+        actor: "job:support",
+        audit_id: auditId,
+      });
+      const provenRo = await worker.query<{ readonly p: string; readonly xid: string | null }>(
+        "SELECT app.system_entry_proven()::text AS p, pg_catalog.pg_current_xact_id_if_assigned()::text AS xid",
+      );
+      expect(provenRo.rows[0]).toEqual({ p: "true", xid: null });
+      expect(await countRows(worker, "SELECT 1 FROM public.tenants")).toBe(1);
+      expect(await countRows(worker, "SELECT 1 FROM public.tenant_members")).toBe(2);
+      expect(await countRows(worker, "SELECT 1 FROM public.ledger_transactions")).toBe(1);
+
+      // Single-tenant pin survives a set_config reset of scope_kind (xact advisory lock).
+      await expectSqlState(
+        worker,
+        "PGC01",
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:support', $2::uuid, $3::text)",
+        [acmeId, auditId, proof],
+      );
+      await worker.query("SELECT pg_catalog.set_config('app.scope_kind', '', true)");
+      await expectSqlState(
+        worker,
+        "PGC01",
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:support', $2::uuid, $3::text)",
+        [acmeId, auditId, proof],
+      );
+      await expectSqlState(worker, "PGC01", "SELECT * FROM app.enter_worker('pivot')");
+      await worker.query("ROLLBACK");
+
+      // The audit record was committed before BEGIN, so the ROLLBACK did not erase it.
+      const surviving = await ctx.admin.query<{ readonly actor: string; readonly reason: string }>(
+        "SELECT actor, reason FROM public.system_access_log WHERE tenant_id = $1::uuid AND id = $2::uuid",
+        [acmeId, auditId],
+      );
+      expect(surviving.rows).toEqual([{ actor: "job:support", reason: "ticket 42" }]);
+
+      // Tampered / mismatched proofs are rejected (42501).
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await expectSqlState(
+        worker,
+        "42501",
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:support', $2::uuid, $3::text)",
+        [acmeId, auditId, "0".repeat(64)],
+      );
+      await expectSqlState(
+        worker,
+        "42501",
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:other', $2::uuid, $3::text)",
+        [acmeId, auditId, proof],
+      );
+      await worker.query("ROLLBACK");
+
+      // Issuing and attaching inside ONE transaction is refused: that audit row would
+      // vanish on ROLLBACK, which is exactly the custody hole being closed.
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+      const sameTx = await worker.query<{ readonly audit_id: string; readonly proof: string }>(
+        "SELECT audit_id::text AS audit_id, proof FROM app.issue_system_audit($1::uuid, 'job:sneaky', 'same tx')",
+        [acmeId],
+      );
+      await expectSqlState(
+        worker,
+        "42501",
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:sneaky', $2::uuid, $3::text)",
+        [acmeId, sameTx.rows[0]?.audit_id, sameTx.rows[0]?.proof],
+      );
+      await worker.query("ROLLBACK");
+
+      // Forged system GUCs (even naming the committed audit id) prove nothing and see 0 rows;
+      // a tx proof captured in one transaction cannot be replayed into another.
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await worker.query(
+        "SELECT * FROM app.attach_system_audit($1::uuid, 'job:support', $2::uuid, $3::text)",
+        [acmeId, auditId, proof],
+      );
+      const txProof = await worker.query<{ readonly p: string }>(
+        "SELECT pg_catalog.current_setting('app.system_tx_proof') AS p",
+      );
+      await worker.query("COMMIT");
+
+      await worker.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      await worker.query(
+        `SELECT pg_catalog.set_config('app.scope_kind', 'system', true),
+                pg_catalog.set_config('app.tenant_id', $1::text, true),
+                pg_catalog.set_config('app.system_actor', 'job:support', true),
+                pg_catalog.set_config('app.system_audit_id', $2::text, true),
+                pg_catalog.set_config('app.system_tx_proof', $3::text, true)`,
+        [acmeId, auditId, txProof.rows[0]?.p],
+      );
+      const forged = await worker.query<{ readonly p: string }>(
+        "SELECT app.system_entry_proven()::text AS p",
+      );
+      expect(forged.rows[0]?.p).toBe("false");
+      expect(await countRows(worker, "SELECT 1 FROM public.tenants")).toBe(0);
+      expect(await countRows(worker, "SELECT 1 FROM public.system_access_log")).toBe(0);
+      await worker.query("ROLLBACK");
+
+      // Unknown tenants are rejected before any audit row is written.
+      await expectSqlStateAutocommit(
+        worker,
+        "P0002",
+        "SELECT * FROM app.issue_system_audit('00000000-0000-0000-0000-00000000dead'::uuid, 'job:x', 'missing')",
+      );
+    } finally {
+      worker.release();
+    }
+
+    // The R5 oracle now uses the 2-step flow: READ ONLY body + committed audit row.
+    const overview = await ctx.oracle.readTenantSystemOverview({
+      tenantId: acmeId,
+      actor: "worker:reconciler",
+      reason: "oracle read",
+    });
+    expect(overview.status).toBe("ok");
+    if (overview.status === "ok") {
+      expect(overview.value.recentAuditEntries.some((e) => e.id === overview.value.auditId)).toBe(
+        true,
+      );
+    }
+  });
+
+  it("every declared Graph policy deparses identically to the live migration policy (incl. web_scope_proven ceilings)", async () => {
+    ctx = await openTestDatabase("policy_parity");
+    const adminConn = await ctx.admin.connect();
+    try {
+      await adminConn.query("BEGIN");
+      const declared = antiTodoGraph.spec.policies;
+      for (const p of declared) {
+        let stmt = `CREATE POLICY "_parity_${p.name}" ON public.${p.table} AS ${
+          p.permissive ? "PERMISSIVE" : "RESTRICTIVE"
+        } FOR ${p.command} TO ${p.roles.join(", ")}`;
+        if (p.using !== undefined) stmt += ` USING (${p.using})`;
+        if (p.withCheck !== undefined) stmt += ` WITH CHECK (${p.withCheck})`;
+        await adminConn.query(stmt);
+      }
+      const drift = await adminConn.query<{ readonly policyname: string }>(
+        `SELECT live.policyname
+           FROM pg_catalog.pg_policies live
+           LEFT JOIN pg_catalog.pg_policies decl
+             ON decl.schemaname = live.schemaname
+            AND decl.tablename = live.tablename
+            AND decl.policyname = '_parity_' || live.policyname
+          WHERE live.schemaname = 'public'
+            AND live.policyname NOT LIKE '\\_parity\\_%'
+            AND (decl.policyname IS NULL
+                 OR decl.permissive IS DISTINCT FROM live.permissive
+                 OR decl.cmd IS DISTINCT FROM live.cmd
+                 OR decl.roles IS DISTINCT FROM live.roles
+                 OR decl.qual IS DISTINCT FROM live.qual
+                 OR decl.with_check IS DISTINCT FROM live.with_check)
+          ORDER BY live.policyname`,
+      );
+      expect(drift.rows).toEqual([]);
+      const ceilings = await adminConn.query<{ readonly n: string }>(
+        `SELECT pg_catalog.count(*)::text AS n
+           FROM pg_catalog.pg_policies
+          WHERE schemaname = 'public'
+            AND policyname LIKE '%\\_web\\_scope\\_ceiling'
+            AND policyname NOT LIKE '\\_parity\\_%'
+            AND (qual LIKE '%web_scope_proven()%' OR with_check LIKE '%web_scope_proven()%')`,
+      );
+      // 16 app_web ceilings, all but the two hard USING (false) / WITH CHECK (false) ones carry the proof.
+      expect(ceilings.rows[0]?.n).toBe("14");
+      expect(declared.length).toBe(156);
+      await adminConn.query("ROLLBACK");
+    } finally {
+      adminConn.release();
+    }
+  });
+
+  it("canonical_instant is inlined by the planner and still rejects non-finite instants with 22007", async () => {
+    ctx = await openTestDatabase("canonical_instant_inline");
+
+    const ok = await ctx.web.query<{ readonly a: string; readonly b: string | null }>(
+      "SELECT app.canonical_instant('2024-02-29 23:59:59.5+02'::timestamptz) AS a, app.canonical_instant(NULL::timestamptz) AS b",
+    );
+    expect(ok.rows[0]).toEqual({ a: "2024-02-29T21:59:59.500000Z", b: null });
+
+    for (const nonFinite of ["infinity", "-infinity"]) {
+      await expect(
+        ctx.web.query("SELECT app.canonical_instant(v) FROM (VALUES ($1::timestamptz)) t(v)", [
+          nonFinite,
+        ]),
+      ).rejects.toSatisfy((err: unknown) => isPgDatabaseError(err) && err.code === "22007");
+    }
+
+    const plan = await ctx.admin.query<{ readonly "QUERY PLAN": string }>(
+      "EXPLAIN (VERBOSE, COSTS OFF) SELECT app.canonical_instant(created_at) FROM public.users",
+    );
+    const planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+    expect(planText).toContain("to_char");
+    expect(planText).not.toContain("canonical_instant");
+  });
+});
+
+async function expectSqlStateAutocommit(conn: Conn, code: string, sql: string): Promise<void> {
+  let caught: unknown;
+  try {
+    await conn.query(sql);
+  } catch (err) {
+    caught = err;
+  }
+  expect(
+    isPgDatabaseError(caught) && caught.code === code,
+    `Expected SQLSTATE ${code} for: ${sql}\n got: ${String(caught)}`,
+  ).toBe(true);
+}
