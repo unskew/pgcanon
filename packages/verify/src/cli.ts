@@ -14,6 +14,7 @@ import { parseArgs } from "node:util";
 import { createPgDriver, type VerifyMode } from "@pgcanon/core";
 import { emitKernelBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 import { defineOverlay, type SemanticOverlay } from "./overlay.js";
+import { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 import {
   loadSqlMigrationsFromDir,
   type ReferenceSource,
@@ -72,6 +73,7 @@ Usage:
 Commands:
   diff        Diff a live PG 18+ DB against a reference DB or SQL migrations
   bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
+  stubs       Emit starter RLS, privilege, and trigger SQL stubs from a SemanticOverlay
 
 Global options:
   -h, --help      Show help
@@ -130,6 +132,21 @@ Options:
   --allow-same-cluster      Allow --migrations on the same/unverified PG cluster (dev/CI only; emits warning)
   --mode <exact|compatible> Verification mode (default: exact)
   --json                    Emit structured JSON report
+  -h, --help                Show this help
+`,
+  stubs: `Usage: pgcanon stubs --overlay <path> [options]
+
+Emits opt-in starter FORCE RLS, scope ceiling policy, grant, and appendOnly
+trigger SQL directly from a SemanticOverlay (not a schema migration generator).
+
+Options:
+  --overlay <path>          Required JS or native Node >=22.12 TS module exporting a SemanticOverlay
+  --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
+  --schema <name>           Kernel helper schema (default: app)
+  --set-role <role>         Role for SET ROLE wrapper (default: migrator)
+  --no-set-role             Omit SET ROLE / RESET ROLE wrapper
+  --lock-timeout <dur>      Optional SET LOCAL lock_timeout (e.g. 2s)
+  --out <file>              Write SQL to file instead of stdout
   -h, --help                Show this help
 `,
 };
@@ -442,6 +459,47 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
   return EXIT_OK;
 }
 
+async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: [...args],
+    strict: true,
+    allowNegative: false,
+    allowPositionals: true,
+    options: {
+      overlay: { type: "string" },
+      "overlay-export": { type: "string" },
+      schema: { type: "string" },
+      "set-role": { type: "string" },
+      "no-set-role": { type: "boolean", default: false },
+      "lock-timeout": { type: "string" },
+      out: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    io.stdout(COMMAND_HELP["stubs"] ?? TOP_HELP);
+    return EXIT_OK;
+  }
+  rejectPositionals("stubs", positionals);
+
+  const overlayPath = values.overlay;
+  if (overlayPath === undefined || overlayPath.trim() === "") {
+    throw new Error("Missing required --overlay <path> for `pgcanon stubs`.");
+  }
+  const overlay = await loadOverlayFromModule(io.cwd, overlayPath, values["overlay-export"]);
+  const sql = emitOverlayPolicyStubs(overlay, {
+    ...(values.schema !== undefined ? { schema: values.schema } : {}),
+    ...(values["no-set-role"]
+      ? { setRole: false as const }
+      : values["set-role"] !== undefined
+        ? { setRole: values["set-role"] }
+        : {}),
+    ...(values["lock-timeout"] !== undefined ? { lockTimeout: values["lock-timeout"] } : {}),
+  });
+  await emitOutput(io, sql, values.out);
+  return EXIT_OK;
+}
+
 async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...args],
@@ -650,7 +708,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
   if (LEGACY_GRAPH_COMMANDS.has(first)) {
     resolved.stderr(
       `\`pgcanon ${first}\` is a legacy Graph-mode command (available only in the workspace-only \`pgcanon-kernel\` binary, not published in 0.1.0). ` +
-        "This `@pgcanon/verify` `pgcanon` CLI exposes the Graph-free commands: `pgcanon diff` and `pgcanon bootstrap`.\n",
+        "This `@pgcanon/verify` `pgcanon` CLI exposes the Graph-free commands: `pgcanon diff`, `pgcanon bootstrap`, and `pgcanon stubs`.\n",
     );
     return EXIT_USAGE_ERROR;
   }
@@ -662,6 +720,8 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
         return await cmdBootstrap(rest, resolved);
       case "diff":
         return await cmdDiff(rest, resolved);
+      case "stubs":
+        return await cmdStubs(rest, resolved);
       default:
         resolved.stderr(`Unknown command: ${first}\n\n${TOP_HELP}`);
         return EXIT_USAGE_ERROR;

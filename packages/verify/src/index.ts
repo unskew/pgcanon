@@ -110,6 +110,8 @@ export {
 } from "./catalog-types.js";
 export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "./overlay.js";
 export { defineOverlay, verifyOverlay } from "./overlay.js";
+export type { OverlayPolicyStubsOptions } from "./overlay-stubs.js";
+export { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 export type {
   ReferenceMigrationStep,
   ReferenceSource,

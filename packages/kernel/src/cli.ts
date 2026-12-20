@@ -482,7 +482,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
     return EXIT_OK;
   }
 
-  if (first === "diff" || first === "bootstrap") {
+  if (first === "diff" || first === "bootstrap" || first === "stubs") {
     return await runVerifyCli(argv, io);
   }
 
