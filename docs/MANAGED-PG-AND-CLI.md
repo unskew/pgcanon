@@ -1,8 +1,8 @@
 # Managed PostgreSQL & `pgcanon` CLI Guide
 
-`pgcanon` ships a zero-dependency CLI (`pgcanon` bin, implemented with Node 24's built-in `node:util` `parseArgs`) covering the four operational steps around plain SQL migrations: bootstrap DDL, one-off Graph scaffolding, live catalog verification, and catalog-diffed guard emission.
+`pgcanon` ships a zero-dependency CLI (`pgcanon` bin, implemented with Node 24's built-in `node:util` `parseArgs`) covering the operational steps around plain SQL migrations: **Reference-DB catalog diffing (`diff`)**, bootstrap DDL (`bootstrap`), one-off Graph scaffolding (`scaffold`), full-Graph live catalog verification (`verify`), and catalog-diffed guard emission (`guards`).
 
-`pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLI handles kernel bootstrap, scaffolding, security/integrity verification, and guard diffs.
+`pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLI handles bootstrap, Reference-DB diffing with a compact `SemanticOverlay`, optional full-Graph verification, and guard diffs (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-002 & ADR-005).
 
 ---
 
@@ -11,11 +11,41 @@
 Invoke via the package bin (`pnpm exec pgcanon`, `node packages/kernel/dist/bin.js`, or `./node_modules/.bin/pgcanon`).
 
 Exit codes:
-- `0` — Success (for `verify`, `report.ok === true`).
-- `1` — Verification failed (`verify` only).
+- `0` — Success (for `diff` and `verify`, `report.ok === true`).
+- `1` — Drift or verification failed (`diff` and `verify` only).
 - `2` — Usage, config, module-load, file I/O, or database connection error.
 
-Credential hygiene: `--url` and `DATABASE_URL` userinfo (`://user:pass@`), URL password strings (4+ chars), and supplied `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
+Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` userinfo (`://user:pass@`), URL password strings (4+ chars), and supplied `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
+
+### `pgcanon diff` *(Primary Verification Architecture, ADR-002)*
+
+Diffs the live database's full `pg_catalog` snapshot (`introspectCatalogRaw` + `diffCatalogSnapshots` via `verifyAgainstReference`) directly against a freshly migrated PostgreSQL 18 reference database — checking tables, columns, defaults, constraints, indexes, triggers, deparsed RLS policies, grants, roles, and **exact whitespace-normalized `prosrc` SHA-256 hashes** — optionally paired with a compact `SemanticOverlay` (`--overlay`, built with `defineOverlay`). No full TypeScript `Graph` mirror is required.
+
+```bash
+# Compare live DB against an already-migrated reference DB URL
+pgcanon diff \
+  --url "$LIVE_MIGRATOR_URL" \
+  --ref-url "$REF_MIGRATOR_URL" \
+  --overlay dist/overlay.js \
+  --mode exact
+
+# Or build a fresh ephemeral PG 18 reference DB from plain SQL migrations and diff against it
+pgcanon diff \
+  --url "$LIVE_MIGRATOR_URL" \
+  --migrations sql/ \
+  --admin-url "$EPHEMERAL_PG18_ADMIN_URL" \
+  --overlay dist/overlay.js \
+  --mode compatible \
+  --json
+```
+
+Flags:
+- `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
+- `--ref-url <DATABASE_URL>` — Pre-migrated PG 18 reference database URL *(mutually exclusive with `--migrations` + `--admin-url`)*.
+- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral PG 18 reference database from plain `.sql` files before diffing and tear it down in `finally`.
+- `--overlay <path>` — Optional path to compiled JS exporting a `SemanticOverlay` (`defineOverlay(...)`).
+- `--mode exact|compatible` — Verification strictness (default `exact`; `compatible` tolerates safe expand-phase drift while failing on security/integrity regressions).
+- `--json` — Emit structured JSON diff output for CI pipelines.
 
 ### `pgcanon bootstrap`
 
@@ -137,7 +167,37 @@ export const appGraph = defineGraph(tables)
 
 ---
 
-## 3. Progressive Adoption Checklist (Existing PG 18 Databases)
+## 3. Progressive Adoption Checklists (Existing PG 18 Databases)
+
+### 3A. Recommended Incremental Path — No Full `Graph` Required (`@pgcanon/verify` + `@pgcanon/tx`)
+
+Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` without rewriting schemas into a full `Graph`:
+
+1. **Keep your plain SQL migrations and query builder.** Zero changes to Drizzle/Kysely/`sqlc` queries are required.
+2. **Optional: Bootstrap kernel roles & scope helpers** (once ready for distinct runtime/definer roles and unforgeable RLS scope entry):
+   ```bash
+   pgcanon bootstrap --table-schema app --no-manage-public --out sql/0001_bootstrap.sql
+   ```
+   Review and run `sql/0001_bootstrap.sql` (idempotent when re-run under the bootstrap admin role).
+3. **Author a compact `SemanticOverlay` (~50–120 LOC)** declaring only properties PG's catalog cannot infer (`scope`, `lifecycle`, `visibleTo`, `sensitive`, `companionOf`, `invariants`, `lockOrder`, `receipts`) using `defineOverlay(...)` from `@pgcanon/verify` (`@pgcanon/kernel/verify`).
+4. **Gate CI/deploys with `pgcanon diff`:**
+   ```bash
+   pgcanon diff \
+     --url "$MIGRATOR_URL" \
+     --migrations sql/ \
+     --admin-url "$EPHEMERAL_PG18_ADMIN_URL" \
+     --overlay dist/overlay.js \
+     --mode exact \
+     --json
+   ```
+   Use `--mode compatible` during expand-phase rollouts; expect exit code `0` in `exact` mode once converged.
+5. **Wrap write/scoped paths with `withScope` + `tx.pgClient` (`@pgcanon/tx` / `@pgcanon/kernel/tx`):**
+   Pass `tx.pgClient` (via `asPgClient`) straight into `drizzle(tx.pgClient, { schema })`, Kysely, or raw `pg` to gain operation-owned `BEGIN ISOLATION LEVEL ...`, `WeakSet`-branded scope entry, bounded `40001`/`40P01` retries, `57014`/`25P03`/`25P04` timeouts, `CommitUnknown` preservation, in-flight leak tracking, and manual tx-control blocking.
+6. **Add `@pgcanon/pgtest` for concurrency tests:** Clone real PG 18 templates with `STRATEGY FILE_COPY` and verify lock ordering/blocking with `pg_blocking_pids()` and `pg_locks`.
+
+### 3B. Optional Full-`Graph` Kernel Path
+
+For greenfield or reference-kernel apps choosing to author a full `Graph` (`defineGraph` + `verifySchema` + `emitCatalogGuards`):
 
 1. **Scaffold a starter Graph:**
    ```bash

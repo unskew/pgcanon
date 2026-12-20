@@ -1,6 +1,12 @@
 # Ontology & Architecture Specification (PostgreSQL 18+)
 
-`pgcanon` replaces the mutable Entity-Graph ORM (`Model`, `Entity`, `Repository`, `Unit of Work`) with **three algebraic primitives** over vanilla **PostgreSQL 18+**: **`Graph`**, **`Projection`**, and **`Transition`**.
+`pgcanon` specifies **three algebraic primitives** over vanilla **PostgreSQL 18+**: **`Graph`**, **`Projection`**, and **`Transition`**.
+
+> **Post-Rosetta Toolkit Mapping ([ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md)):** After the live 4-way Rosetta benchmark on PostgreSQL 18.7, `pgcanon` unbundled this ontology into composable packages that wrap Drizzle, Kysely, `sqlc`, or raw `pg`:
+> - **`@pgcanon/verify` (`@pgcanon/kernel/verify`):** Reference-DB Catalog Oracle (`verifyAgainstReference` / `pgcanon diff`) + compact **`SemanticOverlay`** (`defineOverlay`, §1.8) as the primary verification path, alongside `Graph` + `verifySchema` + `emitCatalogGuards`.
+> - **`@pgcanon/tx` (`@pgcanon/kernel/tx`):** **`withScope` + `asPgClient`** (§3.6) as the query-builder-agnostic execution envelope, alongside `Transition`, `atomic`, receipts, queues, locks, and canonical codecs.
+> - **`@pgcanon/kernel/projection`:** **`Projection`** (§2) is **frozen as an optional companion** (ADR-003).
+> - **`@pgcanon/pgtest` (`@pgcanon/kernel/pgtest` / `./testing`):** Real-PG 18 template cloning + deterministic `pg_blocking_pids()` / `pg_locks` harness (§5).
 
 Everything below is specified language-agnostically first, with TypeScript API sketches showing the reference kernel ergonomics.
 
@@ -136,9 +142,30 @@ Every trust tier uses a distinct PostgreSQL role; **`ALTER DEFAULT PRIVILEGES FO
 - **Principal erasure:** Anonymize `users` PII in place (noting that PII inside `command_receipts` and `outbox_messages` payloads expires on their retention floors).
 - **Tenant purge:** Privileged leaf-to-root purge running strictly as `purge_owner` (the only role exempted by `app.forbid_mutation()`; never `session_replication_role = replica`, which disables FKs).
 
+### 1.8 Reference-DB Catalog Oracle & Compact `SemanticOverlay` (Primary Verification Path, ADR-002)
+For teams authoring plain SQL migrations without maintaining a second full TypeScript `Graph` mirror (~1,897 LOC for 17 tables in the Anti-Todo benchmark), `@pgcanon/verify` provides a two-part oracle:
+
+1. **Reference-DB Catalog Diff (`introspectCatalogRaw`, `diffCatalogSnapshots`, `verifyAgainstReference`):**
+   - Introspects raw `pg_catalog` snapshots from both the live database and a freshly migrated ephemeral PostgreSQL 18 reference database.
+   - Diffs tables, columns, defaults, constraints (including PG 18 `conenforced` / `contype = 'n'`), indexes, triggers, deparsed RLS policies, grants, roles, and **exact whitespace-normalized `prosrc` SHA-256 digests** (eliminating heuristic keyword-regex checks over Turing-complete PL/pgSQL bodies).
+   - Pure diff logic lives in `catalog-diff.ts` (zero I/O); exposed operationally via CLI **`pgcanon diff`**.
+2. **Compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`):**
+   - A small (~50–120 LOC) TypeScript declaration capturing **only** semantic properties PostgreSQL's catalog cannot infer from DDL alone:
+     - `scope` (`tenant` | `principal` | `system` | `sink` | `global` | `world`)
+     - `lifecycle` (`mutable` | `softArchivable` | `appendOnly` | `appendOnlyWithRetention` | `queue`)
+     - `visibleTo` (role-gated column declarations)
+     - `sensitive` (trace-redacted columns)
+     - `companionOf` (1:1 secret companion table links)
+     - `invariants` (DB-authoritative counter/state/set invariant declarations)
+     - `lockOrder` (orthogonal mutable-root DAG)
+     - `receipts` (command receipt table metadata)
+   - `verifyOverlay` checks the overlay against the introspected snapshot without duplicating column types, defaults, or raw policy SQL. Full `defineGraph` + `verifySchema` remains supported for existing full-kernel / Anti-Todo suites, with zero new heuristic PL/pgSQL body checks.
+
 ---
 
-## 2. `Projection` — Nested Read Algebra & Canonical Lossless Codecs
+## 2. `Projection` — Frozen Optional Nested Read Algebra & Canonical Lossless Codecs
+
+> **Status (ADR-003):** **`@pgcanon/kernel/projection` is frozen at its current tested surface as an optional companion.** Drizzle 0.45.4 RQB already matches single-query read round-trip parity (`6` body queries across `R1–R5`). Do not add window functions, recursive CTE builders, `UNION`, or general query-builder clauses. Teams using Drizzle, Kysely, `sqlc`, or raw SQL keep their query layer while reusing `@pgcanon/tx` codecs and `withScope`.
 
 A `Projection` describes an ephemeral, deeply readonly nested read tree over `Graph` with zero entity classes and zero DTOs.
 
@@ -227,6 +254,13 @@ export type TransitionFailure<TGuard extends string, TConstraint extends string 
 - **`lockedTransition`:** Topological/peer lock order → under-lock `Projection` → pure deterministic `decide({ state, input, actor, now, newId })` → atomic effect commit.
 - **`definerTransition`:** Third sibling for zero-DML `app_web` / DB-as-backend architectures (`definerOnly: true` tables). Reuses the exact same operation-owned envelope (`BEGIN`, scope entry, advisory idempotency lock + receipt, `SELECT * FROM app.<fn>($1::t1, ...)`, verified `onConstraint`, canonical output codecs, `can`/`canApply`/`preview`, `40001`/`40P01` retries) while keeping all table DML strictly inside `invariant_owner` `SECURITY DEFINER` RPCs.
 - **Guarded Draft Edits & PG 18 `MERGE`:** `version: integer` OCC (`StaleVersion`), runtime `undefined`-omit (asserting zero `undefined` params, empty-patch defined, optional stable-text `CASE` SQL), and line reconciliation via **`MERGE ... WHEN NOT MATCHED BY SOURCE AND t.tenant_id = $t AND t.proposal_id = $p THEN DELETE ... RETURNING`** (with fallback to scoped `DELETE` + `UPDATE ... FROM unnest` + `INSERT` if Iteration 0b `EXPLAIN` shows full-tenant scan cost) + `DEFERRABLE INITIALLY IMMEDIATE` unique on `(tenant_id, proposal_id, position)` + server-minted IDs only (`InvalidInput` on unknown IDs).
+
+### 3.6 Query-Builder-Agnostic Execution Envelope (`withScope` & `asPgClient`, ADR-005)
+For applications keeping Drizzle, Kysely, `sqlc`, or raw `pg` instead of compiling `Transition` ASTs, `@pgcanon/tx` exposes the exact same operation-owned transaction and scope envelope directly:
+
+- **`withScope(driver, scope, opts, fn)`:** Validates `WeakSet`-branded scope descriptors (`asUser`, `asTenant`, `asSystem`, `asShareToken`, `asGuest`, `asActor`, etc.), executes `BEGIN ISOLATION LEVEL ...`, binds the scope via `app.enter_*()` (or pre-committed `app.issue_system_audit()` + `app.attach_system_audit()`), retries `40001`/`40P01` cleanly from `BEGIN` (when enabled), classifies `57014`/`25P03`/`25P04` timeouts, and preserves `CommitUnknown` when connections drop after `COMMIT` is sent.
+- **`asPgClient` (`tx.pgClient`):** Exposes a `pg`-compatible client adapter passable directly to `drizzle(tx.pgClient, { schema })`, Kysely, or raw parameterized queries. It tracks in-flight queries to fail loudly on post-callback leaks (concurrent or post-commit tx reuse) and blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control so operation-owned transaction invariants cannot be bypassed.
+- **Zero AST coupling:** Both `withScope` and `asPgClient` live in `@pgcanon/tx` (`@pgcanon/kernel/tx`) with zero runtime imports of `Projection`/`expr` AST modules.
 
 ---
 

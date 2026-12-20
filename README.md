@@ -1,34 +1,95 @@
 # pgcanon
 
-**Beyond ORMs and query builders:** a canonical PostgreSQL 18+ ontology, architecture specification, and readable TypeScript reference kernel demonstrating a principled architectural replacement for both classic Entity-Graph ORMs and ad-hoc "post-ORM" query-builder glue.
+**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: unforgeable role/RLS/audit scopes, operation-owned transactions, Reference-DB catalog verification, lossless codecs, idempotency receipts, lock ordering, and deterministic concurrency testing.
 
-## Core Thesis
+After two independent adversarial audits and a completed 4-way Rosetta benchmark on PostgreSQL 18.7 ([ROSETTA-REPORT.md](docs/ROSETTA-REPORT.md)), `pgcanon` pivoted from a monolithic "ORM replacement" pitch into strictly unbundled, composable layers codified in **[ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)**.
 
-The dominant ORM mental model fails because it pretends a remote relational database is a persistent, mutable in-memory object graph. The modern "post-ORM" wave (Drizzle, Kysely, `sqlc`, Prisma) escaped mutable entity graphs, **yet left the hard half of OLTP data engineering unsolved** — forcing teams to hand-build the same brittle subsystems in every serious PostgreSQL repo:
+## Package Map
 
-1. **Table classification, role separation, data lifecycles, RLS policy matrices, and CI catalog meta-tests.**
-2. **Dual-enforced state machines and aggregate invariants** (writing every rule twice: once in TypeScript for typed errors, again in PL/pgSQL triggers — plus fragile `23505`/`23503`/`23514` constraint-name switches).
-3. **Concurrency, lock ordering, and transaction ownership** (anchor pre-locks, topological lock ordering, `FOR NO KEY UPDATE` vs. `FOR SHARE`, optimistic concurrency `StaleVersion`, `40001`/`40P01` retries, and `25P02` aborted-transaction handling).
-4. **Idempotent command receipts, canonical payload fingerprinting, append-only ledgers, transactional queues/outboxes, and bounded operational retention.**
-5. **Nested read shaping and codec fidelity** (preventing N+1s, sibling `has-many` Cartesian blowups, column-visibility leaks, microsecond cursor truncation, and silent JSON `bigint`/timestamp/API serialization drift).
+| Layer | Import Paths | What It Owns | Status |
+|---|---|---|---|
+| **Execution & Custody** | `@pgcanon/tx` (`@pgcanon/kernel/tx`) | `withScope`, `asPgClient` (`tx.pgClient` for Drizzle/Kysely/`pg` with in-flight leak tracking & manual tx-control blocking), `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`. Zero runtime AST imports. | Active |
+| **Verification & Bootstrap** | `@pgcanon/verify` (`@pgcanon/kernel/verify`) | `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, and CLI `pgcanon diff` / `bootstrap` / `verify` / `guards`. Zero runtime AST imports. | Active |
+| **Concurrency Test Harness** | `@pgcanon/pgtest` (`@pgcanon/kernel/pgtest` / `./testing`) | `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` and `pg_locks` verification + optional PgBouncer lane. | Active |
+| **Read Projection Companion** | `@pgcanon/kernel/projection` | Optional `LATERAL` / `batched` `Projection` DSL, `expr.sql(codec)`, `defineViewProjection`, `defineFunctionProjection`. | Frozen / optional (ADR-003) |
 
-`pgcanon` replaces the entity layer with **three composable relational primitives** over vanilla **PostgreSQL 18+**:
+## Quick Examples
 
-| Classic ORM / Post-ORM Ad-Hoc Glue | `pgcanon` Primitive | Role |
-|---|---|---|
-| `Model` / `Entity` + scattered `WHERE tenant_id` + hand-written RLS meta-tests + duplicated SQL triggers | **`Graph`** | Declarative tables, named relations, exhaustive `scope` (`tenant` \| `principal` \| `system` \| `sink` \| `global` \| `world`) separated from role grant matrices, 5-state `lifecycle` (`mutable` \| `softArchivable` \| `appendOnly` \| `appendOnlyWithRetention` \| `queue` including coalescing `dirty_rev` mode), **DB-authoritative invariants** (state machines + `freezePayload`, counter-on-anchor `CHECK`/constraint triggers with `invariant_owner` security, composite tenant & natural PKs/FKs, statement+deferred ledger triggers, aggregate footprints, `lockOrder` DAGs, `companionOf` secret tables), type-level `visibleTo`, distinct DB role tiers, catalog-diffed `emitCatalogGuards`, and deep `verifySchema` (`exact` \| `compatible`). |
-| `find()` + `include` + DTO sprawl + manual join deduplication + nested JSON type drift | **`Projection`** | Ephemeral, structurally typed nested read trees (`run` in `READ ONLY`, `runAll` / `batched` in `REPEATABLE READ READ ONLY`), compiling to **1 readable `LATERAL` + `json_agg` query** (or opt-in `strategy: "batched"` with composite `unnest` joins), mandatory policy/soft-archive weaving, canonical lossless codecs (`bigint`, `YYYY-MM-DDTHH:MM:SS.ffffffZ` `PgInstant`) + `.toWire()`, and `expr.sql(codec)`. |
-| `entity.x = y; save()` or 6-round-trip imperative callbacks + `25P02`/retry bugs + form-edit clobbering | **`Transition`** | Operation-owned transactions (`sqlTransition` + `lockedTransition` + `definerTransition` + `atomic([...])` + traced `unsafeSql`) with explicit lock strength (`FOR NO KEY UPDATE` default, `FOR SHARE`, canonical `lockPeers`, `lockOrder` DAG + FK-topological ordering), OCC (`StaleVersion`) & scoped 3-step / PG 18 `MERGE` reconciliation, verified `onConstraint` mapping, advisory-locked applied-only idempotency receipts (`Applied` \| `Replayed` \| `IdempotencyConflict`), explicit codec-backed `outputShape`, and `apply` / `can` / `canApply` / `preview` from one spec. |
+### 1. `@pgcanon/tx` — `withScope` Wrapping Drizzle, Kysely, or Raw `pg`
+
+`withScope` owns `BEGIN ISOLATION LEVEL ...`, `app.enter_*()` proof binding, bounded `40001`/`40P01` retries, `57014`/`25P03`/`25P04` timeouts, and `CommitUnknown` socket-drop handling while handing your existing query library a guarded `tx.pgClient` (via `asPgClient`) that blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` and catches post-callback leaks:
+
+```ts
+import { drizzle } from "drizzle-orm/node-postgres";
+import { asTenant, withScope } from "@pgcanon/tx"; // or "@pgcanon/kernel/tx"
+import * as schema from "./schema.js";
+
+const result = await withScope(driver, asTenant(tenantId, userId), { mode: "readWrite" }, async (tx) => {
+  const db = drizzle(tx.pgClient, { schema }); // works equally with Kysely or raw pg queries
+  const [proposal] = await db.select().from(schema.proposals).where(/* ... */);
+  return proposal;
+});
+```
+
+### 2. `@pgcanon/verify` — Reference-DB Catalog Oracle + Compact `SemanticOverlay`
+
+Diff your live database's full `pg_catalog` snapshot (tables, constraints, indexes, triggers, deparsed RLS policies, grants, roles, and normalized `prosrc` SHA-256 hashes) against a freshly migrated ephemeral PG 18 reference DB, paired with a compact ~50–120 LOC `defineOverlay` declaring only what PostgreSQL cannot infer:
+
+```ts
+import { defineOverlay, verifyAgainstReference } from "@pgcanon/verify"; // or "@pgcanon/kernel/verify"
+
+export const overlay = defineOverlay({
+  tables: {
+    proposals: { scope: "tenant", lifecycle: "softArchivable", visibleTo: { margin_notes: ["tenant:owner"] } },
+    outbox_messages: { scope: "sink", lifecycle: "queue" },
+    command_receipts: { scope: "tenant", lifecycle: "appendOnlyWithRetention" },
+  },
+  receipts: { table: "public.command_receipts" },
+});
+
+const report = await verifyAgainstReference(liveDriver, referenceDriver, { overlay, mode: "exact" });
+```
+
+Or run the zero-dependency CLI directly in CI:
+
+```bash
+pgcanon diff \
+  --url "$LIVE_MIGRATOR_URL" \
+  --migrations ./sql \
+  --admin-url "$EPHEMERAL_PG18_ADMIN_URL" \
+  --overlay ./dist/overlay.js \
+  --mode exact
+```
+
+### 3. `@pgcanon/pgtest` — Deterministic Concurrency Verification
+
+Clone real PostgreSQL 18 template databases with `STRATEGY FILE_COPY` and synchronize 2-connection races directly on `pg_blocking_pids()` (no sleeps, no mocks, no PGlite):
+
+```ts
+import { createPgDriver } from "@pgcanon/tx";
+import { cloneTemplateDatabase, getBackendPid, inspectActiveLocks, waitUntilBlockedBy } from "@pgcanon/pgtest";
+
+const clone = await cloneTemplateDatabase(template, "test_lock_order");
+const driver = createPgDriver({ connectionString: clone.urlFor("app_web", pw) });
+const [c1, c2] = [await driver.connect(), await driver.connect()];
+const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
+await c1.query("BEGIN");
+await c1.query("SELECT 1 FROM tenants WHERE id = $1::uuid FOR NO KEY UPDATE", [tenantId]);
+const racer = c2.query("SELECT 1 FROM tenants WHERE id = $1::uuid FOR NO KEY UPDATE", [tenantId]);
+await waitUntilBlockedBy({ observer: adminDriver, blockedPid: pid2, expectedBlockerPid: pid1, racingPromise: racer });
+const locks = await inspectActiveLocks(adminDriver, [pid1, pid2]);
+```
 
 ## Documentation
 
-- **[North Star](docs/NORTH-STAR.md)** — Problem diagnosis grounded in real PostgreSQL codebases, landscape map, success criteria, and explicit non-goals.
-- **[Ontology & Architecture](docs/ONTOLOGY.md)** — Complete specification of `Graph`, `Projection`, `Transition`, PG 18+ features, role topology & policy matrix, DB-authoritative invariants, operation-owned transactions, canonical codecs, advisory-locked receipts, and hardened `verifySchema`.
-- **[House Style](docs/HOUSE-STYLE.md)** — Kysely × Ecto × TigerStyle × Flat Functional TS conventions, pure compiler core, thin `PgDriver` port, fail-closed assertions, and template-DB / deterministic concurrency testing rules.
-- **[Iteration Plan (Iterations 0a/0b–5)](docs/ITERATION-PLAN.md)** — Vertical-slice roadmap from hand-written PG 18 SQL oracles to readable reference kernel and fair 3-tier, 4-way Rosetta benchmark.
-- **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — The 17-table multi-tenant, ledger, proposal-visibility, draft-edit OCC, and credit-cap domain plus the 12 scenarios (`R1–R5`, `W0–W6`), deterministic 2-connection concurrency schedules, negative controls, and planted catalog probes.
-- **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Empirical 4-way comparison (`classic-orm`, `drizzle-triggers` with Relational Query Builder, `raw-pg`, `pgcanon`) across Tier 1 black-box/concurrency parity, Tier 2 planted catalog-drift detection (0/5 vs. 3/5 vs. 2/5 vs. 5/5), live PG 18.7 round-trips (76 vs. 83 vs. 91), LOC, and uncached `tsc` instantiations.
-- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — Zero-dependency `pgcanon` CLI (`bootstrap`, `scaffold`, `verify`, `guards`), managed-host role/schema profiles (RDS, Cloud SQL, Neon, Supabase), and progressive adoption checklist.
+- **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-006: why regex SQL analyzers, dual schema mirroring, `Projection` AST growth, and `rosetta/` are frozen, how the toolkit is unbundled, and PG 18+ / future PG 16–17 gating.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff`, `bootstrap`, `scaffold`, `verify`, and `guards`; managed-host profiles (RDS, Cloud SQL, Neon, Supabase); incremental adoption without a full `Graph`.
+- **[North Star](docs/NORTH-STAR.md)** — Problem diagnosis grounded in real post-ORM PostgreSQL codebases, architectural pivot, success criteria, and non-goals.
+- **[Ontology & Architecture](docs/ONTOLOGY.md)** — Full specification of `Graph`, `SemanticOverlay`, `Projection` (frozen/optional), `Transition`, `withScope` + `asPgClient`, PG 18+ role topology, DB-authoritative invariants, canonical codecs, and receipts.
+- **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, zero-AST-import rules for `@pgcanon/tx` / `@pgcanon/verify`, thin `PgDriver` port, fail-closed assertions, and real-PG 18 testing discipline.
+- **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Frozen historical 4-way benchmark (`classic-orm`, `drizzle-triggers` RQB, `raw-pg`, `pgcanon`) on PostgreSQL 18.7 (Tier 1 parity, Tier 2 drift detection `0/5` vs. `3/5` vs. `2/5` vs. `5/5`, round-trips `91`/`83`/`75`/`76`, LOC, and `tsc` cost).
+- **[Iteration Plan](docs/ITERATION-PLAN.md)** — Historical vertical-slice roadmap (Iterations 0a/0b–5).
+- **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — 17-table Anti-Todo domain, 12 scenarios (`R1–R5`, `W0–W6`), deterministic concurrency schedules, and planted catalog probes.
 
 ## Quickstart
 
@@ -50,9 +111,10 @@ docker compose up --build --abort-on-container-exit --exit-code-from rosetta
 
 ## Status
 
-**All planned iterations (Iterations 0a/0b through 5) are complete and verified against live PostgreSQL 18.7:**
-- **Iterations 0a/0b–1:** 17-table Anti-Todo PostgreSQL 18 SQL migrations (`0001..0004`), hand-written SQL oracles, `Graph` DSL, role topology & policy matrix (`scope: 'world'`, `asGuest`, `asActor`, `coalescingQueue`, `companionOf`, `lockOrder`), catalog-diffed `emitCatalogGuards`, and hardened `verifySchema` (`exact` | `compatible`).
-- **Iteration 2:** `Projection` compiler (`LATERAL` + `json_agg` and composite-PK `unnest` `batched` strategy), `visibleTo`, `expr.sql(codec)`, canonical lossless `PgInstant` / `bigint` codecs, and `.toWire()`.
-- **Iteration 3:** Operation-owned `Transition` compiler & executor (`sqlTransition`, `lockedTransition`, `definerTransition`, `atomic([...])`, `unsafeSql`), canonical `lockPeers` & FK-topological locking, `FOR SHARE` / `FOR NO KEY UPDATE`, OCC + 3-step / PG 18 `MERGE` reconciliation, advisory-locked applied-only receipts, `apply` / `can` / `canApply` / `preview`.
-- **Iteration 4:** Combinators + `<1ms` `dryRunDecide()`, `claimQueueBatch` (`SKIP LOCKED`) + `completeQueueItem` + `completeCoalescingItem` (`dirty_rev` CAS), `defineViewProjection` (`security_invoker = true`) & `defineFunctionProjection`, `SET LOCAL application_name` + `sensitive: true` trace redaction, `explain()`, `assertSafeSqlFragment` (+ optional `libpg_query` port), `scaffoldGraph()`, and 200-table `tsc` scalability verification.
-- **Iteration 5:** Fair 3-tier, 4-way Rosetta suite (`rosetta/classic-orm`, `rosetta/drizzle-triggers`, `rosetta/raw-pg`, `rosetta/pgcanon`), empirical [Rosetta Report](docs/ROSETTA-REPORT.md), and one-command `docker-compose.yml` (PostgreSQL 18 + PgBouncer) verification runner.
+- **Completed baseline (PostgreSQL 18.7):** Iterations 0a/0b through 5 verified (`25/25` test files, `208/208` tests).
+- **Frozen historical surfaces (per [ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)):**
+  - Hand-rolled regex/token SQL grammar heuristics (`sql-fragment-check.ts`, `compile-cte.ts` regexes, `format-sql.ts` heuristics) — ADR-001.
+  - Heuristic PL/pgSQL body checks — ADR-002.
+  - `@pgcanon/kernel/projection` (`ast.ts`, `expr.ts`, `projection*.ts`, `compile-projection-*.ts`) — ADR-003.
+  - `rosetta/` 4-way benchmark — ADR-004.
+- **Active focus:** `@pgcanon/tx`, `@pgcanon/verify` (Reference-DB Catalog Oracle + `SemanticOverlay` + `pgcanon diff`), and `@pgcanon/pgtest` for incremental adoption on real Drizzle, Kysely, `sqlc`, and raw `pg` applications.

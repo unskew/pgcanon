@@ -60,7 +60,7 @@ Across the broader database landscape, three adjacent paths each captured part o
 
 ## 3. The North Star
 
-Build a **legible, principled architectural replacement for OLTP data access on PostgreSQL 18+** proven by three tightly coupled artifacts:
+Build a **legible, principled OLTP custody, verification, and execution foundation on PostgreSQL 18+** proven by three artifacts *(see §5 and [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md) for the post-Rosetta composable toolkit pivot)*:
 
 1. **A Language-Agnostic Ontology Specification** (`docs/ONTOLOGY.md`) establishing a concrete counter-vocabulary — **`Graph`** (with first-class invariants, scopes, grant matrices, and 5-state lifecycles), **`Projection`**, and **`Transition`** (operation-owned, two-tier, composable via `atomic`) — grounded in PostgreSQL 18+ as it actually works.
 2. **A Modular Reference Kernel in TypeScript** targeting vanilla PostgreSQL 18+ (currently ~29k LOC across `packages/kernel/src/**/*.ts`, governed by explicit module boundaries, zero runtime validation deps, and a thin `PgDriver` port), zero codegen required for full structural return-type inference, emitting clean glass-box SQL.
@@ -91,7 +91,23 @@ Build a **legible, principled architectural replacement for OLTP data access on 
 
 ---
 
-## 5. Explicit Non-Goals & Deferred v0 Surface
+## 5. Architectural Pivot & Scope Boundaries
+
+Following two independent adversarial audit cycles (Claude Opus [1M] XHigh and GPT-6.3-Astra XHigh) and completion of the live 4-way Rosetta benchmark on PostgreSQL 18.7 ([ROSETTA-REPORT.md](ROSETTA-REPORT.md), `25/25` test files, `208/208` tests), `pgcanon` pivoted from a monolithic "replace your ORM" package to a **composable PostgreSQL 18+ Custody, Verification & Execution Toolkit** that wraps Drizzle, Kysely, `sqlc`, or raw `pg`. See **[ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md)** for the binding ADRs:
+
+- **Composable packages over monolithic replacement (ADR-005):** Unbundle into **`@pgcanon/tx`** (`withScope`, `asPgClient`, `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`), **`@pgcanon/verify`** (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, CLI `pgcanon diff` / `bootstrap` / `verify` / `guards`), and **`@pgcanon/pgtest`** (`STRATEGY FILE_COPY` + deterministic `pg_blocking_pids()` / `pg_locks` harness). Neither `@pgcanon/tx` nor `@pgcanon/verify` imports `Projection`/`expr` AST at runtime.
+- **Reference-DB Catalog Oracle + compact `SemanticOverlay` (ADR-002):** Rather than forcing teams to hand-mirror 1,897 LOC of TypeScript `Graph` alongside 3,892 LOC of SQL migrations, the primary verification contract diffs a live DB's full `pg_catalog` snapshot (including whitespace-normalized `prosrc` SHA-256 hashes) directly against a freshly migrated ephemeral PG 18 reference DB, paired with a compact ~50–120 LOC `defineOverlay` covering only properties PG's catalog cannot infer (`scope`, `lifecycle`, `visibleTo`, `sensitive`, `companionOf`, `invariants`, `lockOrder`, `receipts`). `defineGraph` + `verifySchema` remain intact for full-kernel usage, with zero new heuristic PL/pgSQL body checks.
+- **Query-builder interop via `withScope` + `asPgClient` (ADR-005):** Keep Drizzle RQB, Kysely, `sqlc`, or raw `pg` for queries while `withScope` owns `BEGIN ISOLATION LEVEL ...`, unforgeable scope entry, bounded retries, timeouts, `CommitUnknown`, in-flight leak tracking, and manual tx-control blocking via `tx.pgClient`.
+- **Four frozen surfaces (ADR-001 through ADR-004):**
+  1. Hand-rolled regex/token SQL grammar heuristics (`sql-fragment-check.ts`, `compile-cte.ts` regexes, `format-sql.ts` heuristics) — bug fixes only; real boundaries live in PostgreSQL, and static SQL AST checks belong behind `PgQueryParserPort` (`libpg_query`).
+  2. Heuristic PL/pgSQL body checks — replaced by normalized `prosrc` SHA-256 diffing against the reference DB.
+  3. `@pgcanon/kernel/projection` (`ast.ts`, `expr.ts`, `projection*.ts`, `compile-projection-*.ts`) — frozen optional companion (Drizzle 0.45.4 RQB already matches 6-query read parity on `R1–R5`; no window functions, recursive CTE builders, `UNION`, or general query-builder features).
+  4. `rosetta/` 4-way benchmark — frozen historical record in [ROSETTA-REPORT.md](ROSETTA-REPORT.md).
+- **PG 18+ canonical, PG 16/17 optional later (ADR-006):** Keep PostgreSQL 18+ canonical while recording the exact `server_version_num` capability-gating surface if a future external release opts into PG 16/17 compatibility.
+
+---
+
+## 6. Explicit Non-Goals & Deferred v0 Surface
 
 To keep the ontology sharp and the reference kernel readable, `pgcanon` will **not**:
 

@@ -9,14 +9,20 @@
 
 ---
 
-## 1. Module Boundaries: Pure Core, Thin `PgDriver` Shell
+## 1. Module Boundaries: Composable Layers, Pure Core & Thin `PgDriver` Shell
 
-Keep compilation strictly separated from I/O, budgeted per module for readability (excluding `types/` and tests):
+Keep compilation and diffing strictly separated from I/O, and keep execution/verification strictly decoupled from the frozen read-projection AST (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-001 through ADR-005). Budget modules for readability (excluding `types/` and tests):
 
-- **Pure compiler core (`ast`, `compile-projection`, `compile-transition`, `format-sql`, `codecs`, `canonical-json`):**
-  - **Zero `pg`, crypto, or I/O imports.** Pure functions taking immutable specs + values and returning `{ sql, params, decode, plan }` (hashing runs in the shell or SQL `sha256()`, while canonical serialization with explicit key-order, `bigint`, and `PgInstant` rules stays pure).
-  - Enables pure golden `.sql` snapshot testing without booting PostgreSQL.
-- **Thin I/O shell (`driver`, `scopes`, `exec`, `verify-schema`, `emit-guards`, `testing`):**
+- **Strict composable package boundaries (`@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`):**
+  - **`@pgcanon/tx` (`@pgcanon/kernel/tx`)** (`withScope`, `asPgClient`, `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`) and **`@pgcanon/verify` (`@pgcanon/kernel/verify`)** (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, CLI) must have **zero runtime imports** of `Projection` / `expr` AST modules (`ast.ts`, `expr.ts`, `projection*.ts`, `compile-projection-*.ts`).
+  - `withScope` exposes `tx.pgClient` via `asPgClient`, tracking in-flight queries to flag post-callback leaks and blocking manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control.
+- **Pure core (`ast`, `compile-*`, `format-sql`, `codecs`, `canonical-json`, `catalog-diff`, `overlay`):**
+  - **Zero `pg`, crypto, or I/O imports.** Pure functions taking immutable specs/snapshots + values and returning deterministic outputs (`{ sql, params, decode, plan }` or structured diff/overlay reports; hashing runs in the shell or SQL `sha256()`, while canonical serialization with explicit key-order, `bigint`, and `PgInstant` rules stays pure).
+  - Enables pure golden `.sql` snapshot and catalog-diff unit testing without booting PostgreSQL.
+- **Frozen regex/heuristic SQL analyzers (ADR-001, ADR-002):**
+  - Do **not** add new regex or token-scanning SQL grammar heuristics to `sql-fragment-check.ts`, `compile-cte.ts` SQL-extraction regexes, or `format-sql.ts` raw-SQL heuristics (strict bug fixes only). Static SQL AST checks belong behind `PgQueryParserPort` (`libpg_query`), and real security boundaries are enforced in PostgreSQL (column-level `REVOKE SELECT`, views/roles, `SET TRANSACTION READ ONLY`, triggers/constraints).
+  - Do **not** add new heuristic PL/pgSQL body checks; compare exact whitespace-normalized `prosrc` SHA-256 digests against a freshly migrated PG 18 reference database via `diffCatalogSnapshots` / `verifyAgainstReference`.
+- **Thin I/O shell (`driver`, `scopes`, `exec-*`, `catalog-introspect`, `verify-schema`, `emit-guards`, `testing`):**
   - All database I/O goes through a ~25-line `PgDriver` port (shipping a default `pg` adapter with per-pool raw-text `types` overrides — **forbidding** global `pg.types.setTypeParser` — and ready for pipelining drivers).
   - No ambient or global database singletons; drivers and scope descriptors are always passed explicitly.
 - **Quarantined TypeScript type gymnastics (`types/*.ts`):**
@@ -50,7 +56,7 @@ Never trust TypeScript types alone (`as any` happens, and consumers control thei
    - Unauthorized roles/capabilities blocked from referencing `visibleTo`-gated columns anywhere outside an explicitly masked `SELECT` (authorized roles may filter/sort/aggregate gated columns, with SQL role masks guarding against mid-request demotion).
    - Every parameter carries an explicit `$n::type` cast (preventing `42P18` and non-implicit `int4`→`smallint` call failures), no `undefined` parameter exists, every identifier/alias is `<= 63` bytes and unique, SQL grammar productions (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, multi-arg `UNNEST`, `CURRENT_USER`) are never `pg_catalog.`-qualified, wide JSON objects use `to_json(subselect)` (preserving key order past 50 fields / 100 `json_build_object` args), and bulk writes / multi-column batched joins use `unnest(...)` arrays (avoiding the 65,535 bind limit and composite-key cross-pair false matches).
    - Every locking CTE is fully consumed; anchored/idempotent paths emit `BEGIN ISOLATION LEVEL READ COMMITTED`; multi-row/peer/bulk locks run via dedicated `SELECT ... ORDER BY ... FOR ...` in FK/anchor + declared `lockOrder` DAG order (`COLLATE "C"` on text keys only, never `uuid`); lock strength respects PG non-partial unique key columns; `scopeLock` asserts exactly 1 locked row; `SET CONSTRAINTS ALL IMMEDIATE` runs once at end of `preview()` (never mid-`atomic`).
-3. **PostgreSQL 18+ catalog layer:** `verifySchema(clientOrPool, graph, { mode })` runs with `SET LOCAL search_path = pg_catalog`, compares deparsed catalog objects against a fresh PG 18 reference, verifies the complete permissive/`AS RESTRICTIVE` policy matrix, `has_table_privilege`/`has_any_column_privilege`/`has_function_privilege`, `pg_default_acl`, `pg_parameter_acl`, `pg_get_acl()`, `tgenabled IN ('O','A')`, `indisvalid AND indisready`, `convalidated` + PG 18 `conenforced`, tenant PKs `(tenant_id, id)`, composite FKs, `ALTER ROLE ... SET`, `SECURITY DEFINER` `search_path = pg_catalog, app, pg_temp`, and `pg_class.reloptions` `security_invoker=true`.
+3. **PostgreSQL 18+ catalog layer:** Primary verification runs `verifyAgainstReference(live, reference, { overlay })` (CLI `pgcanon diff`) diffing live `pg_catalog` snapshots (including exact whitespace-normalized `prosrc` SHA-256 hashes) against a freshly migrated PG 18 reference DB paired with a compact `SemanticOverlay` (`defineOverlay` / `verifyOverlay`). For full-kernel graphs, `verifySchema(clientOrPool, graph, { mode })` continues to run with `SET LOCAL search_path = pg_catalog`, verifying the complete permissive/`AS RESTRICTIVE` policy matrix, `has_table_privilege`/`has_any_column_privilege`/`has_function_privilege`, `pg_default_acl`, `pg_parameter_acl`, `pg_get_acl()`, `tgenabled IN ('O','A')`, `indisvalid AND indisready`, `convalidated` + PG 18 `conenforced`, tenant PKs `(tenant_id, id)`, composite FKs, `ALTER ROLE ... SET`, `SECURITY DEFINER` `search_path = pg_catalog, app, pg_temp`, and `pg_class.reloptions` `security_invoker=true`.
 
 ## 4. Glass-Box SQL, Tracing & Diagnostics
 
