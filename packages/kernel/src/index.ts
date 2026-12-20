@@ -152,17 +152,25 @@ export {
   toPrivilegeMisconfigError,
 } from "./errors.js";
 export type {
+  ClaimDescriptorQueueOptions,
   ClaimedQueueRow,
   ClaimQueueOptions,
   CompleteCoalescingOptions,
   CompleteCoalescingResult,
+  CompleteDescriptorCoalescingOptions,
+  CompleteDescriptorQueueOptions,
   CompleteQueueOptions,
   CompleteQueueResult,
+  QueueTableDescriptor,
+  QueueTableSpec,
+  QueueTarget,
 } from "./exec-queues.js";
 export {
   claimQueueBatch,
   completeCoalescingItem,
   completeQueueItem,
+  defineQueue,
+  queueFromOverlay,
 } from "./exec-queues.js";
 export type {
   ReadTraceEvent,
@@ -211,6 +219,17 @@ export type {
   SemanticOverlaySpec,
 } from "./overlay.js";
 export { defineOverlay, verifyOverlay } from "./overlay.js";
+export type {
+  AcquiredLockResult,
+  CompiledOverlayLock,
+  CompileOverlayLockOptions,
+  OverlayAdvisoryLockRequest,
+  OverlayLockRequest,
+  OverlayLockStrength,
+  OverlayRowLockRequest,
+  PlannedOverlayLock,
+} from "./overlay-locks.js";
+export { acquireLocks, compileOverlayLock, planOverlayLockOrder } from "./overlay-locks.js";
 export type {
   BranchContext,
   DefineProjectionSpec,

@@ -69,17 +69,25 @@ export {
   toPrivilegeMisconfigError,
 } from "./errors.js";
 export type {
+  ClaimDescriptorQueueOptions,
   ClaimedQueueRow,
   ClaimQueueOptions,
   CompleteCoalescingOptions,
   CompleteCoalescingResult,
+  CompleteDescriptorCoalescingOptions,
+  CompleteDescriptorQueueOptions,
   CompleteQueueOptions,
   CompleteQueueResult,
+  QueueTableDescriptor,
+  QueueTableSpec,
+  QueueTarget,
 } from "./exec-queues.js";
 export {
   claimQueueBatch,
   completeCoalescingItem,
   completeQueueItem,
+  defineQueue,
+  queueFromOverlay,
 } from "./exec-queues.js";
 export type { KernelReceiptDescriptor, KernelReceiptLookup } from "./exec-receipts.js";
 export {
@@ -107,6 +115,17 @@ export type {
   WithScopeResult,
 } from "./exec-with-scope.js";
 export { withScope } from "./exec-with-scope.js";
+export type {
+  AcquiredLockResult,
+  CompiledOverlayLock,
+  CompileOverlayLockOptions,
+  OverlayAdvisoryLockRequest,
+  OverlayLockRequest,
+  OverlayLockStrength,
+  OverlayRowLockRequest,
+  PlannedOverlayLock,
+} from "./overlay-locks.js";
+export { acquireLocks, compileOverlayLock, planOverlayLockOrder } from "./overlay-locks.js";
 export type {
   ActorScope,
   AnyScope,

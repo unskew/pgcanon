@@ -1,0 +1,665 @@
+/**
+ * Core invariant: Pure, Graph-free overlay lock planner (`planOverlayLockOrder`),
+ * deterministic SQL compiler (`compileOverlayLock`), and composable executor
+ * (`acquireLocks`) for `@pgcanon/tx`. Orders advisory locks before row locks
+ * along an explicit `overlay.spec.lockOrder` + `counterOnAnchor` DAG (failing
+ * closed on explicit cycles), emits `COLLATE "C"` strictly on text/varchar
+ * keys, auto-injects and verifies tenant keys against `SemanticOverlay`, and
+ * maps results back to the caller's declared index order.
+ */
+
+import { canonicalJsonStringify } from "./canonical-json.js";
+import { type AnyPgCodec, assertValidCodec, codecs } from "./codecs.js";
+import { PgCanonInvariantError } from "./errors.js";
+import type { ScopedTxContext } from "./exec-with-scope.js";
+import type { SemanticOverlay } from "./overlay.js";
+import { assertPgTypeName, assertSqlIdentifier, opComment } from "./sql-ident.js";
+import type { LockStrength } from "./types/transition-types.js";
+
+export type OverlayLockStrength =
+  | LockStrength
+  | "FOR KEY SHARE"
+  | "FOR UPDATE SKIP LOCKED"
+  | "FOR NO KEY UPDATE NOWAIT"
+  | "FOR UPDATE NOWAIT"
+  | "FOR SHARE NOWAIT"
+  | "FOR KEY SHARE NOWAIT";
+
+export interface OverlayAdvisoryLockRequest {
+  readonly kind: "advisory";
+  /** Namespace + key string hashed deterministically via `pg_catalog.hashtextextended(key, 0)`. */
+  readonly key: string;
+  /** Optional operation label suffix. */
+  readonly label?: string | undefined;
+}
+
+export interface OverlayRowLockRequest {
+  readonly kind: "rows";
+  /** Table name (`"wallets"` or `"schema.wallets"`). */
+  readonly table: string;
+  /** Optional explicit schema (defaults to `overlay.spec.defaultSchema ?? "public"` unless qualified). */
+  readonly schema?: string | undefined;
+  /** One or more row key objects to lock (e.g. `[{ id: walletA }, { id: walletB }]`). */
+  readonly keys: readonly Readonly<Record<string, unknown>>[];
+  /** Codecs for every key column present in `keys` (plus `tenantKey` when tenant-scoped, defaulting to `codecs.uuid` if auto-injected!). */
+  readonly keyCodecs: Readonly<Record<string, AnyPgCodec>>;
+  /** Optional explicit ORDER BY key columns (defaults to canonical sorted key column names). */
+  readonly orderBy?: readonly string[] | undefined;
+  /** Row lock strength (default `"FOR NO KEY UPDATE"`). */
+  readonly strength?: OverlayLockStrength | undefined;
+  /** Optional columns to return & decode (defaults to the locked key columns). */
+  readonly returning?: Readonly<Record<string, AnyPgCodec>> | undefined;
+  /** Allow `keys: []` as a no-op instead of throwing `PGCANON_EMPTY_LOCK_KEYS` (default `false`). */
+  readonly allowEmpty?: boolean | undefined;
+}
+
+export type OverlayLockRequest = OverlayAdvisoryLockRequest | OverlayRowLockRequest;
+
+export interface PlannedOverlayLock {
+  readonly lock: OverlayLockRequest;
+  readonly originalIndex: number;
+}
+
+export interface CompiledOverlayLock {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+  readonly returnCodecs: Readonly<Record<string, AnyPgCodec>>;
+  readonly isNoop: boolean;
+}
+
+export interface CompileOverlayLockOptions {
+  readonly overlay?: SemanticOverlay | undefined;
+  readonly scope?: ScopedTxContext["scope"] | undefined;
+  readonly runtime?: ScopedTxContext["runtime"] | undefined;
+  readonly operation?: string | undefined;
+}
+
+export type AcquiredLockResult =
+  | { readonly kind: "advisory"; readonly key: string }
+  | {
+      readonly kind: "rows";
+      readonly table: string;
+      readonly rows: readonly Readonly<Record<string, unknown>>[];
+    };
+
+const ALLOWED_LOCK_STRENGTHS = new Set<string>([
+  "FOR NO KEY UPDATE",
+  "FOR UPDATE",
+  "FOR SHARE",
+  "FOR KEY SHARE",
+  "FOR NO KEY UPDATE SKIP LOCKED",
+  "FOR UPDATE SKIP LOCKED",
+  "FOR NO KEY UPDATE NOWAIT",
+  "FOR UPDATE NOWAIT",
+  "FOR SHARE NOWAIT",
+  "FOR KEY SHARE NOWAIT",
+]);
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function quoteDoubleIdent(ident: string): string {
+  return `"${ident.replaceAll('"', '""')}"`;
+}
+
+function needsCollateC(pgType: string): boolean {
+  const lower = pgType.toLowerCase();
+  return (
+    lower === "text" ||
+    lower === "varchar" ||
+    lower === "character varying" ||
+    lower.startsWith("varchar(") ||
+    lower.startsWith("character varying(")
+  );
+}
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function qualifyTable(
+  rawTable: string,
+  explicitSchema: string | undefined,
+  overlay: SemanticOverlay | undefined,
+): { readonly schema: string; readonly table: string; readonly qualified: string } {
+  const defaultSchema = overlay?.spec.defaultSchema ?? "public";
+  if (rawTable.includes(".")) {
+    const parts = rawTable.split(".");
+    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_IDENTIFIER",
+        `Invalid qualified table identifier: ${JSON.stringify(rawTable)}`,
+      );
+    }
+    const schema = assertSqlIdentifier(parts[0], "lockSchema");
+    const table = assertSqlIdentifier(parts[1], "lockTable");
+    if (explicitSchema !== undefined) {
+      const checkedExplicit = assertSqlIdentifier(explicitSchema, "lockSchema");
+      if (checkedExplicit !== schema) {
+        throw new PgCanonInvariantError(
+          "PGCANON_SCHEMA_CONFLICT",
+          `Table "${rawTable}" specifies schema "${schema}" which conflicts with explicit schema "${checkedExplicit}"`,
+        );
+      }
+    }
+    return { schema, table, qualified: `${schema}.${table}` };
+  }
+  const schema = assertSqlIdentifier(explicitSchema ?? defaultSchema, "lockSchema");
+  const table = assertSqlIdentifier(rawTable, "lockTable");
+  return { schema, table, qualified: `${schema}.${table}` };
+}
+
+function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap<string, number> {
+  if (overlay === undefined) return new Map();
+
+  const adj = new Map<string, Set<string>>();
+  const indegree = new Map<string, number>();
+
+  const ensureNode = (name: string): void => {
+    if (!adj.has(name)) {
+      adj.set(name, new Set());
+      indegree.set(name, 0);
+    }
+  };
+
+  for (const key of overlay.tables.keys()) {
+    ensureNode(key);
+  }
+
+  const canReach = (start: string, target: string): boolean => {
+    const visited = new Set<string>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === undefined || visited.has(cur)) continue;
+      if (cur === target) return true;
+      visited.add(cur);
+      const nexts = adj.get(cur);
+      if (nexts !== undefined) {
+        for (const n of nexts) {
+          if (!visited.has(n)) stack.push(n);
+        }
+      }
+    }
+    return false;
+  };
+
+  const addEdge = (from: string, to: string, failOnCycle: boolean): void => {
+    ensureNode(from);
+    ensureNode(to);
+    if (from === to) {
+      if (failOnCycle) {
+        throw new PgCanonInvariantError(
+          "PGCANON_LOCK_ORDER_CYCLE",
+          `Cycle detected in overlay.spec.lockOrder: "${from}" precedes itself`,
+        );
+      }
+      return;
+    }
+    const fromSet = adj.get(from);
+    if (fromSet === undefined || fromSet.has(to)) return;
+    if (canReach(to, from)) {
+      if (failOnCycle) {
+        throw new PgCanonInvariantError(
+          "PGCANON_LOCK_ORDER_CYCLE",
+          `Cycle detected in overlay.spec.lockOrder involving "${from}" -> "${to}"`,
+        );
+      }
+      return;
+    }
+    fromSet.add(to);
+    indegree.set(to, (indegree.get(to) ?? 0) + 1);
+  };
+
+  // Priority 1: Explicit overlay.spec.lockOrder [before, after] pairs (fail closed on cycle).
+  for (const [before, after] of overlay.spec.lockOrder ?? []) {
+    const from = qualifyTable(before, undefined, overlay).qualified;
+    const to = qualifyTable(after, undefined, overlay).qualified;
+    addEdge(from, to, true);
+  }
+
+  // Priority 2: counterOnAnchor edges (anchorTable -> sourceTable, added only if acyclic).
+  const anchorEdges: { readonly from: string; readonly to: string }[] = [];
+  for (const inv of overlay.spec.invariants ?? []) {
+    if (inv.kind !== "counterOnAnchor") continue;
+    const from = qualifyTable(inv.anchorTable, undefined, overlay).qualified;
+    const to = qualifyTable(inv.sourceTable, undefined, overlay).qualified;
+    if (from !== to) anchorEdges.push({ from, to });
+  }
+  anchorEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
+  for (const edge of anchorEdges) {
+    addEdge(edge.from, edge.to, false);
+  }
+
+  // Kahn's topological sort breaking ties by locale-independent UTF-16 code units.
+  const ready: string[] = [];
+  for (const [name, deg] of indegree) {
+    if (deg === 0) ready.push(name);
+  }
+  ready.sort(compareCodeUnits);
+
+  const rank = new Map<string, number>();
+  let nextRank = 0;
+  while (ready.length > 0) {
+    const current = ready.shift();
+    if (current === undefined) break;
+    rank.set(current, nextRank);
+    nextRank += 1;
+    const nexts = adj.get(current);
+    if (nexts !== undefined) {
+      let inserted = false;
+      for (const target of nexts) {
+        const nextDeg = (indegree.get(target) ?? 0) - 1;
+        indegree.set(target, nextDeg);
+        if (nextDeg === 0) {
+          ready.push(target);
+          inserted = true;
+        }
+      }
+      if (inserted) ready.sort(compareCodeUnits);
+    }
+  }
+  return rank;
+}
+
+function canonicalRowTieKey(lock: OverlayRowLockRequest): string {
+  const encodedKeys = lock.keys.map((k) => canonicalJsonStringify(k)).sort(compareCodeUnits);
+  return canonicalJsonStringify(encodedKeys);
+}
+
+/**
+ * Deterministically orders overlay lock requests without a `Graph`:
+ * - All `"advisory"` locks first, sorted by UTF-16 code units of `key`, then `originalIndex`.
+ * - All `"rows"` locks next, ordered by topological rank from `overlay.spec.lockOrder`
+ *   (strict, failing closed on cycles) and acyclic `counterOnAnchor` edges; tables
+ *   outside the overlay follow ranked tables ordered by qualified name; same-table
+ *   ties break by canonical JSON of sorted key objects, then `originalIndex`.
+ */
+export function planOverlayLockOrder(
+  locks: readonly OverlayLockRequest[],
+  overlay?: SemanticOverlay,
+): readonly PlannedOverlayLock[] {
+  const topoRank = buildOverlayTopoRank(overlay);
+
+  const advisory: {
+    readonly lock: OverlayAdvisoryLockRequest;
+    readonly originalIndex: number;
+  }[] = [];
+  const rows: {
+    readonly lock: OverlayRowLockRequest;
+    readonly originalIndex: number;
+    readonly qualified: string;
+    readonly rank: number | undefined;
+    readonly tieKey: string;
+  }[] = [];
+
+  for (let originalIndex = 0; originalIndex < locks.length; originalIndex += 1) {
+    const lock = locks[originalIndex];
+    if (lock === undefined) continue;
+    if (lock.kind === "advisory") {
+      advisory.push({ lock, originalIndex });
+    } else {
+      const { qualified } = qualifyTable(lock.table, lock.schema, overlay);
+      rows.push({
+        lock,
+        originalIndex,
+        qualified,
+        rank: topoRank.get(qualified),
+        tieKey: canonicalRowTieKey(lock),
+      });
+    }
+  }
+
+  advisory.sort(
+    (a, b) => compareCodeUnits(a.lock.key, b.lock.key) || a.originalIndex - b.originalIndex,
+  );
+  rows.sort((a, b) => {
+    const aRanked = a.rank !== undefined;
+    const bRanked = b.rank !== undefined;
+    if (aRanked !== bRanked) return aRanked ? -1 : 1;
+    if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) {
+      return a.rank - b.rank;
+    }
+    const nameDiff = compareCodeUnits(a.qualified, b.qualified);
+    if (nameDiff !== 0) return nameDiff;
+    const keyDiff = compareCodeUnits(a.tieKey, b.tieKey);
+    if (keyDiff !== 0) return keyDiff;
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return [...advisory, ...rows.map(({ lock, originalIndex }) => ({ lock, originalIndex }))];
+}
+
+/**
+ * Compiles one overlay lock request into deterministic, parameterized PG 18 SQL.
+ * Pure and I/O-free: performs tenant verification/injection, codec validation,
+ * deduplication, canonical key sorting, and `COLLATE "C"` solely on text/varchar keys.
+ */
+export function compileOverlayLock(
+  lock: OverlayLockRequest,
+  options?: CompileOverlayLockOptions,
+): CompiledOverlayLock {
+  const baseOp = options?.operation ?? "overlay_lock";
+
+  if (lock.kind === "advisory") {
+    if (typeof lock.key !== "string" || lock.key.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_EMPTY_ADVISORY_KEY",
+        "Advisory lock key must be a non-empty string",
+      );
+    }
+    const op = lock.label !== undefined ? `${baseOp}.${lock.label}` : `${baseOp}.advisory`;
+    return {
+      sql: `${opComment(op)}\nSELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))`,
+      params: [lock.key],
+      returnCodecs: {},
+      isNoop: false,
+    };
+  }
+
+  const { schema, table, qualified } = qualifyTable(lock.table, lock.schema, options?.overlay);
+  const strength = lock.strength ?? "FOR NO KEY UPDATE";
+  if (!ALLOWED_LOCK_STRENGTHS.has(strength)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_STRENGTH",
+      `Unsupported row lock strength ${JSON.stringify(strength)} on "${qualified}"`,
+    );
+  }
+
+  if (lock.keys.length === 0) {
+    if (lock.allowEmpty === true) {
+      return { sql: "", params: [], returnCodecs: {}, isNoop: true };
+    }
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_LOCK_KEYS",
+      `Row lock on "${qualified}" requires at least one key object (set allowEmpty: true to treat [] as a no-op)`,
+    );
+  }
+
+  const tableOverlay = options?.overlay?.tables.get(qualified);
+  const scope = options?.scope;
+  const runtimeTenantId = options?.runtime?.tenantId;
+  const shouldEnforceTenant =
+    tableOverlay !== undefined &&
+    (tableOverlay.scope.kind === "tenant" || tableOverlay.scope.kind === "sink") &&
+    scope !== undefined &&
+    (scope.kind === "tenant" || scope.kind === "system" || scope.kind === "invite") &&
+    runtimeTenantId !== undefined;
+  const tenantKey =
+    tableOverlay?.scope.kind === "tenant"
+      ? (tableOverlay.scope.tenantKey ?? "tenant_id")
+      : "tenant_id";
+
+  let injectedTenantKey: string | undefined;
+  const normalizedKeys: Readonly<Record<string, unknown>>[] = lock.keys.map((rawKey, idx) => {
+    if (!isPlainRecord(rawKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LOCK_KEY",
+        `Row lock key at index ${idx} on "${qualified}" must be a plain object`,
+      );
+    }
+    if (!shouldEnforceTenant || runtimeTenantId === undefined) {
+      return rawKey;
+    }
+    if (Object.hasOwn(rawKey, tenantKey)) {
+      if (rawKey[tenantKey] !== runtimeTenantId) {
+        throw new PgCanonInvariantError(
+          "PGCANON_TENANT_MISMATCH",
+          `Caller-supplied "${qualified}.${tenantKey}" does not match the scope's tenant`,
+        );
+      }
+      return rawKey;
+    }
+    injectedTenantKey = tenantKey;
+    return { [tenantKey]: runtimeTenantId, ...rawKey };
+  });
+
+  const firstKey = normalizedKeys[0];
+  if (firstKey === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_LOCK_KEYS",
+      `Row lock on "${qualified}" requires at least one key object`,
+    );
+  }
+  const keyCols = Object.keys(firstKey).sort(compareCodeUnits);
+  if (keyCols.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_KEY",
+      `Row lock key on "${qualified}" must specify at least one column`,
+    );
+  }
+
+  for (let i = 1; i < normalizedKeys.length; i += 1) {
+    const keyObj = normalizedKeys[i];
+    if (keyObj === undefined) continue;
+    const cols = Object.keys(keyObj).sort(compareCodeUnits);
+    if (cols.length !== keyCols.length || cols.some((c, idx) => c !== keyCols[idx])) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LOCK_KEY",
+        `Row lock key at index ${i} on "${qualified}" has columns [${cols.join(", ")}], expected [${keyCols.join(", ")}]`,
+      );
+    }
+  }
+
+  const keyColSet = new Set(keyCols);
+  const resolvedKeyCodecs = new Map<string, AnyPgCodec>();
+  for (const col of keyCols) {
+    assertSqlIdentifier(col, `lockKey:${col}`);
+    const candidate = Object.hasOwn(lock.keyCodecs, col)
+      ? lock.keyCodecs[col]
+      : col === injectedTenantKey
+        ? codecs.uuid
+        : undefined;
+    const codec = assertValidCodec(candidate, `keyCodecs.${col}`);
+    assertPgTypeName(codec.pgType, `keyCodecs.${col}.pgType`);
+    resolvedKeyCodecs.set(col, codec);
+  }
+
+  const orderByCols = lock.orderBy !== undefined ? [...lock.orderBy] : keyCols;
+  if (orderByCols.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_KEY",
+      `Row lock orderBy on "${qualified}" must contain at least one key column`,
+    );
+  }
+  for (const col of orderByCols) {
+    if (!keyColSet.has(col)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LOCK_KEY",
+        `Row lock orderBy column "${col}" on "${qualified}" is not present in key columns [${keyCols.join(", ")}]`,
+      );
+    }
+  }
+
+  const returnCodecsObj: Record<string, AnyPgCodec> = {};
+  if (lock.returning !== undefined) {
+    const entries = Object.entries(lock.returning);
+    if (entries.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LOCK_KEY",
+        `Row lock returning map on "${qualified}" must be non-empty when provided`,
+      );
+    }
+    for (const [col, codec] of entries) {
+      assertSqlIdentifier(col, `returning:${col}`);
+      returnCodecsObj[col] = assertValidCodec(codec, `returning.${col}`);
+    }
+  } else {
+    for (const col of keyCols) {
+      const codec = resolvedKeyCodecs.get(col);
+      if (codec !== undefined) returnCodecsObj[col] = codec;
+    }
+  }
+  const returnCodecs = Object.freeze(returnCodecsObj);
+
+  // Encode, deduplicate, and deterministically sort key tuples before emitting SQL.
+  const seen = new Set<string>();
+  const uniqueRows: Record<string, string | number | boolean>[] = [];
+  for (let i = 0; i < normalizedKeys.length; i += 1) {
+    const keyObj = normalizedKeys[i];
+    if (keyObj === undefined) continue;
+    const encodedRow: Record<string, string | number | boolean> = {};
+    const tuple: (string | number | boolean)[] = [];
+    for (const col of keyCols) {
+      const rawVal = keyObj[col];
+      if (rawVal === undefined || rawVal === null) {
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_LOCK_KEY",
+          `Row lock key "${qualified}.${col}" at index ${i} cannot be null or undefined`,
+        );
+      }
+      const codec = resolvedKeyCodecs.get(col);
+      if (codec === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_CODEC",
+          `Missing validated codec for "${qualified}.${col}"`,
+        );
+      }
+      const encoded = codec.encode(rawVal);
+      encodedRow[col] = encoded;
+      tuple.push(encoded);
+    }
+    const sig = canonicalJsonStringify(tuple);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    uniqueRows.push(encodedRow);
+  }
+
+  uniqueRows.sort((a, b) => {
+    for (const col of orderByCols) {
+      const diff = compareCodeUnits(String(a[col] ?? ""), String(b[col] ?? ""));
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  });
+
+  const selectList = Object.entries(returnCodecs)
+    .map(
+      ([col, codec]) =>
+        `${codec.sqlExpr(`t.${quoteDoubleIdent(col)}`)} AS ${quoteDoubleIdent(col)}`,
+    )
+    .join(", ");
+
+  const orderByClause = orderByCols
+    .map((col) => {
+      const codec = resolvedKeyCodecs.get(col);
+      const expr = `t.${quoteDoubleIdent(col)}`;
+      return codec !== undefined && needsCollateC(codec.pgType)
+        ? `${expr} COLLATE "C" ASC`
+        : `${expr} ASC`;
+    })
+    .join(", ");
+
+  const op = `${baseOp}.lock.${table}`;
+  const tableRef = `${quoteDoubleIdent(schema)}.${quoteDoubleIdent(table)} t`;
+  const params: unknown[] = [];
+
+  let sqlLines: string[];
+  if (uniqueRows.length === 1) {
+    const onlyRow = uniqueRows[0];
+    const whereParts = keyCols.map((col, idx) => {
+      const codec = resolvedKeyCodecs.get(col);
+      const pgType = codec?.pgType ?? "text";
+      params.push(onlyRow?.[col]);
+      return `t.${quoteDoubleIdent(col)} = $${idx + 1}::${pgType}`;
+    });
+    sqlLines = [
+      opComment(op),
+      `SELECT ${selectList}`,
+      `FROM ${tableRef}`,
+      `WHERE ${whereParts.join(" AND ")}`,
+      `ORDER BY ${orderByClause}`,
+      `  ${strength}`,
+    ];
+  } else {
+    const unnestArgs = keyCols.map((col, idx) => {
+      const codec = resolvedKeyCodecs.get(col);
+      const arrType = assertPgTypeName(`${codec?.pgType ?? "text"}[]`, `keyCodecs.${col}[]`);
+      params.push(uniqueRows.map((row) => row[col]));
+      return `$${idx + 1}::${arrType}`;
+    });
+    const aliasCols = keyCols.map((col) => quoteDoubleIdent(col));
+    const onParts = keyCols.map(
+      (col) => `t.${quoteDoubleIdent(col)} = _k.${quoteDoubleIdent(col)}`,
+    );
+    sqlLines = [
+      opComment(op),
+      `SELECT ${selectList}`,
+      `FROM ${tableRef}`,
+      `INNER JOIN unnest(${unnestArgs.join(", ")}) AS _k(${aliasCols.join(", ")}) ON ${onParts.join(" AND ")}`,
+      `ORDER BY ${orderByClause}`,
+      `  ${strength}`,
+    ];
+  }
+
+  return {
+    sql: sqlLines.join("\n"),
+    params,
+    returnCodecs,
+    isNoop: false,
+  };
+}
+
+/**
+ * Acquires advisory and multi-table row locks inside an active `withScope`
+ * transaction in deadlock-free canonical order, compiling all lock statements
+ * before issuing SQL and returning decoded results aligned 1:1 with the
+ * caller's declared `locks` array order.
+ */
+export async function acquireLocks(
+  tx: ScopedTxContext,
+  locks: readonly OverlayLockRequest[],
+  overlay?: SemanticOverlay,
+): Promise<readonly AcquiredLockResult[]> {
+  const planned = planOverlayLockOrder(locks, overlay);
+  const compiledPlan = planned.map((item) => ({
+    item,
+    compiled: compileOverlayLock(item.lock, {
+      overlay,
+      scope: tx.scope,
+      runtime: tx.runtime,
+      operation: "acquire_locks",
+    }),
+  }));
+
+  const results = new Array<AcquiredLockResult>(locks.length);
+  for (const { item, compiled } of compiledPlan) {
+    if (item.lock.kind === "advisory") {
+      if (!compiled.isNoop) {
+        await tx.query(compiled.sql, compiled.params);
+      }
+      results[item.originalIndex] = { kind: "advisory", key: item.lock.key };
+      continue;
+    }
+    const rowLock = item.lock;
+    if (compiled.isNoop) {
+      results[item.originalIndex] = { kind: "rows", table: rowLock.table, rows: [] };
+      continue;
+    }
+    const res = await tx.query<Record<string, unknown>>(compiled.sql, compiled.params);
+    const returnEntries = Object.entries(compiled.returnCodecs);
+    const rows = res.rows.map((rawRow) => {
+      const decoded: Record<string, unknown> = {};
+      for (const [col, codec] of returnEntries) {
+        const rawVal = rawRow[col];
+        if (rawVal === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_MISSING_LOCK_COLUMN",
+            `Lock query on "${rowLock.table}" did not return expected column "${col}"`,
+          );
+        }
+        decoded[col] =
+          rawVal === null
+            ? null
+            : codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
+      }
+      return decoded;
+    });
+    results[item.originalIndex] = { kind: "rows", table: rowLock.table, rows };
+  }
+
+  return results;
+}

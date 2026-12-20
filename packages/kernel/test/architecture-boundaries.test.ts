@@ -241,6 +241,7 @@ describe("Architecture boundaries (ADR-001 through ADR-005)", () => {
     const pureModules = [
       "catalog-diff.ts",
       "overlay.ts",
+      "overlay-locks.ts",
       "canonical-json.ts",
       "codecs.ts",
       "codec-shape.ts",
@@ -320,6 +321,11 @@ describe("Architecture boundaries (ADR-001 through ADR-005)", () => {
     expect(typeof tx.withScope).toBe("function");
     expect(typeof tx.asPgClient).toBe("function");
     expect(typeof tx.asTenant).toBe("function");
+    expect(typeof tx.defineQueue).toBe("function");
+    expect(typeof tx.queueFromOverlay).toBe("function");
+    expect(typeof tx.planOverlayLockOrder).toBe("function");
+    expect(typeof tx.compileOverlayLock).toBe("function");
+    expect(typeof tx.acquireLocks).toBe("function");
     expect("defineProjection" in tx).toBe(false);
     expect("verifyAgainstReference" in tx).toBe(false);
 

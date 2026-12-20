@@ -10,7 +10,8 @@
  */
 
 import { assertCanonicalPgInstant, parsePgBigInt } from "./canonical-json.js";
-import type { PgDriver, PgQueryResult } from "./driver.js";
+import { type AnyPgCodec, assertValidCodec } from "./codecs.js";
+import type { PgDriver, PgLeasedConnection, PgQueryResult } from "./driver.js";
 import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
   enterScopeOnConn,
@@ -18,19 +19,262 @@ import {
   type ReadTraceEvent,
   securityBreachToThrow,
 } from "./exec-scope.js";
-import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
+import { ParamCollector, quoteDoubleIdent } from "./format-sql.js";
+import type { SemanticOverlay } from "./overlay.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
+import { assertSqlIdentifier, opComment } from "./sql-ident.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { PgInstant, RoundTripMetrics } from "./types.js";
 
-function assertQueueTable(
-  graph: Graph,
+export interface QueueTableSpec {
+  /** Table name (`"outbox_messages"` or `"schema.outbox_messages"`). */
+  readonly table: string;
+  /** Optional explicit schema (default `"public"` unless `table` is schema-qualified). */
+  readonly schema?: string | undefined;
+  /** Primary key columns in canonical order (e.g. `["tenant_id", "id"]` or `["id"]`). */
+  readonly primaryKey: readonly string[];
+  /** Column codecs (must include every `primaryKey` column and any `selectColumns` / lifecycle columns). */
+  readonly columns: Readonly<Record<string, AnyPgCodec>>;
+  /** Optional columns marked sensitive for trace redaction. */
+  readonly sensitive?: readonly string[] | undefined;
+  /** Queue mode (`"standard"` default, or `"coalescing"` requiring `revColumn`). */
+  readonly mode?: "standard" | "coalescing" | undefined;
+  /** Required when `mode === "coalescing"`. */
+  readonly revColumn?: string | undefined;
+}
+
+export interface QueueTableDescriptor {
+  readonly kind: "pgcanon.queue";
+  readonly schema: string;
+  readonly name: string;
+  readonly primaryKey: readonly string[];
+  readonly columns: Readonly<
+    Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }>
+  >;
+  readonly lifecycle:
+    | { readonly kind: "queue"; readonly mode?: "standard" | undefined }
+    | { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string };
+}
+
+export type QueueTarget = Graph | QueueTableDescriptor;
+
+interface QueueTableLike {
+  readonly schema: string;
+  readonly name: string;
+  readonly primaryKey: readonly string[];
+  readonly columns: Readonly<
+    Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }>
+  >;
+  readonly lifecycle:
+    | {
+        readonly kind: "queue";
+        readonly mode?: "standard" | "appendOnly" | "coalescing" | undefined;
+        readonly revColumn?: string | undefined;
+      }
+    | { readonly kind: Exclude<AnyTableDef["lifecycle"]["kind"], "queue"> };
+}
+
+function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescriptor {
+  return "kind" in target && target.kind === "pgcanon.queue";
+}
+
+/** Validates and freezes a graph-free queue table descriptor for `@pgcanon/tx`. */
+export function defineQueue(spec: QueueTableSpec): QueueTableDescriptor {
+  const dot = spec.table.indexOf(".");
+  let rawSchema: string;
+  let rawName: string;
+  if (dot !== -1) {
+    if (spec.table.indexOf(".", dot + 1) !== -1) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_IDENTIFIER",
+        `Invalid qualified queue table name: ${JSON.stringify(spec.table)}`,
+      );
+    }
+    const parsedSchema = spec.table.slice(0, dot);
+    const parsedName = spec.table.slice(dot + 1);
+    if (spec.schema !== undefined && spec.schema !== parsedSchema) {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_SCHEMA_CONFLICT",
+        `Queue table "${spec.table}" conflicts with explicit schema "${spec.schema}"`,
+      );
+    }
+    rawSchema = parsedSchema;
+    rawName = parsedName;
+  } else {
+    rawSchema = spec.schema ?? "public";
+    rawName = spec.table;
+  }
+  const schema = assertSqlIdentifier(rawSchema, "queue.schema");
+  const name = assertSqlIdentifier(rawName, "queue.table");
+
+  if (spec.primaryKey.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_PK",
+      `Queue "${schema}.${name}" must declare at least one primary key column`,
+    );
+  }
+
+  const columnEntries = Object.entries(spec.columns);
+  const sensitiveSet = new Set<string>();
+  for (const colName of spec.sensitive ?? []) {
+    if (!Object.hasOwn(spec.columns, colName)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_COLUMN",
+        `Sensitive column "${schema}.${name}.${colName}" is not declared in columns`,
+      );
+    }
+    sensitiveSet.add(colName);
+  }
+
+  const columns: Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }> = {};
+  for (const [colName, codec] of columnEntries) {
+    assertSqlIdentifier(colName, "queue.column");
+    const validatedCodec = assertValidCodec(codec, `queue.${schema}.${name}.${colName}`);
+    columns[colName] = Object.freeze({
+      codec: validatedCodec,
+      isSensitive: sensitiveSet.has(colName),
+    });
+  }
+
+  const seenPk = new Set<string>();
+  for (const pkCol of spec.primaryKey) {
+    assertSqlIdentifier(pkCol, "queue.primaryKey");
+    if (seenPk.has(pkCol)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_PK",
+        `Queue "${schema}.${name}" declares duplicate primary key column "${pkCol}"`,
+      );
+    }
+    seenPk.add(pkCol);
+    if (!Object.hasOwn(columns, pkCol)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_COLUMN",
+        `Primary key column "${schema}.${name}.${pkCol}" is not declared in columns`,
+      );
+    }
+  }
+
+  const mode = spec.mode ?? "standard";
+  let lifecycle: QueueTableDescriptor["lifecycle"];
+  if (mode === "coalescing") {
+    if (spec.revColumn === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_NOT_COALESCING_QUEUE",
+        `Coalescing queue "${schema}.${name}" requires revColumn`,
+      );
+    }
+    const revCol = assertSqlIdentifier(spec.revColumn, "queue.revColumn");
+    if (!Object.hasOwn(columns, revCol)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_NOT_COALESCING_QUEUE",
+        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" must be declared in columns`,
+      );
+    }
+    lifecycle = Object.freeze({ kind: "queue", mode: "coalescing", revColumn: revCol });
+  } else if (mode === "standard") {
+    if (spec.revColumn !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Queue "${schema}.${name}" cannot specify revColumn when mode is "standard"`,
+      );
+    }
+    lifecycle = Object.freeze({ kind: "queue", mode: "standard" });
+  } else {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_SPEC",
+      `Queue "${schema}.${name}" has invalid mode: ${JSON.stringify(mode)}`,
+    );
+  }
+
+  return Object.freeze({
+    kind: "pgcanon.queue",
+    schema,
+    name,
+    primaryKey: Object.freeze([...spec.primaryKey]),
+    columns: Object.freeze(columns),
+    lifecycle,
+  });
+}
+
+/**
+ * Derives a graph-free `QueueTableDescriptor` from a `SemanticOverlay` entry,
+ * reading schema, table name, queue mode, `revColumn`, and sensitive columns
+ * directly from the overlay.
+ */
+export function queueFromOverlay(
+  overlay: SemanticOverlay,
   tableName: string,
+  spec: {
+    readonly primaryKey: readonly string[];
+    readonly columns: Readonly<Record<string, AnyPgCodec>>;
+  },
+): QueueTableDescriptor {
+  const defaultSchema = overlay.spec.defaultSchema ?? "public";
+  const qualifiedKey = tableName.includes(".") ? tableName : `${defaultSchema}.${tableName}`;
+  const entry = overlay.tables.get(qualifiedKey);
+  if (entry === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNKNOWN_TABLE",
+      `Unknown queue table "${qualifiedKey}" in SemanticOverlay`,
+    );
+  }
+  if (entry.lifecycle?.kind !== "queue") {
+    throw new PgCanonInvariantError(
+      "PGCANON_NOT_QUEUE_TABLE",
+      `Table "${qualifiedKey}" has lifecycle "${entry.lifecycle?.kind ?? "mutable"}", expected "queue"`,
+    );
+  }
+
+  const dot = qualifiedKey.indexOf(".");
+  const schema = dot === -1 ? defaultSchema : qualifiedKey.slice(0, dot);
+  const name = dot === -1 ? qualifiedKey : qualifiedKey.slice(dot + 1);
+  const sensitive = entry.sensitive?.filter((colName) => Object.hasOwn(spec.columns, colName));
+
+  return defineQueue({
+    schema,
+    table: name,
+    primaryKey: spec.primaryKey,
+    columns: spec.columns,
+    ...(sensitive !== undefined && sensitive.length > 0 ? { sensitive } : {}),
+    ...(entry.lifecycle.mode === "coalescing"
+      ? { mode: "coalescing" as const, revColumn: entry.lifecycle.revColumn }
+      : { mode: "standard" as const }),
+  });
+}
+
+function assertQueueTable(
+  target: QueueTarget,
+  tableName: string | undefined,
   requireCoalescing: boolean,
-): AnyTableDef {
-  const tbl = graph.tables[tableName];
-  if (tbl === undefined) {
-    throw new PgCanonInvariantError("PGCANON_UNKNOWN_TABLE", `Unknown queue table "${tableName}"`);
+): QueueTableLike {
+  let tbl: QueueTableLike;
+  if (isQueueTableDescriptor(target)) {
+    if (
+      tableName !== undefined &&
+      tableName !== target.name &&
+      tableName !== `${target.schema}.${target.name}`
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_TABLE_MISMATCH",
+        `Queue table "${tableName}" does not match descriptor "${target.schema}.${target.name}"`,
+      );
+    }
+    tbl = target;
+  } else {
+    if (tableName === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        "Queue table name is required when targeting a Graph",
+      );
+    }
+    const graphTbl = target.tables[tableName];
+    if (graphTbl === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Unknown queue table "${tableName}"`,
+      );
+    }
+    tbl = graphTbl;
   }
   if (tbl.lifecycle.kind !== "queue") {
     throw new PgCanonInvariantError(
@@ -69,11 +313,12 @@ async function runQueueStatement<TRow>(
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
   };
-  const conn = await driver.connect();
+  let conn: PgLeasedConnection | undefined;
   let txOpen = false;
   let destroy = false;
 
   try {
+    conn = await driver.connect();
     const plan = await prepareScopedTransaction(conn, scope, op, {
       readOnly: false,
       onEnvelopeQuery: onEnvelope,
@@ -114,7 +359,7 @@ async function runQueueStatement<TRow>(
     }
     if (isConnectionLossError(error)) {
       destroy = true;
-    } else if (txOpen) {
+    } else if (txOpen && conn !== undefined) {
       if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
         destroy = true;
       } else {
@@ -125,7 +370,7 @@ async function runQueueStatement<TRow>(
     }
     throw error;
   } finally {
-    conn.release(destroy);
+    conn?.release(destroy);
   }
 }
 
@@ -148,6 +393,10 @@ export interface ClaimQueueOptions {
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
+export type ClaimDescriptorQueueOptions = Omit<ClaimQueueOptions, "table"> & {
+  readonly table?: string | undefined;
+};
+
 export interface ClaimedQueueRow {
   readonly row: Readonly<Record<string, unknown>>;
 }
@@ -167,9 +416,25 @@ export async function claimQueueBatch(
 ): Promise<{
   readonly items: readonly Readonly<Record<string, unknown>>[];
   readonly metrics: RoundTripMetrics;
+}>;
+export async function claimQueueBatch(
+  driver: PgDriver,
+  queue: QueueTableDescriptor,
+  options: ClaimDescriptorQueueOptions,
+): Promise<{
+  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly metrics: RoundTripMetrics;
+}>;
+export async function claimQueueBatch(
+  driver: PgDriver,
+  target: QueueTarget,
+  options: ClaimQueueOptions | ClaimDescriptorQueueOptions,
+): Promise<{
+  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly metrics: RoundTripMetrics;
 }> {
   const validScope = assertValidScope(options.scope);
-  const tbl = assertQueueTable(graph, options.table, false);
+  const tbl = assertQueueTable(target, options.table, false);
   if (!Number.isInteger(options.limit) || options.limit < 1) {
     throw new PgCanonInvariantError("PGCANON_INVALID_LIMIT", `Queue limit must be >= 1`);
   }
@@ -308,6 +573,10 @@ export interface CompleteCoalescingOptions {
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
+export type CompleteDescriptorCoalescingOptions = Omit<CompleteCoalescingOptions, "table"> & {
+  readonly table?: string | undefined;
+};
+
 export interface CompleteCoalescingResult {
   readonly found: boolean;
   readonly statusAfter?: string;
@@ -327,9 +596,19 @@ export async function completeCoalescingItem(
   driver: PgDriver,
   graph: Graph,
   options: CompleteCoalescingOptions,
+): Promise<CompleteCoalescingResult>;
+export async function completeCoalescingItem(
+  driver: PgDriver,
+  queue: QueueTableDescriptor,
+  options: CompleteDescriptorCoalescingOptions,
+): Promise<CompleteCoalescingResult>;
+export async function completeCoalescingItem(
+  driver: PgDriver,
+  target: QueueTarget,
+  options: CompleteCoalescingOptions | CompleteDescriptorCoalescingOptions,
 ): Promise<CompleteCoalescingResult> {
   const validScope = assertValidScope(options.scope);
-  const tbl = assertQueueTable(graph, options.table, true);
+  const tbl = assertQueueTable(target, options.table, true);
   const revColName = tbl.lifecycle.kind === "queue" ? tbl.lifecycle.revColumn : undefined;
   if (revColName === undefined) {
     throw new PgCanonInvariantError(
@@ -479,6 +758,10 @@ export interface CompleteQueueOptions {
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
 
+export type CompleteDescriptorQueueOptions = Omit<CompleteQueueOptions, "table"> & {
+  readonly table?: string | undefined;
+};
+
 export interface CompleteQueueResult {
   readonly updated: boolean;
   readonly statusAfter?: string;
@@ -496,9 +779,19 @@ export async function completeQueueItem(
   driver: PgDriver,
   graph: Graph,
   options: CompleteQueueOptions,
+): Promise<CompleteQueueResult>;
+export async function completeQueueItem(
+  driver: PgDriver,
+  queue: QueueTableDescriptor,
+  options: CompleteDescriptorQueueOptions,
+): Promise<CompleteQueueResult>;
+export async function completeQueueItem(
+  driver: PgDriver,
+  target: QueueTarget,
+  options: CompleteQueueOptions | CompleteDescriptorQueueOptions,
 ): Promise<CompleteQueueResult> {
   const validScope = assertValidScope(options.scope);
-  const tbl = assertQueueTable(graph, options.table, false);
+  const tbl = assertQueueTable(target, options.table, false);
   if (tbl.lifecycle.kind === "queue" && tbl.lifecycle.mode === "coalescing") {
     throw new PgCanonInvariantError(
       "PGCANON_USE_COMPLETE_COALESCING",
