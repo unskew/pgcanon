@@ -2,6 +2,9 @@
   "files": [],
   "references": [
     { "path": "./packages/kernel" },
+    { "path": "./packages/tx" },
+    { "path": "./packages/verify" },
+    { "path": "./packages/pgtest" },
     { "path": "./examples/anti-todo" },
     { "path": "./rosetta/pgcanon" },
     { "path": "./rosetta/raw-pg" },

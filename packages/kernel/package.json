@@ -15,6 +15,38 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./tx": {
+      "pgcanon-source": {
+        "types": "./src/entry-tx.ts",
+        "default": "./src/entry-tx.ts"
+      },
+      "types": "./dist/entry-tx.d.ts",
+      "default": "./dist/entry-tx.js"
+    },
+    "./verify": {
+      "pgcanon-source": {
+        "types": "./src/entry-verify.ts",
+        "default": "./src/entry-verify.ts"
+      },
+      "types": "./dist/entry-verify.d.ts",
+      "default": "./dist/entry-verify.js"
+    },
+    "./pgtest": {
+      "pgcanon-source": {
+        "types": "./src/testing/index.ts",
+        "default": "./src/testing/index.ts"
+      },
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    },
+    "./projection": {
+      "pgcanon-source": {
+        "types": "./src/entry-projection.ts",
+        "default": "./src/entry-projection.ts"
+      },
+      "types": "./dist/entry-projection.d.ts",
+      "default": "./dist/entry-projection.js"
+    },
     "./testing": {
       "pgcanon-source": {
         "types": "./src/testing/index.ts",

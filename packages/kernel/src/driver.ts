@@ -19,6 +19,18 @@ export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly command?: string | undefined;
 }
 
+export interface PgRawQueryConfig {
+  readonly text: string;
+  readonly values?: readonly unknown[] | undefined;
+  readonly name?: string | undefined;
+  readonly rowMode?: "array" | undefined;
+  readonly types?: pg.CustomTypesConfig | undefined;
+}
+
+export interface PgRawQueryResult<TRow = unknown> extends PgQueryResult<TRow> {
+  readonly fields?: readonly unknown[] | undefined;
+}
+
 export interface PgStatement {
   readonly sql: string;
   readonly params?: readonly unknown[];
@@ -29,7 +41,55 @@ export interface PgConnection {
     sql: string,
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
+  queryRaw?<TRow = unknown>(
+    config: PgRawQueryConfig,
+    params?: readonly unknown[],
+  ): Promise<PgRawQueryResult<TRow>>;
   pipeline?(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]>;
+}
+
+/**
+ * Minimal `pg.ClientBase`-compatible query surface for composing third-party
+ * query builders (Drizzle, Kysely, raw `pg`) inside a `withScope` transaction
+ * without adding external runtime dependencies.
+ */
+export interface PgClientLike {
+  query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PgQueryResult<TRow>>;
+  query<TRow = unknown>(
+    config: PgRawQueryConfig,
+    params?: readonly unknown[],
+  ): Promise<PgRawQueryResult<TRow>>;
+}
+
+/**
+ * Adapts a `PgConnection` into a `pg.ClientBase`-compatible `PgClientLike`.
+ * Fails closed with `PGCANON_RAW_QUERY_UNSUPPORTED` when `rowMode: "array"` is
+ * requested on a connection without `queryRaw`.
+ */
+export function asPgClient(conn: PgConnection): PgClientLike {
+  return {
+    query<TRow = unknown>(
+      sqlOrConfig: string | PgRawQueryConfig,
+      params?: readonly unknown[],
+    ): Promise<PgRawQueryResult<TRow>> {
+      if (typeof sqlOrConfig === "string") {
+        return conn.query<TRow>(sqlOrConfig, params);
+      }
+      if (conn.queryRaw !== undefined) {
+        return conn.queryRaw<TRow>(sqlOrConfig, params);
+      }
+      if (sqlOrConfig.rowMode === "array") {
+        throw new PgCanonInvariantError(
+          "PGCANON_RAW_QUERY_UNSUPPORTED",
+          `PgConnection does not implement queryRaw, which is required for rowMode: "array" in SQL: ${sqlOrConfig.text.slice(0, 160)}`,
+        );
+      }
+      return conn.query<TRow>(sqlOrConfig.text, params ?? sqlOrConfig.values);
+    },
+  };
 }
 
 export interface PgLeasedConnection extends PgConnection {
@@ -149,6 +209,45 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
               rows: result.rows as readonly TRow[],
               rowCount: result.rowCount,
               command: result.command,
+            };
+          } catch (error) {
+            if (asyncFatalError !== undefined) {
+              throw asyncFatalError;
+            }
+            throw error;
+          }
+        },
+        async queryRaw<TRow = unknown>(
+          config: PgRawQueryConfig,
+          params?: readonly unknown[],
+        ): Promise<PgRawQueryResult<TRow>> {
+          if (released) {
+            throw new PgCanonInvariantError(
+              "PGCANON_RELEASED_CONNECTION",
+              "Attempted to execute SQL on an already released PgLeasedConnection.",
+            );
+          }
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
+          const effectiveParams = params ?? config.values;
+          assertNoUndefinedParams(effectiveParams, config.text);
+          const queryConfig: pg.QueryConfig = {
+            text: config.text,
+            ...(config.name !== undefined ? { name: config.name } : {}),
+            ...(config.rowMode !== undefined ? { rowMode: config.rowMode } : {}),
+            ...(config.types !== undefined ? { types: config.types } : {}),
+          };
+          try {
+            const result = await client.query(
+              queryConfig,
+              effectiveParams === undefined ? undefined : [...effectiveParams],
+            );
+            return {
+              rows: result.rows as readonly TRow[],
+              rowCount: result.rowCount,
+              command: result.command,
+              fields: result.fields,
             };
           } catch (error) {
             if (asyncFatalError !== undefined) {

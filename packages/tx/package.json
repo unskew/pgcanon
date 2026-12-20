@@ -1,0 +1,24 @@
+{
+  "name": "@pgcanon/tx",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Composable PostgreSQL 18+ scoped transaction envelope, receipts, locks, queues, and canonical codecs (wraps Drizzle, Kysely, sqlc, or raw pg).",
+  "exports": {
+    ".": {
+      "pgcanon-source": {
+        "types": "./src/index.ts",
+        "default": "./src/index.ts"
+      },
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@pgcanon/kernel": "workspace:*"
+  }
+}

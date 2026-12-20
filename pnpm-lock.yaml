@@ -213,6 +213,24 @@ importers:
         specifier: ^8.15.0
         version: 8.23.1
 
+  packages/pgtest:
+    dependencies:
+      '@pgcanon/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+
+  packages/tx:
+    dependencies:
+      '@pgcanon/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+
+  packages/verify:
+    dependencies:
+      '@pgcanon/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+
   rosetta/classic-orm:
     dependencies:
       '@pgcanon/example-anti-todo':

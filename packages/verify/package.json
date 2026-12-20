@@ -1,0 +1,32 @@
+{
+  "name": "@pgcanon/verify",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL, and Guard Verification.",
+  "exports": {
+    ".": {
+      "pgcanon-source": {
+        "types": "./src/index.ts",
+        "default": "./src/index.ts"
+      },
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cli": {
+      "pgcanon-source": {
+        "types": "./src/cli.ts",
+        "default": "./src/cli.ts"
+      },
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@pgcanon/kernel": "workspace:*"
+  }
+}

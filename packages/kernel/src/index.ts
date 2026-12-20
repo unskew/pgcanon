@@ -37,6 +37,8 @@ export {
   canonicalJsonStringify,
   parsePgBigInt,
 } from "./canonical-json.js";
+export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
+export { diffCatalogSnapshots } from "./catalog-diff.js";
 export type {
   CatalogColumnInfo,
   CatalogConstraintInfo,
@@ -53,8 +55,9 @@ export type {
   CatalogViewInfo,
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,
+  IntrospectCatalogRawOptions,
 } from "./catalog-introspect.js";
-export { introspectCatalog } from "./catalog-introspect.js";
+export { introspectCatalog, introspectCatalogRaw } from "./catalog-introspect.js";
 export type {
   AnyOutputFieldSpec,
   CodecObjectShape,
@@ -122,14 +125,17 @@ export {
   planLockOrderWithIndices,
 } from "./compile-write.js";
 export type {
+  PgClientLike,
   PgConnection,
   PgDriver,
   PgDriverConfig,
   PgLeasedConnection,
   PgQueryResult,
+  PgRawQueryConfig,
+  PgRawQueryResult,
   PgStatement,
 } from "./driver.js";
-export { createPgDriver } from "./driver.js";
+export { asPgClient, createPgDriver } from "./driver.js";
 export type {
   EmitGuardsOptions,
   EmittedCatalogGuards,
@@ -179,6 +185,14 @@ export {
 } from "./exec-receipts.js";
 export type { AtomicStep } from "./exec-transition.js";
 export { apply, atomic, can, canApply, preview, unsafeSql } from "./exec-transition.js";
+export type {
+  ScopedTxContext,
+  ScopeOutputCodec,
+  WithScopeOptions,
+  WithScopeRejection,
+  WithScopeResult,
+} from "./exec-with-scope.js";
+export { withScope } from "./exec-with-scope.js";
 export type { ExplainOptions, ExplainQueryReport, PlanCacheMode } from "./explain.js";
 export { explain } from "./explain.js";
 export type { KeysetKeySpec, TableColumnRefs } from "./expr.js";
@@ -191,6 +205,12 @@ export {
 } from "./format-sql.js";
 export type { ColumnBuilder, DefineTableInput, GraphBuilder } from "./graph.js";
 export { col, defineGraph, defineTable, validateGraph } from "./graph.js";
+export type {
+  OverlayTableSpec,
+  SemanticOverlay,
+  SemanticOverlaySpec,
+} from "./overlay.js";
+export { defineOverlay, verifyOverlay } from "./overlay.js";
 export type {
   BranchContext,
   DefineProjectionSpec,
@@ -369,6 +389,13 @@ export type {
   VerifySeverity,
 } from "./verify-checks-security.js";
 export { functionBodySha256 } from "./verify-checks-security.js";
+export type {
+  ReferenceMigrationStep,
+  ReferenceSource,
+  VerifyAgainstReferenceOptions,
+  VerifyAgainstReferenceReport,
+} from "./verify-reference.js";
+export { loadSqlMigrationsFromDir, verifyAgainstReference } from "./verify-reference.js";
 export type {
   VerifyMode,
   VerifySchemaOptions,
