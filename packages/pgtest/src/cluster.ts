@@ -11,7 +11,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
+import { createPgDriver, PgCanonInvariantError, rewritePgConnectionString } from "@pgcanon/core";
 
 const execFile = promisify(execFileCallback);
 
@@ -33,17 +33,7 @@ export interface ConnectionUrlOverride {
 }
 
 export function buildConnectionUrl(baseUrl: string, override: ConnectionUrlOverride): string {
-  const url = new URL(baseUrl);
-  if (override.database !== undefined) {
-    url.pathname = `/${encodeURIComponent(override.database)}`;
-  }
-  if (override.user !== undefined) {
-    url.username = encodeURIComponent(override.user);
-  }
-  if (override.password !== undefined) {
-    url.password = encodeURIComponent(override.password);
-  }
-  return url.toString();
+  return rewritePgConnectionString(baseUrl, override);
 }
 
 function findPg18BinDir(): string {

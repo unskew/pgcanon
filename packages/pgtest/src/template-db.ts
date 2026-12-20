@@ -4,7 +4,13 @@
  * `CREATE DATABASE ... STRATEGY FILE_COPY` with per-clone database ACL hygiene.
  */
 
-import { createPgDriver, isPgDatabaseError, PgCanonInvariantError } from "@pgcanon/core";
+import {
+  createPgDriver,
+  isPgDatabaseError,
+  PgCanonInvariantError,
+  requiresNonTransactionalExecution,
+  splitTopLevelSqlStatements,
+} from "@pgcanon/core";
 import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -129,7 +135,22 @@ export async function prepareTemplateDatabase(
             });
       const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
       try {
-        await driver.query(step.sql);
+        if (requiresNonTransactionalExecution(step.sql)) {
+          const conn = await driver.connect();
+          let stepErr = false;
+          try {
+            for (const stmt of splitTopLevelSqlStatements(step.sql)) {
+              await conn.query(stmt);
+            }
+          } catch (err) {
+            stepErr = true;
+            throw err;
+          } finally {
+            conn.release(stepErr);
+          }
+        } else {
+          await driver.query(step.sql);
+        }
       } catch (error) {
         const detail = isPgDatabaseError(error)
           ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`

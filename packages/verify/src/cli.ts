@@ -7,7 +7,7 @@
  * config, runtime, or legacy-command redirect error).
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -50,6 +50,20 @@ const REDACT_PASSWORD_ENV_VARS = [...BOOTSTRAP_PASSWORD_ENV_VARS, "PGPASSWORD"] 
 
 const LEGACY_GRAPH_COMMANDS = new Set(["verify", "guards", "scaffold"]);
 
+let cachedCliVersion: string | undefined;
+
+async function readCliVersion(): Promise<string> {
+  if (cachedCliVersion !== undefined) return cachedCliVersion;
+  try {
+    const raw = await readFile(new URL("../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw) as { readonly version?: unknown };
+    cachedCliVersion = typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    cachedCliVersion = "0.0.0";
+  }
+  return cachedCliVersion;
+}
+
 const TOP_HELP = `pgcanon — PostgreSQL 18+ verification & bootstrap CLI (@pgcanon/verify)
 
 Usage:
@@ -58,6 +72,10 @@ Usage:
 Commands:
   diff        Diff a live PG 18+ DB against a reference DB or SQL migrations
   bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
+
+Global options:
+  -h, --help      Show help
+  -v, --version   Show CLI version
 
 Exit codes:
   0  Success (or diff passed)
@@ -96,14 +114,15 @@ Options:
   --url <DATABASE_URL>      Live database URL (or DATABASE_URL env var)
   --ref-url <REF_URL>       Already-migrated reference database URL (recommended for Prisma/Flyway/golang-migrate/dbmate)
   --migrations <dir>        Directory of flat ordered .sql migrations to build an ephemeral PG 18 reference DB
-  --admin-url <ADMIN_URL>   Admin connection URL used with --migrations (or PGCANON_ADMIN_URL env var)
-  --overlay <path>          Optional compiled JS module exporting a SemanticOverlay
+  --admin-url <ADMIN_URL>   Admin connection URL or libpq key=value string used with --migrations (or PGCANON_ADMIN_URL)
+  --overlay <path>          Optional JS or native Node >=22.12 TS module exporting a SemanticOverlay
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
   --ignore-schema <s1,s2>   Comma-separated schemas to exclude from catalog diff and overlay checks
   --ignore-table <t1,t2>    Comma-separated tables to exclude (e.g. public._prisma_migrations)
   --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
   --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
   --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)
+  --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
   --no-runtime-contract     Skip automatic verifyKernelRuntimeContract when app._scope_secret exists
   --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
   --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
@@ -440,6 +459,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "ignore-table": { type: "string" },
       "tracked-roles": { type: "string" },
       "runtime-roles": { type: "string" },
+      "table-schema": { type: "string" },
       "ignore-owners": { type: "boolean", default: false },
       "runtime-contract": { type: "boolean", default: true },
       "pin-role-settings": { type: "boolean", default: true },
@@ -533,15 +553,21 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       throw new Error("Specify exactly one of --ref-url <REF_URL> or --migrations <dir>.");
     }
 
+    const hasCustomContractFlags =
+      values["table-schema"] !== undefined ||
+      !values["pin-role-settings"] ||
+      !values["search-bypass-rls"] ||
+      !values["migrator-bypass-rls"];
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
       ignoreOwners: values["ignore-owners"],
       checkRuntimeContract: values["runtime-contract"]
-        ? !values["pin-role-settings"] ||
-          !values["search-bypass-rls"] ||
-          !values["migrator-bypass-rls"]
+        ? hasCustomContractFlags
           ? {
+              ...(values["table-schema"] !== undefined
+                ? { tableSchema: values["table-schema"] }
+                : {}),
               pinRoleSettings: values["pin-role-settings"],
               allowSearchOwnerBypassRls: values["search-bypass-rls"],
               allowMigratorBypassRls: values["migrator-bypass-rls"],
@@ -613,6 +639,11 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
   }
   if (first === "--help" || first === "-h" || first === "help") {
     resolved.stdout(TOP_HELP);
+    return EXIT_OK;
+  }
+  if (first === "--version" || first === "-v") {
+    const version = await readCliVersion();
+    resolved.stdout(`@pgcanon/verify ${version}\n`);
     return EXIT_OK;
   }
 

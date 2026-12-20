@@ -733,6 +733,8 @@ void runDrizzle;
       const binOut = await execFile(unpackedBin, ["--help"]);
       expect(binOut.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
       expect(binOut.stdout).not.toContain("@pgcanon/kernel");
+      const versionOut = await execFile(unpackedBin, ["--version"]);
+      expect(versionOut.stdout.trim()).toBe("@pgcanon/verify 0.1.0");
 
       const esmOut = await execFile(
         process.execPath,

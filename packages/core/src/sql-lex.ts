@@ -144,3 +144,118 @@ export function lexSqlSegments(sql: string): readonly SqlSegment[] {
   flushCode();
   return out;
 }
+
+const SQL_CODE_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_$]*|;/g;
+const NON_TRANSACTIONAL_SQL_RE =
+  /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY|REINDEX\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY|VACUUM|ALTER\s+SYSTEM|CREATE\s+(?:DATABASE|TABLESPACE)|DROP\s+(?:DATABASE|TABLESPACE)|DISCARD\s+ALL)\b/i;
+
+/**
+ * Splits a SQL script into individual top-level statements using
+ * `lexSqlSegments`, preserving dollar-quoted blocks (`DO $$ ... $$`),
+ * single-quoted strings, comments (including Drizzle Kit `--> statement-breakpoint`),
+ * and SQL-standard `BEGIN ATOMIC ... END` routine bodies (including nested
+ * `CASE ... END` expressions inside `BEGIN ATOMIC`). Empty or comment-only
+ * segments are omitted.
+ */
+export function splitTopLevelSqlStatements(sql: string): readonly string[] {
+  const segments = lexSqlSegments(sql);
+  const statements: string[] = [];
+  let buf = "";
+  let hasCode = false;
+  let atomicDepth = 0;
+  let caseDepth = 0;
+  let pendingBegin = false;
+
+  const flushStmt = (): void => {
+    const trimmed = buf.trim();
+    if (hasCode && trimmed.length > 0) {
+      statements.push(trimmed);
+    }
+    buf = "";
+    hasCode = false;
+    pendingBegin = false;
+  };
+
+  for (const seg of segments) {
+    if (seg.kind !== "code") {
+      buf += seg.text;
+      if (seg.kind !== "comment") {
+        hasCode = true;
+        pendingBegin = false;
+      }
+      continue;
+    }
+
+    const text = seg.text;
+    let lastIdx = 0;
+    for (const match of text.matchAll(SQL_CODE_TOKEN_RE)) {
+      const idx = match.index ?? 0;
+      const tok = match[0];
+      const between = text.slice(lastIdx, idx);
+      if (between.trim().length > 0) {
+        hasCode = true;
+        pendingBegin = false;
+      }
+      buf += between;
+
+      if (tok === ";") {
+        pendingBegin = false;
+        if (atomicDepth === 0) {
+          flushStmt();
+        } else {
+          buf += ";";
+          hasCode = true;
+        }
+      } else {
+        const upper = tok.toUpperCase();
+        if (upper === "BEGIN") {
+          pendingBegin = true;
+        } else if (upper === "ATOMIC" && pendingBegin) {
+          atomicDepth += 1;
+          pendingBegin = false;
+        } else {
+          pendingBegin = false;
+          if (atomicDepth > 0) {
+            if (upper === "CASE") {
+              caseDepth += 1;
+            } else if (upper === "END") {
+              if (caseDepth > 0) {
+                caseDepth -= 1;
+              } else {
+                atomicDepth -= 1;
+              }
+            }
+          }
+        }
+        buf += tok;
+        hasCode = true;
+      }
+      lastIdx = idx + tok.length;
+    }
+
+    const tail = text.slice(lastIdx);
+    if (tail.trim().length > 0) {
+      hasCode = true;
+      pendingBegin = false;
+    }
+    buf += tail;
+  }
+
+  flushStmt();
+  return statements;
+}
+
+/**
+ * Returns true if the SQL script contains a top-level statement that PostgreSQL
+ * forbids inside an implicit multi-statement transaction block (such as
+ * `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`,
+ * `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE|TABLESPACE`, or `DISCARD ALL`).
+ * Comments, string literals, quoted identifiers, and dollar-quoted bodies are ignored.
+ */
+export function requiresNonTransactionalExecution(sql: string): boolean {
+  const codeOnly = lexSqlSegments(sql)
+    .filter((s) => s.kind === "code")
+    .map((s) => s.text)
+    .join(" ");
+  return NON_TRANSACTIONAL_SQL_RE.test(codeOnly);
+}

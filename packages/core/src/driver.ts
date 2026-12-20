@@ -9,6 +9,7 @@
  */
 
 import pg from "pg";
+import { normalizePgConnectionString } from "./conn-url.js";
 import { PgCanonInvariantError } from "./errors.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
@@ -428,6 +429,13 @@ export function fromPgPool(pool: pg.Pool, options?: FromPgPoolOptions): PgDriver
 export function createPgDriver(config: PgDriverConfig): PgDriver {
   const { applicationName, ...rest } = config;
   const poolConfig: pg.PoolConfig = { ...rest };
+  if (
+    typeof poolConfig.connectionString === "string" &&
+    poolConfig.connectionString.trim().length > 0 &&
+    !/^postgres(?:ql)?:\/\//i.test(poolConfig.connectionString.trim())
+  ) {
+    poolConfig.connectionString = normalizePgConnectionString(poolConfig.connectionString);
+  }
   if (applicationName !== undefined && poolConfig.application_name === undefined) {
     poolConfig.application_name = applicationName;
   }

@@ -107,9 +107,9 @@ These three user-facing packages are **independent entry points**, not a single 
 
 ## P1 — High-Leverage Adoption Work (`0.1.x`)
 
-- [ ] **Non-transactional migration splitting & tool recipes:** Split top-level statements via `lexSqlSegments` in `verify-reference.ts` when no explicit `BEGIN` wraps a file (supporting `CREATE INDEX CONCURRENTLY`), test Drizzle Kit output (`--> statement-breakpoint`), and test/document native Node `.ts` overlay loading.
+- [x] **Non-transactional migration splitting & tool recipes:** Split top-level statements via `lexSqlSegments` (`splitTopLevelSqlStatements` / `requiresNonTransactionalExecution`) in `verify-reference.ts` and `pgtest/template-db.ts` when non-transactional DDL (`CREATE/DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, `VACUUM`, etc.) is present, verified Drizzle Kit output (`--> statement-breakpoint`), and verified/documented native Node `>=22.12.0` `.ts` overlay loading (`--overlay ./overlay.ts`).
 - [ ] **Live-tested Kysely & `sqlc` integration:** Add a ~20–40 LOC Kysely `Driver` adapter/recipe and a `sqlc-gen-ts` integration test over `tx.pgClient` before re-adding them to top-level interop claims.
-- [ ] **Managed-host profile verification matrix:** Verify AWS RDS, Cloud SQL, Neon, and Supabase flag combinations end-to-end against `verifyKernelRuntimeContract` (including `allowMigratorBypassRls: false` and `--no-pin-role-settings`).
+- [x] **Managed-host profile verification matrix:** Verified Self-hosted/Docker, AWS RDS/Aurora (`--table-schema app --no-manage-public`), Cloud SQL/Neon/Supabase IaC (`--no-create-roles --no-pin-role-settings --no-search-bypass-rls`), and restricted `migrator NOBYPASSRLS` (`--no-migrator-bypass-rls`) flag combinations end-to-end against both `verifyKernelRuntimeContract` and `pgcanon diff` on an isolated PG 18.7 cluster (including auto-detection of `tableSchema: "app"` and `--table-schema` override).
 - [ ] **Share/invite entry generalization:** Decide and implement generic `shareResourceId` (replacing Anti-Todo's `shareProposalId` / `app.share_proposal_id()`) and optional `enter_invitation`/`enter_share_token` emitters.
 - [ ] **PG 15–17 compatibility evaluation for `@pgcanon/pgtest` (ADR-006 amendment candidate):** `@pgcanon/pgtest` is gated on PG 18 solely by `file_copy_method = 'clone'` (which already falls back to `'copy'`); opening PG 15–17 on `@pgcanon/pgtest` unlocks testing-first adoption for teams still on PG 16/17 in production.
 
@@ -119,7 +119,7 @@ These three user-facing packages are **independent entry points**, not a single 
 
 - [ ] **Projection- & nullability-aware `@pgcanon/tx` row inference:** Infer decoded row types in `defineQueue`/`queueFromOverlay` → `claimQueueBatch` (respecting `selectColumns` and `nullableField` SQL `NULL` soundness, plus typed `completeQueueItem`/`completeCoalescingItem` keys) and `acquireLocks` (respecting `returning`, auto-injected `tenantKey`, and SQL `NULL`).
 - [ ] **Lightweight bound runner (`createTxRunner(driver, defaults)`):** Pre-bind `driver`, `overlay`, `receipts`, `applicationName`, and `onTrace` per service.
-- [ ] **CLI `--version` flag & libpq key=value admin URL handling** in `packages/verify/src/cli.ts` and `verify-reference.ts`.
+- [x] **CLI `--version` flag & libpq key=value admin URL handling** in `packages/verify/src/cli.ts`, `packages/core/src/conn-url.ts`, `verify-reference.ts`, and `pgtest/src/cluster.ts`.
 - [ ] **External-first `README.md` & per-package npm READMEs** + release automation (lockstep Changesets `fixed` group or scripted release workflow; optional OIDC CI provenance only when CI is explicitly added).
 
 ---

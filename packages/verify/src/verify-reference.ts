@@ -15,6 +15,9 @@ import {
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
+  requiresNonTransactionalExecution,
+  rewritePgConnectionString,
+  splitTopLevelSqlStatements,
   type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
@@ -81,11 +84,7 @@ function buildDbUrl(
   baseUrl: string,
   overrides: { readonly database: string; readonly user?: string; readonly password?: string },
 ): string {
-  const parsed = new URL(baseUrl);
-  parsed.pathname = `/${encodeURIComponent(overrides.database)}`;
-  if (overrides.user !== undefined) parsed.username = overrides.user;
-  if (overrides.password !== undefined) parsed.password = overrides.password;
-  return parsed.toString();
+  return rewritePgConnectionString(baseUrl, overrides);
 }
 
 /**
@@ -360,7 +359,22 @@ async function withEphemeralReferenceDb<T>(
         applicationName: "pgcanon-ref-migrate",
       });
       try {
-        await stepDriver.query(step.sql);
+        if (requiresNonTransactionalExecution(step.sql)) {
+          const conn = await stepDriver.connect();
+          let stepErr = false;
+          try {
+            for (const stmt of splitTopLevelSqlStatements(step.sql)) {
+              await conn.query(stmt);
+            }
+          } catch (err) {
+            stepErr = true;
+            throw err;
+          } finally {
+            conn.release(stepErr);
+          }
+        } else {
+          await stepDriver.query(step.sql);
+        }
       } catch (error) {
         const detail = isPgDatabaseError(error)
           ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
@@ -546,10 +560,28 @@ export async function verifyAgainstReference(
     (typeof contractOpt === "object" && contractOpt !== null) ||
     (contractOpt === "auto" && hasBootstrapSecrets);
   if (shouldRunContract) {
-    const contractReport = await verifyKernelRuntimeContract(
-      liveDriverOrConn,
-      typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined,
+    const explicitContract =
+      typeof contractOpt === "object" && contractOpt !== null ? contractOpt : {};
+    // Derive tableSchema & includeSystemTables from the reference catalog when not explicitly
+    // specified so managed-host `--table-schema app` or `--no-system-tables` profiles work cleanly
+    // without failing open if a live table was dropped.
+    const refSystemTable = refSnap.tables.find(
+      (t) => t.name === "command_receipts" || t.name === "system_access_log",
     );
+    const derivedTableSchema =
+      explicitContract.tableSchema ??
+      refSystemTable?.schema ??
+      (options?.overlay?.spec.receipts?.table?.includes(".")
+        ? options.overlay.spec.receipts.table.split(".")[0]
+        : undefined) ??
+      "public";
+    const derivedIncludeSystemTables =
+      explicitContract.includeSystemTables ?? refSystemTable !== undefined;
+    const contractReport = await verifyKernelRuntimeContract(liveDriverOrConn, {
+      ...explicitContract,
+      tableSchema: derivedTableSchema,
+      includeSystemTables: derivedIncludeSystemTables,
+    });
     extraDiagnostics.push(...contractReport.diagnostics);
   }
 

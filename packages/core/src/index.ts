@@ -25,6 +25,8 @@ export type {
 export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
+export type { PgConnectionStringOverrides } from "./conn-url.js";
+export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
 export type {
   FromPgPoolOptions,
   PgClientLike,
@@ -109,7 +111,11 @@ export {
   UTF8,
 } from "./sql-ident.js";
 export type { SqlSegment, SqlSegmentKind } from "./sql-lex.js";
-export { lexSqlSegments } from "./sql-lex.js";
+export {
+  lexSqlSegments,
+  requiresNonTransactionalExecution,
+  splitTopLevelSqlStatements,
+} from "./sql-lex.js";
 export type {
   InferStandardInput,
   InferStandardOutput,
