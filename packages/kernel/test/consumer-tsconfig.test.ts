@@ -10,7 +10,7 @@
 
 import { execFile as execFileCallback } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,8 +26,10 @@ const TSC_BIN = resolve(REPO_ROOT, "node_modules/.bin/tsc");
 
 describe("Built dist/ exports, pnpm pack tarballs, & consumer exactOptionalPropertyTypes: false soundness", () => {
   beforeAll(async () => {
-    // Ensure fresh compiled dist/ across all 5 packages before consumer/pack checks.
+    // Ensure fresh compiled dist/ and +x CLI bins across all 5 packages before consumer/pack checks.
     await execFile(TSC_BIN, ["-b", REPO_ROOT], { cwd: REPO_ROOT });
+    await chmod(resolve(PACKAGES_DIR, "verify/dist/bin.js"), 0o755);
+    await chmod(resolve(PACKAGES_DIR, "kernel/dist/bin.js"), 0o755);
   });
 
   it("typechecks and executes an external consumer across @pgcanon/{core,tx,verify,pgtest,kernel} with exactOptionalPropertyTypes: false and zero-cast Drizzle", async () => {
@@ -401,9 +403,16 @@ void [
     expect(kernelHelp.stdout).toContain("verify");
     expect(kernelHelp.stdout).toContain("guards");
 
-    // 2. Pack all 4 standalone packages via `pnpm pack` and inspect every tarball's exact file list.
+    // 2. Pack all 4 publishable packages via `pnpm pack`, inspect every tarball's exact file list
+    //    AND transformed package.json, then extract them (zero workspace symlinks!) into an isolated
+    //    consumer directory and verify strict TypeScript (`skipLibCheck: false` + `exactOptionalPropertyTypes: false`),
+    //    README snippets, ESM execution, and installed CLI execution.
     const packDir = await mkdtemp(join(tmpdir(), "pgcanon-pack-"));
+    const unpackedConsumerDir = await mkdtemp(join(tmpdir(), "pgcanon-unpacked-consumer-"));
     try {
+      const scopeDir = join(unpackedConsumerDir, "node_modules/@pgcanon");
+      await mkdir(scopeDir, { recursive: true });
+
       for (const pkg of ["core", "tx", "verify", "pgtest"] as const) {
         const pkgDir = resolve(PACKAGES_DIR, pkg);
         const { stdout: packOut } = await execFile(
@@ -426,10 +435,11 @@ void [
 
         expect(entries).toContain("package/package.json");
         expect(entries).toContain("package/README.md");
+        expect(entries).toContain("package/LICENSE");
         expect(entries).toContain("package/dist/index.js");
         expect(entries).toContain("package/dist/index.d.ts");
 
-        // Never ship src/, test/, or frozen Projection/Graph/AST files inside standalone packages!
+        // Never ship src/, test/, dangling .map files, or frozen Projection/Graph/AST files!
         for (const entry of entries) {
           expect(entry.startsWith("package/src/"), `${pkg} tarball must not include src/`).toBe(
             false,
@@ -437,6 +447,10 @@ void [
           expect(entry.startsWith("package/test/"), `${pkg} tarball must not include test/`).toBe(
             false,
           );
+          expect(
+            entry.endsWith(".map"),
+            `${pkg} tarball must not include dangling source map "${entry}"`,
+          ).toBe(false);
           expect(
             /projection|expr\.js|ast\.js|verify-schema|emit-guards|format-sql|sql-fragment-check/.test(
               entry,
@@ -449,9 +463,305 @@ void [
           expect(entries).toContain("package/dist/bin.js");
           expect(entries).toContain("package/dist/cli.js");
         }
+
+        // Extract tarball into isolated consumer node_modules/@pgcanon/<pkg> (NO symlinks to packages/*).
+        const dest = join(scopeDir, pkg);
+        await mkdir(dest, { recursive: true });
+        await execFile("tar", ["-xzf", tgzPath as string, "--strip-components=1", "-C", dest]);
+
+        // Validate transformed package.json inside the packed tarball!
+        const packedManifest = JSON.parse(await readFile(join(dest, "package.json"), "utf8")) as {
+          readonly name: string;
+          readonly version: string;
+          readonly private?: boolean;
+          readonly license?: string;
+          readonly engines?: { readonly node?: string };
+          readonly exports?: Record<string, unknown>;
+          readonly dependencies?: Record<string, string>;
+        };
+        expect(packedManifest.private).not.toBe(true);
+        expect(packedManifest.license).toBe("MIT");
+        expect(packedManifest.engines?.node).toBe(">=22.12.0");
+        expect(JSON.stringify(packedManifest.exports)).not.toContain("pgcanon-source");
+        for (const [depName, depRange] of Object.entries(packedManifest.dependencies ?? {})) {
+          expect(
+            depRange.startsWith("workspace:"),
+            `${pkg} packed manifest must not retain workspace: protocol for ${depName} (${depRange})`,
+          ).toBe(false);
+          if (depName === "@pgcanon/core") {
+            expect(depRange).toBe(`^${packedManifest.version}`);
+          }
+        }
       }
+
+      // Wire only external third-party deps (pg, @types/pg, @types/node, drizzle-orm) into isolated consumer.
+      await symlink(
+        resolve(REPO_ROOT, "packages/core/node_modules/pg"),
+        join(unpackedConsumerDir, "node_modules/pg"),
+        "dir",
+      );
+      await symlink(
+        resolve(REPO_ROOT, "node_modules/@types"),
+        join(unpackedConsumerDir, "node_modules/@types"),
+        "dir",
+      );
+      await symlink(
+        resolve(REPO_ROOT, "examples/drizzle-starter/node_modules/drizzle-orm"),
+        join(unpackedConsumerDir, "node_modules/drizzle-orm"),
+        "dir",
+      );
+
+      await writeFile(
+        join(unpackedConsumerDir, "package.json"),
+        JSON.stringify({ name: "unpacked-consumer", private: true, type: "module" }),
+        "utf8",
+      );
+      await writeFile(
+        join(unpackedConsumerDir, "tsconfig.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              target: "ES2024",
+              lib: ["ES2024"],
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              strict: true,
+              noUncheckedIndexedAccess: true,
+              noPropertyAccessFromIndexSignature: true,
+              exactOptionalPropertyTypes: false,
+              verbatimModuleSyntax: true,
+              skipLibCheck: false,
+              noEmit: true,
+            },
+            include: ["app.ts"],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      // Exercises all 4 unpacked tarballs + README quickstart shapes + TGuard soundness with skipLibCheck: false!
+      await writeFile(
+        join(unpackedConsumerDir, "app.ts"),
+        `import type pg from "pg";
+import {
+  acquireLocks,
+  asSystem,
+  asTenant,
+  claimQueueBatch,
+  codecs,
+  completeQueueItem,
+  defineQueue,
+  fromPgPool,
+  queueFromOverlay,
+  withScope,
+} from "@pgcanon/tx";
+import {
+  defineOverlay,
+  emitTenantEntrySql,
+  verifyAgainstReference,
+} from "@pgcanon/verify";
+import {
+  cloneTemplateDatabase,
+  createPgDriver,
+  ensurePg18Cluster,
+  getBackendPid,
+  inspectActiveLocks,
+  prepareTemplateDatabase,
+  waitUntilBlockedBy,
+} from "@pgcanon/pgtest";
+
+const overlay = defineOverlay({
+  tables: {
+    wallets: { scope: { kind: "tenant" }, lifecycle: { kind: "mutable" } },
+    wallet_events: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
+    webhook_outbox: { scope: { kind: "sink" }, lifecycle: { kind: "queue", mode: "standard" } },
+  },
+  lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
+  receipts: { table: "public.command_receipts" },
+});
+
+const q1 = defineQueue({
+  table: "webhook_outbox",
+  primaryKey: ["tenant_id", "id"],
+  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+});
+const q2 = queueFromOverlay(overlay, "webhook_outbox", {
+  primaryKey: ["tenant_id", "id"],
+  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+});
+
+async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromId: string, toId: string) {
+  const driver = fromPgPool(pool);
+  const res = await withScope<number, "NotAllowed" | "InsufficientFunds">(
+    driver,
+    asTenant(tenantId, userId),
+    { operation: "unpacked.transfer" },
+    async (tx) => {
+      if (fromId === toId) {
+        return tx.reject("NotAllowed");
+      }
+      // @ts-expect-error — misspelled guard must fail compile-time check!
+      if (fromId === "bad") return tx.reject("MisspelledGuard");
+      await acquireLocks(
+        tx,
+        [{ kind: "rows", table: "wallets", keys: [{ id: fromId }, { id: toId }], keyCodecs: { id: codecs.uuid } }],
+        overlay,
+      );
+      const client: pg.PoolClient = tx.pgClient;
+      const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
+      return rows.rows.length;
+    },
+  );
+  const workerScope = asSystem("outbox-worker");
+  const batch = await claimQueueBatch(driver, q1, { scope: workerScope, limit: 10, leaseSeconds: 30 });
+  for (const item of batch.items) {
+    await completeQueueItem(driver, q2, {
+      scope: workerScope,
+      key: { tenant_id: item["tenant_id"], id: item["id"] },
+      outcome: "delivered",
+      expectedAttempts: Number(item["attempts"] ?? 0),
+    });
+  }
+  return res;
+}
+
+const entrySql = emitTenantEntrySql({ tenantsTable: "public.tenants", membersTable: "public.tenant_members" });
+void [
+  runExample,
+  entrySql,
+  verifyAgainstReference,
+  ensurePg18Cluster,
+  prepareTemplateDatabase,
+  cloneTemplateDatabase,
+  createPgDriver,
+  getBackendPid,
+  inspectActiveLocks,
+  waitUntilBlockedBy,
+];
+`,
+        "utf8",
+      );
+
+      // Separate Drizzle interop check (skipLibCheck: true only because third-party drizzle-orm@0.45.x
+      // ships optional gel/mysql2 d.ts files that require skipLibCheck).
+      await writeFile(
+        join(unpackedConsumerDir, "tsconfig.drizzle.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              target: "ES2024",
+              lib: ["ES2024"],
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              strict: true,
+              noUncheckedIndexedAccess: true,
+              noPropertyAccessFromIndexSignature: true,
+              exactOptionalPropertyTypes: false,
+              verbatimModuleSyntax: true,
+              skipLibCheck: true,
+              noEmit: true,
+            },
+            include: ["drizzle-interop.ts"],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      await writeFile(
+        join(unpackedConsumerDir, "drizzle-interop.ts"),
+        `import type pg from "pg";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { asTenant, fromPgPool, withScope } from "@pgcanon/tx";
+
+const wallets = pgTable("wallets", {
+  tenantId: uuid("tenant_id").notNull(),
+  id: uuid("id").notNull(),
+  code: text("code").notNull(),
+});
+const schema = { wallets };
+
+async function runDrizzle(pool: pg.Pool, tenantId: string, userId: string) {
+  const driver = fromPgPool(pool);
+  return withScope(driver, asTenant(tenantId, userId), { operation: "unpacked.drizzle" }, async (tx) => {
+    const db = drizzle(tx.pgClient, { schema });
+    return db.select().from(wallets);
+  });
+}
+void runDrizzle;
+`,
+        "utf8",
+      );
+
+      try {
+        await execFile(TSC_BIN, ["-p", join(unpackedConsumerDir, "tsconfig.json"), "--noEmit"], {
+          cwd: unpackedConsumerDir,
+        });
+      } catch (err) {
+        const e = err as {
+          readonly stdout?: string;
+          readonly stderr?: string;
+          readonly message: string;
+        };
+        throw new Error(
+          `unpacked tarball consumer tsc (skipLibCheck: false) failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`,
+        );
+      }
+
+      try {
+        await execFile(
+          TSC_BIN,
+          ["-p", join(unpackedConsumerDir, "tsconfig.drizzle.json"), "--noEmit"],
+          { cwd: unpackedConsumerDir },
+        );
+      } catch (err) {
+        const e = err as {
+          readonly stdout?: string;
+          readonly stderr?: string;
+          readonly message: string;
+        };
+        throw new Error(
+          `unpacked tarball Drizzle interop tsc failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`,
+        );
+      }
+
+      // Execute unpacked ESM packages + unpacked CLI bin directly under Node.
+      const unpackedBin = join(scopeDir, "verify/dist/bin.js");
+      await access(unpackedBin, fsConstants.X_OK);
+      const binOut = await execFile(unpackedBin, ["--help"]);
+      expect(binOut.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
+      expect(binOut.stdout).not.toContain("@pgcanon/kernel");
+
+      const esmOut = await execFile(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          [
+            `import assert from "node:assert/strict";`,
+            `const core = await import("@pgcanon/core");`,
+            `const tx = await import("@pgcanon/tx");`,
+            `const verify = await import("@pgcanon/verify");`,
+            `const verifyCli = await import("@pgcanon/verify/cli");`,
+            `const pgtest = await import("@pgcanon/pgtest");`,
+            `assert.equal(typeof core.fromPgPool, "function");`,
+            `assert.equal(typeof tx.fromPgPool, "function");`,
+            `assert.equal(typeof pgtest.createPgDriver, "function");`,
+            `assert.equal(typeof verify.emitTenantEntrySql, "function");`,
+            `assert.equal(typeof verifyCli.runCli, "function");`,
+            `const s = core.asTenant("01960000-0000-7000-8000-000000000010", "01960000-0000-7000-8000-000000000001");`,
+            `assert.equal(tx.isValidScope(s), true);`,
+            `console.log("UNPACKED_TARBALL_ESM_OK");`,
+          ].join("\n"),
+        ],
+        { cwd: unpackedConsumerDir },
+      );
+      expect(esmOut.stdout).toContain("UNPACKED_TARBALL_ESM_OK");
     } finally {
       await rm(packDir, { recursive: true, force: true });
+      await rm(unpackedConsumerDir, { recursive: true, force: true });
     }
   });
 });

@@ -227,6 +227,10 @@ importers:
 
   packages/core:
     dependencies:
+      '@types/pg':
+        specifier: ^8.15.0
+        version: 8.23.1
+    devDependencies:
       pg:
         specifier: ^8.15.0
         version: 8.23.1
@@ -252,8 +256,9 @@ importers:
   packages/pgtest:
     dependencies:
       '@pgcanon/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
+    devDependencies:
       pg:
         specifier: ^8.15.0
         version: 8.23.1
@@ -261,8 +266,9 @@ importers:
   packages/tx:
     dependencies:
       '@pgcanon/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
+    devDependencies:
       pg:
         specifier: ^8.15.0
         version: 8.23.1
@@ -270,10 +276,10 @@ importers:
   packages/verify:
     dependencies:
       '@pgcanon/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
       pg:
-        specifier: ^8.15.0
+        specifier: '>=8.11.0 <9'
         version: 8.23.1
 
   rosetta/classic-orm:

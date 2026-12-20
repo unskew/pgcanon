@@ -139,13 +139,21 @@ function collectTransitiveRuntimeGraph(
 
 function readPkgJson(pkgDir: string): {
   readonly name: string;
+  readonly version?: string;
+  readonly private?: boolean;
+  readonly license?: string;
   readonly dependencies?: Readonly<Record<string, string>>;
+  readonly peerDependencies?: Readonly<Record<string, string>>;
   readonly bin?: Readonly<Record<string, string>>;
   readonly files?: readonly string[];
 } {
   return JSON.parse(readFileSync(resolve(PACKAGES_DIR, pkgDir, "package.json"), "utf8")) as {
     readonly name: string;
+    readonly version?: string;
+    readonly private?: boolean;
+    readonly license?: string;
     readonly dependencies?: Readonly<Record<string, string>>;
+    readonly peerDependencies?: Readonly<Record<string, string>>;
     readonly bin?: Readonly<Record<string, string>>;
     readonly files?: readonly string[];
   };
@@ -159,10 +167,13 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
     const pgtest = readPkgJson("pgtest");
     const kernel = readPkgJson("kernel");
 
-    expect(Object.keys(core.dependencies ?? {}).sort()).toEqual(["pg"]);
-    expect(Object.keys(tx.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
+    expect(Object.keys(core.dependencies ?? {}).sort()).toEqual(["@types/pg"]);
+    expect(Object.keys(core.peerDependencies ?? {}).sort()).toEqual(["pg"]);
+    expect(Object.keys(tx.dependencies ?? {}).sort()).toEqual(["@pgcanon/core"]);
+    expect(Object.keys(tx.peerDependencies ?? {}).sort()).toEqual(["pg"]);
     expect(Object.keys(verify.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
-    expect(Object.keys(pgtest.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
+    expect(Object.keys(pgtest.dependencies ?? {}).sort()).toEqual(["@pgcanon/core"]);
+    expect(Object.keys(pgtest.peerDependencies ?? {}).sort()).toEqual(["pg"]);
     expect(Object.keys(kernel.dependencies ?? {}).sort()).toEqual([
       "@pgcanon/core",
       "@pgcanon/pgtest",
@@ -171,17 +182,28 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
       "pg",
     ]);
 
+    // Publishable packages use caret workspace range (`workspace:^`) so patch releases share ONE @pgcanon/core instance.
+    for (const pkg of [tx, verify, pgtest]) {
+      expect(pkg.dependencies?.["@pgcanon/core"]).toBe("workspace:^");
+    }
+    expect(kernel.private).toBe(true);
+    for (const pkg of [core, tx, verify, pgtest]) {
+      expect(pkg.private).not.toBe(true);
+      expect(pkg.license).toBe("MIT");
+    }
+
     // Zero bin collision: @pgcanon/verify owns `pgcanon`; @pgcanon/kernel owns `pgcanon-kernel`.
-    expect(verify.bin).toEqual({ pgcanon: "./dist/bin.js" });
+    expect(verify.bin).toEqual({ pgcanon: "dist/bin.js" });
     expect(kernel.bin).toEqual({ "pgcanon-kernel": "./dist/bin.js" });
     expect(core.bin).toBeUndefined();
     expect(tx.bin).toBeUndefined();
     expect(pgtest.bin).toBeUndefined();
 
-    // Every publishable package explicitly declares `files` to exclude src/ and tests.
-    for (const pkg of [core, tx, verify, pgtest, kernel]) {
-      expect(pkg.files).toEqual(["dist", "README.md"]);
+    // Every publishable package explicitly declares `files` excluding src/, tests, and dangling source maps.
+    for (const pkg of [core, tx, verify, pgtest]) {
+      expect(pkg.files).toEqual(["dist", "!dist/**/*.map", "README.md", "LICENSE"]);
     }
+    expect(kernel.files).toEqual(["dist", "README.md"]);
   });
 
   it("@pgcanon/tx has zero runtime imports of kernel, verify, pgtest, Graph, Projection/expr, format-sql, or sql-fragment-check", () => {

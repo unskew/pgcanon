@@ -2,9 +2,10 @@
   "name": "pgcanon",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "packageManager": "pnpm@12.26.0",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsc -b && chmod +x packages/verify/dist/bin.js packages/kernel/dist/bin.js",

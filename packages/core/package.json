@@ -1,12 +1,27 @@
 {
   "name": "@pgcanon/core",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
-  "description": "Shared PostgreSQL 18+ primitives for pgcanon: PgDriver port, zero-cast asPgClient, WeakSet capability scopes, lossless codecs, canonical JSON, SQL identifier/lexer utilities, and shared types.",
+  "license": "MIT",
+  "description": "Shared PostgreSQL 18+ primitives for pgcanon: PgDriver port, fromPgPool, zero-cast asPgClient, WeakSet capability scopes, lossless codecs, canonical JSON, SQL identifier/lexer utilities, and shared types.",
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "pg",
+    "rls",
+    "codecs",
+    "transactions"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "!dist/**/*.map",
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -18,11 +33,27 @@
       "default": "./dist/index.js"
     }
   },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "scripts": {
     "build": "tsc -b",
+    "prepublishOnly": "pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@types/pg": "^8.15.0"
+  },
+  "peerDependencies": {
+    "pg": ">=8.11.0 <9"
+  },
+  "devDependencies": {
     "pg": "^8.15.0"
   }
 }

@@ -1,12 +1,29 @@
 {
   "name": "@pgcanon/tx",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
+  "license": "MIT",
   "description": "Lean Graph-free PostgreSQL 18+ scoped transaction envelope (withScope, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "drizzle",
+    "transactions",
+    "rls",
+    "idempotency",
+    "outbox",
+    "locking"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "!dist/**/*.map",
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -18,12 +35,27 @@
       "default": "./dist/index.js"
     }
   },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "scripts": {
     "build": "tsc -b",
+    "prepublishOnly": "pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/core": "workspace:*",
+    "@pgcanon/core": "workspace:^"
+  },
+  "peerDependencies": {
+    "pg": ">=8.11.0 <9"
+  },
+  "devDependencies": {
     "pg": "^8.15.0"
   }
 }

@@ -1,12 +1,28 @@
 {
   "name": "@pgcanon/pgtest",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
+  "license": "MIT",
   "description": "Standalone PostgreSQL 18+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "testing",
+    "concurrency",
+    "locks",
+    "file-copy",
+    "pgbouncer"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "!dist/**/*.map",
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -18,12 +34,27 @@
       "default": "./dist/index.js"
     }
   },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "scripts": {
     "build": "tsc -b",
+    "prepublishOnly": "pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/core": "workspace:*",
+    "@pgcanon/core": "workspace:^"
+  },
+  "peerDependencies": {
+    "pg": ">=8.11.0 <9"
+  },
+  "devDependencies": {
     "pg": "^8.15.0"
   }
 }
