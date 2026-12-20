@@ -1082,7 +1082,7 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
     });
     const sharePlan = shareChildProj.compile(asShareToken("tok"), {});
     if (sharePlan.strategy === "lateral") {
-      expect(sharePlan.query.sql).toContain("ir.invoice_fk = ((SELECT app.share_proposal_id()))");
+      expect(sharePlan.query.sql).toContain("ir.invoice_fk = ((SELECT app.share_resource_id()))");
       expect(sharePlan.query.sql).not.toContain("ir.proposal_id");
     }
 

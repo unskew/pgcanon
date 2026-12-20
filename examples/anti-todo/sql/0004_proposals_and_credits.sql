@@ -496,7 +496,7 @@ CREATE TRIGGER export_batch_items_forbid_truncate
 -- 4. Share Token Entry Definer (R2 — zero attacker-supplied tenant prefix)
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION app.enter_share_token(p_token text)
-RETURNS TABLE (now_utc text, tenant_id uuid, proposal_id uuid)
+RETURNS TABLE (now_utc text, tenant_id uuid, resource_id uuid)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, app, pg_temp
@@ -528,7 +528,7 @@ BEGIN
 
   PERFORM pg_catalog.set_config('app.scope_kind', 'share', true);
   PERFORM pg_catalog.set_config('app.tenant_id', v_prop.tenant_id::text, true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', v_prop.id::text, true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', v_prop.id::text, true);
   PERFORM pg_catalog.set_config('app.user_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
@@ -588,7 +588,7 @@ CREATE POLICY proposals_web_share_select ON public.proposals
   USING (
     (SELECT app.scope_kind()) = 'share'
     AND tenant_id = (SELECT app.current_tenant_id())
-    AND id = (SELECT app.share_proposal_id())
+    AND id = (SELECT app.share_resource_id())
   );
 
 CREATE POLICY proposals_worker_system_select ON public.proposals
@@ -623,7 +623,7 @@ CREATE POLICY proposals_web_scope_ceiling ON public.proposals
     AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share'  THEN tenant_id = (SELECT app.current_tenant_id())
-                         AND id = (SELECT app.share_proposal_id())
+                         AND id = (SELECT app.share_resource_id())
       ELSE false
     END
   )
@@ -679,7 +679,7 @@ CREATE POLICY proposal_lines_web_share_select ON public.proposal_lines
   USING (
     (SELECT app.scope_kind()) = 'share'
     AND tenant_id = (SELECT app.current_tenant_id())
-    AND proposal_id = (SELECT app.share_proposal_id())
+    AND proposal_id = (SELECT app.share_resource_id())
   );
 
 CREATE POLICY proposal_lines_worker_system_select ON public.proposal_lines
@@ -705,7 +705,7 @@ CREATE POLICY proposal_lines_web_scope_ceiling ON public.proposal_lines
     AND CASE (SELECT app.scope_kind())
       WHEN 'tenant' THEN tenant_id = (SELECT app.current_tenant_id())
       WHEN 'share'  THEN tenant_id = (SELECT app.current_tenant_id())
-                         AND proposal_id = (SELECT app.share_proposal_id())
+                         AND proposal_id = (SELECT app.share_resource_id())
       ELSE false
     END
   )

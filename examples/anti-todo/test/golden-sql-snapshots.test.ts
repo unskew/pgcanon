@@ -127,8 +127,8 @@ describe("Anti-Todo Golden Compiled-SQL Snapshots (R1–R5 & W0–W6)", () => {
     expect(lat.strategy).toBe("lateral");
     if (lat.strategy === "lateral") {
       expect(lat.query.sql).toContain("/* pgcanon:op=r2.get_shared_proposal */");
-      expect(lat.query.sql).toContain("(p.id = ((SELECT app.share_proposal_id())))");
-      expect(lat.query.sql).toContain("(pl.proposal_id = ((SELECT app.share_proposal_id())))");
+      expect(lat.query.sql).toContain("(p.id = ((SELECT app.share_resource_id())))");
+      expect(lat.query.sql).toContain("(pl.proposal_id = ((SELECT app.share_resource_id())))");
       expect(lat.query.sql).not.toContain("internal_cost_minor");
       expect(lat.query.sql).not.toContain("margin_notes");
       expect(lat.query.sql).not.toContain("app.actor_role()");
@@ -141,7 +141,7 @@ describe("Anti-Todo Golden Compiled-SQL Snapshots (R1–R5 & W0–W6)", () => {
       const linesQ = batched.branches[0]?.buildChildQuery([
         { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: PROPOSAL_ID },
       ]);
-      expect(linesQ?.sql).toContain("(pl.proposal_id = ((SELECT app.share_proposal_id())))");
+      expect(linesQ?.sql).toContain("(pl.proposal_id = ((SELECT app.share_resource_id())))");
       expect(linesQ?.sql).not.toContain("internal_cost_minor");
       expect(linesQ?.sql).not.toContain("margin_notes");
     }

@@ -47,7 +47,7 @@ export function resolveRuntimeContext(
     case "share":
       return {
         tenantId: runtimeContext?.tenantId,
-        shareProposalId: runtimeContext?.shareProposalId,
+        shareResourceId: runtimeContext?.shareResourceId,
       };
     case "worker":
       return {
@@ -352,9 +352,9 @@ export function buildTableScopePredicate(
           preds.push(expr.eq(tenantCol, expr.param(runtimeCtx.tenantId, codecs.uuid)));
         }
         preds.push(
-          runtimeCtx.shareProposalId !== undefined
-            ? expr.eq(keyCol, expr.param(runtimeCtx.shareProposalId, codecs.uuid))
-            : expr.eq(keyCol, expr.sql(codecs.uuid)`(SELECT app.share_proposal_id())`),
+          runtimeCtx.shareResourceId !== undefined
+            ? expr.eq(keyCol, expr.param(runtimeCtx.shareResourceId, codecs.uuid))
+            : expr.eq(keyCol, expr.sql(codecs.uuid)`(SELECT app.share_resource_id())`),
         );
         return expr.and(...preds) ?? null;
       }

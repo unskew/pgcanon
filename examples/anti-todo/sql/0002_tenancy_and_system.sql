@@ -642,7 +642,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.tenant_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
   PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
   PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
@@ -691,7 +691,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.actor_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', v_role, true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
   PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
   PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
@@ -754,7 +754,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.invite_id', v_inv.id::text, true);
   PERFORM pg_catalog.set_config('app.tenant_id', v_inv.tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
   PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
   PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
@@ -788,7 +788,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.user_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
   PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
   PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
@@ -894,7 +894,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.user_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.web_scope_proof', '', true);
   PERFORM pg_catalog.set_config(
     'app.system_tx_proof',

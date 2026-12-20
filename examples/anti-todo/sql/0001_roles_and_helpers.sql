@@ -181,13 +181,13 @@ AS $$
   SELECT nullif(pg_catalog.current_setting('app.invite_id', true), '')::uuid;
 $$;
 
-CREATE OR REPLACE FUNCTION app.share_proposal_id()
+CREATE OR REPLACE FUNCTION app.share_resource_id()
 RETURNS uuid
 LANGUAGE sql
 STABLE
 SET search_path = pg_catalog, app, pg_temp
 AS $$
-  SELECT nullif(pg_catalog.current_setting('app.share_proposal_id', true), '')::uuid;
+  SELECT nullif(pg_catalog.current_setting('app.share_resource_id', true), '')::uuid;
 $$;
 
 CREATE OR REPLACE FUNCTION app.system_actor()
@@ -273,7 +273,7 @@ REVOKE ALL ON FUNCTION app.current_tenant_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.current_user_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.actor_role() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.invite_id() FROM PUBLIC;
-REVOKE ALL ON FUNCTION app.share_proposal_id() FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.share_resource_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.system_actor() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.system_audit_id() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.canonical_instant(timestamptz) FROM PUBLIC;
@@ -290,7 +290,7 @@ GRANT EXECUTE ON FUNCTION app.actor_role() TO
   app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner;
 GRANT EXECUTE ON FUNCTION app.invite_id() TO
   app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner;
-GRANT EXECUTE ON FUNCTION app.share_proposal_id() TO
+GRANT EXECUTE ON FUNCTION app.share_resource_id() TO
   app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner;
 GRANT EXECUTE ON FUNCTION app.system_actor() TO
   app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner;
@@ -377,7 +377,7 @@ AS $$
                    app.current_user_id(),
                    app.actor_role(),
                    app.invite_id(),
-                   app.share_proposal_id()
+                   app.share_resource_id()
                  )::text,
                  'UTF8'
                )

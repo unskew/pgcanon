@@ -33,10 +33,10 @@ export async function runR2GetSharedProposal(
     async (ctx) => {
       const entry = await ctx.envelopeQuery<{
         readonly tenant_id: string;
-        readonly proposal_id: string;
+        readonly resource_id: string;
       }>(
         `/* pgcanon:op=r2.enter_share_token */
-         SELECT tenant_id::text AS tenant_id, proposal_id::text AS proposal_id
+         SELECT tenant_id::text AS tenant_id, resource_id::text AS resource_id
            FROM app.enter_share_token($1::text)`,
         [input.token],
       );
@@ -90,7 +90,7 @@ export async function runR2GetSharedProposal(
          WHERE p.tenant_id = $1::uuid
            AND p.id = $2::uuid
          LIMIT 1`,
-        [scope.tenant_id, scope.proposal_id],
+        [scope.tenant_id, scope.resource_id],
       );
 
       const row = res.rows[0];

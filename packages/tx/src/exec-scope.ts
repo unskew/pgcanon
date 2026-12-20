@@ -304,7 +304,7 @@ export function buildScopeEntryStatement(
       return {
         label: `${operation}.enter_share_token`,
         sql: `/* pgcanon:op=${operation}.enter_share_token */
-         SELECT now_utc, tenant_id::text AS tenant_id, proposal_id::text AS proposal_id
+         SELECT now_utc, tenant_id::text AS tenant_id, resource_id::text AS resource_id
            FROM app.enter_share_token($1::text)`,
         params: [scope.token],
         redactedParams: ["[REDACTED]"],
@@ -315,7 +315,7 @@ export function buildScopeEntryStatement(
           ),
           runtimeContext: {
             tenantId: String(row["tenant_id"] ?? ""),
-            shareProposalId: String(row["proposal_id"] ?? ""),
+            shareResourceId: String(row["resource_id"] ?? ""),
           },
         }),
       };

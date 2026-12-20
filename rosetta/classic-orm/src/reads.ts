@@ -222,8 +222,8 @@ export async function ormR2SharedProposal(
   return await withOrmRead(webDs, { isolation: "REPEATABLE READ" }, async (ctx) => {
     const entry = await ctx.envelopeQuery<{
       readonly tenant_id: string;
-      readonly proposal_id: string;
-    }>("SELECT tenant_id::text, proposal_id::text FROM app.enter_share_token($1::text)", [
+      readonly resource_id: string;
+    }>("SELECT tenant_id::text, resource_id::text FROM app.enter_share_token($1::text)", [
       input.token,
     ]);
     const e = entry[0];
@@ -244,7 +244,7 @@ export async function ormR2SharedProposal(
       ])
       .where("p.tenant_id = :tenantId AND p.id = :proposalId", {
         tenantId: e.tenant_id,
-        proposalId: e.proposal_id,
+        proposalId: e.resource_id,
       })
       .getRawOne<Record<string, unknown>>();
     if (p === undefined) return { status: "failed", reason: { kind: "NotFound" } };
@@ -262,7 +262,7 @@ export async function ormR2SharedProposal(
       ])
       .where("pl.tenant_id = :tenantId AND pl.proposal_id = :proposalId", {
         tenantId: e.tenant_id,
-        proposalId: e.proposal_id,
+        proposalId: e.resource_id,
       })
       .orderBy("pl.position", "ASC")
       .addOrderBy("pl.id", "ASC")

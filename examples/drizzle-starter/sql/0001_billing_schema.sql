@@ -404,7 +404,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.actor_role', v_role, true);
   PERFORM pg_catalog.set_config('app.actor_id', '', true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);
+  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
   PERFORM pg_catalog.set_config('app.system_actor', '', true);
   PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
   PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);

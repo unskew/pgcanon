@@ -407,7 +407,7 @@ const RLS_SETTING_ACCESSORS: ReadonlySet<string> = new Set([
   "current_actor_id",
   "actor_role",
   "invite_id",
-  "share_proposal_id",
+  "share_resource_id",
   "system_actor",
   "system_audit_id",
 ]);

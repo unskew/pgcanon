@@ -239,14 +239,14 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
         command: "SELECT",
         roles: ["app_web"],
         using:
-          "(SELECT app.scope_kind()) = 'share' AND tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.share_proposal_id())",
+          "(SELECT app.scope_kind()) = 'share' AND tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.share_resource_id())",
       },
     ],
     extraWebCeilingArms: [
       {
         kind: "share",
         predicate:
-          "tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.share_proposal_id())",
+          "tenant_id = (SELECT app.current_tenant_id()) AND id = (SELECT app.share_resource_id())",
       },
     ],
   }),
@@ -263,14 +263,14 @@ export const antiTodoPolicies: readonly PolicyDef[] = [
         command: "SELECT",
         roles: ["app_web"],
         using:
-          "(SELECT app.scope_kind()) = 'share' AND tenant_id = (SELECT app.current_tenant_id()) AND proposal_id = (SELECT app.share_proposal_id())",
+          "(SELECT app.scope_kind()) = 'share' AND tenant_id = (SELECT app.current_tenant_id()) AND proposal_id = (SELECT app.share_resource_id())",
       },
     ],
     extraWebCeilingArms: [
       {
         kind: "share",
         predicate:
-          "tenant_id = (SELECT app.current_tenant_id()) AND proposal_id = (SELECT app.share_proposal_id())",
+          "tenant_id = (SELECT app.current_tenant_id()) AND proposal_id = (SELECT app.share_resource_id())",
       },
     ],
   }),

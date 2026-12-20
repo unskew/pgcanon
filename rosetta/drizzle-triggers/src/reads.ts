@@ -232,8 +232,8 @@ export async function drizzleR2SharedProposal(
   return await withDrizzleRead(webPool, { isolation: "REPEATABLE READ" }, async (ctx) => {
     const entry = await ctx.envelopeQuery<{
       readonly tenant_id: string;
-      readonly proposal_id: string;
-    }>("SELECT tenant_id::text, proposal_id::text FROM app.enter_share_token($1::text)", [
+      readonly resource_id: string;
+    }>("SELECT tenant_id::text, resource_id::text FROM app.enter_share_token($1::text)", [
       input.token,
     ]);
     const e = entry.rows[0];
@@ -242,7 +242,7 @@ export async function drizzleR2SharedProposal(
     ctx.countBodyQuery();
     const p = await ctx.db.query.proposals.findFirst({
       where: (t, { and: rqbAnd, eq: rqbEq }) =>
-        rqbAnd(rqbEq(t.tenantId, e.tenant_id), rqbEq(t.id, e.proposal_id)),
+        rqbAnd(rqbEq(t.tenantId, e.tenant_id), rqbEq(t.id, e.resource_id)),
       columns: {
         id: true,
         customerCode: true,
