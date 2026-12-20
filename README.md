@@ -6,12 +6,14 @@ After two independent adversarial audits and a completed 4-way Rosetta benchmark
 
 ## Package Map
 
-| Layer | Import Paths | What It Owns | Status |
-|---|---|---|---|
-| **Execution & Custody** | `@pgcanon/tx` (`@pgcanon/kernel/tx`) | `withScope`, `asPgClient` (`tx.pgClient` for Drizzle/Kysely/`pg` with in-flight leak tracking & manual tx-control blocking), `acquireLocks` / `planOverlayLockOrder`, `defineQueue` / `queueFromOverlay`, `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`. Zero runtime AST imports. | Active |
-| **Verification & Bootstrap** | `@pgcanon/verify` (`@pgcanon/kernel/verify`) | `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, and CLI `pgcanon diff` / `bootstrap` / `verify` / `guards`. Zero runtime AST imports. | Active |
-| **Concurrency Test Harness** | `@pgcanon/pgtest` (`@pgcanon/kernel/pgtest` / `./testing`) | `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` and `pg_locks` verification + optional PgBouncer lane. | Active |
-| **Read Projection Companion** | `@pgcanon/kernel/projection` | Optional `LATERAL` / `batched` `Projection` DSL, `expr.sql(codec)`, `defineViewProjection`, `defineFunctionProjection`. | Frozen / optional (ADR-003) |
+| Layer | Package / Import Paths | Dependencies | What It Owns | Status |
+|---|---|---|---|---|
+| **Core Primitives** | `@pgcanon/core` | `pg` | Tiny leaf: `driver`, zero-cast `asPgClient` returning `pg.PoolClient`, sole module-private `WeakSet` scope brand in `scopes`, lossless `codecs` / `codec-shape` / `canonical-json`, `errors`, `hash`, `sql-ident` / `ParamCollector`, `sql-lex`, `standard-schema`, shared types. | Active |
+| **Execution & Custody** | `@pgcanon/tx` | `@pgcanon/core`, `pg` | Lean, `Graph`-free: `withScope`, `asPgClient` (`tx.pgClient` typed as `pg.PoolClient` for zero-cast Drizzle/Kysely/`pg`, with in-flight leak tracking & manual tx-control blocking), `acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`, `defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`, `exec-scope`, `exec-receipts`, re-exported core primitives. Zero `Graph` / `Projection` / `Transition` / `atomic` / `format-sql` / `sql-fragment-check` / `exec-read`. | Active |
+| **Verification & Bootstrap** | `@pgcanon/verify` | `@pgcanon/core`, `pg` | Lean, `Graph`-free: `verifyAgainstReference`, `loadSqlMigrationsFromDir`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, plus **`pgcanon` bin** (`diff`, `bootstrap`). Zero `Graph` / `Projection` / `verifySchema` / `emitCatalogGuards` / `scaffoldGraph` / `reconcileCounters`. | Active |
+| **Concurrency Test Harness** | `@pgcanon/pgtest` | `@pgcanon/core`, `pg` | Standalone: `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` harness + optional PgBouncer helper. | Active |
+| **Full-Kernel Umbrella** | `@pgcanon/kernel` (incl. `/tx`, `/verify`, `/pgtest`) | `@pgcanon/{core,tx,verify,pgtest}`, `pg` | Full-kernel contract: `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `reconcileCounters`, `scaffoldGraph`, subpath re-exports, and **`pgcanon-kernel` bin** (all 5 commands: `diff`, `bootstrap`, `scaffold`, `verify`, `guards`) with zero bin collision. | Active (optional full-kernel) |
+| **Read Projection Companion** | `@pgcanon/kernel/projection` | `@pgcanon/kernel` | Optional `LATERAL` / `batched` `Projection` DSL, `expr.sql(codec)`, `defineViewProjection`, `defineFunctionProjection`. | Frozen / optional (ADR-003) |
 
 ## Quick Examples
 
@@ -31,7 +33,7 @@ const result = await withScope(
   { operation: "billing.transfer", allowedScopes: ["tenant"], requiredRoles: ["owner", "admin"] },
   async (tx) => {
     await acquireLocks(tx, [{ kind: "rows", table: "wallets", keys: [{ id: fromId }, { id: toId }], keyCodecs: { id: codecs.uuid } }], billingOverlay);
-    const db = drizzle(tx.pgClient as never, { schema }); // works equally with Kysely or raw pg queries
+    const db = drizzle(tx.pgClient, { schema }); // zero-cast pg.PoolClient; works equally with Kysely or raw pg queries
     return await db.select().from(schema.wallets);
   },
 );
@@ -95,10 +97,10 @@ const locks = await inspectActiveLocks(adminDriver, [pid1, pid2]);
 
 - **[Drizzle Custody Starter](examples/drizzle-starter/README.md)** — Complete, standalone `Graph`-free Drizzle ORM + plain SQL migrations example using `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest` (zero `defineGraph`, zero `Projection`, zero `envelope.ts`).
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-006: why regex SQL analyzers, dual schema mirroring, `Projection` AST growth, and `rosetta/` are frozen, how the toolkit is unbundled, and PG 18+ / future PG 16–17 gating.
-- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff`, `bootstrap`, `scaffold`, `verify`, and `guards`; managed-host profiles (RDS, Cloud SQL, Neon, Supabase); incremental adoption without a full `Graph`.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon` (`diff`, `bootstrap`) from `@pgcanon/verify` and `pgcanon-kernel` (`diff`, `bootstrap`, `scaffold`, `verify`, `guards`) from `@pgcanon/kernel`; managed-host profiles (RDS, Cloud SQL, Neon, Supabase); incremental adoption without a full `Graph`.
 - **[North Star](docs/NORTH-STAR.md)** — Problem diagnosis grounded in real post-ORM PostgreSQL codebases, architectural pivot, success criteria, and non-goals.
 - **[Ontology & Architecture](docs/ONTOLOGY.md)** — Full specification of `Graph`, `SemanticOverlay`, `Projection` (frozen/optional), `Transition`, `withScope` + `asPgClient`, PG 18+ role topology, DB-authoritative invariants, canonical codecs, and receipts.
-- **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, zero-AST-import rules for `@pgcanon/tx` / `@pgcanon/verify`, thin `PgDriver` port, fail-closed assertions, and real-PG 18 testing discipline.
+- **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical `@pgcanon/{core,tx,verify,pgtest}` package constraints, thin `PgDriver` port, fail-closed assertions, and real-PG 18 testing discipline.
 - **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Frozen historical 4-way benchmark (`classic-orm`, `drizzle-triggers` RQB, `raw-pg`, `pgcanon`) on PostgreSQL 18.7 (Tier 1 parity, Tier 2 drift detection `0/5` vs. `3/5` vs. `2/5` vs. `5/5`, round-trips `91`/`83`/`75`/`76`, LOC, and `tsc` cost).
 - **[Iteration Plan](docs/ITERATION-PLAN.md)** — Historical vertical-slice roadmap (Iterations 0a/0b–5).
 - **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — 17-table Anti-Todo domain, 12 scenarios (`R1–R5`, `W0–W6`), deterministic concurrency schedules, and planted catalog probes.

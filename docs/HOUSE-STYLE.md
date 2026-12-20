@@ -13,10 +13,14 @@
 
 Keep compilation and diffing strictly separated from I/O, and keep execution/verification strictly decoupled from the frozen read-projection AST (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-001 through ADR-005). Budget modules for readability (excluding `types/` and tests):
 
-- **Strict composable package boundaries (`@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`):**
-  - **`@pgcanon/tx` (`@pgcanon/kernel/tx`)** (`withScope`, `asPgClient`, `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`) and **`@pgcanon/verify` (`@pgcanon/kernel/verify`)** (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, CLI) must have **zero runtime imports** of `Projection` / `expr` AST modules (`ast.ts`, `expr.ts`, `projection*.ts`, `compile-projection-*.ts`).
-  - `withScope` exposes `tx.pgClient` via `asPgClient`, tracking in-flight queries to flag post-callback leaks and blocking manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control.
-- **Pure core (`ast`, `compile-*`, `format-sql`, `codecs`, `canonical-json`, `catalog-diff`, `overlay`):**
+- **Strict physical package boundaries (`@pgcanon/{core,tx,verify,pgtest}` + `@pgcanon/kernel`):**
+  - **`@pgcanon/core`** is the tiny leaf package (depends only on `pg`) holding `driver`, zero-cast `asPgClient` returning `pg.PoolClient`, lossless `codecs` / `codec-shape` / `canonical-json`, `errors`, `hash`, `sql-ident` / `ParamCollector`, `sql-lex`, `standard-schema`, shared types, and the **sole** module-private `WeakSet` scope brand in `scopes`.
+  - **`@pgcanon/tx`** depends **only** on `@pgcanon/core` + `pg` and has **zero** `Graph`, `Projection`, `Transition`, `atomic`, `format-sql`, `sql-fragment-check`, or `exec-read` dependencies.
+  - **`@pgcanon/verify`** depends **only** on `@pgcanon/core` + `pg`, has **zero** `Graph`, `Projection`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, `reconcileCounters`, or `catalog-deparse` dependencies, and owns the **`pgcanon` bin** (`diff`, `bootstrap`).
+  - **`@pgcanon/pgtest`** depends **only** on `@pgcanon/core` + `pg`.
+  - **`@pgcanon/kernel`** is the full-kernel umbrella depending on `@pgcanon/{core,tx,verify,pgtest}` + `pg`: holds `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `reconcileCounters`, `scaffoldGraph`, frozen `@pgcanon/kernel/projection`, and the **`pgcanon-kernel` bin** (all 5 CLI commands) with zero bin collision.
+  - `withScope` exposes `tx.pgClient` via `asPgClient` typed natively as `pg.PoolClient` (zero casts for `drizzle(tx.pgClient, { schema })`), tracking in-flight queries to flag post-callback leaks and blocking manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control.
+- **Pure core (`ast`, `compile-*`, `format-sql`, `codecs`, `codec-shape`, `canonical-json`, `sql-ident`, `sql-lex`, `catalog-diff`, `overlay`):**
   - **Zero `pg`, crypto, or I/O imports.** Pure functions taking immutable specs/snapshots + values and returning deterministic outputs (`{ sql, params, decode, plan }` or structured diff/overlay reports; hashing runs in the shell or SQL `sha256()`, while canonical serialization with explicit key-order, `bigint`, and `PgInstant` rules stays pure).
   - Enables pure golden `.sql` snapshot and catalog-diff unit testing without booting PostgreSQL.
 - **Frozen regex/heuristic SQL analyzers (ADR-001, ADR-002):**
@@ -37,7 +41,7 @@ Keep compilation and diffing strictly separated from I/O, and keep execution/ver
   - **Programmer bugs and security invariant breaches throw loudly:** unclassified tables, unguarded AST nodes, `TENANT_ALREADY_ENTERED` (`PGC01`), concurrent/post-commit tx reuse, or unmapped unexpected SQLSTATEs.
 - **Right branding for each role:**
   - Use **`Symbol.for("pgcanon/...")`** for sentinel error classes (surviving bundler duplication).
-  - Use a **module-private `WeakSet`** for capability/scope tokens (never globally forgeable via `Symbol.for`), failing loudly if duplicate kernel copies interact.
+  - Use a **module-private `WeakSet`** owned exclusively by `@pgcanon/core` for capability/scope tokens (never globally forgeable via `Symbol.for`), so scope descriptors validate cleanly across `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel` while failing loudly if duplicate `@pgcanon/core` copies interact.
 - **No external I/O inside transaction runners:** Input validation runs **before `BEGIN`**; `decide()` is strictly synchronous and deterministic (receiving DB-sourced `now` and kernel UUIDv7 `newId`); role defaults (`ALTER ROLE ... SET`) establish `lock_timeout`, `statement_timeout`, `transaction_timeout`, and `idle_in_transaction_session_timeout` (tightened per operation via `SET LOCAL` when needed).
 - **Short, cohesive files:** Target ~150–350 LOC per module, starting with a 2–4 line comment stating the module's core invariant.
 - **Minimal runtime dependencies:** Zero validation library dependency in the kernel (Standard Schema is type-only; examples/apps may use Zod or any Standard Schema library). Only `pg` in the default driver adapter.

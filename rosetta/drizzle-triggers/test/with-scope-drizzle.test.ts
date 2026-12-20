@@ -1,7 +1,7 @@
 /**
  * Core invariant: Proves live Drizzle ORM 0.45.4 interoperability directly
  * inside `withScope(driver, scope, options, async (tx) => ...)` using
- * `drizzle(tx.pgClient as never, { schema: drizzleSchema })` — exercising
+ * `drizzle(tx.pgClient, { schema: drizzleSchema })` — exercising
  * relational queries (`rowMode: "array"`), RLS isolation, keyed idempotency,
  * `onConstraint` mapping, `preview: true` rollback, pre-committed `asSystem`
  * audits, and blocking manual Drizzle `COMMIT` / `db.transaction()`.
@@ -191,7 +191,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
       asTenant(h.acmeId, h.aliceId),
       { operation: "drizzle.rqb_own", accessMode: "READ ONLY" },
       async (tx) => {
-        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        const db = drizzle(tx.pgClient, { schema: drizzleSchema });
         return await db.query.proposals.findFirst({
           where: eq(drizzleSchema.proposals.id, h.acmeProposalId),
           with: {
@@ -224,7 +224,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
       asTenant(h.acmeId, h.aliceId),
       { operation: "drizzle.rqb_cross", accessMode: "READ ONLY" },
       async (tx) => {
-        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        const db = drizzle(tx.pgClient, { schema: drizzleSchema });
         return await db.query.proposals.findFirst({
           where: eq(drizzleSchema.proposals.id, h.betaProposalId),
           with: { lines: true },
@@ -265,7 +265,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
         },
         async (tx) => {
           bodyRuns += 1;
-          const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+          const db = drizzle(tx.pgClient, { schema: drizzleSchema });
           const inserted = await db
             .insert(drizzleSchema.exportBatches)
             .values({
@@ -342,7 +342,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
       asTenant(h.acmeId, h.aliceId),
       { operation: "drizzle.preview_update", preview: true },
       async (tx) => {
-        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        const db = drizzle(tx.pgClient, { schema: drizzleSchema });
         const rows = await db
           .update(drizzleSchema.proposals)
           .set({ title: "Preview Only Title", updatedAt: sql`pg_catalog.now()` })
@@ -371,7 +371,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
       asSystem("support-agent").forTenant(h.betaId, "verify beta proposal"),
       { operation: "drizzle.system_read", accessMode: "READ ONLY" },
       async (tx) => {
-        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        const db = drizzle(tx.pgClient, { schema: drizzleSchema });
         const found = await db.query.proposals.findFirst({
           where: eq(drizzleSchema.proposals.id, h.betaProposalId),
           with: { lines: true },
@@ -398,7 +398,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
           asTenant(h.acmeId, h.aliceId),
           { operation: "drizzle.block_commit" },
           async (tx) => {
-            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            const db = drizzle(tx.pgClient, { schema: drizzleSchema });
             await db.execute(sql`COMMIT`);
           },
         ),
@@ -413,7 +413,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
           asTenant(h.acmeId, h.aliceId),
           { operation: "drizzle.block_abort" },
           async (tx) => {
-            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            const db = drizzle(tx.pgClient, { schema: drizzleSchema });
             await db.execute(sql`ABORT`);
           },
         ),
@@ -426,7 +426,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
           asTenant(h.acmeId, h.aliceId),
           { operation: "drizzle.block_quoted_role" },
           async (tx) => {
-            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            const db = drizzle(tx.pgClient, { schema: drizzleSchema });
             await db.execute(sql`SET "role" = 'postgres'`);
           },
         ),
@@ -445,7 +445,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
         onTrace: (e) => traces.push(e),
       },
       async (tx) => {
-        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        const db = drizzle(tx.pgClient, { schema: drizzleSchema });
         return await db
           .select({ id: drizzleSchema.proposals.id })
           .from(drizzleSchema.proposals)
@@ -467,7 +467,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
           asTenant(h.acmeId, h.aliceId),
           { operation: "drizzle.block_nested_tx" },
           async (tx) => {
-            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            const db = drizzle(tx.pgClient, { schema: drizzleSchema });
             await db.transaction(async (inner) => {
               await inner.execute(sql`SELECT 1`);
             });

@@ -129,7 +129,7 @@ export async function transferBetweenWallets(
       }
 
       const amountLiteral = input.amountMinor.toString();
-      const db = drizzle(tx.pgClient as never, { schema: billingSchema });
+      const db = drizzle(tx.pgClient, { schema: billingSchema });
 
       // 2. Update balances via Drizzle (`wallets_balance_nonnegative` enforces >= 0 in PG).
       const [debited] = await db
@@ -230,7 +230,7 @@ export async function getWalletSummary(
       accessMode: "READ ONLY",
     },
     async (tx): Promise<WalletSummary | null> => {
-      const db = drizzle(tx.pgClient as never, { schema: billingSchema });
+      const db = drizzle(tx.pgClient, { schema: billingSchema });
       const found = await db.query.wallets.findFirst({
         where: eq(wallets.id, walletId),
         with: {

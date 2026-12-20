@@ -1,14 +1,25 @@
 # Managed PostgreSQL & `pgcanon` CLI Guide
 
-`pgcanon` ships a zero-dependency CLI (`pgcanon` bin, implemented with Node 24's built-in `node:util` `parseArgs`) covering the operational steps around plain SQL migrations: **Reference-DB catalog diffing (`diff`)**, bootstrap DDL (`bootstrap`), one-off Graph scaffolding (`scaffold`), full-Graph live catalog verification (`verify`), and catalog-diffed guard emission (`guards`).
+`pgcanon` ships two zero-dependency CLIs (implemented with Node 24's built-in `node:util` `parseArgs`) with **zero bin name collision**:
 
-`pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLI handles bootstrap, Reference-DB diffing with a compact `SemanticOverlay`, optional full-Graph verification, and guard diffs (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-002 & ADR-005).
+- **`pgcanon` (`@pgcanon/verify` bin, `packages/verify/dist/bin.js`)** — Primary CLI covering plain-SQL workflows: **Reference-DB catalog diffing (`diff`)** and **bootstrap DDL (`bootstrap`)**. Invoking `verify`, `guards`, or `scaffold` on `pgcanon` prints a clear pointer to `pgcanon-kernel` and exits with code `2`.
+- **`pgcanon-kernel` (`@pgcanon/kernel` bin, `packages/kernel/dist/bin.js`)** — Full-kernel CLI exposing **all 5 commands**: `diff`, `bootstrap`, `scaffold` (one-off `Graph` scaffolding), `verify` (full-`Graph` live catalog verification), and `guards` (catalog-diffed guard emission).
+
+`pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLIs handle bootstrap, Reference-DB diffing with a compact `SemanticOverlay`, optional full-Graph verification, and guard diffs (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-002 & ADR-005).
 
 ---
 
 ## 1. CLI Quick Reference
 
-Invoke via the package bin (`pnpm exec pgcanon`, `node packages/kernel/dist/bin.js`, or `./node_modules/.bin/pgcanon`).
+Invoke `pgcanon` (`@pgcanon/verify`: `pnpm exec pgcanon`, `node packages/verify/dist/bin.js`, or `./node_modules/.bin/pgcanon`) for `diff` and `bootstrap`, or `pgcanon-kernel` (`@pgcanon/kernel`: `pnpm exec pgcanon-kernel`, `node packages/kernel/dist/bin.js`, or `./node_modules/.bin/pgcanon-kernel`) for all 5 commands (`diff`, `bootstrap`, `scaffold`, `verify`, `guards`).
+
+| Command | `pgcanon` (`@pgcanon/verify`) | `pgcanon-kernel` (`@pgcanon/kernel`) |
+|---|---|---|
+| `diff` | Supported | Supported |
+| `bootstrap` | Supported | Supported |
+| `scaffold` | Exits `2` (points to `pgcanon-kernel`) | Supported |
+| `verify` | Exits `2` (points to `pgcanon-kernel`) | Supported |
+| `guards` | Exits `2` (points to `pgcanon-kernel`) | Supported |
 
 Exit codes:
 - `0` — Success (for `diff` and `verify`, `report.ok === true`).
@@ -76,12 +87,14 @@ Flags: `--schema` (must be `app`; the runtime kernel currently targets helper sc
 
 Passwords: `pgcanon bootstrap` never embeds hardcoded default passwords. When omitted, `CREATE ROLE` emits no `PASSWORD` clause (for IAM, peer, certificate, or externally provisioned credentials). Supply initial or rotated passwords exclusively via environment variables (never CLI flags): `PGCANON_MIGRATOR_PASSWORD`, `PGCANON_APP_WEB_PASSWORD`, and `PGCANON_APP_WORKER_PASSWORD`.
 
-### `pgcanon scaffold`
+### `pgcanon-kernel scaffold`
+
+*Available in `@pgcanon/kernel` (`pgcanon-kernel` bin). Running `pgcanon scaffold` prints a pointer to `pgcanon-kernel` and exits `2`.*
 
 Introspects an existing PostgreSQL 18+ database under `SET LOCAL search_path = pg_catalog` and emits editable TypeScript `defineGraph(...)` source (one-off onboarding aid, not runtime codegen).
 
 ```bash
-pgcanon scaffold \
+pgcanon-kernel scaffold \
   --url "$DATABASE_URL" \
   --schema public \
   --export-name appGraph \
@@ -91,7 +104,9 @@ pgcanon scaffold \
 
 Flags: `--url <DATABASE_URL>` (falls back to `DATABASE_URL`), `--schema` (default `public`), `--export-name` (default `scaffoldedGraph`), `--exclude <t1,t2>`, `--out <file>`.
 
-### `pgcanon verify`
+### `pgcanon-kernel verify`
+
+*Available in `@pgcanon/kernel` (`pgcanon-kernel` bin). Running `pgcanon verify` prints a pointer to `pgcanon-kernel` and exits `2`.*
 
 Dynamically imports the module at `--graph` (resolved relative to `cwd`; typically compiled JS such as `dist/graph/index.js`). If `--export` is omitted, auto-detects the single exported `Graph` value and fails closed (exit `2`) if zero or multiple distinct `Graph` exports exist.
 
@@ -99,15 +114,17 @@ Runs `verifySchema(driver, graph, { mode })` inside a rolled-back catalog sessio
 
 ```bash
 # CI / deploy gate (zero errors allowed)
-pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode exact
+pgcanon-kernel verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode exact
 
 # Expand-phase rollout check (safe expand drift warns; security and missing/incompatible integrity errors fail)
-pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible --json
+pgcanon-kernel verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible --json
 ```
 
 Flags: `--graph <path>` (required), `--export <name>`, `--url <DATABASE_URL>` (falls back to `DATABASE_URL`), `--mode exact|compatible` (default `exact`), `--json`.
 
-### `pgcanon guards`
+### `pgcanon-kernel guards`
+
+*Available in `@pgcanon/kernel` (`pgcanon-kernel` bin). Running `pgcanon guards` prints a pointer to `pgcanon-kernel` and exits `2`.*
 
 Emits per-table, `SET LOCAL lock_timeout`-scoped guard DDL (`COMMENT ON TABLE`, `ENABLE`/`FORCE ROW LEVEL SECURITY`, grant diffs, policies preferring `ALTER POLICY`, view `security_invoker = true`, function `REVOKE EXECUTE FROM PUBLIC`, and optional guard triggers).
 
@@ -116,10 +133,10 @@ Emits per-table, `SET LOCAL lock_timeout`-scoped guard DDL (`COMMENT ON TABLE`, 
 
 ```bash
 # Offline fresh guards SQL
-pgcanon guards --graph dist/graph/index.js --out sql/0003_guards.sql
+pgcanon-kernel guards --graph dist/graph/index.js --out sql/0003_guards.sql
 
 # Minimal live catalog-diffed guards
-pgcanon guards \
+pgcanon-kernel guards \
   --graph dist/graph/index.js \
   --url "$MIGRATOR_URL" \
   --lock-timeout 2s \
@@ -180,7 +197,7 @@ Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` without 
    pgcanon bootstrap --table-schema app --no-manage-public --out sql/0001_bootstrap.sql
    ```
    Review and run `sql/0001_bootstrap.sql` (idempotent when re-run under the bootstrap admin role).
-3. **Author a compact `SemanticOverlay` (~50–120 LOC)** declaring only properties PG's catalog cannot infer (`scope`, `lifecycle`, `visibleTo`, `sensitive`, `companionOf`, `invariants`, `lockOrder`, `receipts`) using `defineOverlay(...)` from `@pgcanon/verify` (`@pgcanon/kernel/verify`).
+3. **Author a compact `SemanticOverlay` (~50–120 LOC)** declaring only properties PG's catalog cannot infer (`scope`, `lifecycle`, `visibleTo`, `sensitive`, `companionOf`, `invariants`, `lockOrder`, `receipts`) using `defineOverlay(...)` from `@pgcanon/verify` (lean, `Graph`-free; also re-exported from `@pgcanon/kernel/verify`).
 4. **Gate CI/deploys with `pgcanon diff`:**
    ```bash
    pgcanon diff \
@@ -192,8 +209,8 @@ Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` without 
      --json
    ```
    Use `--mode compatible` during expand-phase rollouts; expect exit code `0` in `exact` mode once converged.
-5. **Wrap write/scoped paths with `withScope` + `tx.pgClient` (`@pgcanon/tx` / `@pgcanon/kernel/tx`):**
-   Pass `tx.pgClient` (via `asPgClient`) straight into `drizzle(tx.pgClient, { schema })`, Kysely, or raw `pg` to gain operation-owned `BEGIN ISOLATION LEVEL ...`, `WeakSet`-branded scope entry, bounded `40001`/`40P01` retries, `57014`/`25P03`/`25P04` timeouts, `CommitUnknown` preservation, in-flight leak tracking, and manual tx-control blocking.
+5. **Wrap write/scoped paths with `withScope` + `tx.pgClient` (`@pgcanon/tx`; also re-exported from `@pgcanon/kernel/tx`):**
+   Pass `tx.pgClient` (typed natively as `pg.PoolClient` via `asPgClient` — zero casts) straight into `drizzle(tx.pgClient, { schema })`, Kysely, or raw `pg` to gain operation-owned `BEGIN ISOLATION LEVEL ...`, `WeakSet`-branded scope entry, bounded `40001`/`40P01` retries, `57014`/`25P03`/`25P04` timeouts, `CommitUnknown` preservation, in-flight leak tracking, and manual tx-control blocking.
 6. **Add `@pgcanon/pgtest` for concurrency tests:** Clone real PG 18 templates with `STRATEGY FILE_COPY` and verify lock ordering/blocking with `pg_blocking_pids()` and `pg_locks`.
 
 ### 3B. Optional Full-`Graph` Kernel Path
@@ -202,26 +219,26 @@ For greenfield or reference-kernel apps choosing to author a full `Graph` (`defi
 
 1. **Scaffold a starter Graph:**
    ```bash
-   pgcanon scaffold --url "$DATABASE_URL" --schema public --out src/graph/index.ts
+   pgcanon-kernel scaffold --url "$DATABASE_URL" --schema public --out src/graph/index.ts
    ```
 2. **Classify every table and policy:** Review every `// TODO` comment emitted by `scaffoldGraph()` — set real `scope` (`tenant`, `principal`, `sink`, `system`, `world`, `global`), `lifecycle` (`mutable`, `softArchivable`, `appendOnly`, `appendOnlyWithRetention`, `queue`), per-role `grants`, column `visibleTo`/`sensitive` flags, `invariants`, `functions`, `views`, and RLS `policies`.
 3. **Bootstrap the kernel roles/helpers** (once ready for RLS & scope entrypoints):
    ```bash
-   pgcanon bootstrap --table-schema app --no-manage-public --out sql/0001_bootstrap.sql
+   pgcanon-kernel bootstrap --table-schema app --no-manage-public --out sql/0001_bootstrap.sql
    ```
    Review and run `sql/0001_bootstrap.sql` (it is idempotent when re-run under the bootstrap admin role).
 4. **Run compatible verification:**
    ```bash
-   pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible
+   pgcanon-kernel verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible
    ```
    Resolve `security` and `integrity` errors (missing `FORCE RLS`, `PUBLIC` grants, unsafe `SECURITY DEFINER` `search_path`, unclassified tables reachable by runtime roles, and missing/incompatible tables, columns, types, constraints, or indexes). Safe nullable/defaulted expand-phase columns, locked undeclared staging tables, comment drift, invalid concurrent indexes, and `NOT VALID` constraints only warn in `compatible` mode.
 5. **Emit and apply minimal guards:**
    ```bash
-   pgcanon guards --graph dist/graph/index.js --url "$MIGRATOR_URL" --lock-timeout 2s --out sql/guards.sql
+   pgcanon-kernel guards --graph dist/graph/index.js --url "$MIGRATOR_URL" --lock-timeout 2s --out sql/guards.sql
    ```
    Review the per-table transactions in `sql/guards.sql` and apply them against staging, then production.
 6. **Gate CI/deploys on exact mode:**
    ```bash
-   pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode exact --json
+   pgcanon-kernel verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode exact --json
    ```
-   Expect exit code `0` and `errorCount: 0`. Re-running `pgcanon guards --graph dist/graph/index.js --url "$MIGRATOR_URL"` should now emit `-- pgcanon: schema converged (0 guard statements)`.
+   Expect exit code `0` and `errorCount: 0`. Re-running `pgcanon-kernel guards --graph dist/graph/index.js --url "$MIGRATOR_URL"` should now emit `-- pgcanon: schema converged (0 guard statements)`.
