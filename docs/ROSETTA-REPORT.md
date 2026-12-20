@@ -51,11 +51,11 @@ Measured live against PostgreSQL 18.7 via `rosetta/suite/src/benchmark-metrics.t
 
 | Scenario | `classic-orm` (env + body = total) | `drizzle-triggers` (env + body = total) | `raw-pg` (env + body = total) | `pgcanon` (env + body = total) |
 |---|---|---|---|---|
-| `R1` Proposal detail (nested lines + credits + `visibleTo`) | 3 + 3 = **6** | 3 + 3 = **6** | 3 + 1 = **4** | 3 + 1 = **4** |
-| `R2` Shared proposal (token scope, no tenant) | 3 + 2 = **5** | 3 + 2 = **5** | 3 + 1 = **4** | 3 + 1 = **4** |
-| `R3` User workspaces (cross-tenant principal read) | 3 + 3 = **6** | 3 + 3 = **6** | 3 + 1 = **4** | 3 + 1 = **4** |
-| `R4` Ledger explorer (keyset + FTS + aggregates) | 3 + 3 = **6** | 3 + 3 = **6** | 3 + 2 = **5** | 3 + 2 = **5** |
-| `R5` System overview (`asSystem` + pre-committed audit, `READ ONLY`) | 4 + 3 = **7** | 4 + 3 = **7** | 4 + 1 = **5** | 4 + 1 = **5** |
+| `R1` Proposal detail (nested lines + credits + `visibleTo`) | 3 + 3 = **6** | 3 + 1 = **4** | 3 + 1 = **4** | 3 + 1 = **4** |
+| `R2` Shared proposal (token scope, no tenant) | 3 + 2 = **5** | 3 + 1 = **4** | 3 + 1 = **4** | 3 + 1 = **4** |
+| `R3` User workspaces (cross-tenant principal read) | 3 + 3 = **6** | 3 + 1 = **4** | 3 + 1 = **4** | 3 + 1 = **4** |
+| `R4` Ledger explorer (keyset + FTS + aggregates) | 3 + 3 = **6** | 3 + 2 = **5** | 3 + 2 = **5** | 3 + 2 = **5** |
+| `R5` System overview (`asSystem` + pre-committed audit, `READ ONLY`) | 4 + 3 = **7** | 4 + 1 = **5** | 4 + 1 = **5** | 4 + 1 = **5** |
 | `W0` Create tenant (`definerTransition`) | 3 + 1 = **4** | 3 + 1 = **4** | 3 + 1 = **4** | 3 + 1 = **4** |
 | `W1` Change member role (anchor lock + last-owner guard) | 3 + 4 = **7** | 3 + 4 = **7** | 3 + 2 = **5** | 3 + 2 = **5** |
 | `W2` Preview accept invitation (`ROLLBACK` after `SET CONSTRAINTS ALL IMMEDIATE`) | 4 + 5 = **9** | 4 + 5 = **9** | 5 + 2 = **7** | 5 + 2 = **7** |
@@ -64,12 +64,12 @@ Measured live against PostgreSQL 18.7 via `rosetta/suite/src/benchmark-metrics.t
 | `W4` Issue credit adjustment (credit-cap anchor + shared `export_seal` lock + outbox sink) | 3 + 2 = **5** | 3 + 2 = **5** | 3 + 2 = **5** | 3 + 3 = **6** |
 | `W5` Seal export batch (sorted `ORDER BY` locks + `unnest`) | 3 + 6 = **9** | 3 + 6 = **9** | 3 + 5 = **8** | 3 + 5 = **8** |
 | `W6` Edit draft proposal (OCC + 3-step line reconcile + audit) | 3 + 7 = **10** | 3 + 7 = **10** | 3 + 7 = **10** | 3 + 7 = **10** |
-| **Total across all 13 operations** | **42 + 49 = 91** | **42 + 49 = 91** | **43 + 32 = 75** | **43 + 33 = 76** |
+| **Total across all 13 operations** | **42 + 49 = 91** | **42 + 41 = 83** | **43 + 32 = 75** | **43 + 33 = 76** |
 
 **Key findings:**
 1. **Parity with hand-written SQL (plus one explicit custody lock on `W4`):** `pgcanon` matches `raw-pg` on 12 of 13 operations (**43 envelope round-trips** each; **33 vs. 32 body round-trips**). The single +1 body round-trip on `W4` is the shared `pgcanon:export_seal` advisory anchor lock closing the `W4` vs. `W5` phantom race.
 2. **2-step rollback-proof system audit (`R5`):** All four baselines now call pre-`BEGIN` `app.issue_system_audit()` followed by `READ ONLY`-safe `app.attach_system_audit()` inside `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` (replacing the removed single-transaction `app.enter_tenant_system()`, which forced `READ WRITE` and lost its audit row on `ROLLBACK`). This adds **+1 envelope round-trip** on `R5` across every baseline (`env`: `3 → 4`), with no protocol probe round-trip.
-3. **48.5% more body SQL round-trips in `classic-orm` and `drizzle-triggers` than `pgcanon` (49 vs. 33; 53.1% more than `raw-pg` at 32):** Without compiled single-query `LATERAL` + `json_agg` projections and declarative CTE transitions, idiomatic TypeORM and Drizzle implementations split nested reads (`R1–R5`) and multi-table mutations (`W1`, `W2`, `W5`) into sequential queries.
+3. **Drizzle RQB matches single-query read parity (`R1–R5`), while write orchestration drives the remaining gap:** Adopting Drizzle 0.45.4's Relational Query Builder (`db.query.*` with `relations(...)`, `LATERAL` + `json_agg`) dropped `drizzle-triggers` from `49` to **`41`** body round-trips (matching `raw-pg` and `pgcanon` on all five reads `R1–R5`, `-8` round-trips). The remaining `+8` body round-trips vs. `pgcanon` (`33`; `+9` vs. `raw-pg` at `32`) come entirely from multi-statement writes (`W1` +2, `W2_preview` +3, `W2_apply` +3, `W5` +1, minus `W4`'s explicit `export_seal` lock -1). `classic-orm` remains at `49` body round-trips (`+48.5%` vs. `pgcanon`; `+53.1%` vs. `raw-pg`) because TypeORM splits nested reads and multi-table mutations into sequential queries.
 4. **Why `W2_preview` has 5 envelope round-trips in `raw-pg`/`pgcanon` vs. 4 in `classic-orm`/`drizzle-triggers`:** `raw-pg` and `pgcanon` explicitly emit `SET CONSTRAINTS ALL IMMEDIATE` before `ROLLBACK` so deferred constraint triggers are proven inside preview transactions, whereas `classic-orm` and `drizzle-triggers` rely on rollback alone.
 
 ---
@@ -80,33 +80,41 @@ All four baselines share the exact same **3,892 lines** of PostgreSQL 18 SQL mig
 
 | Metric | `classic-orm` (TypeORM) | `drizzle-triggers` (Drizzle) | `raw-pg` (Hand-written SQL) | `pgcanon` (`@pgcanon/kernel`) |
 |---|---|---|---|---|
-| **Schema / Contract / Policy Graph (TS LOC)** | 281 (`entities.ts`) | 278 (`schema.ts`) | 0 (implicit in SQL strings) | **1,897** (`examples/anti-todo/src/graph/*`: 17 tables + full RLS matrix + grants + definers + invariants) |
+| **Schema / Contract / Policy Graph (TS LOC)** | 281 (`entities.ts`) | 389 (`schema.ts`, incl. `relations`) | 0 (implicit in SQL strings) | **1,897** (`examples/anti-todo/src/graph/*`: 17 tables + full RLS matrix + grants + definers + invariants) |
 | **Envelope / Tx / Retries / Scope Glue (TS LOC)** | 331 (`envelope.ts`) | 336 (`envelope.ts`) | 529 (`envelope.ts` + `receipts.ts`) | **0** (owned by `@pgcanon/kernel`) |
-| **Reads `R1–R5` (TS LOC)** | 691 (`reads.ts`) | 699 (`reads.ts`) | 1,291 (`oracles/r1..r5.ts`) | **553** (`projections/read-projections.ts`) |
-| **Writes `W0–W6` (TS LOC)** | 1,365 (`writes.ts`) | 1,375 (`writes.ts`) | 2,518 (`oracles/w0..w6.ts`) | **1,842** (`transitions/*.ts`) |
-| **Port Adapter + Catalog Verifier (TS LOC)** | 108 (`index.ts`) | 155 (`index.ts`) | 147 (`oracles/index.ts` + `rosetta/raw-pg/src/index.ts`) | **328** (`rosetta/pgcanon/src/index.ts`) |
-| **Operational TS LOC (excl. declarative Graph)** | 2,495 | 2,565 | 4,485 | **2,723** |
-| **Total TS LOC (incl. declarative Graph)** | 2,776 | 2,843 | 4,485 | **4,620** |
+| **Reads `R1–R5` (TS LOC)** | 691 (`reads.ts`) | 723 (`reads.ts`, RQB `db.query.*`) | 1,291 (`oracles/r1..r5.ts`) | **553** (`projections/read-projections.ts`) |
+| **Writes `W0–W6` (TS LOC)** | 1,365 (`writes.ts`) | 1,375 (`writes.ts`) | 2,518 (`oracles/w0..w6.ts`) | **1,763** (`transitions/*.ts`) |
+| **Port Adapter + Catalog Verifier (TS LOC)** | 108 (`index.ts`) | 155 (`index.ts`) | 147 (`oracles/index.ts` + `rosetta/raw-pg/src/index.ts`) | **314** (`rosetta/pgcanon/src/index.ts`) |
+| **Operational TS LOC (excl. declarative Graph)** | 2,495 | 2,589 | 4,485 | **2,630** |
+| **Total TS LOC (incl. declarative Graph)** | 2,776 | 2,978 | 4,485 | **4,527** |
 | **Invariant Authorship Sites** | **3** (PG SQL + TS pre-checks/locks + TS error switches) | **3** (PG SQL + TS pre-checks/locks + TS meta-test) | **2–3** (PG SQL + manual TS SQL/locks + ad-hoc check) | **2, machine-checked** (PG SQL + single `Graph` verified by `verifySchema` & `emitCatalogGuards`) |
-| **Uncached `tsc` Instantiations** | 5,156 (`0.23s` check) | **101,100** (`0.50s` check) | 316 adapter (`0.03s` check; shared in `examples/anti-todo`) | **4,829** adapter + **55,959** full `examples/anti-todo` (`0.11s` + `0.84s` check) |
+| **Uncached `tsc` Instantiations** | 5,156 (`0.22s` check) | **125,947** (`0.37s` check) | 316 adapter (`0.02s` check; shared in `examples/anti-todo`) | **13,555** adapter + **68,383** full `examples/anti-todo` (`0.09s` + `0.56s` check) |
 
 **Honest engineering trade-off:**
-- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration is **1,897** LOC (down **-924** LOC from `2,821` after Wave A policy synthesizers shrunk `examples/anti-todo/src/graph/policies.ts` from `1,216` to **`292`** LOC), bringing total TS LOC to **4,620** — just **+135** lines above `raw-pg` (`4,485`) while explicitly encoding RLS, grants, definer signatures, and invariants that bare EntitySchema/Drizzle schemas omit.
-- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls, `visibleTo` leaks, and `counterOnAnchor` writes before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `91` ORMs), and stays at **60.1% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`60,788` vs. `101,100`).
+- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration is **1,897** LOC (down **-924** LOC from `2,821` after Wave A policy synthesizers shrunk `examples/anti-todo/src/graph/policies.ts` from `1,216` to **`292`** LOC), bringing total TS LOC to **4,527** — just **+42** lines above `raw-pg` (`4,485`) while explicitly encoding RLS, grants, definer signatures, and invariants that bare EntitySchema/Drizzle schemas omit.
+- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, keeps operational TS LOC (`2,630`) within 1.6% of Drizzle (`2,589`), reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls, `visibleTo` leaks, and `counterOnAnchor` writes before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `83` Drizzle RQB / `91` TypeORM), and stays at **65.1% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`81,938` vs. `125,947`).
 
 ---
 
 ## 4. Concrete Friction Discovered Implementing Fair ORM & Query-Builder Baselines
 
-Building all four baselines without shortcuts exposed four concrete failure modes that explain why "post-ORM" teams still drift back to raw SQL glue:
+Building all four baselines without shortcuts exposed five concrete failure modes that explain why "post-ORM" teams still drift back to raw SQL glue:
 
 1. **Drizzle 0.45.4 + Column-Level `INSERT` Grants (`42501 permission denied`):**
    Calling `db.insert(outboxMessages).values({ tenantId, topic, payloadJson })` emits **every table column** in the `INSERT` target list with `default` placeholders (`("tenant_id", "id", "topic", "payload_json", "status", ...)`). PostgreSQL evaluates column-level `INSERT` privileges against every listed column — even `DEFAULT` ones — throwing `42501` for `app_web` on `scope: 'sink'` tables with restricted column grants. `rosetta/drizzle-triggers` had to drop to a hand-written raw SQL 3-column `INSERT` for `outbox_messages`.
-2. **TypeORM Timestamp Precision Loss, `UPDATE ... RETURNING` Tuple Unwrapping & Schema-Qualified Join Parsing:**
+2. **Drizzle 0.45.4 Relational Query Builder (`db.query.*`) Precision, Typing & Expressiveness Footguns:**
+   All five reads (`R1–R5`) successfully run as single-query `LATERAL` + `json_agg` SQL via `db.query.*` (passing 100% of Tier 1 parity), but live PostgreSQL 18.7 testing uncovered six sharp edges that had to be worked around manually:
+   - **Silent `bigint > 2^53 - 1` truncation inside `json_build_array`:** PostgreSQL serializes `int8` as JSON numbers inside `json_build_array(...)` and Drizzle's `mapRelationalRow()` decodes them with `JSON.parse()`. Tested live on `R4`, `9007199254740993777` and `-9007199254740993777` silently became **`9007199254740994048`** and **`-9007199254740994048`** (off by 271). Every nested `bigint` column on `R1`, `R2`, and `R4` must be excluded from `columns` and cast `::text` in `extras`.
+   - **Mismatched `timestamptz` wire formats inside vs. outside JSON:** Without `app.canonical_instant(...)` in `extras`, top-level `tx.createdAt` returned PG text (`'2026-06-05 10:00:00.000001+00'`) while nested `entry.createdAt` returned PG JSON RFC-3339 (`'2026-12-20T01:55:45.931953+00:00'`), neither matching canonical `PgInstant`.
+   - **Unsound reverse-`one()` nullability typing:** `creditAdjustments -> batchItem` on `R1` is typed non-null because the source FK columns `(tenant_id, id)` are `NOT NULL`, even though the `LEFT JOIN LATERAL` returns `null` at runtime when a credit adjustment is not yet batched (requiring an explicit `| null` cast).
+   - **Missing nested-relation `ORDER BY ... COLLATE "C"`:** RQB's `orderBy` callback on `R3` `memberships` executes in the pre-join subquery and only exposes `tenant_members` columns, not joined `tenants.name`. `rosetta/drizzle-triggers` sorts the unbounded workspace list in JS with `Buffer.compare` UTF-8 byte order (`["Zebra", "acme", "éclair"]`), which would not generalize to a paginated `LIMIT`/`OFFSET` nested relation.
+   - **Missing `count` aggregation, expression joins & `visibleTo` safety:** `R5` embeds a correlated scalar `(SELECT pg_catalog.count(*)::text ...)` subquery in `extras`; `R3` `invitations` relies on DB `lower(btrim(email))` CHECK constraints because `relations(...)` only accepts bare column equality; `R1` manually replaces restricted margin columns with literal `NULL::text` in `extras` when masked (verified: viewer SQL omits `"internal_cost_minor"` and `"margin_notes"`).
+   - **Type-checker cost:** Adding `relations(...)` and `db.query.*` raised uncached `tsc` instantiations on `rosetta/drizzle-triggers` by **`+24.6%`** (`101,100` → **`125,947`**).
+3. **TypeORM Timestamp Precision Loss, `UPDATE ... RETURNING` Tuple Unwrapping & Schema-Qualified Join Parsing:**
    - Default `pg`/TypeORM `timestamptz` hydration converts timestamps into millisecond-precision JS `Date` objects, silently destroying microsecond keyset cursors (`R4`) and `PgInstant` round-trip fidelity — forcing `rosetta/classic-orm` to bypass ORM hydration with explicit `app.canonical_instant(...)` SQL expressions.
    - `QueryRunner.query()` returns `[rows[], affectedCount]` on `UPDATE ... RETURNING` (unlike `SELECT`), requiring manual tuple unwrapping in `ormR5ClaimOutbox`.
    - `QueryBuilder.leftJoin("public.table", ...)` interprets the dot as `<alias>.<relation>`, throwing runtime metadata errors unless stripped to bare table names.
-3. **Compile-Time / Load-Time Error Catching:**
+4. **Compile-Time / Load-Time Error Catching:**
    During Rosetta implementation, a typo referencing `app.prune_expired_webhooks` (real PG function: `app.prune_webhook_events`) failed **immediately at module load** in `rosetta/pgcanon` with `PGCANON_UNDECLARED_DEFINER_FN`, whereas `rosetta/drizzle-triggers` and `rosetta/classic-orm` both passed `tsc` cleanly and only failed later when hitting PostgreSQL (`42883`).
-4. **Transaction & RLS Envelope Duplication:**
+5. **Transaction & RLS Envelope Duplication:**
    Neither TypeORM nor Drizzle provides first-class operation-owned `BEGIN ISOLATION LEVEL ...`, `app.enter_*()` session-context binding, `40001`/`40P01` exponential retries, `25P02` rollback guards, or `57014`/`25P03`/`25P04` timeout classification. Both baselines had to hand-author ~260 lines of nearly identical `envelope.ts` plumbing around the library.

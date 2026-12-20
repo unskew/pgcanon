@@ -39,95 +39,81 @@ import {
   claimQueueBatch,
   codecs,
   completeQueueItem,
-  definerTransition,
   outputShape,
   type PgDriver,
   type PgInstant,
-  sqlTransition,
+  transition,
   verifySchema,
 } from "@pgcanon/kernel";
 
-const ingestWebhookTransition = sqlTransition<
-  {
+const ingestWebhookTransition = transition(antiTodoGraph, "r5.ingest_webhook_event")
+  .input<{
     readonly provider: string;
     readonly eventId: string;
     readonly payload: Record<string, unknown>;
-  },
-  {
-    readonly id: typeof codecs.uuid;
-    readonly provider: typeof codecs.text;
-    readonly eventId: typeof codecs.text;
-    readonly payload: typeof codecs.jsonb;
-    readonly receivedAt: typeof codecs.timestamptz;
-  },
-  never,
-  "DuplicateWebhookEvent",
-  readonly ["worker"]
->(antiTodoGraph, {
-  name: "r5.ingest_webhook_event",
-  scopes: ["worker"],
-  touchesTables: ["webhook_events"],
-  output: outputShape({
-    id: codecs.uuid,
-    provider: codecs.text,
-    eventId: codecs.text,
-    payload: codecs.jsonb,
-    receivedAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+  }>()
+  .scopes("worker")
+  .touchesTables("webhook_events")
+  .output(
+    outputShape({
+      id: codecs.uuid,
+      provider: codecs.text,
+      eventId: codecs.text,
+      payload: codecs.jsonb,
+      receivedAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     webhook_events_provider_event_unique: "DuplicateWebhookEvent",
-  },
-  execute: async ({ input, runEffect }) => {
-    if (input.provider.trim() === "" || input.eventId.trim() === "") {
+  })
+  .sql({
+    execute: async ({ input, runEffect, effects }) => {
+      if (input.provider.trim() === "" || input.eventId.trim() === "") {
+        return {
+          kind: "rejected",
+          reason: {
+            kind: "InvalidInput",
+            issues: [{ path: ["provider"], message: "provider and eventId must be non-empty" }],
+          },
+        };
+      }
+      const rows = await runEffect(
+        effects.insert(
+          "webhook_events",
+          {
+            provider: input.provider,
+            event_id: input.eventId,
+            payload_json: input.payload,
+          },
+          { returning: ["id", "provider", "event_id", "payload_json", "received_at"] },
+        ),
+      );
+      const row = rows[0];
+      if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
       return {
-        kind: "rejected",
-        reason: {
-          kind: "InvalidInput",
-          issues: [{ path: ["provider"], message: "provider and eventId must be non-empty" }],
-        },
+        kind: "applied",
+        value: {
+          id: row["id"] ?? "",
+          provider: row["provider"] ?? "",
+          eventId: row["event_id"] ?? "",
+          payload: JSON.parse(row["payload_json"] ?? "null") as unknown,
+          receivedAt: assertCanonicalPgInstant(row["received_at"] ?? "", "receivedAt"),
+        } satisfies WebhookEventView,
       };
-    }
-    const rows = await runEffect({
-      kind: "insert",
-      table: "webhook_events",
-      values: {
-        provider: input.provider,
-        event_id: input.eventId,
-        payload_json: input.payload,
-      },
-      returning: ["id", "provider", "event_id", "payload_json", "received_at"],
-    });
-    const row = rows[0];
-    if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
-    return {
-      kind: "applied",
-      value: {
-        id: row["id"] ?? "",
-        provider: row["provider"] ?? "",
-        eventId: row["event_id"] ?? "",
-        payload: JSON.parse(row["payload_json"] ?? "null") as unknown,
-        receivedAt: assertCanonicalPgInstant(row["received_at"] ?? "", "receivedAt"),
-      } satisfies WebhookEventView,
-    };
-  },
-});
+    },
+  });
 
-const pruneWebhooksTransition = definerTransition<
-  { readonly batchLimit: number },
-  { readonly deletedCount: typeof codecs.integer },
-  never,
-  never,
-  readonly ["worker"]
->(antiTodoGraph, {
-  name: "r5.prune_expired_webhooks",
-  scopes: ["worker"],
-  touchesTables: ["webhook_events"],
-  output: outputShape({ deletedCount: codecs.integer }),
-  functionName: "app.prune_webhook_events",
-  argTypes: ["integer"],
-  args: ({ input }) => [input.batchLimit],
-  selectColumns: [{ sqlExpr: "app.prune_webhook_events::text", alias: "deletedCount" }],
-});
+const pruneWebhooksTransition = transition(antiTodoGraph, "r5.prune_expired_webhooks")
+  .input<{ readonly batchLimit: number }>()
+  .scopes("worker")
+  .touchesTables("webhook_events")
+  .output(outputShape({ deletedCount: codecs.integer }))
+  .definer({
+    functionName: "app.prune_webhook_events",
+    argTypes: ["integer"],
+    args: ({ input }) => [input.batchLimit],
+    selectColumns: [{ sqlExpr: "app.prune_webhook_events::text", alias: "deletedCount" }],
+  });
 
 export interface RosettaPgCanonDrivers {
   readonly web: PgDriver;
@@ -191,12 +177,12 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
         key: { tenant_id: input.tenantId, id: input.messageId },
         status: "delivered",
       });
-      if (!res.updated) {
+      if (!res.updated || res.deliveredAt === undefined || res.deliveredAt === null) {
         return { status: "rejected", reason: { kind: "NotFound" }, metrics: res.metrics };
       }
       return {
         status: "applied",
-        value: { deliveredAt: new Date().toISOString().replace("Z", "000Z") as PgInstant },
+        value: { deliveredAt: res.deliveredAt },
         metrics: res.metrics,
       };
     },

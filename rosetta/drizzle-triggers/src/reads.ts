@@ -1,8 +1,10 @@
 /**
- * Core invariant: Idiomatic Drizzle `R1–R5` read queries using `db.select()`,
- * `and`/`eq`/`asc`/`desc`/`inArray`/`isNull`/`sql`, canonical `PgInstant` via
- * `app.canonical_instant(...)`, lossless `bigint`, and manual role masking for
- * `visibleTo`-gated proposal margin columns.
+ * Core invariant: Best-case Drizzle 0.45.4 `R1–R5` read queries using the
+ * Relational Query Builder (`db.query.*.findFirst/findMany` with `LATERAL` +
+ * `json_agg` nested `with` graphs) wherever parity holds, with `::text` casts
+ * in `extras` to avoid `JSON.parse` truncation of `bigint > 2^53 - 1`,
+ * canonical `PgInstant` via `app.canonical_instant(...)`, and manual role
+ * masking for `visibleTo`-gated proposal margin columns.
  */
 
 import type {
@@ -34,26 +36,10 @@ import {
   parsePgBigInt,
   type ReadResult,
 } from "@pgcanon/kernel";
-import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import type pg from "pg";
 import { withDrizzleRead } from "./envelope.js";
-import {
-  creditAdjustments,
-  exportBatches,
-  exportBatchItems,
-  ledgerAccounts,
-  ledgerEntries,
-  ledgerTransactions,
-  outboxMessages,
-  proposalLines,
-  proposals,
-  systemAccessLog,
-  tenantInvitations,
-  tenantMembers,
-  tenants,
-  users,
-  webhookEvents,
-} from "./schema.js";
+import { ledgerAccounts, outboxMessages, webhookEvents } from "./schema.js";
 
 function toInstant(raw: unknown, label: string): PgInstant {
   return assertCanonicalPgInstant(String(raw ?? ""), label);
@@ -61,6 +47,10 @@ function toInstant(raw: unknown, label: string): PgInstant {
 
 function toBigInt(raw: unknown, label: string): bigint {
   return typeof raw === "bigint" ? raw : parsePgBigInt(String(raw ?? "0"), label);
+}
+
+function compareUtf8Bytes(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 
 export async function drizzleR1ProposalDetail(
@@ -81,97 +71,108 @@ export async function drizzleR1ProposalDetail(
     const canSeeMargin = actorRole === "owner" || actorRole === "member";
 
     ctx.countBodyQuery();
-    const propRows = await ctx.db
-      .select({
-        id: proposals.id,
-        tenantId: proposals.tenantId,
-        customerCode: proposals.customerCode,
-        title: proposals.title,
-        notes: proposals.notes,
-        status: proposals.status,
-        version: proposals.version,
-        totalMinor: proposals.totalMinor,
-        creditedMinor: proposals.creditedMinor,
-        createdAt: sql<string>`app.canonical_instant(${proposals.createdAt})`,
-        updatedAt: sql<string>`app.canonical_instant(${proposals.updatedAt})`,
-      })
-      .from(proposals)
-      .where(and(eq(proposals.tenantId, input.tenantId), eq(proposals.id, input.proposalId)))
-      .limit(1);
+    const p = await ctx.db.query.proposals.findFirst({
+      where: (t, { and: rqbAnd, eq: rqbEq }) =>
+        rqbAnd(rqbEq(t.tenantId, input.tenantId), rqbEq(t.id, input.proposalId)),
+      columns: {
+        id: true,
+        tenantId: true,
+        customerCode: true,
+        title: true,
+        notes: true,
+        status: true,
+        version: true,
+        totalMinor: true,
+        creditedMinor: true,
+      },
+      extras: (cols, { sql: rqbSql }) => ({
+        createdAt: rqbSql<string>`app.canonical_instant(${cols.createdAt})`.as("created_at_iso"),
+        updatedAt: rqbSql<string>`app.canonical_instant(${cols.updatedAt})`.as("updated_at_iso"),
+      }),
+      with: {
+        lines: {
+          columns: {
+            id: true,
+            position: true,
+            description: true,
+          },
+          // Nested RQB rows travel through PostgreSQL `json_build_array` + JS `JSON.parse`,
+          // which silently truncates unquoted int8 > 2^53 - 1 unless cast to `::text`.
+          // Restricted `visibleTo` margin columns emit literal `NULL::text` when masked.
+          extras: (cols, { sql: rqbSql }) => ({
+            qtyFixed4: rqbSql<string>`${cols.qtyFixed4}::text`.as("qty_fixed4_text"),
+            unitPriceMinor: rqbSql<string>`${cols.unitPriceMinor}::text`.as(
+              "unit_price_minor_text",
+            ),
+            lineTotalMinor: rqbSql<string>`${cols.lineTotalMinor}::text`.as(
+              "line_total_minor_text",
+            ),
+            internalCostMinor: canSeeMargin
+              ? rqbSql<string | null>`${cols.internalCostMinor}::text`.as(
+                  "internal_cost_minor_text",
+                )
+              : rqbSql<string | null>`NULL::text`.as("internal_cost_minor_text"),
+            marginNotes: canSeeMargin
+              ? rqbSql<string | null>`${cols.marginNotes}`.as("margin_notes_text")
+              : rqbSql<string | null>`NULL::text`.as("margin_notes_text"),
+            createdAt: rqbSql<string>`app.canonical_instant(${cols.createdAt})`.as(
+              "line_created_at_iso",
+            ),
+          }),
+          orderBy: (cols, { asc: rqbAsc }) => [rqbAsc(cols.position), rqbAsc(cols.id)],
+        },
+        credits: {
+          columns: {
+            id: true,
+            reason: true,
+            supersedesId: true,
+          },
+          extras: (cols, { sql: rqbSql }) => ({
+            amountMinor: rqbSql<string>`${cols.amountMinor}::text`.as("amount_minor_text"),
+            createdAt: rqbSql<string>`app.canonical_instant(${cols.createdAt})`.as(
+              "credit_created_at_iso",
+            ),
+          }),
+          orderBy: (cols, { asc: rqbAsc }) => [rqbAsc(cols.createdAt), rqbAsc(cols.id)],
+          with: {
+            batchItem: {
+              columns: {
+                exportBatchId: true,
+              },
+              with: {
+                batch: {
+                  columns: {
+                    id: true,
+                    batchCode: true,
+                  },
+                  extras: (cols, { sql: rqbSql }) => ({
+                    sealedAt: rqbSql<
+                      string | null
+                    >`CASE WHEN ${cols.sealedAt} IS NULL THEN NULL ELSE app.canonical_instant(${cols.sealedAt}) END`.as(
+                      "sealed_at_iso",
+                    ),
+                  }),
+                },
+              },
+            },
+          },
+        },
+      },
+    });
 
-    const p = propRows[0];
     if (p === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const lineRows = await ctx.db
-      .select({
-        id: proposalLines.id,
-        position: proposalLines.position,
-        description: proposalLines.description,
-        qtyFixed4: proposalLines.qtyFixed4,
-        unitPriceMinor: proposalLines.unitPriceMinor,
-        lineTotalMinor: proposalLines.lineTotalMinor,
-        internalCostMinor: sql<
-          string | null
-        >`CASE WHEN ${canSeeMargin} THEN ${proposalLines.internalCostMinor}::text ELSE NULL END`,
-        marginNotes: sql<
-          string | null
-        >`CASE WHEN ${canSeeMargin} THEN ${proposalLines.marginNotes} ELSE NULL END`,
-        createdAt: sql<string>`app.canonical_instant(${proposalLines.createdAt})`,
-      })
-      .from(proposalLines)
-      .where(
-        and(
-          eq(proposalLines.tenantId, input.tenantId),
-          eq(proposalLines.proposalId, input.proposalId),
-        ),
-      )
-      .orderBy(asc(proposalLines.position), asc(proposalLines.id));
-
-    ctx.countBodyQuery();
-    const creditRows = await ctx.db
-      .select({
-        id: creditAdjustments.id,
-        amountMinor: creditAdjustments.amountMinor,
-        reason: creditAdjustments.reason,
-        supersedesId: creditAdjustments.supersedesId,
-        createdAt: sql<string>`app.canonical_instant(${creditAdjustments.createdAt})`,
-        batchId: exportBatches.id,
-        batchCode: exportBatches.batchCode,
-        sealedAt: sql<
-          string | null
-        >`CASE WHEN ${exportBatches.sealedAt} IS NULL THEN NULL ELSE app.canonical_instant(${exportBatches.sealedAt}) END`,
-      })
-      .from(creditAdjustments)
-      .leftJoin(
-        exportBatchItems,
-        and(
-          eq(exportBatchItems.tenantId, creditAdjustments.tenantId),
-          eq(exportBatchItems.creditAdjustmentId, creditAdjustments.id),
-        ),
-      )
-      .leftJoin(
-        exportBatches,
-        and(
-          eq(exportBatches.tenantId, exportBatchItems.tenantId),
-          eq(exportBatches.id, exportBatchItems.exportBatchId),
-        ),
-      )
-      .where(
-        and(
-          eq(creditAdjustments.tenantId, input.tenantId),
-          eq(creditAdjustments.proposalId, input.proposalId),
-        ),
-      )
-      .orderBy(asc(creditAdjustments.createdAt), asc(creditAdjustments.id));
-
     const supersededIds = new Set(
-      creditRows.map((c) => c.supersedesId).filter((s): s is string => s !== null),
+      p.credits.map((c) => c.supersedesId).filter((s): s is string => s !== null),
     );
     let activeSum = 0n;
-    const credits: CreditAdjustmentView[] = creditRows.map((c) => {
+    const credits: CreditAdjustmentView[] = p.credits.map((c) => {
       const amt = toBigInt(c.amountMinor, "amountMinor");
       if (!supersededIds.has(c.id)) activeSum += amt;
+      // Drizzle types reverse `one()` as non-null when source FK cols are NOT NULL,
+      // even though the LEFT JOIN LATERAL yields `null` when no batch item exists.
+      const batchItem = c.batchItem as typeof c.batchItem | null;
+      const batch = batchItem === null ? null : (batchItem.batch as typeof batchItem.batch | null);
       return {
         id: c.id,
         amountMinor: amt,
@@ -179,17 +180,17 @@ export async function drizzleR1ProposalDetail(
         supersedesId: c.supersedesId,
         createdAt: toInstant(c.createdAt, "createdAt"),
         exportBatch:
-          c.batchId !== null && c.batchCode !== null
+          batch !== null
             ? {
-                batchId: c.batchId,
-                batchCode: c.batchCode,
-                sealedAt: c.sealedAt === null ? null : toInstant(c.sealedAt, "sealedAt"),
+                batchId: batch.id,
+                batchCode: batch.batchCode,
+                sealedAt: batch.sealedAt === null ? null : toInstant(batch.sealedAt, "sealedAt"),
               }
             : null,
       };
     });
 
-    const lines: ProposalLineView[] = lineRows.map((l) => ({
+    const lines: ProposalLineView[] = p.lines.map((l) => ({
       id: l.id,
       position: Number(l.position),
       description: l.description,
@@ -239,39 +240,43 @@ export async function drizzleR2SharedProposal(
     if (e === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
     ctx.countBodyQuery();
-    const propRows = await ctx.db
-      .select({
-        id: proposals.id,
-        customerCode: proposals.customerCode,
-        title: proposals.title,
-        notes: proposals.notes,
-        status: proposals.status,
-        totalMinor: proposals.totalMinor,
-        creditedMinor: proposals.creditedMinor,
-        updatedAt: sql<string>`app.canonical_instant(${proposals.updatedAt})`,
-      })
-      .from(proposals)
-      .where(and(eq(proposals.tenantId, e.tenant_id), eq(proposals.id, e.proposal_id)))
-      .limit(1);
+    const p = await ctx.db.query.proposals.findFirst({
+      where: (t, { and: rqbAnd, eq: rqbEq }) =>
+        rqbAnd(rqbEq(t.tenantId, e.tenant_id), rqbEq(t.id, e.proposal_id)),
+      columns: {
+        id: true,
+        customerCode: true,
+        title: true,
+        notes: true,
+        status: true,
+        totalMinor: true,
+        creditedMinor: true,
+      },
+      extras: (cols, { sql: rqbSql }) => ({
+        updatedAt: rqbSql<string>`app.canonical_instant(${cols.updatedAt})`.as("updated_at_iso"),
+      }),
+      with: {
+        lines: {
+          columns: {
+            id: true,
+            position: true,
+            description: true,
+          },
+          extras: (cols, { sql: rqbSql }) => ({
+            qtyFixed4: rqbSql<string>`${cols.qtyFixed4}::text`.as("qty_fixed4_text"),
+            unitPriceMinor: rqbSql<string>`${cols.unitPriceMinor}::text`.as(
+              "unit_price_minor_text",
+            ),
+            lineTotalMinor: rqbSql<string>`${cols.lineTotalMinor}::text`.as(
+              "line_total_minor_text",
+            ),
+          }),
+          orderBy: (cols, { asc: rqbAsc }) => [rqbAsc(cols.position), rqbAsc(cols.id)],
+        },
+      },
+    });
 
-    const p = propRows[0];
     if (p === undefined) return { status: "failed", reason: { kind: "NotFound" } };
-
-    ctx.countBodyQuery();
-    const lineRows = await ctx.db
-      .select({
-        id: proposalLines.id,
-        position: proposalLines.position,
-        description: proposalLines.description,
-        qtyFixed4: proposalLines.qtyFixed4,
-        unitPriceMinor: proposalLines.unitPriceMinor,
-        lineTotalMinor: proposalLines.lineTotalMinor,
-      })
-      .from(proposalLines)
-      .where(
-        and(eq(proposalLines.tenantId, e.tenant_id), eq(proposalLines.proposalId, e.proposal_id)),
-      )
-      .orderBy(asc(proposalLines.position), asc(proposalLines.id));
 
     return {
       status: "ok",
@@ -284,7 +289,7 @@ export async function drizzleR2SharedProposal(
         totalMinor: toBigInt(p.totalMinor, "totalMinor"),
         creditedMinor: toBigInt(p.creditedMinor, "creditedMinor"),
         updatedAt: toInstant(p.updatedAt, "updatedAt"),
-        lines: lineRows.map((l) => ({
+        lines: p.lines.map((l) => ({
           id: l.id,
           position: Number(l.position),
           description: l.description,
@@ -305,64 +310,84 @@ export async function drizzleR3UserWorkspaces(
     await ctx.envelopeQuery("SELECT * FROM app.enter_user($1::uuid)", [input.userId]);
 
     ctx.countBodyQuery();
-    const uRows = await ctx.db
-      .select({ id: users.id, email: users.email, name: users.name })
-      .from(users)
-      .where(eq(users.id, input.userId))
-      .limit(1);
-    const user = uRows[0];
+    // Both `users.email` and `tenant_invitations.email` enforce `lower(btrim(email))`
+    // via CHECK constraints, making the equality relation equivalent to `lower(...)`.
+    // Drizzle RQB cannot order `memberships` by joined `tenants.name COLLATE "C"` in SQL,
+    // so the unbounded workspace list is sorted in JS with UTF-8 byte order below.
+    const user = await ctx.db.query.users.findFirst({
+      where: (t, { eq: rqbEq }) => rqbEq(t.id, input.userId),
+      columns: {
+        id: true,
+        email: true,
+        name: true,
+      },
+      with: {
+        memberships: {
+          columns: {
+            tenantId: true,
+            role: true,
+          },
+          extras: (cols, { sql: rqbSql }) => ({
+            joinedAt: rqbSql<string>`app.canonical_instant(${cols.createdAt})`.as("joined_at_iso"),
+          }),
+          with: {
+            tenant: {
+              columns: {
+                name: true,
+              },
+            },
+          },
+        },
+        invitations: {
+          where: (t, { and: rqbAnd, eq: rqbEq, sql: rqbSql }) =>
+            rqbAnd(rqbEq(t.status, "pending"), rqbSql`${t.expiresAt} > pg_catalog.now()`),
+          orderBy: (t, { asc: rqbAsc }) => [rqbAsc(t.expiresAt), rqbAsc(t.id)],
+          columns: {
+            id: true,
+            tenantId: true,
+            role: true,
+          },
+          extras: (cols, { sql: rqbSql }) => ({
+            expiresAt: rqbSql<string>`app.canonical_instant(${cols.expiresAt})`.as(
+              "expires_at_iso",
+            ),
+          }),
+          with: {
+            tenant: {
+              columns: {
+                name: true,
+              },
+            },
+          },
+        },
+      },
+    });
     if (user === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
-    ctx.countBodyQuery();
-    const wsRows = await ctx.db
-      .select({
-        tenantId: tenantMembers.tenantId,
-        tenantName: tenants.name,
-        role: tenantMembers.role,
-        joinedAt: sql<string>`app.canonical_instant(${tenantMembers.createdAt})`,
-      })
-      .from(tenantMembers)
-      .innerJoin(tenants, eq(tenants.id, tenantMembers.tenantId))
-      .where(eq(tenantMembers.userId, input.userId))
-      .orderBy(sql`${tenants.name} COLLATE "C" ASC`, asc(tenantMembers.tenantId));
-
-    ctx.countBodyQuery();
-    const invRows = await ctx.db
-      .select({
-        invitationId: tenantInvitations.id,
-        tenantId: tenantInvitations.tenantId,
-        tenantName: tenants.name,
-        role: tenantInvitations.role,
-        expiresAt: sql<string>`app.canonical_instant(${tenantInvitations.expiresAt})`,
-      })
-      .from(tenantInvitations)
-      .innerJoin(tenants, eq(tenants.id, tenantInvitations.tenantId))
-      .where(
-        and(
-          sql`lower(${tenantInvitations.email}) = lower(${user.email})`,
-          eq(tenantInvitations.status, "pending"),
-          sql`${tenantInvitations.expiresAt} > pg_catalog.now()`,
-        ),
+    const workspaces: UserWorkspaceItem[] = user.memberships
+      .map(
+        (w): UserWorkspaceItem => ({
+          tenantId: w.tenantId,
+          tenantName: w.tenant.name,
+          role: w.role as TenantRole,
+          joinedAt: toInstant(w.joinedAt, "joinedAt"),
+        }),
       )
-      .orderBy(asc(tenantInvitations.expiresAt), asc(tenantInvitations.id));
+      .sort(
+        (a, b) =>
+          compareUtf8Bytes(a.tenantName, b.tenantName) || compareUtf8Bytes(a.tenantId, b.tenantId),
+      );
 
     return {
       status: "ok",
       value: {
         user: { id: user.id, email: user.email, name: user.name },
-        workspaces: wsRows.map(
-          (w): UserWorkspaceItem => ({
-            tenantId: w.tenantId,
-            tenantName: w.tenantName,
-            role: w.role as TenantRole,
-            joinedAt: toInstant(w.joinedAt, "joinedAt"),
-          }),
-        ),
-        pendingInvitations: invRows.map(
+        workspaces,
+        pendingInvitations: user.invitations.map(
           (i): PendingInvitationItem => ({
-            invitationId: i.invitationId,
+            invitationId: i.id,
             tenantId: i.tenantId,
-            tenantName: i.tenantName,
+            tenantName: i.tenant.name,
             role: i.role as TenantRole,
             expiresAt: toInstant(i.expiresAt, "expiresAt"),
           }),
@@ -415,96 +440,82 @@ export async function drizzleR4ExploreLedger(
       .where(and(...acctConds))
       .orderBy(sql`${ledgerAccounts.code} COLLATE "C" ASC`, asc(ledgerAccounts.id));
 
-    const txConds = [eq(ledgerTransactions.tenantId, input.tenantId)];
-    if (input.searchQuery !== undefined && input.searchQuery.trim() !== "") {
-      txConds.push(
-        sql`${ledgerTransactions.id} = ANY(ARRAY(SELECT id FROM app.search_ledger_transaction_ids(${input.searchQuery.trim()}::text, 500::int)))`,
-      );
-    }
-    if (input.accountId !== undefined || input.currency !== undefined) {
-      const subConds = [
-        sql`le.tenant_id = ${ledgerTransactions.tenantId}`,
-        sql`le.transaction_id = ${ledgerTransactions.id}`,
-      ];
-      if (input.accountId !== undefined)
-        subConds.push(sql`le.account_id = ${input.accountId}::uuid`);
-      if (input.currency !== undefined) subConds.push(sql`le.currency = ${input.currency}::text`);
-      txConds.push(
-        sql`EXISTS (SELECT 1 FROM public.ledger_entries le WHERE ${sql.join(subConds, sql` AND `)})`,
-      );
-    }
-    if (input.cursor !== undefined) {
-      txConds.push(
-        sql`(${ledgerTransactions.createdAt}, ${ledgerTransactions.id}) < (${input.cursor.createdAt}::timestamptz, ${input.cursor.id}::uuid)`,
-      );
-    }
-
     ctx.countBodyQuery();
-    const txRows = await ctx.db
-      .select({
-        id: ledgerTransactions.id,
-        description: ledgerTransactions.description,
-        externalRef: ledgerTransactions.externalRef,
-        entryCount: ledgerTransactions.entryCount,
-        reversesTxId: ledgerTransactions.reversesTxId,
-        createdAt: sql<string>`app.canonical_instant(${ledgerTransactions.createdAt})`,
-      })
-      .from(ledgerTransactions)
-      .where(and(...txConds))
-      .orderBy(desc(ledgerTransactions.createdAt), desc(ledgerTransactions.id))
-      .limit(input.limit + 1);
+    const txRows = await ctx.db.query.ledgerTransactions.findMany({
+      where: (t, { and: rqbAnd, eq: rqbEq, sql: rqbSql }) => {
+        const txConds = [rqbEq(t.tenantId, input.tenantId)];
+        if (input.searchQuery !== undefined && input.searchQuery.trim() !== "") {
+          txConds.push(
+            rqbSql`${t.id} = ANY(ARRAY(SELECT id FROM app.search_ledger_transaction_ids(${input.searchQuery.trim()}::text, 500::int)))`,
+          );
+        }
+        if (input.accountId !== undefined || input.currency !== undefined) {
+          const subConds = [
+            rqbSql`le.tenant_id = ${t.tenantId}`,
+            rqbSql`le.transaction_id = ${t.id}`,
+          ];
+          if (input.accountId !== undefined) {
+            subConds.push(rqbSql`le.account_id = ${input.accountId}::uuid`);
+          }
+          if (input.currency !== undefined) {
+            subConds.push(rqbSql`le.currency = ${input.currency}::text`);
+          }
+          txConds.push(
+            rqbSql`EXISTS (SELECT 1 FROM public.ledger_entries le WHERE ${rqbSql.join(subConds, rqbSql` AND `)})`,
+          );
+        }
+        if (input.cursor !== undefined) {
+          txConds.push(
+            rqbSql`(${t.createdAt}, ${t.id}) < (${input.cursor.createdAt}::timestamptz, ${input.cursor.id}::uuid)`,
+          );
+        }
+        return rqbAnd(...txConds);
+      },
+      columns: {
+        id: true,
+        description: true,
+        externalRef: true,
+        entryCount: true,
+        reversesTxId: true,
+      },
+      extras: (cols, { sql: rqbSql }) => ({
+        createdAt: rqbSql<string>`app.canonical_instant(${cols.createdAt})`.as("tx_created_at_iso"),
+      }),
+      orderBy: (t, { desc: rqbDesc }) => [rqbDesc(t.createdAt), rqbDesc(t.id)],
+      limit: input.limit + 1,
+      with: {
+        entries: {
+          columns: {
+            id: true,
+            accountId: true,
+            currency: true,
+          },
+          // Cast int8 to `::text` inside nested `json_build_array` to avoid JSON.parse loss > 2^53 - 1.
+          extras: (cols, { sql: rqbSql }) => ({
+            amountMinor: rqbSql<string>`${cols.amountMinor}::text`.as("amount_minor_text"),
+          }),
+          orderBy: (t, { asc: rqbAsc }) => [rqbAsc(t.id)],
+          with: {
+            account: {
+              columns: {
+                code: true,
+                name: true,
+              },
+              extras: (cols, { sql: rqbSql }) => ({
+                archivedAt: rqbSql<
+                  string | null
+                >`CASE WHEN ${cols.archivedAt} IS NULL THEN NULL ELSE app.canonical_instant(${cols.archivedAt}) END`.as(
+                  "account_archived_at_iso",
+                ),
+              }),
+            },
+          },
+        },
+      },
+    });
 
     const hasMore = txRows.length > input.limit;
     const pageRows = hasMore ? txRows.slice(0, input.limit) : txRows;
-    const txIds = pageRows.map((t) => t.id);
-
-    const entriesByTx = new Map<string, LedgerEntryView[]>();
-    if (txIds.length > 0) {
-      ctx.countBodyQuery();
-      const entRows = await ctx.db
-        .select({
-          id: ledgerEntries.id,
-          transactionId: ledgerEntries.transactionId,
-          accountId: ledgerEntries.accountId,
-          accountCode: ledgerAccounts.code,
-          accountName: ledgerAccounts.name,
-          accountArchivedAt: sql<
-            string | null
-          >`CASE WHEN ${ledgerAccounts.archivedAt} IS NULL THEN NULL ELSE app.canonical_instant(${ledgerAccounts.archivedAt}) END`,
-          amountMinor: ledgerEntries.amountMinor,
-          currency: ledgerEntries.currency,
-        })
-        .from(ledgerEntries)
-        .innerJoin(
-          ledgerAccounts,
-          and(
-            eq(ledgerAccounts.tenantId, ledgerEntries.tenantId),
-            eq(ledgerAccounts.id, ledgerEntries.accountId),
-          ),
-        )
-        .where(
-          and(
-            eq(ledgerEntries.tenantId, input.tenantId),
-            inArray(ledgerEntries.transactionId, txIds),
-          ),
-        )
-        .orderBy(asc(ledgerEntries.id));
-
-      for (const e of entRows) {
-        const list = entriesByTx.get(e.transactionId) ?? [];
-        list.push({
-          id: e.id,
-          accountId: e.accountId,
-          accountCode: e.accountCode,
-          accountName: e.accountName,
-          accountArchivedAt:
-            e.accountArchivedAt === null ? null : toInstant(e.accountArchivedAt, "archivedAt"),
-          amountMinor: toBigInt(e.amountMinor, "amountMinor"),
-          currency: e.currency,
-        });
-        entriesByTx.set(e.transactionId, list);
-      }
-    }
 
     const transactions: LedgerTransactionView[] = pageRows.map((t) => ({
       id: t.id,
@@ -513,7 +524,18 @@ export async function drizzleR4ExploreLedger(
       entryCount: Number(t.entryCount),
       reversesTxId: t.reversesTxId,
       createdAt: toInstant(t.createdAt, "tx.createdAt"),
-      entries: entriesByTx.get(t.id) ?? [],
+      entries: t.entries.map(
+        (e): LedgerEntryView => ({
+          id: e.id,
+          accountId: e.accountId,
+          accountCode: e.account.code,
+          accountName: e.account.name,
+          accountArchivedAt:
+            e.account.archivedAt === null ? null : toInstant(e.account.archivedAt, "archivedAt"),
+          amountMinor: toBigInt(e.amountMinor, "amountMinor"),
+          currency: e.currency,
+        }),
+      ),
     }));
     const last = transactions[transactions.length - 1];
 
@@ -586,36 +608,38 @@ export async function drizzleR5TenantSystemOverview(
       if (auditId === undefined) return { status: "failed", reason: { kind: "NotFound" } };
 
       ctx.countBodyQuery();
-      const tRows = await ctx.db
-        .select({
-          id: tenants.id,
-          name: tenants.name,
-          ownerCount: tenants.ownerCount,
-        })
-        .from(tenants)
-        .where(eq(tenants.id, input.tenantId))
-        .limit(1);
-      const t = tRows[0];
+      const t = await ctx.db.query.tenants.findFirst({
+        where: (tbl, { eq: rqbEq }) => rqbEq(tbl.id, input.tenantId),
+        columns: {
+          id: true,
+          name: true,
+          ownerCount: true,
+        },
+        extras: (cols, { sql: rqbSql }) => ({
+          memberCount: rqbSql<string>`(
+            SELECT pg_catalog.count(*)::text
+              FROM public.tenant_members tm
+             WHERE tm.tenant_id = ${cols.id}
+          )`.as("member_count"),
+        }),
+        with: {
+          systemAccessLogs: {
+            columns: {
+              id: true,
+              actor: true,
+              reason: true,
+            },
+            extras: (cols, { sql: rqbSql }) => ({
+              enteredAt: rqbSql<string>`app.canonical_instant(${cols.enteredAt})`.as(
+                "entered_at_iso",
+              ),
+            }),
+            orderBy: (tbl, { desc: rqbDesc }) => [rqbDesc(tbl.enteredAt), rqbDesc(tbl.id)],
+            limit: 10,
+          },
+        },
+      });
       if (t === undefined) return { status: "failed", reason: { kind: "NotFound" } };
-
-      ctx.countBodyQuery();
-      const mCountRows = await ctx.db
-        .select({ cnt: sql<string>`pg_catalog.count(*)::text` })
-        .from(tenantMembers)
-        .where(eq(tenantMembers.tenantId, input.tenantId));
-
-      ctx.countBodyQuery();
-      const logRows = await ctx.db
-        .select({
-          id: systemAccessLog.id,
-          actor: systemAccessLog.actor,
-          reason: systemAccessLog.reason,
-          enteredAt: sql<string>`app.canonical_instant(${systemAccessLog.enteredAt})`,
-        })
-        .from(systemAccessLog)
-        .where(eq(systemAccessLog.tenantId, input.tenantId))
-        .orderBy(desc(systemAccessLog.enteredAt), desc(systemAccessLog.id))
-        .limit(10);
 
       return {
         status: "ok",
@@ -624,8 +648,8 @@ export async function drizzleR5TenantSystemOverview(
           tenantId: t.id,
           tenantName: t.name,
           ownerCount: Number(t.ownerCount),
-          memberCount: Number.parseInt(mCountRows[0]?.cnt ?? "0", 10),
-          recentAuditEntries: logRows.map(
+          memberCount: Number.parseInt(t.memberCount, 10),
+          recentAuditEntries: t.systemAccessLogs.map(
             (l): SystemAccessLogEntry => ({
               id: l.id,
               actor: l.actor,

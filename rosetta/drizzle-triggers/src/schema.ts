@@ -4,6 +4,7 @@
  * catalog meta-tests, sharing the exact same SQL migrations `0001`–`0004`).
  */
 
+import { relations } from "drizzle-orm";
 import {
   bigint,
   integer,
@@ -257,6 +258,103 @@ export const systemAccessLog = pgTable(
   (t) => [primaryKey({ columns: [t.tenantId, t.id] })],
 );
 
+export const usersRelations = relations(users, ({ many }) => ({
+  memberships: many(tenantMembers),
+  invitations: many(tenantInvitations),
+}));
+
+export const tenantsRelations = relations(tenants, ({ many }) => ({
+  memberships: many(tenantMembers),
+  invitations: many(tenantInvitations),
+  systemAccessLogs: many(systemAccessLog),
+}));
+
+export const tenantMembersRelations = relations(tenantMembers, ({ one }) => ({
+  user: one(users, {
+    fields: [tenantMembers.userId],
+    references: [users.id],
+  }),
+  tenant: one(tenants, {
+    fields: [tenantMembers.tenantId],
+    references: [tenants.id],
+  }),
+}));
+
+export const tenantInvitationsRelations = relations(tenantInvitations, ({ one }) => ({
+  user: one(users, {
+    fields: [tenantInvitations.email],
+    references: [users.email],
+  }),
+  tenant: one(tenants, {
+    fields: [tenantInvitations.tenantId],
+    references: [tenants.id],
+  }),
+}));
+
+export const systemAccessLogRelations = relations(systemAccessLog, ({ one }) => ({
+  tenant: one(tenants, {
+    fields: [systemAccessLog.tenantId],
+    references: [tenants.id],
+  }),
+}));
+
+export const ledgerAccountsRelations = relations(ledgerAccounts, ({ many }) => ({
+  entries: many(ledgerEntries),
+}));
+
+export const ledgerTransactionsRelations = relations(ledgerTransactions, ({ many }) => ({
+  entries: many(ledgerEntries),
+}));
+
+export const ledgerEntriesRelations = relations(ledgerEntries, ({ one }) => ({
+  transaction: one(ledgerTransactions, {
+    fields: [ledgerEntries.tenantId, ledgerEntries.transactionId],
+    references: [ledgerTransactions.tenantId, ledgerTransactions.id],
+  }),
+  account: one(ledgerAccounts, {
+    fields: [ledgerEntries.tenantId, ledgerEntries.accountId],
+    references: [ledgerAccounts.tenantId, ledgerAccounts.id],
+  }),
+}));
+
+export const proposalsRelations = relations(proposals, ({ many }) => ({
+  lines: many(proposalLines),
+  credits: many(creditAdjustments),
+}));
+
+export const proposalLinesRelations = relations(proposalLines, ({ one }) => ({
+  proposal: one(proposals, {
+    fields: [proposalLines.tenantId, proposalLines.proposalId],
+    references: [proposals.tenantId, proposals.id],
+  }),
+}));
+
+export const creditAdjustmentsRelations = relations(creditAdjustments, ({ one }) => ({
+  proposal: one(proposals, {
+    fields: [creditAdjustments.tenantId, creditAdjustments.proposalId],
+    references: [proposals.tenantId, proposals.id],
+  }),
+  batchItem: one(exportBatchItems, {
+    fields: [creditAdjustments.tenantId, creditAdjustments.id],
+    references: [exportBatchItems.tenantId, exportBatchItems.creditAdjustmentId],
+  }),
+}));
+
+export const exportBatchesRelations = relations(exportBatches, ({ many }) => ({
+  items: many(exportBatchItems),
+}));
+
+export const exportBatchItemsRelations = relations(exportBatchItems, ({ one }) => ({
+  creditAdjustment: one(creditAdjustments, {
+    fields: [exportBatchItems.tenantId, exportBatchItems.creditAdjustmentId],
+    references: [creditAdjustments.tenantId, creditAdjustments.id],
+  }),
+  batch: one(exportBatches, {
+    fields: [exportBatchItems.tenantId, exportBatchItems.exportBatchId],
+    references: [exportBatches.tenantId, exportBatches.id],
+  }),
+}));
+
 export const drizzleSchema = {
   users,
   tenants,
@@ -275,4 +373,17 @@ export const drizzleSchema = {
   outboxMessages,
   webhookEvents,
   systemAccessLog,
+  usersRelations,
+  tenantsRelations,
+  tenantMembersRelations,
+  tenantInvitationsRelations,
+  systemAccessLogRelations,
+  ledgerAccountsRelations,
+  ledgerTransactionsRelations,
+  ledgerEntriesRelations,
+  proposalsRelations,
+  proposalLinesRelations,
+  creditAdjustmentsRelations,
+  exportBatchesRelations,
+  exportBatchItemsRelations,
 };
