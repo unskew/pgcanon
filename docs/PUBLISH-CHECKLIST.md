@@ -100,8 +100,8 @@ These three user-facing packages are **independent entry points**, not a single 
   - Sync `docs/NORTH-STAR.md`, `docs/ONTOLOGY.md`, `docs/ARCHITECTURE-DECISIONS.md`, `docs/HOUSE-STYLE.md`, and `docs/MANAGED-PG-AND-CLI.md`.
 - [x] **Upgrade `consumer-tsconfig.test.ts` to real unpacked tarball verification:**
   - Pack `@pgcanon/{core,tx,verify,pgtest}` with `pnpm pack`, assert transformed `package.json` inside each `.tgz` (no `workspace:`, no `pgcanon-source`, `LICENSE` present, zero `src/` or `*.map` files), extract/install tarballs into an isolated temp project with **zero monorepo symlinks**, run `tsc --noEmit` with both `exactOptionalPropertyTypes: false` and `skipLibCheck: false`, typecheck README snippets, execute ESM imports (including `@pgcanon/verify/cli` and `pgcanon --help`), and verify `pnpm publish --dry-run` (never `npm publish`).
-- [ ] **[Manual pre-publish] Reserve npm names & git remote:**
-  - Configure the canonical git remote (`repository`/`homepage`/`bugs` URLs in manifests), verify ownership of the `@pgcanon` npm org and unscoped `pgcanon` name (to prevent `npx pgcanon` credential-leak hijacking), and publish via `pnpm publish -r` (in dependency order).
+- [x] **Configure canonical git remote & manifest repository URLs:** Created private `unskew/pgcanon` remote (`https://github.com/unskew/pgcanon.git`) and added `repository` (with per-package `directory`), `homepage`, and `bugs` URLs to root and `packages/{core,tx,verify,pgtest}/package.json`.
+- [ ] **[Manual pre-publish] Reserve npm names & publish `0.1.0`:** Sign in via `npm login`, reserve ownership of the `@pgcanon` npm org and unscoped `pgcanon` name (both currently `404` / unclaimed — prevents `npx pgcanon` credential-leak hijacking), and publish via `pnpm -r --filter '@pgcanon/core' --filter '@pgcanon/pgtest' --filter '@pgcanon/tx' --filter '@pgcanon/verify' publish`.
 
 ---
 

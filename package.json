@@ -3,6 +3,14 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unskew/pgcanon.git"
+  },
+  "homepage": "https://github.com/unskew/pgcanon#readme",
+  "bugs": {
+    "url": "https://github.com/unskew/pgcanon/issues"
+  },
   "packageManager": "pnpm@12.26.0",
   "engines": {
     "node": ">=22.12.0"

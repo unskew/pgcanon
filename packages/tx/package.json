@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unskew/pgcanon.git",
+    "directory": "packages/tx"
+  },
+  "homepage": "https://github.com/unskew/pgcanon/tree/main/packages/tx#readme",
+  "bugs": {
+    "url": "https://github.com/unskew/pgcanon/issues"
+  },
   "description": "Lean Graph-free PostgreSQL 18+ scoped transaction envelope (withScope, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
   "keywords": [
     "postgresql",

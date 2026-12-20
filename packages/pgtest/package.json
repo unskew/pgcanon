@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unskew/pgcanon.git",
+    "directory": "packages/pgtest"
+  },
+  "homepage": "https://github.com/unskew/pgcanon/tree/main/packages/pgtest#readme",
+  "bugs": {
+    "url": "https://github.com/unskew/pgcanon/issues"
+  },
   "description": "Standalone PostgreSQL 18+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
   "keywords": [
     "postgresql",
