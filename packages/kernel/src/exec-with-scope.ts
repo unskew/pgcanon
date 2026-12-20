@@ -25,7 +25,6 @@ import {
   isConnectionLossError,
   isPgCanonInvariantError,
   isPgDatabaseError,
-  isSecurityBreachError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "./errors.js";
@@ -48,7 +47,7 @@ import {
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import { lexSqlSegments } from "./sql-fragment-check.js";
 import { assertOperationLabel, opComment } from "./sql-ident.js";
-import type { ReceiptStoreSpec } from "./types/graph-types.js";
+import type { ReceiptStoreSpec, ScopeKind } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { IdempotencyDescriptor, TransitionIsolation } from "./types/transition-types.js";
 import type { PgInstant, RoundTripMetrics, TransitionFailure } from "./types.js";
@@ -107,18 +106,15 @@ export interface ScopeOutputCodec<TValue, TWire = unknown> {
   fromWire(wire: unknown): TValue;
 }
 
-export interface WithScopeRejection<
-  TGuard extends string = string,
-  _TConstraint extends string = never,
-> {
-  readonly kind: "GuardFailed";
-  readonly guard: TGuard;
-  readonly detail?: string | undefined;
-}
+export type WithScopeFailure<TGuard extends string = string, TConstraint extends string = never> =
+  | Exclude<TransitionFailure<TGuard, TConstraint>, { readonly kind: "Contended" }>
+  | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" | "23505" };
 
 export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   /** Operation label emitted in `/* pgcanon:op=... *\/` SQL comments and optional `application_name`. */
   readonly operation: string;
+  /** Optional allowlist of scope kinds permitted to enter this operation (checked pre-`BEGIN`). */
+  readonly allowedScopes?: readonly ScopeKind[] | undefined;
   /** Transaction isolation level (default: `"READ COMMITTED"`). */
   readonly isolation?: TransitionIsolation | undefined;
   /** Access mode (default: `"READ WRITE"`). */
@@ -194,7 +190,7 @@ export type WithScopeResult<
     }
   | {
       readonly status: "rejected";
-      readonly reason: TransitionFailure<TGuard, TConstraint>;
+      readonly reason: WithScopeFailure<TGuard, TConstraint>;
       readonly metrics: RoundTripMetrics;
     };
 
@@ -255,7 +251,7 @@ function actorRoleSatisfiesRoles(
   actorRole: string | undefined,
 ): boolean {
   if (requiredRoles === undefined || requiredRoles.length === 0) return true;
-  if (scopeKind !== "tenant") return true;
+  if (scopeKind !== "tenant") return false;
   return actorRole !== undefined && requiredRoles.includes(actorRole);
 }
 
@@ -340,7 +336,7 @@ function toReceiptDescriptor(
 }
 
 function checkForbiddenStatementHead(words: readonly string[], operation: string): void {
-  const [w0, w1, w2, w3] = words;
+  const [w0, w1, w2, w3, w4] = words;
   if (w0 === undefined) return;
 
   const reject = (stmt: string): never => {
@@ -354,28 +350,40 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
     );
   };
 
-  if (w0 === "BEGIN") reject("BEGIN");
-  if (w0 === "START" && w1 === "TRANSACTION") reject("START TRANSACTION");
-  if (w0 === "COMMIT") reject("COMMIT");
-  if (w0 === "END") reject("END");
-  if (w0 === "ROLLBACK") {
+  if (w0 === "begin") reject("BEGIN");
+  if (w0 === "start" && w1 === "transaction") reject("START TRANSACTION");
+  if (w0 === "commit") reject("COMMIT");
+  if (w0 === "end") reject("END");
+  if (w0 === "abort") reject("ABORT");
+  if (w0 === "rollback") {
     const isSavepointRollback =
-      w1 === "TO" || ((w1 === "WORK" || w1 === "TRANSACTION") && w2 === "TO");
+      w1 === "to" || ((w1 === "work" || w1 === "transaction") && w2 === "to");
     if (!isSavepointRollback) reject("ROLLBACK");
   }
-  if (w0 === "PREPARE" && w1 === "TRANSACTION") reject("PREPARE TRANSACTION");
-  if (w0 === "SET") {
-    if (w1 === "ROLE") reject("SET ROLE");
-    if (w1 === "LOCAL" && w2 === "ROLE") reject("SET LOCAL ROLE");
-    if (w1 === "SESSION" && w2 === "ROLE") reject("SET SESSION ROLE");
-    if (w1 === "SESSION" && w2 === "AUTHORIZATION") reject("SET SESSION AUTHORIZATION");
-    if (w1 === "LOCAL" && w2 === "SESSION" && w3 === "AUTHORIZATION") {
+  if (w0 === "prepare" && w1 === "transaction") reject("PREPARE TRANSACTION");
+  if (w0 === "set") {
+    if (w1 === "role") reject("SET ROLE");
+    if (w1 === "transaction") reject("SET TRANSACTION");
+    if (w1 === "session_authorization") reject("SET SESSION AUTHORIZATION");
+    if (w1 === "local" && w2 === "role") reject("SET LOCAL ROLE");
+    if (w1 === "local" && w2 === "transaction") reject("SET LOCAL TRANSACTION");
+    if (w1 === "local" && w2 === "session_authorization") reject("SET LOCAL SESSION AUTHORIZATION");
+    if (w1 === "session" && w2 === "role") reject("SET SESSION ROLE");
+    if (w1 === "session" && w2 === "transaction") reject("SET SESSION TRANSACTION");
+    if (w1 === "session" && w2 === "session_authorization") reject("SET SESSION AUTHORIZATION");
+    if (w1 === "session" && w2 === "authorization") reject("SET SESSION AUTHORIZATION");
+    if (w1 === "local" && w2 === "session" && w3 === "authorization") {
       reject("SET LOCAL SESSION AUTHORIZATION");
     }
+    if (w1 === "session" && w2 === "characteristics" && w3 === "as" && w4 === "transaction") {
+      reject("SET SESSION CHARACTERISTICS AS TRANSACTION");
+    }
   }
-  if (w0 === "RESET") {
-    if (w1 === "ROLE") reject("RESET ROLE");
-    if (w1 === "SESSION" && w2 === "AUTHORIZATION") reject("RESET SESSION AUTHORIZATION");
+  if (w0 === "reset") {
+    if (w1 === "role") reject("RESET ROLE");
+    if (w1 === "all") reject("RESET ALL");
+    if (w1 === "session_authorization") reject("RESET SESSION AUTHORIZATION");
+    if (w1 === "session" && w2 === "authorization") reject("RESET SESSION AUTHORIZATION");
   }
 }
 
@@ -395,9 +403,20 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
 
   for (const seg of segments) {
     if (seg.kind === "comment") continue;
+    if (seg.kind === "quotedIdent") {
+      // Unquote simple double-quoted identifiers so `SET "role" = ...` and
+      // `RESET "session_authorization"` match the same head checks as unquoted forms.
+      const unquoted = seg.text.slice(1, -1).replaceAll('""', '"');
+      if (words.length < 5) {
+        words.push(
+          /^[A-Za-z_][A-Za-z0-9_$]*$/.test(unquoted) ? unquoted.toLowerCase() : "<non_keyword>",
+        );
+      }
+      continue;
+    }
     if (seg.kind !== "code") {
-      // Non-keyword tokens (string/dollar/quotedIdent) end the leading keyword head.
-      if (words.length < 4) words.push("<NON_KEYWORD>");
+      // Non-keyword tokens (string/dollar) end the leading keyword head.
+      if (words.length < 5) words.push("<non_keyword>");
       continue;
     }
 
@@ -405,10 +424,10 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
     for (let i = 0; i < parts.length; i += 1) {
       if (i > 0) flushStatement();
       const part = parts[i];
-      if (part === undefined || words.length >= 4) continue;
+      if (part === undefined || words.length >= 5) continue;
       for (const match of part.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
-        words.push(match[0].toUpperCase());
-        if (words.length >= 4) break;
+        words.push(match[0].toLowerCase());
+        if (words.length >= 5) break;
       }
     }
   }
@@ -471,6 +490,9 @@ function createGuardedConnection(
     }
   };
 
+  const rawFn = conn.queryRaw;
+  const pipelineFn = conn.pipeline;
+
   const guarded: PgConnection = {
     query<TRow = Record<string, unknown>>(
       sql: string,
@@ -482,7 +504,7 @@ function createGuardedConnection(
           operation,
           label: `${operation}.body`,
           sql,
-          redactedParams: params ?? [],
+          redactedParams: (params ?? []).map(() => "[REDACTED]"),
           phase: "body",
         });
         onBodyQuery();
@@ -494,26 +516,19 @@ function createGuardedConnection(
         }
       });
     },
-    ...(conn.queryRaw !== undefined
+    ...(rawFn !== undefined
       ? {
           queryRaw<TRow = unknown>(
             config: PgRawQueryConfig,
             params?: readonly unknown[],
           ): Promise<PgRawQueryResult<TRow>> {
-            const rawFn = conn.queryRaw;
-            if (rawFn === undefined) {
-              throw new PgCanonInvariantError(
-                "PGCANON_RAW_QUERY_UNSUPPORTED",
-                `Operation "${operation}" expected queryRaw on underlying PgConnection`,
-              );
-            }
             return track("tx.queryRaw", async () => {
               assertNoTxOrRoleControl(config.text, operation);
               onTrace?.({
                 operation,
                 label: `${operation}.body`,
                 sql: config.text,
-                redactedParams: params ?? config.values ?? [],
+                redactedParams: (params ?? config.values ?? []).map(() => "[REDACTED]"),
                 phase: "body",
               });
               onBodyQuery();
@@ -527,16 +542,9 @@ function createGuardedConnection(
           },
         }
       : {}),
-    ...(conn.pipeline !== undefined
+    ...(pipelineFn !== undefined
       ? {
           pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
-            const pipelineFn = conn.pipeline;
-            if (pipelineFn === undefined) {
-              throw new PgCanonInvariantError(
-                "PGCANON_PIPELINE_UNSUPPORTED",
-                `Operation "${operation}" expected pipeline on underlying PgConnection`,
-              );
-            }
             return track("tx.pipeline", async () => {
               for (const stmt of queries) {
                 assertNoTxOrRoleControl(stmt.sql, operation);
@@ -547,7 +555,7 @@ function createGuardedConnection(
                     operation,
                     label: `${operation}.body.pipeline`,
                     sql: stmt.sql,
-                    redactedParams: stmt.params ?? [],
+                    redactedParams: (stmt.params ?? []).map(() => "[REDACTED]"),
                     phase: "body",
                   });
                 }
@@ -600,6 +608,25 @@ export async function withScope<
   const validScope = assertValidScope(scope);
   assertOperationLabel(options.operation);
 
+  if (options.allowedScopes !== undefined && !options.allowedScopes.includes(validScope.kind)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_SCOPE_NOT_ALLOWED",
+      `withScope("${options.operation}") does not allow scope kind "${validScope.kind}" (allowed: ${options.allowedScopes.join(", ")})`,
+    );
+  }
+
+  if (
+    options.requiredRoles !== undefined &&
+    options.requiredRoles.length > 0 &&
+    validScope.kind !== "tenant"
+  ) {
+    return {
+      status: "rejected",
+      reason: { kind: "Forbidden" },
+      metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
+    };
+  }
+
   const effectiveScope = intersectRequiredRoles(validScope, options.requiredRoles);
   if (effectiveScope === null) {
     return {
@@ -626,6 +653,16 @@ export async function withScope<
         `withScope("${options.operation}") cannot use idempotency receipts inside a READ ONLY transaction`,
       );
     }
+    if (isolation === "SERIALIZABLE") {
+      throw new PgCanonInvariantError(
+        "PGCANON_SERIALIZABLE_IDEMPOTENCY_UNSUPPORTED",
+        `withScope("${options.operation}") cannot combine isolation: "SERIALIZABLE" with idempotency receipts`,
+        {
+          remediation:
+            'Use isolation: "READ COMMITTED" for keyed idempotent operations; enterScopeOnConn freezes a SERIALIZABLE snapshot before pg_advisory_xact_lock, making receipt lookup blind to concurrent commits.',
+        },
+      );
+    }
   }
 
   const receiptStore = resolveReceiptStoreSpec(options.receipts);
@@ -648,7 +685,7 @@ export async function withScope<
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
   let commitUncertain = false;
-  let lastContendedCode: "40001" | "40P01" | "55P03" = "40001";
+  let lastContendedCode: "40001" | "40P01" | "55P03" | "23505" = "40001";
 
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
@@ -804,6 +841,9 @@ export async function withScope<
       }
 
       const guard = createGuardedConnection(conn, options.operation, onBody, options.onTrace);
+      let latchedReject:
+        | { readonly guard: string; readonly detail?: string | undefined }
+        | undefined;
       const tx: ScopedTxContext = {
         conn: guard.guarded,
         pgClient: asPgClient(guard.guarded),
@@ -820,6 +860,9 @@ export async function withScope<
         ...(entry.auditId !== undefined ? { auditId: entry.auditId } : {}),
         preview: isPreview,
         reject<TRejectGuard extends string>(guardCode: TRejectGuard, detail?: string): never {
+          if (latchedReject === undefined) {
+            latchedReject = { guard: guardCode, detail };
+          }
           throw new WithScopeRejectSignal(guardCode, detail);
         },
       };
@@ -829,16 +872,25 @@ export async function withScope<
         const remaining = guard.getInFlightCount();
         if (remaining > 0) {
           const settled = await guard.drainPending();
+          let drainedBreach: PgCanonInvariantError | undefined;
           for (const item of settled) {
             if (item.status === "rejected") {
-              if (
-                isSecurityBreachError(item.reason) ||
+              const maybeBreach = securityBreachToThrow(item.reason);
+              if (maybeBreach !== undefined) {
+                destroyOnRelease = true;
+                drainedBreach ??= maybeBreach;
+              } else if (
                 isConnectionLossError(item.reason) ||
                 (isPgDatabaseError(item.reason) && FATAL_TIMEOUT_CODES.has(item.reason.code ?? ""))
               ) {
                 destroyOnRelease = true;
               }
             }
+          }
+          const breach = drainedBreach ?? guard.getFatalBreach();
+          if (breach !== undefined) {
+            destroyOnRelease = true;
+            throw breach;
           }
           throw new PgCanonInvariantError(
             "PGCANON_UNAWAITED_EFFECT",
@@ -868,21 +920,30 @@ export async function withScope<
         }
       }
 
+      if (rejectedSignal === undefined && latchedReject !== undefined) {
+        rejectedSignal = new WithScopeRejectSignal(latchedReject.guard, latchedReject.detail);
+      }
+
       if (rejectedSignal !== undefined) {
         await rollbackQuietly(conn, `${options.operation}.reject_rollback`);
         txOpen = false;
         return {
           status: "rejected",
-          reason: {
-            kind: "GuardFailed",
-            guard: rejectedSignal.guard as TGuard,
-            ...(rejectedSignal.detail !== undefined ? { detail: rejectedSignal.detail } : {}),
-          },
+          reason: commitUncertain
+            ? { kind: "CommitUnknown" }
+            : {
+                kind: "GuardFailed",
+                guard: rejectedSignal.guard as TGuard,
+                ...(rejectedSignal.detail !== undefined ? { detail: rejectedSignal.detail } : {}),
+              },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
 
       if (isPreview) {
+        if (options.output !== undefined) {
+          options.output.toWire(value);
+        }
         const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
         traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
         onEnvelope();
@@ -926,6 +987,28 @@ export async function withScope<
         destroyOnRelease = true;
         txOpen = false;
         throw breach;
+      }
+
+      // Check kernel invariant errors BEFORE connection-loss / PG SQLSTATE inspection
+      // so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors) can never
+      // be masked or retried via its `.cause`.
+      const invariant = findInCauseChain(error, (e) =>
+        isPgCanonInvariantError(e) ? e : undefined,
+      );
+      if (invariant !== undefined) {
+        if (txOpen && conn !== undefined) {
+          if (destroyOnRelease) {
+            txOpen = false;
+          } else {
+            try {
+              await rollbackQuietly(conn, `${options.operation}.error_rollback`);
+            } catch {
+              destroyOnRelease = true;
+            }
+            txOpen = false;
+          }
+        }
+        throw invariant;
       }
 
       if (conn === undefined) {
@@ -975,28 +1058,66 @@ export async function withScope<
 
       const pgError = findInCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined));
 
-      if (txOpen) {
-        try {
-          if (pgError === undefined || !FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
-            await rollbackQuietly(conn, `${options.operation}.error_rollback`);
-          } else {
-            destroyOnRelease = true;
+      if (commitSent) {
+        if (pgError === undefined) {
+          commitUncertain = true;
+          destroyOnRelease = true;
+          txOpen = false;
+          if (isKeyedIdempotent && attempt < maxRetries) {
+            await sleepRetryBackoff(attempt);
+            continue;
           }
-        } catch {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        // PostgreSQL already aborted/rolled back a COMMIT that returned a SQLSTATE error.
+        if (FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
           destroyOnRelease = true;
         }
         txOpen = false;
       }
 
-      if (pgError !== undefined) {
+      if (txOpen) {
         if (
-          pgError.code === "23505" &&
-          pgError.constraint === receiptStore.uniqueConstraint &&
-          attempt < maxRetries
+          destroyOnRelease ||
+          (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? ""))
         ) {
-          lastContendedCode = "40001";
-          await sleepRetryBackoff(attempt);
-          continue;
+          destroyOnRelease = true;
+        } else {
+          try {
+            await rollbackQuietly(conn, `${options.operation}.error_rollback`);
+          } catch {
+            destroyOnRelease = true;
+          }
+        }
+        txOpen = false;
+      }
+
+      if (pgError !== undefined) {
+        if (pgError.code === "23505" && pgError.constraint === receiptStore.uniqueConstraint) {
+          lastContendedCode = "23505";
+          if (attempt < maxRetries) {
+            await sleepRetryBackoff(attempt);
+            continue;
+          }
+          const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
+          if (mapped !== undefined) {
+            return {
+              status: "rejected",
+              reason: commitUncertain ? { kind: "CommitUnknown" } : mapped,
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+          return {
+            status: "rejected",
+            reason: commitUncertain
+              ? { kind: "CommitUnknown" }
+              : { kind: "Contended", code: "23505" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
         }
         if (pgError.code === "40001" || pgError.code === "40P01" || pgError.code === "55P03") {
           lastContendedCode = pgError.code;
@@ -1013,21 +1134,14 @@ export async function withScope<
               mapped.kind === "TimedOut" ||
               mapped.kind === "ConnectionLost" ||
               mapped.kind === "NotFound" ||
-              mapped.kind === "Forbidden");
+              mapped.kind === "Forbidden" ||
+              mapped.kind === "ConstraintViolation");
           return {
             status: "rejected",
             reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-      }
-
-      // Unwrap kernel invariant errors wrapped by ORMs (e.g. DrizzleQueryError.cause).
-      const invariant = findInCauseChain(error, (e) =>
-        isPgCanonInvariantError(e) ? e : undefined,
-      );
-      if (invariant !== undefined) {
-        throw invariant;
       }
 
       throw error;

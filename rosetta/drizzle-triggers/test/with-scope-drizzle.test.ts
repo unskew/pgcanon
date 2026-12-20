@@ -18,6 +18,7 @@ import {
   mintUuidV7,
   outputShape,
   type PgDriver,
+  type ReadTraceEvent,
   withScope,
 } from "@pgcanon/kernel/tx";
 import { eq, sql } from "drizzle-orm";
@@ -403,6 +404,60 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
         ),
       "PGCANON_TX_CONTROL_FORBIDDEN",
     );
+
+    // Real Drizzle `db.execute(sql`ABORT`)` and quoted `SET "role"` are blocked.
+    await expectInvariantCode(
+      () =>
+        withScope(
+          h.web,
+          asTenant(h.acmeId, h.aliceId),
+          { operation: "drizzle.block_abort" },
+          async (tx) => {
+            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            await db.execute(sql`ABORT`);
+          },
+        ),
+      "PGCANON_TX_CONTROL_FORBIDDEN",
+    );
+    await expectInvariantCode(
+      () =>
+        withScope(
+          h.web,
+          asTenant(h.acmeId, h.aliceId),
+          { operation: "drizzle.block_quoted_role" },
+          async (tx) => {
+            const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+            await db.execute(sql`SET "role" = 'postgres'`);
+          },
+        ),
+      "PGCANON_TX_CONTROL_FORBIDDEN",
+    );
+
+    // onTrace redacts Drizzle query parameters so secrets never leak.
+    const traces: ReadTraceEvent[] = [];
+    const secretTitle = "super-secret-drizzle-param";
+    await withScope(
+      h.web,
+      asTenant(h.acmeId, h.aliceId),
+      {
+        operation: "drizzle.redact_trace",
+        accessMode: "READ ONLY",
+        onTrace: (e) => traces.push(e),
+      },
+      async (tx) => {
+        const db = drizzle(tx.pgClient as never, { schema: drizzleSchema });
+        return await db
+          .select({ id: drizzleSchema.proposals.id })
+          .from(drizzleSchema.proposals)
+          .where(eq(drizzleSchema.proposals.title, secretTitle));
+      },
+    );
+    const bodyTraces = traces.filter((t) => t.phase === "body");
+    expect(bodyTraces.length).toBeGreaterThan(0);
+    for (const evt of bodyTraces) {
+      expect(evt.redactedParams.every((p) => p === "[REDACTED]")).toBe(true);
+      expect(JSON.stringify(evt.redactedParams)).not.toContain(secretTitle);
+    }
 
     // Real Drizzle `db.transaction(...)` (issues BEGIN) is blocked.
     await expectInvariantCode(

@@ -102,8 +102,8 @@ export { apply, atomic, can, canApply, preview, unsafeSql } from "./exec-transit
 export type {
   ScopedTxContext,
   ScopeOutputCodec,
+  WithScopeFailure,
   WithScopeOptions,
-  WithScopeRejection,
   WithScopeResult,
 } from "./exec-with-scope.js";
 export { withScope } from "./exec-with-scope.js";

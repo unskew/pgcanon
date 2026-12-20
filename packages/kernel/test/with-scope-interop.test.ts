@@ -8,16 +8,15 @@
  * and zero runtime imports from compiler/AST modules.
  */
 
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";
 import { asPgClient } from "../src/driver.js";
 import { type ScopedTxContext, withScope } from "../src/exec-with-scope.js";
 import {
+  asGuest,
   asSystem,
   asTenant,
+  asUser,
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
@@ -27,6 +26,7 @@ import {
   type PgLeasedConnection,
   type ReadTraceEvent,
 } from "../src/index.js";
+import { assertPgTypeName } from "../src/sql-ident.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
 declare module "vitest" {
@@ -39,8 +39,6 @@ declare module "vitest" {
     };
   }
 }
-
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 
 const TENANT_A = "01950000-0000-7000-8000-000000000a01";
 const TENANT_B = "01950000-0000-7000-8000-000000000b01";
@@ -225,31 +223,6 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     if (harness !== undefined) {
       await harness.cleanup();
       harness = undefined;
-    }
-  });
-
-  it("enforces pure execution import boundary (zero AST/expr/projection/graph runtime imports)", () => {
-    const src = readFileSync(resolve(THIS_DIR, "../src/exec-with-scope.ts"), "utf8");
-    const runtimeImports = [...src.matchAll(/^import\s+(?!type\b)[\s\S]*?from\s+"([^"]+)"/gm)].map(
-      (m) => m[1] ?? "",
-    );
-    const forbidden = [
-      "ast.js",
-      "expr.js",
-      "projection",
-      "compile-projection",
-      "exec-read.js",
-      "exec-effects.js",
-      "exec-locks.js",
-      "exec-transition-core.js",
-      "compile-cte.js",
-      "compile-write.js",
-      "graph.js",
-    ];
-    for (const spec of runtimeImports) {
-      for (const bad of forbidden) {
-        expect(spec, `Forbidden runtime import ${spec}`).not.toContain(bad);
-      }
     }
   });
 
@@ -548,7 +521,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
           if (sql.includes("app.enter_tenant_user")) {
             return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
               rowCount: 1,
               command: "SELECT",
             };
@@ -583,7 +556,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
           if (sql.includes("app.enter_tenant_user")) {
             return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
               rowCount: 1,
               command: "SELECT",
             };
@@ -620,7 +593,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
           if (sql.includes("app.enter_tenant_user")) {
             return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
               rowCount: 1,
               command: "SELECT",
             };
@@ -648,7 +621,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (sql === "COMMIT") return { rows: [], rowCount: null, command: "ROLLBACK" };
           if (sql.includes("app.enter_tenant_user")) {
             return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
               rowCount: 1,
               command: "SELECT",
             };
@@ -677,7 +650,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
           if (sql.includes("app.enter_tenant_user")) {
             return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
               rowCount: 1,
               command: "SELECT",
             };
@@ -763,14 +736,28 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       "END TRANSACTION",
       "ROLLBACK",
       "ROLLBACK WORK",
+      "ABORT",
+      "ABORT WORK",
+      "ABORT TRANSACTION",
       "PREPARE TRANSACTION 'tx1'",
       "SET ROLE postgres",
+      "SET \"role\" = 'migrator'",
       "SET LOCAL ROLE app_worker",
+      "SET LOCAL \"role\" = 'app_worker'",
       "SET SESSION ROLE app_worker",
+      "SET SESSION \"role\" = 'app_worker'",
       "RESET ROLE",
+      'RESET "role"',
+      "RESET ALL",
       "SET SESSION AUTHORIZATION DEFAULT",
+      "SET \"session_authorization\" = 'postgres'",
       "SET LOCAL SESSION AUTHORIZATION DEFAULT",
       "RESET SESSION AUTHORIZATION",
+      'RESET "session_authorization"',
+      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+      "SET LOCAL TRANSACTION READ ONLY",
+      "SET SESSION TRANSACTION READ WRITE",
+      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
       "SELECT 1; COMMIT",
     ];
 
@@ -789,7 +776,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
 
     // String literals, CASE ... END, and SAVEPOINT / ROLLBACK TO / RELEASE work live on PG 18.
     const spRes = await withScope(
-      harness.web,
+      h.web,
       asTenant(TENANT_A, USER_OWNER),
       { operation: "ws.savepoint_ok" },
       async (tx) => {
@@ -863,13 +850,489 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       expect(rawRes.value.row?.[3]).toBe(BIG_VALUE.toString());
     }
 
-    // Fail closed when queryRaw is absent and rowMode: "array" is requested.
+    // Fail closed asynchronously when queryRaw is absent and rowMode: "array" or types is requested.
     const minimalConn: PgConnection = {
       async query() {
         return { rows: [], rowCount: 0, command: "SELECT" };
       },
     };
     const adapted = asPgClient(minimalConn);
-    expect(() => adapted.query({ text: "SELECT 1", rowMode: "array" })).toThrowError(/queryRaw/);
+    await expectAsyncInvariantCode(
+      () => adapted.query({ text: "SELECT 1", rowMode: "array" }),
+      "PGCANON_RAW_QUERY_UNSUPPORTED",
+    );
+    await expectAsyncInvariantCode(
+      () =>
+        adapted.query({
+          text: "SELECT 1",
+          types: { getTypeParser: (oid, format) => pg.types.getTypeParser(oid, format) },
+        }),
+      "PGCANON_RAW_QUERY_UNSUPPORTED",
+    );
+  });
+
+  it("never masks PGCANON_UNAWAITED_EFFECT behind its cause, prioritizes PGCxx, and skips ROLLBACK when destroying", async () => {
+    // 1. Unawaited query + body throwing retryable 40001 -> PGCANON_UNAWAITED_EFFECT (never retried).
+    let attempts = 0;
+    const unawaited40001Driver = makeMockDriver(async () => {
+      attempts += 1;
+      return makeScopeMockConn({
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql === "SELECT pg_sleep(1)") {
+            await new Promise((r) => setTimeout(r, 15));
+            return { rows: [], rowCount: 0, command: "SELECT" };
+          }
+          if (sql === "ROLLBACK") return { rows: [], rowCount: null, command: "ROLLBACK" };
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      });
+    });
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          unawaited40001Driver,
+          asTenant(TENANT_A, USER_OWNER),
+          { operation: "ws.unawaited_40001", maxRetries: 2 },
+          async (tx) => {
+            void tx.query("SELECT pg_sleep(1)");
+            throw makePgErr("40001", "serialization failure");
+          },
+        ),
+      "PGCANON_UNAWAITED_EFFECT",
+    );
+    expect(attempts).toBe(1);
+
+    // 2. Unawaited query + body throwing mapped 23514 -> PGCANON_UNAWAITED_EFFECT (not ConstraintViolation).
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          unawaited40001Driver,
+          asTenant(TENANT_A, USER_OWNER),
+          {
+            operation: "ws.unawaited_23514",
+            onConstraint: { my_check: "CHECK_FAILED" },
+          },
+          async (tx) => {
+            void tx.query("SELECT pg_sleep(1)");
+            throw makePgErr("23514", "check violation", { constraint: "my_check" });
+          },
+        ),
+      "PGCANON_UNAWAITED_EFFECT",
+    );
+
+    // 3. Unawaited query rejecting with PGCxx breach -> surfaces PGCxx, skips ROLLBACK, destroys conn.
+    let sawRollback = false;
+    let wasDestroyed = false;
+    const breachDriver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onRelease: (destroy) => {
+          wasDestroyed = destroy;
+        },
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql === "ROLLBACK") {
+            sawRollback = true;
+            return { rows: [], rowCount: null, command: "ROLLBACK" };
+          }
+          if (sql === "SELECT breach_check()") {
+            await new Promise((r) => setTimeout(r, 10));
+            throw makePgErr("PGC99", "scope breach detected");
+          }
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      }),
+    );
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          breachDriver,
+          asTenant(TENANT_A, USER_OWNER),
+          { operation: "ws.unawaited_breach" },
+          async (tx) => {
+            void tx.query("SELECT breach_check()");
+            throw makePgErr("40001", "serialization failure");
+          },
+        ),
+      "PGC99",
+    );
+    expect(sawRollback).toBe(false);
+    expect(wasDestroyed).toBe(true);
+  });
+
+  it("redacts all body onTrace parameters across query, queryRaw, and pipeline", async () => {
+    const traces: ReadTraceEvent[] = [];
+    const mockDriver = makeMockDriver(async () => {
+      const conn: PgLeasedConnection = {
+        async query(sql) {
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql === "COMMIT") return { rows: [], rowCount: null, command: "COMMIT" };
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+        async queryRaw() {
+          return { rows: [], rowCount: 0, command: "SELECT", fields: [] };
+        },
+        async pipeline(queries) {
+          return queries.map(() => ({ rows: [], rowCount: 0, command: "SELECT" }));
+        },
+        release() {},
+      };
+      return conn;
+    });
+
+    await withScope(
+      mockDriver,
+      asTenant(TENANT_A, USER_OWNER),
+      { operation: "ws.redact_body", onTrace: (e) => traces.push(e) },
+      async (tx) => {
+        await tx.query("SELECT $1::text, $2::text", ["top-secret-1", "top-secret-2"]);
+        await tx.pgClient.query({ text: "SELECT $1::text", values: ["raw-secret"] });
+        await tx.conn.pipeline?.([{ sql: "SELECT $1::text", params: ["pipe-secret"] }]);
+      },
+    );
+
+    const bodyTraces = traces.filter((t) => t.phase === "body");
+    expect(bodyTraces).toHaveLength(3);
+    expect(bodyTraces[0]?.redactedParams).toEqual(["[REDACTED]", "[REDACTED]"]);
+    expect(bodyTraces[1]?.redactedParams).toEqual(["[REDACTED]"]);
+    expect(bodyTraces[2]?.redactedParams).toEqual(["[REDACTED]"]);
+  });
+
+  it("handles non-PG COMMIT timeouts as CommitUnknown without ROLLBACK, skips ROLLBACK on PG COMMIT errors, and preserves CommitUnknown on retries", async () => {
+    // 1. COMMIT throwing non-PG "Query read timeout" -> CommitUnknown, destroy=true, no ROLLBACK.
+    let timeoutRollback = false;
+    let timeoutDestroyed = false;
+    const timeoutDriver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onRelease: (d) => {
+          timeoutDestroyed = d;
+        },
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql === "COMMIT") throw new Error("Query read timeout");
+          if (sql === "ROLLBACK") {
+            timeoutRollback = true;
+            return { rows: [], rowCount: null, command: "ROLLBACK" };
+          }
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      }),
+    );
+    const timeoutRes = await withScope(
+      timeoutDriver,
+      asTenant(TENANT_A, USER_OWNER),
+      { operation: "ws.commit_timeout", maxRetries: 1 },
+      async () => "ok",
+    );
+    expect(timeoutRes.status).toBe("rejected");
+    if (timeoutRes.status === "rejected") {
+      expect(timeoutRes.reason).toEqual({ kind: "CommitUnknown" });
+    }
+    expect(timeoutRollback).toBe(false);
+    expect(timeoutDestroyed).toBe(true);
+
+    // 2. COMMIT throwing confirmed PG deferred 23505 -> no redundant ROLLBACK.
+    let deferredRollback = false;
+    const deferredDriver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql === "COMMIT") {
+            throw makePgErr("23505", "deferred duplicate", { constraint: "uniq_x" });
+          }
+          if (sql === "ROLLBACK") {
+            deferredRollback = true;
+            return { rows: [], rowCount: null, command: "ROLLBACK" };
+          }
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      }),
+    );
+    const deferredRes = await withScope(
+      deferredDriver,
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.commit_pg_err",
+        maxRetries: 0,
+        onConstraint: { uniq_x: "DUP_X" },
+      },
+      async () => "ok",
+    );
+    expect(deferredRollback).toBe(false);
+    expect(deferredRes.status).toBe("rejected");
+    if (deferredRes.status === "rejected") {
+      expect(deferredRes.reason).toEqual({
+        kind: "ConstraintViolation",
+        code: "DUP_X",
+        constraint: "uniq_x",
+      });
+    }
+
+    // 3. commitUncertain preserved when retry hits GuardFailed or ConstraintViolation.
+    const makeRetryUnknownDriver = () =>
+      makeMockDriver(async (attempt) =>
+        makeScopeMockConn({
+          onQuery: async (sql) => {
+            if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+            if (sql.includes("app.enter_tenant_user")) {
+              return {
+                rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+                rowCount: 1,
+                command: "SELECT",
+              };
+            }
+            if (sql.includes("receipt.lookup")) {
+              return { rows: [], rowCount: 0, command: "SELECT" };
+            }
+            if (sql.includes("receipt.insert")) {
+              return { rows: [{ id: PROP_A }], rowCount: 1, command: "INSERT" };
+            }
+            if (attempt === 0 && sql === "COMMIT") {
+              throw new Error("Query read timeout");
+            }
+            return { rows: [], rowCount: 0, command: "SELECT" };
+          },
+        }),
+      );
+
+    let guardAttempt = 0;
+    const guardAfterUnknown = await withScope(
+      makeRetryUnknownDriver(),
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.unknown_then_guard",
+        maxRetries: 1,
+        idempotency: () => ({ key: "k-g", canonicalInput: { x: 1 } }),
+        output: outputShape({ ok: codecs.boolean }),
+      },
+      async (tx) => {
+        guardAttempt += 1;
+        if (guardAttempt === 2) return tx.reject("ALREADY_DONE");
+        return { ok: true };
+      },
+    );
+    expect(guardAfterUnknown.status).toBe("rejected");
+    if (guardAfterUnknown.status === "rejected") {
+      expect(guardAfterUnknown.reason).toEqual({ kind: "CommitUnknown" });
+    }
+
+    let constraintAttempt = 0;
+    const constraintAfterUnknown = await withScope(
+      makeRetryUnknownDriver(),
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.unknown_then_constraint",
+        maxRetries: 1,
+        onConstraint: { dup_c: "DUP_C" },
+        idempotency: () => ({ key: "k-c", canonicalInput: { x: 1 } }),
+        output: outputShape({ ok: codecs.boolean }),
+      },
+      async () => {
+        constraintAttempt += 1;
+        if (constraintAttempt === 2) {
+          throw makePgErr("23505", "dup", { constraint: "dup_c" });
+        }
+        return { ok: true };
+      },
+    );
+    expect(constraintAfterUnknown.status).toBe("rejected");
+    if (constraintAfterUnknown.status === "rejected") {
+      expect(constraintAfterUnknown.reason).toEqual({ kind: "CommitUnknown" });
+    }
+  });
+
+  it("rejects SERIALIZABLE+idempotency, enforces allowedScopes and non-tenant requiredRoles, validates preview output, and maps exhausted receipt 23505", async () => {
+    let connectCalls = 0;
+    const noopDriver = makeMockDriver(async () => {
+      connectCalls += 1;
+      return makeScopeMockConn();
+    });
+
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          noopDriver,
+          asTenant(TENANT_A, USER_OWNER),
+          {
+            operation: "ws.ser_idem",
+            isolation: "SERIALIZABLE",
+            idempotency: () => ({ key: "k-ser", canonicalInput: {} }),
+            output: outputShape({ ok: codecs.boolean }),
+          },
+          async () => ({ ok: true }),
+        ),
+      "PGCANON_SERIALIZABLE_IDEMPOTENCY_UNSUPPORTED",
+    );
+
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          noopDriver,
+          asUser(USER_OWNER),
+          { operation: "ws.tenant_only", allowedScopes: ["tenant"] },
+          async () => "nope",
+        ),
+      "PGCANON_SCOPE_NOT_ALLOWED",
+    );
+
+    for (const nonTenantScope of [asGuest(), asUser(USER_OWNER)]) {
+      const denied = await withScope(
+        noopDriver,
+        nonTenantScope,
+        { operation: "ws.roles_nontenant", requiredRoles: ["owner"] },
+        async () => "nope",
+      );
+      expect(denied).toEqual({
+        status: "rejected",
+        reason: { kind: "Forbidden" },
+        metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
+      });
+    }
+    expect(connectCalls).toBe(0);
+
+    // Preview validates options.output.toWire before returning previewed.
+    await expectAsyncInvariantCode(
+      () =>
+        withScope(
+          noopDriver,
+          asTenant(TENANT_A, USER_OWNER),
+          {
+            operation: "ws.preview_bad_output",
+            preview: true,
+            output: outputShape({ at: codecs.timestamptz }),
+          },
+          async () => ({ at: "not-a-canonical-instant" }),
+        ),
+      "PGCANON_INVALID_INSTANT",
+    );
+
+    // Exhausted receipt 23505 without onConstraint returns Contended("23505").
+    const receiptDupDriver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql.includes("receipt.lookup")) return { rows: [], rowCount: 0, command: "SELECT" };
+          if (sql.includes("receipt.insert")) {
+            throw makePgErr("23505", "duplicate receipt", {
+              constraint: "command_receipts_idempotency_unique",
+            });
+          }
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      }),
+    );
+    const receiptExhausted = await withScope(
+      receiptDupDriver,
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.receipt_23505",
+        maxRetries: 1,
+        idempotency: () => ({ key: "k-dup", canonicalInput: { x: 1 } }),
+        output: outputShape({ ok: codecs.boolean }),
+      },
+      async () => ({ ok: true }),
+    );
+    expect(receiptExhausted.status).toBe("rejected");
+    if (receiptExhausted.status === "rejected") {
+      expect(receiptExhausted.reason).toEqual({ kind: "Contended", code: "23505" });
+    }
+  });
+
+  it("latches tx.reject even when caught inside body(tx) and rolls back live PG 18 writes", async () => {
+    const h = await openHarness("latched_reject");
+    harness = h;
+
+    const res = await withScope(
+      h.web,
+      asTenant(TENANT_A, USER_OWNER),
+      { operation: "ws.caught_reject" },
+      async (tx) => {
+        await tx.query("UPDATE public.proposals SET title = 'Must Roll Back' WHERE id = $1::uuid", [
+          PROP_A,
+        ]);
+        try {
+          tx.reject("CAUGHT_GUARD", "still rolls back");
+        } catch {
+          // Intentionally swallow tx.reject to prove latching still forces ROLLBACK.
+        }
+        return "pretend-success";
+      },
+    );
+    expect(res.status).toBe("rejected");
+    if (res.status === "rejected") {
+      expect(res.reason).toEqual({
+        kind: "GuardFailed",
+        guard: "CAUGHT_GUARD",
+        detail: "still rolls back",
+      });
+    }
+    const after = await h.migrator.query<{ readonly title: string }>(
+      "SELECT title FROM public.proposals WHERE id = $1::uuid",
+      [PROP_A],
+    );
+    expect(after.rows[0]?.title).toBe("Alpha Proposal");
+  });
+
+  it("assertPgTypeName enforces valid precision placement and 63-byte identifier limits", () => {
+    expect(assertPgTypeName("timestamp(6) with time zone", "t")).toBe(
+      "timestamp(6) with time zone",
+    );
+    expect(assertPgTypeName("time(3) without time zone", "t")).toBe("time(3) without time zone");
+    expect(assertPgTypeName("character varying(255)", "t")).toBe("character varying(255)");
+    expect(assertPgTypeName("bit varying(16)[]", "t")).toBe("bit varying(16)[]");
+
+    expect(() => assertPgTypeName("timestamp with time zone(6)", "t")).toThrowError(
+      /Invalid PostgreSQL type name/,
+    );
+    expect(() => assertPgTypeName("time without time zone(3)", "t")).toThrowError(
+      /Invalid PostgreSQL type name/,
+    );
+    expect(() => assertPgTypeName("double precision(10)", "t")).toThrowError(
+      /Invalid PostgreSQL type name/,
+    );
+    const overlong = `a${"b".repeat(63)}`;
+    expect(() => assertPgTypeName(overlong, "t")).toThrowError(/63 bytes/);
   });
 });

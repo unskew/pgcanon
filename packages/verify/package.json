@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL, and Guard Verification.",
+  "bin": {
+    "pgcanon": "./dist/bin.js"
+  },
   "exports": {
     ".": {
       "pgcanon-source": {

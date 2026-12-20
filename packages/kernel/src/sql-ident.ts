@@ -64,15 +64,22 @@ export function opComment(label: string): string {
 const SAFE_PG_TYPE_RE =
   /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])*$/i;
 const MULTI_WORD_PG_TYPE_RE =
-  /^(double precision|character varying|bit varying|timestamp with(out)? time zone|time with(out)? time zone)(\s*\(\s*\d+\s*\))?(\[\])*$/i;
+  /^(double precision|(character varying|bit varying)(\s*\(\s*\d+\s*\))?|(timestamp|time)(\s*\(\s*\d+\s*\))?\s+with(out)? time zone)(\[\])*$/i;
 
 /** Validates a PostgreSQL type name used in `$n::<type>` casts (e.g. `uuid`, `numeric(12,2)`, `text[]`). */
 export function assertPgTypeName(pgType: string, label: string): string {
-  if (!SAFE_PG_TYPE_RE.test(pgType) && !MULTI_WORD_PG_TYPE_RE.test(pgType)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_PG_TYPE",
-      `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
-    );
+  if (SAFE_PG_TYPE_RE.test(pgType)) {
+    const baseName = pgType.split(/[([\s]/, 1)[0] ?? "";
+    for (const part of baseName.split(".")) {
+      assertSqlIdentifier(part, label);
+    }
+    return pgType;
   }
-  return pgType;
+  if (MULTI_WORD_PG_TYPE_RE.test(pgType)) {
+    return pgType;
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_PG_TYPE",
+    `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
+  );
 }

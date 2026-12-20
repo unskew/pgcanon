@@ -66,28 +66,35 @@ export interface PgClientLike {
 
 /**
  * Adapts a `PgConnection` into a `pg.ClientBase`-compatible `PgClientLike`.
- * Fails closed with `PGCANON_RAW_QUERY_UNSUPPORTED` when `rowMode: "array"` is
- * requested on a connection without `queryRaw`.
+ * Fails closed with `PGCANON_RAW_QUERY_UNSUPPORTED` (as a rejected promise)
+ * when `rowMode: "array"` or custom `types` is requested on a connection
+ * without `queryRaw`.
  */
 export function asPgClient(conn: PgConnection): PgClientLike {
   return {
-    query<TRow = unknown>(
+    async query<TRow = unknown>(
       sqlOrConfig: string | PgRawQueryConfig,
       params?: readonly unknown[],
     ): Promise<PgRawQueryResult<TRow>> {
       if (typeof sqlOrConfig === "string") {
-        return conn.query<TRow>(sqlOrConfig, params);
+        return await conn.query<TRow>(sqlOrConfig, params);
       }
       if (conn.queryRaw !== undefined) {
-        return conn.queryRaw<TRow>(sqlOrConfig, params);
+        return await conn.queryRaw<TRow>(sqlOrConfig, params);
       }
-      if (sqlOrConfig.rowMode === "array") {
+      if (sqlOrConfig.rowMode === "array" || sqlOrConfig.types !== undefined) {
+        const reason =
+          sqlOrConfig.rowMode === "array" && sqlOrConfig.types !== undefined
+            ? `rowMode: "array" and custom types`
+            : sqlOrConfig.rowMode === "array"
+              ? `rowMode: "array"`
+              : `custom types`;
         throw new PgCanonInvariantError(
           "PGCANON_RAW_QUERY_UNSUPPORTED",
-          `PgConnection does not implement queryRaw, which is required for rowMode: "array" in SQL: ${sqlOrConfig.text.slice(0, 160)}`,
+          `PgConnection does not implement queryRaw, which is required for ${reason} in SQL: ${sqlOrConfig.text.slice(0, 160)}`,
         );
       }
-      return conn.query<TRow>(sqlOrConfig.text, params ?? sqlOrConfig.values);
+      return await conn.query<TRow>(sqlOrConfig.text, params ?? sqlOrConfig.values);
     },
   };
 }
@@ -301,7 +308,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
           }
           released = true;
           client.off("error", onClientError);
-          client.release(destroy);
+          client.release(destroy || asyncFatalError !== undefined);
         },
       };
     },
