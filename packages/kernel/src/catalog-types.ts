@@ -9,6 +9,14 @@
 
 import type { PolicyCommand } from "./types/graph-types.js";
 
+export interface CatalogSchemaInfo {
+  readonly name: string;
+  readonly owner: string;
+  readonly hasPublicUsage: boolean;
+  readonly hasPublicCreate: boolean;
+  readonly usageByRole: Readonly<Record<string, boolean>>;
+}
+
 export interface CatalogTableInfo {
   readonly schema: string;
   readonly name: string;
@@ -16,6 +24,7 @@ export interface CatalogTableInfo {
   readonly rlsEnabled: boolean;
   readonly rlsForced: boolean;
   readonly hasPublicGrants: boolean;
+  readonly hasPublicColumnGrants?: boolean | undefined;
   readonly comment: string | null;
   readonly isPartitioned: boolean;
 }
@@ -28,6 +37,8 @@ export interface CatalogPartitionInfo {
   readonly rlsEnabled: boolean;
   readonly rlsForced: boolean;
   readonly directAppGrants: readonly string[];
+  readonly hasPublicGrants?: boolean | undefined;
+  readonly hasPublicColumnGrants?: boolean | undefined;
 }
 
 export interface CatalogViewInfo {
@@ -35,11 +46,18 @@ export interface CatalogViewInfo {
   readonly name: string;
   readonly owner: string;
   readonly reloptions: readonly string[];
+  readonly definition?: string | undefined;
+  readonly hasPublicGrants?: boolean | undefined;
+  readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
 }
 
 export interface CatalogMatviewInfo {
   readonly schema: string;
   readonly name: string;
+  readonly owner?: string | undefined;
+  readonly definition?: string | undefined;
+  readonly hasPublicGrants?: boolean | undefined;
+  readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
   /** Schema-qualified base tables reached directly or transitively through views/matviews. */
   readonly referencedTables: readonly string[];
 }
@@ -53,6 +71,10 @@ export interface CatalogColumnInfo {
   readonly notNull: boolean;
   readonly hasDefault: boolean;
   readonly generated: boolean;
+  readonly defaultExpr?: string | null | undefined;
+  readonly generatedKind?: "" | "s" | "v" | undefined;
+  readonly identity?: "" | "a" | "d" | undefined;
+  readonly collation?: string | null | undefined;
 }
 
 export interface CatalogPolicyInfo {
@@ -98,6 +120,7 @@ export interface CatalogIndexInfo {
   /** Deparsed partial-index predicate, or null. */
   readonly predicate: string | null;
   readonly definition: string;
+  readonly backsConstraint?: boolean | undefined;
 }
 
 export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";
@@ -117,6 +140,8 @@ export interface CatalogTriggerInfo {
   readonly oldTable: string | null;
   /** Schema-qualified trigger function name (`app.forbid_mutation`). */
   readonly functionName: string;
+  /** Deparsed trigger definition via `pg_catalog.pg_get_triggerdef(t.oid)`. */
+  readonly definition?: string | undefined;
 }
 
 export interface CatalogRoleInfo {
@@ -128,6 +153,22 @@ export interface CatalogRoleInfo {
   readonly createDb: boolean;
   readonly replication: boolean;
   readonly settings: Readonly<Record<string, string>>;
+}
+
+export interface CatalogRoleMembershipInfo {
+  readonly member: string;
+  readonly granted: string;
+  readonly adminOption?: boolean | undefined;
+  readonly inheritOption?: boolean | undefined;
+  readonly setOption?: boolean | undefined;
+}
+
+export interface CatalogDefaultAclInfo {
+  readonly role: string;
+  readonly schema?: string | null | undefined;
+  readonly objType: string;
+  readonly acl: string;
+  readonly grantsPublicExecute: boolean;
 }
 
 export interface CatalogFunctionInfo {
@@ -142,6 +183,9 @@ export interface CatalogFunctionInfo {
   readonly proconfig: readonly string[];
   readonly publicExecute: boolean;
   readonly executeByRole: Readonly<Record<string, boolean>>;
+  readonly kind?: "f" | "p" | undefined;
+  readonly leakproof?: boolean | undefined;
+  readonly definition?: string | null | undefined;
 }
 
 /** Table-level privileges for one role (keys: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER). */
@@ -168,6 +212,7 @@ export interface CatalogPrivilegeMatrix {
 export interface CatalogSnapshot {
   /** Non-system schemas present in the database (extension/temp/toast schemas excluded). */
   readonly schemas: readonly string[];
+  readonly schemaDetails?: readonly CatalogSchemaInfo[] | undefined;
   /** Graph-declared runtime roles (LOGIN + NOBYPASSRLS) the privilege matrices were computed for. */
   readonly runtimeRoles: readonly string[];
   readonly tables: readonly CatalogTableInfo[];
@@ -180,15 +225,12 @@ export interface CatalogSnapshot {
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
   readonly roles: readonly CatalogRoleInfo[];
-  readonly runtimeMemberships: readonly { readonly member: string; readonly granted: string }[];
+  readonly runtimeMemberships: readonly CatalogRoleMembershipInfo[];
+  readonly trackedMemberships?: readonly CatalogRoleMembershipInfo[] | undefined;
   readonly functions: readonly CatalogFunctionInfo[];
-  readonly defaultAcls: readonly {
-    readonly role: string;
-    readonly objType: string;
-    readonly acl: string;
-    readonly grantsPublicExecute: boolean;
-  }[];
+  readonly defaultAcls: readonly CatalogDefaultAclInfo[];
   readonly parameterAcls: readonly { readonly name: string; readonly acl: string }[];
+  readonly databaseSettings?: Readonly<Record<string, string>> | undefined;
   readonly privileges: CatalogPrivilegeMatrix;
 }
 

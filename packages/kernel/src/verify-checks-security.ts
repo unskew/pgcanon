@@ -8,10 +8,12 @@
  * function hygiene (pinned trusted `search_path`, undeclared definers).
  */
 
-import { createHash } from "node:crypto";
 import { graphRoleSets } from "./catalog-introspect.js";
 import { type CatalogSnapshot, qualifiedName } from "./catalog-types.js";
+import { functionBodySha256 } from "./hash.js";
 import type { AnyTableDef, Graph, RoleTableGrant } from "./types/graph-types.js";
+
+export { functionBodySha256 };
 
 export type VerifySeverity = "error" | "warning";
 export type VerifyCategory = "security" | "integrity" | "drift";
@@ -399,12 +401,6 @@ export function stripSqlCommentsAndStrings(source: string): string {
     i += 1;
   }
   return out;
-}
-
-/** Computes lowercase hex SHA-256 over a whitespace-normalized SQL function body (`prosrc`). */
-export function functionBodySha256(source: string): string {
-  const normalized = source.trim().replaceAll(/\s+/g, " ");
-  return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
 const RLS_PROOF_HELPERS: ReadonlyMap<string, readonly string[]> = new Map([

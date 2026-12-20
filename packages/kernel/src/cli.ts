@@ -15,7 +15,7 @@ import { emitKernelBootstrapSql } from "./bootstrap-sql.js";
 import { createPgDriver } from "./driver.js";
 import { emitCatalogGuards } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
-import type { SemanticOverlay } from "./overlay.js";
+import { defineOverlay, type SemanticOverlay } from "./overlay.js";
 import { scaffoldGraph } from "./scaffold-graph.js";
 import type { Graph } from "./types/graph-types.js";
 import {
@@ -46,11 +46,14 @@ const EXIT_USAGE_ERROR = 2;
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const LOCK_TIMEOUT_RE = /^[0-9]+(?:\.[0-9]+)?[ \t]*(?:us|ms|s|min|h|d)?$/i;
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
+const URL_QUERY_PASSWORD_RE = /([?&]password=)[^&#\s]*/gi;
+const LIBPQ_PASSWORD_RE = /(\bpassword\s*=\s*)('(?:\\'|''|[^'])*'|\S+)/gi;
 const BOOTSTRAP_PASSWORD_ENV_VARS = [
   "PGCANON_MIGRATOR_PASSWORD",
   "PGCANON_APP_WEB_PASSWORD",
   "PGCANON_APP_WORKER_PASSWORD",
 ] as const;
+const REDACT_PASSWORD_ENV_VARS = [...BOOTSTRAP_PASSWORD_ENV_VARS, "PGPASSWORD"] as const;
 
 const TOP_HELP = `pgcanon — PostgreSQL 18+ kernel CLI
 
@@ -122,6 +125,7 @@ Options:
   --migrator-password <pw>  Optional migrator password (or PGCANON_MIGRATOR_PASSWORD env var)
   --overlay <path>          Optional compiled JS/TS module exporting a SemanticOverlay
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
+  --allow-same-cluster      Allow --migrations on the same PG cluster (dev/CI only; emits warning)
   --mode <exact|compatible> Verification mode (default: exact)
   --json                    Emit structured JSON report
   -h, --help                Show this help
@@ -140,11 +144,25 @@ Options:
 `,
 };
 
-/** Redacts userinfo (`://user:pass@` -> `://***@`) and raw passwords from error/log text. */
+function redactInlineCredentials(text: string): string {
+  return text
+    .replace(URL_USERINFO_RE, "$1***@")
+    .replace(URL_QUERY_PASSWORD_RE, "$1***")
+    .replace(LIBPQ_PASSWORD_RE, "$1***");
+}
+
+function unquoteLibpqValue(raw: string): string {
+  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+    return raw.slice(1, -1).replaceAll("\\'", "'").replaceAll("''", "'");
+  }
+  return raw;
+}
+
+/** Redacts userinfo (`://user:pass@`), `?password=`, libpq `password=`, and raw passwords. */
 export function redactDatabaseUrls(text: string, rawUrl?: string): string {
   let out = text;
   if (rawUrl !== undefined && rawUrl.length > 0) {
-    const redactedUrl = rawUrl.replace(URL_USERINFO_RE, "$1***@");
+    const redactedUrl = redactInlineCredentials(rawUrl);
     if (redactedUrl !== rawUrl) {
       out = out.replaceAll(rawUrl, redactedUrl);
     }
@@ -159,11 +177,25 @@ export function redactDatabaseUrls(text: string, rawUrl?: string): string {
           out = out.replaceAll(decoded, "***");
         }
       }
+      for (const paramPw of parsed.searchParams.getAll("password")) {
+        if (paramPw.length >= 4) {
+          out = out.replaceAll(paramPw, "***");
+          out = out.replaceAll(encodeURIComponent(paramPw), "***");
+        }
+      }
     } catch {
-      // Unparseable URL; regex pass below still redacts any URL userinfo substrings.
+      // Keyword-value or unparseable connection string; extract password=... values below.
+    }
+    for (const match of rawUrl.matchAll(LIBPQ_PASSWORD_RE)) {
+      const rawPw = match[2];
+      if (rawPw !== undefined) {
+        const unquoted = unquoteLibpqValue(rawPw);
+        if (rawPw.length >= 4) out = out.replaceAll(rawPw, "***");
+        if (unquoted.length >= 4) out = out.replaceAll(unquoted, "***");
+      }
     }
   }
-  return out.replace(URL_USERINFO_RE, "$1***@");
+  return redactInlineCredentials(out);
 }
 
 function readBootstrapPasswords(env: Readonly<Record<string, string | undefined>>): {
@@ -186,7 +218,7 @@ function redactEnvPasswords(
   env: Readonly<Record<string, string | undefined>>,
 ): string {
   let out = text;
-  for (const name of BOOTSTRAP_PASSWORD_ENV_VARS) {
+  for (const name of REDACT_PASSWORD_ENV_VARS) {
     const val = env[name];
     if (val !== undefined && val.length >= 4) {
       out = out.replaceAll(val, "***");
@@ -379,7 +411,8 @@ async function loadOverlayFromModule(
     candidate = byIdentity.keys().next().value;
   }
 
-  return candidate as SemanticOverlay;
+  const overlay = candidate as SemanticOverlay;
+  return defineOverlay(overlay.spec);
 }
 
 function rejectPositionals(command: string, positionals: readonly string[]): void {
@@ -594,6 +627,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "migrator-password": { type: "string" },
       overlay: { type: "string" },
       "overlay-export": { type: "string" },
+      "allow-same-cluster": { type: "boolean", default: false },
       mode: { type: "string", default: "exact" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -678,6 +712,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
 
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
+      allowSameCluster: values["allow-same-cluster"],
       ...(overlay !== undefined ? { overlay } : {}),
     });
 
@@ -713,9 +748,16 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     }
     return report.ok ? EXIT_OK : EXIT_VERIFY_FAILED;
   } catch (err) {
-    io.stderr(
-      `pgcanon diff error: ${errorText(err, liveUrl, io.env, [refUrl, adminUrl], [migratorPassword])}\n`,
-    );
+    const allUrls = [
+      liveUrl,
+      refUrl,
+      adminUrl,
+      ...extractAllFlagValues(args, "--url"),
+      ...extractAllFlagValues(args, "--ref-url"),
+      ...extractAllFlagValues(args, "--admin-url"),
+    ];
+    const allSecrets = [migratorPassword, ...extractAllFlagValues(args, "--migrator-password")];
+    io.stderr(`pgcanon diff error: ${errorText(err, liveUrl, io.env, allUrls, allSecrets)}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
     await Promise.allSettled([liveDriver.close(), refDriver?.close()]);
@@ -843,27 +885,32 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
         return EXIT_USAGE_ERROR;
     }
   } catch (err) {
-    const rawUrl = extractFlagValue(rest, "--url") ?? resolved.env["DATABASE_URL"];
-    const refUrl = extractFlagValue(rest, "--ref-url");
-    const adminUrl = extractFlagValue(rest, "--admin-url") ?? resolved.env["PGCANON_ADMIN_URL"];
-    const migratorPassword = extractFlagValue(rest, "--migrator-password");
+    const rawUrls = [...extractAllFlagValues(rest, "--url"), resolved.env["DATABASE_URL"]];
+    const refUrls = extractAllFlagValues(rest, "--ref-url");
+    const adminUrls = [
+      ...extractAllFlagValues(rest, "--admin-url"),
+      resolved.env["PGCANON_ADMIN_URL"],
+    ];
+    const migratorPasswords = extractAllFlagValues(rest, "--migrator-password");
     resolved.stderr(
-      `pgcanon ${first} error: ${errorText(err, rawUrl, resolved.env, [refUrl, adminUrl], [migratorPassword])}\n`,
+      `pgcanon ${first} error: ${errorText(err, rawUrls[0], resolved.env, [...rawUrls, ...refUrls, ...adminUrls], migratorPasswords)}\n`,
     );
     return EXIT_USAGE_ERROR;
   }
 }
 
-function extractFlagValue(args: readonly string[], flag: string): string | undefined {
+function extractAllFlagValues(args: readonly string[], flag: string): string[] {
   const prefix = `${flag}=`;
+  const values: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === flag) {
-      return args[i + 1];
-    }
-    if (arg?.startsWith(prefix)) {
-      return arg.slice(prefix.length);
+      const next = args[i + 1];
+      if (next !== undefined) values.push(next);
+      i += 1;
+    } else if (arg?.startsWith(prefix)) {
+      values.push(arg.slice(prefix.length));
     }
   }
-  return undefined;
+  return values;
 }

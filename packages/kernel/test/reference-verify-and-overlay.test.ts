@@ -12,8 +12,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { diffCatalogSnapshots } from "../src/catalog-diff.js";
+import { introspectCatalogRaw } from "../src/catalog-introspect.js";
 import type { CatalogSnapshot } from "../src/catalog-types.js";
-import { runCli } from "../src/cli.js";
+import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { createPgDriver, type PgDriver } from "../src/driver.js";
 import { PgCanonInvariantError } from "../src/errors.js";
 import { defineOverlay, verifyOverlay } from "../src/overlay.js";
@@ -566,11 +567,27 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         },
       }),
     ).toThrow(PgCanonInvariantError);
+    expect(() =>
+      defineOverlay({
+        tables: {
+          self_comp: { scope: { kind: "tenant" }, companionOf: "self_comp" },
+        },
+      }),
+    ).toThrow(PgCanonInvariantError);
+    expect(() =>
+      defineOverlay({
+        tables: {
+          a: { scope: { kind: "tenant" }, companionOf: "b" },
+          b: { scope: { kind: "tenant" }, companionOf: "a" },
+        },
+      }),
+    ).toThrow(PgCanonInvariantError);
 
     const overlay = defineOverlay({
       tables: {
         items: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
         item_secrets: { scope: { kind: "tenant" }, companionOf: "items" },
+        item_definer_secrets: { scope: { kind: "tenant" }, companionOf: "items" },
         events: { scope: { kind: "sink" } },
       },
       invariants: [
@@ -583,7 +600,20 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
           constraintName: "items_sm",
           triggerName: "items_sm_trg",
         },
+        {
+          kind: "counterOnAnchor",
+          name: "items_counter",
+          anchorTable: "items",
+          counterColumn: "owner_count",
+          sourceTable: "events",
+          ownerRole: "invariant_owner",
+          triggerName: "items_always_trg",
+          constraintName: "items_counter_chk",
+          readPredicateSql: "owner_count >= 0",
+          recomputeSql: "SELECT 0",
+        },
       ],
+      receipts: { table: "public.command_receipts", uniqueConstraint: "command_receipts_uq" },
     });
 
     const snap: CatalogSnapshot = {
@@ -596,12 +626,23 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
           rlsEnabled: true,
           rlsForced: true,
           hasPublicGrants: true,
+          hasPublicColumnGrants: true,
           comment: null,
           isPartitioned: false,
         },
         {
           schema: "public",
           name: "item_secrets",
+          owner: "migrator",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+        },
+        {
+          schema: "public",
+          name: "item_definer_secrets",
           owner: "migrator",
           rlsEnabled: true,
           rlsForced: true,
@@ -681,6 +722,22 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
           refColumns: [],
           definition: "PRIMARY KEY (id)",
         },
+        {
+          schema: "public",
+          table: "items",
+          name: "items_counter_chk",
+          type: "c",
+          validated: true,
+          enforced: true,
+          deferrable: false,
+          initDeferred: false,
+          deleteAction: " ",
+          columns: ["owner_count"],
+          refSchema: null,
+          refTable: null,
+          refColumns: [],
+          definition: "CHECK ((owner_count >= 0))",
+        },
       ],
       triggers: [
         {
@@ -698,14 +755,37 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
           oldTable: null,
           functionName: "app.items_sm",
         },
+        {
+          schema: "public",
+          table: "events",
+          name: "items_always_trg",
+          enabled: "A",
+          deferrable: false,
+          initDeferred: false,
+          isConstraintTrigger: false,
+          timing: "AFTER",
+          level: "ROW",
+          events: ["INSERT"],
+          newTable: null,
+          oldTable: null,
+          functionName: "app.sync_counter",
+          definition:
+            "CREATE TRIGGER items_always_trg AFTER INSERT ON public.events FOR EACH ROW EXECUTE FUNCTION app.sync_counter()",
+        },
       ],
       privileges: {
         schemaCreate: {},
         tablePrivs: {
+          "public.items": { app_web: { SELECT: true }, app_worker: { SELECT: true } },
           "public.item_secrets": { app_web: { SELECT: true } },
+          "public.item_definer_secrets": { app_web: { SELECT: true } },
           "public.events": { app_web: { INSERT: true, DELETE: true } },
         },
-        columnPrivs: {},
+        columnPrivs: {
+          "public.items": {
+            app_web: { SELECT: ["id", "owner_count"], INSERT: [], UPDATE: ["owner_count"] },
+          },
+        },
         anyColumnPrivs: {},
       },
     };
@@ -714,18 +794,337 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
     expect(report.ok).toBe(false);
     const codes = new Set(report.errors.map((d) => d.code));
     expect(codes).toContain("PUBLIC_TABLE_GRANT");
+    expect(codes).toContain("PUBLIC_COLUMN_GRANT");
     expect(codes).toContain("UNCLASSIFIED_TABLE");
     expect(codes).toContain("RESTRICTIVE_ONLY_RLS");
     expect(codes).toContain("MISSING_SCOPE_CEILING");
     expect(codes).toContain("TENANT_PK_MISSING_TENANT_KEY");
+    expect(codes).toContain("COMPANION_MISSING_1TO1_FK");
     expect(codes).toContain("COMPANION_SECRET_LEAK");
     expect(codes).toContain("SINK_MUTATION_GRANT");
     expect(codes).toContain("MISSING_APPEND_ONLY_TRIGGER");
     expect(codes).toContain("DISABLED_TRIGGER");
+    expect(codes).toContain("COUNTER_COLUMN_MUTABLE");
+    expect(codes).toContain("MISSING_RECEIPT_TABLE");
+    expect(codes).toContain("MISSING_OR_RENAMED_CONSTRAINT");
+    // Per-role ceiling check flags app_worker lacking restrictive SELECT ceiling on items
+    expect(
+      report.errors.some(
+        (d) =>
+          d.code === "MISSING_SCOPE_CEILING" && d.object === "table:public.items:app_worker:SELECT",
+      ),
+    ).toBe(true);
+    // ENABLE ALWAYS TRIGGER ('A') must be accepted without DISABLED_TRIGGER
+    expect(
+      report.errors.some(
+        (d) =>
+          d.code === "DISABLED_TRIGGER" && d.object === "trigger:public.events.items_always_trg",
+      ),
+    ).toBe(false);
 
     const compat = verifyOverlay(snap, overlay, { mode: "compatible" });
     expect(compat.warnings.some((d) => d.code === "UNCLASSIFIED_TABLE")).toBe(true);
     expect(compat.errors.some((d) => d.code === "UNCLASSIFIED_TABLE")).toBe(false);
+  });
+
+  it("compatible mode fails closed on security-bearing extra objects, and diff detects DB/schema/ACL/routine/view/column drift", () => {
+    const ref = makeBaseSnapshot();
+    const [baseTable] = ref.tables;
+    const [baseFn] = ref.functions;
+    const [baseView] = ref.views;
+    const [basePart] = ref.partitions;
+    const [pkCol, ownerCol] = ref.columns;
+    const [pkIdx] = ref.indexes;
+    if (
+      baseTable === undefined ||
+      baseFn === undefined ||
+      baseView === undefined ||
+      basePart === undefined ||
+      pkCol === undefined ||
+      ownerCol === undefined ||
+      pkIdx === undefined
+    ) {
+      throw new Error("base fixture missing expected objects");
+    }
+
+    const live: CatalogSnapshot = {
+      ...ref,
+      schemas: ["app", "extra_schema", "public"],
+      schemaDetails: [
+        {
+          name: "app",
+          owner: "migrator",
+          hasPublicUsage: false,
+          hasPublicCreate: false,
+          usageByRole: { app_web: true, app_worker: true },
+        },
+        {
+          name: "extra_schema",
+          owner: "migrator",
+          hasPublicUsage: false,
+          hasPublicCreate: true,
+          usageByRole: { app_web: false, app_worker: false },
+        },
+        {
+          name: "public",
+          owner: "migrator",
+          hasPublicUsage: false,
+          hasPublicCreate: false,
+          usageByRole: { app_web: true, app_worker: true },
+        },
+      ],
+      tables: [
+        baseTable,
+        {
+          schema: "public",
+          name: "unprotected_extra",
+          owner: "migrator",
+          rlsEnabled: false,
+          rlsForced: false,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+        },
+      ],
+      partitions: [
+        basePart,
+        {
+          schema: "public",
+          name: "tenants_p_leak",
+          parentSchema: "public",
+          parentName: "tenants",
+          rlsEnabled: true,
+          rlsForced: true,
+          directAppGrants: ["app_web"],
+          hasPublicGrants: false,
+        },
+      ],
+      columns: [
+        pkCol,
+        {
+          ...ownerCol,
+          defaultExpr: "42",
+          identity: "d",
+          collation: "C",
+          generatedKind: "s",
+        },
+      ],
+      indexes: [
+        { ...pkIdx, valid: false, ready: false, backsConstraint: true },
+        ...(ref.indexes[1] !== undefined ? [ref.indexes[1]] : []),
+      ],
+      policies: [
+        ...ref.policies,
+        {
+          schema: "public",
+          table: "tenants",
+          name: "tenants_backdoor",
+          permissive: true,
+          command: "SELECT",
+          roles: ["app_web"],
+          qual: "true",
+          withCheck: null,
+        },
+      ],
+      views: [
+        {
+          ...baseView,
+          definition: "SELECT id FROM public.tenants WHERE true;",
+          hasPublicGrants: true,
+          selectByRole: { app_web: true },
+        },
+        {
+          schema: "public",
+          name: "unsafe_extra_v",
+          owner: "migrator",
+          reloptions: [],
+          hasPublicGrants: false,
+          selectByRole: { app_web: true },
+        },
+      ],
+      matviews: [
+        {
+          schema: "public",
+          name: "leaked_mv",
+          owner: "migrator",
+          hasPublicGrants: false,
+          selectByRole: { app_web: true },
+          referencedTables: ["public.tenants"],
+        },
+      ],
+      functions: [
+        { ...baseFn, leakproof: true, kind: "f" },
+        {
+          schema: "public",
+          name: "extra_definer",
+          identityArgs: "",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          kind: "f",
+          leakproof: false,
+          language: "sql",
+          source: "SELECT 1",
+          definition: "CREATE FUNCTION public.extra_definer() RETURNS integer AS $$ SELECT 1 $$",
+          proconfig: ["search_path=pg_catalog, public, pg_temp"],
+          publicExecute: false,
+          executeByRole: { app_web: true },
+        },
+      ],
+      roles: [
+        ...ref.roles,
+        {
+          name: "rogue_role",
+          login: true,
+          bypassRls: true,
+          superuser: false,
+          createRole: false,
+          createDb: false,
+          replication: false,
+          settings: {},
+        },
+      ],
+      trackedMemberships: [
+        {
+          member: "migrator",
+          granted: "invariant_owner",
+          adminOption: true,
+          inheritOption: false,
+          setOption: true,
+        },
+      ],
+      defaultAcls: [
+        {
+          role: "migrator",
+          schema: null,
+          objType: "f",
+          acl: "{migrator=X/migrator}",
+          grantsPublicExecute: false,
+        },
+        {
+          role: "migrator",
+          schema: "public",
+          objType: "f",
+          acl: "{=X/migrator,migrator=X/migrator}",
+          grantsPublicExecute: true,
+        },
+      ],
+      databaseSettings: { statement_timeout: "0" },
+    };
+
+    const refWithDetails: CatalogSnapshot = {
+      ...ref,
+      schemaDetails: [
+        {
+          name: "app",
+          owner: "migrator",
+          hasPublicUsage: false,
+          hasPublicCreate: false,
+          usageByRole: { app_web: true, app_worker: true },
+        },
+        {
+          name: "public",
+          owner: "migrator",
+          hasPublicUsage: false,
+          hasPublicCreate: false,
+          usageByRole: { app_web: true, app_worker: true },
+        },
+      ],
+      columns: [
+        pkCol,
+        {
+          ...ownerCol,
+          defaultExpr: "0",
+          identity: "",
+          collation: null,
+          generatedKind: "",
+        },
+      ],
+      views: [
+        {
+          ...baseView,
+          definition: "SELECT id FROM public.tenants WHERE false;",
+          hasPublicGrants: false,
+          selectByRole: { app_web: false },
+        },
+      ],
+      functions: [{ ...baseFn, leakproof: false, kind: "f" }],
+      trackedMemberships: [
+        {
+          member: "migrator",
+          granted: "invariant_owner",
+          adminOption: false,
+          inheritOption: false,
+          setOption: true,
+        },
+      ],
+      defaultAcls: [
+        {
+          role: "migrator",
+          schema: null,
+          objType: "f",
+          acl: "{migrator=X/migrator}",
+          grantsPublicExecute: false,
+        },
+      ],
+      databaseSettings: { statement_timeout: "5s" },
+    };
+
+    const report = diffCatalogSnapshots(live, refWithDetails, { mode: "compatible" });
+    expect(report.ok).toBe(false);
+    const codes = new Set(report.errors.map((d) => d.code));
+    expect(codes).toContain("EXTRA_POLICY");
+    expect(codes).toContain("EXTRA_FUNCTION");
+    expect(codes).toContain("EXTRA_VIEW");
+    expect(codes).toContain("EXTRA_MATVIEW");
+    expect(codes).toContain("EXTRA_UNPROTECTED_TABLE");
+    expect(codes).toContain("EXTRA_UNPROTECTED_PARTITION");
+    expect(codes).toContain("EXTRA_SCHEMA");
+    expect(codes).toContain("EXTRA_ROLE");
+    expect(codes).toContain("ROLE_MEMBERSHIP_OPTION_DRIFT");
+    expect(codes).toContain("DATABASE_SETTING_DRIFT");
+    expect(codes).toContain("DEFAULT_ACL_DRIFT");
+    expect(codes).toContain("FUNCTION_LEAKPROOF_DRIFT");
+    expect(codes).toContain("VIEW_DEFINITION_DRIFT");
+    expect(codes).toContain("VIEW_PUBLIC_GRANT_DRIFT");
+    expect(codes).toContain("VIEW_PRIVILEGE_DRIFT");
+    expect(codes).toContain("COLUMN_DEFAULT_DRIFT");
+    expect(codes).toContain("COLUMN_GENERATED_DRIFT");
+    expect(codes).toContain("COLUMN_IDENTITY_DRIFT");
+    expect(codes).toContain("COLUMN_COLLATION_DRIFT");
+
+    // Constraint-backing index must not suggest DROP INDEX CONCURRENTLY
+    const invalidIdx = report.errors.find((d) => d.code === "INVALID_INDEX");
+    expect(invalidIdx?.remediationSql).not.toContain("DROP INDEX CONCURRENTLY");
+    expect(invalidIdx?.remediationSql).toContain("DROP CONSTRAINT");
+
+    // Reordered ACL entries must not trigger false-positive drift
+    const reorderedAclLive: CatalogSnapshot = {
+      ...refWithDetails,
+      defaultAcls: [
+        {
+          role: "migrator",
+          schema: null,
+          objType: "f",
+          acl: "{b=X/migrator,a=X/migrator}",
+          grantsPublicExecute: false,
+        },
+      ],
+      parameterAcls: [{ name: "work_mem", acl: "{b=s/pg,a=s/pg}" }],
+    };
+    const reorderedAclRef: CatalogSnapshot = {
+      ...refWithDetails,
+      defaultAcls: [
+        {
+          role: "migrator",
+          schema: null,
+          objType: "f",
+          acl: "{a=X/migrator,b=X/migrator}",
+          grantsPublicExecute: false,
+        },
+      ],
+      parameterAcls: [{ name: "work_mem", acl: "{a=s/pg,b=s/pg}" }],
+    };
+    expect(diffCatalogSnapshots(reorderedAclLive, reorderedAclRef).ok).toBe(true);
   });
 
   it("throws PGCANON_EMPTY_MIGRATIONS_DIR when loading an empty directory", async () => {
@@ -744,6 +1143,20 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
     expect(help.code).toBe(0);
     expect(help.stdout).toContain("--ref-url");
     expect(help.stdout).toContain("--migrations");
+    expect(help.stdout).toContain("--allow-same-cluster");
+
+    expect(
+      redactDatabaseUrls(
+        "connect failed postgres://127.0.0.1:5432/db?password=QuerySecret123&sslmode=require leaked=QuerySecret123",
+        "postgres://127.0.0.1:5432/db?password=QuerySecret123&sslmode=require",
+      ),
+    ).not.toContain("QuerySecret123");
+    expect(
+      redactDatabaseUrls(
+        "connect failed host=127.0.0.1 password='Libpq Secret 99' leaked=Libpq Secret 99",
+        "host=127.0.0.1 password='Libpq Secret 99'",
+      ),
+    ).not.toContain("Libpq Secret 99");
 
     const cases: readonly (readonly string[])[] = [
       ["diff"],
@@ -752,6 +1165,8 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         "diff",
         "--url",
         "postgres://u:TopSecret1@127.0.0.1:1/live",
+        "--url",
+        "postgres://u:RepeatedSecret4@127.0.0.1:1/live2",
         "--ref-url",
         "postgres://u:TopSecret2@127.0.0.1:1/ref",
         "--migrations",
@@ -773,21 +1188,56 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
       expect(res.stderr).not.toContain("TopSecret1");
       expect(res.stderr).not.toContain("TopSecret2");
       expect(res.stderr).not.toContain("TopSecret3");
+      expect(res.stderr).not.toContain("RepeatedSecret4");
     }
 
-    const connErr = await execCli([
-      "diff",
-      "--url",
-      "postgres://u:LivePw999@127.0.0.1:1/live",
-      "--ref-url",
-      "postgres://u:RefPw888@127.0.0.1:1/ref",
-      "--migrator-password",
-      "MigPw777",
-    ]);
+    const connErr = await execCli(
+      [
+        "diff",
+        "--url",
+        "postgres://u:LivePw999@127.0.0.1:1/live",
+        "--url",
+        "postgres://u:LivePwRepeat@127.0.0.1:1/live",
+        "--ref-url",
+        "postgres://u:RefPw888@127.0.0.1:1/ref",
+        "--migrator-password",
+        "MigPw777",
+      ],
+      { env: { PGPASSWORD: "EnvPgPassword55" } },
+    );
     expect(connErr.code).toBe(2);
     expect(connErr.stderr).not.toContain("LivePw999");
+    expect(connErr.stderr).not.toContain("LivePwRepeat");
     expect(connErr.stderr).not.toContain("RefPw888");
     expect(connErr.stderr).not.toContain("MigPw777");
+    expect(connErr.stderr).not.toContain("EnvPgPassword55");
+
+    const badOverlayDir = await mkdtemp(join(tmpdir(), "pgcanon-bad-overlay-"));
+    try {
+      const badOverlayFile = join(badOverlayDir, "bad-overlay.mjs");
+      await writeFile(
+        badOverlayFile,
+        `export const overlay = {
+          spec: { tables: { items: { scope: { kind: "tenant" }, companionOf: "items" } } },
+          tables: new Map(),
+          ignoreTables: new Set(),
+        };\n`,
+        "utf8",
+      );
+      const badOverlayRes = await execCli([
+        "diff",
+        "--url",
+        "postgres://u:p@127.0.0.1:1/live",
+        "--ref-url",
+        "postgres://u:p@127.0.0.1:1/ref",
+        "--overlay",
+        badOverlayFile,
+      ]);
+      expect(badOverlayRes.code).toBe(2);
+      expect(badOverlayRes.stderr).toContain("cannot reference itself");
+    } finally {
+      await rm(badOverlayDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -828,7 +1278,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     ]);
   });
 
-  it("clean live Anti-Todo clone matches ephemeral migration reference DB + compact SemanticOverlay with 0 errors", async () => {
+  it("clean live Anti-Todo clone fails closed on same-cluster --migrations by default, and passes with allowSameCluster: true + warning", async () => {
     const migrations = await loadSqlMigrationsFromDir(ANTI_TODO_SQL_DIR);
     expect(migrations.map((m) => m.name)).toEqual([
       "0001_roles_and_helpers.sql",
@@ -837,15 +1287,24 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       "0004_proposals_and_credits.sql",
     ]);
 
+    await expect(
+      verifyAgainstReference(
+        liveDriver,
+        { kind: "migrations", adminUrl, migrations },
+        { mode: "exact", overlay: antiTodoOverlay },
+      ),
+    ).rejects.toMatchObject({
+      code: "PGCANON_SAME_CLUSTER_REFERENCE",
+    });
+
     const report = await verifyAgainstReference(
       liveDriver,
       { kind: "migrations", adminUrl, migrations },
-      { mode: "exact", overlay: antiTodoOverlay },
+      { mode: "exact", overlay: antiTodoOverlay, allowSameCluster: true },
     );
-    expect(report.diagnostics).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.errors).toEqual([]);
-    expect(report.warnings).toEqual([]);
+    expect(report.warnings.map((w) => w.code)).toEqual(["SAME_CLUSTER_REFERENCE"]);
 
     const leftovers = await adminBase.query<{ readonly datname: string }>(
       `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'pgc_ref_%'`,
@@ -950,6 +1409,172 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
         ),
       ).toBe(true);
     });
+
+    // Column default expression changed (present on both sides)
+    await probeFault(
+      "ALTER TABLE public.proposals ALTER COLUMN status SET DEFAULT 'sent';",
+      (r) => {
+        expect(
+          r.catalogDiagnostics.some(
+            (d) =>
+              d.code === "COLUMN_DEFAULT_DRIFT" && d.object === "column:public.proposals.status",
+          ),
+        ).toBe(true);
+      },
+    );
+
+    // Trigger WHEN (false) neutering caught via pg_get_triggerdef
+    await probeFault(
+      `DROP TRIGGER ledger_entries_forbid_mutation ON public.ledger_entries;
+       CREATE TRIGGER ledger_entries_forbid_mutation
+         BEFORE UPDATE OR DELETE ON public.ledger_entries
+         FOR EACH ROW
+         WHEN (false)
+         EXECUTE FUNCTION app.forbid_mutation();`,
+      (r) => {
+        expect(
+          r.catalogDiagnostics.some(
+            (d) =>
+              d.code === "TRIGGER_DEFINITION_DRIFT" &&
+              d.object === "trigger:public.ledger_entries.ledger_entries_forbid_mutation",
+          ),
+        ).toBe(true);
+        expect(r.overlayDiagnostics.some((d) => d.code === "NEUTERED_TRIGGER")).toBe(true);
+      },
+    );
+
+    // Trigger UPDATE OF column restriction caught via pg_get_triggerdef
+    await probeFault(
+      `DROP TRIGGER proposals_state_machine ON public.proposals;
+       CREATE TRIGGER proposals_state_machine
+         BEFORE INSERT OR UPDATE OF version ON public.proposals
+         FOR EACH ROW
+         EXECUTE FUNCTION app.enforce_proposal_state_machine();`,
+      (r) => {
+        expect(
+          r.catalogDiagnostics.some(
+            (d) =>
+              d.code === "TRIGGER_DEFINITION_DRIFT" &&
+              d.object === "trigger:public.proposals.proposals_state_machine",
+          ),
+        ).toBe(true);
+      },
+    );
+
+    // BEGIN ATOMIC SQL function body rewrite AND LEAKPROOF change
+    {
+      const liveConn = await liveDriver.connect();
+      const refConn = await refDriver.connect();
+      try {
+        await liveConn.query("BEGIN");
+        await refConn.query("BEGIN");
+        await refConn.query(`
+          CREATE FUNCTION app.atomic_probe(x integer)
+          RETURNS integer
+          LANGUAGE sql
+          IMMUTABLE
+          BEGIN ATOMIC
+            SELECT x + 1;
+          END;
+          REVOKE ALL ON FUNCTION app.atomic_probe(integer) FROM PUBLIC;
+        `);
+        await liveConn.query(`
+          CREATE FUNCTION app.atomic_probe(x integer)
+          RETURNS integer
+          LANGUAGE sql
+          IMMUTABLE
+          LEAKPROOF
+          BEGIN ATOMIC
+            SELECT x + 2;
+          END;
+          REVOKE ALL ON FUNCTION app.atomic_probe(integer) FROM PUBLIC;
+        `);
+        const report = await verifyAgainstReference(
+          liveConn,
+          { kind: "driver", driver: refConn },
+          { mode: "exact" },
+        );
+        expect(report.ok).toBe(false);
+        expect(
+          report.catalogDiagnostics.some(
+            (d) =>
+              d.code === "FUNCTION_BODY_DRIFT" && d.object === "function:app.atomic_probe(integer)",
+          ),
+        ).toBe(true);
+        expect(
+          report.catalogDiagnostics.some(
+            (d) =>
+              d.code === "FUNCTION_LEAKPROOF_DRIFT" &&
+              d.object === "function:app.atomic_probe(integer)",
+          ),
+        ).toBe(true);
+      } finally {
+        await liveConn.query("ROLLBACK").catch(() => {});
+        await refConn.query("ROLLBACK").catch(() => {});
+        liveConn.release();
+        refConn.release();
+      }
+    }
+
+    // Column-level GRANT SELECT (email) TO PUBLIC caught on tables & overlay
+    await probeFault("GRANT SELECT (email) ON TABLE public.users TO PUBLIC;", (r) => {
+      expect(r.catalogDiagnostics.some((d) => d.code === "PUBLIC_COLUMN_GRANT")).toBe(true);
+      expect(r.overlayDiagnostics.some((d) => d.code === "PUBLIC_COLUMN_GRANT")).toBe(true);
+    });
+
+    // Schema-scoped ALTER DEFAULT PRIVILEGES IN SCHEMA public ... GRANT EXECUTE TO PUBLIC caught
+    await probeFault(
+      "ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO PUBLIC;",
+      (r) => {
+        expect(
+          r.catalogDiagnostics.some(
+            (d) => d.code === "DEFAULT_ACL_DRIFT" && d.object === "default_acl:migrator:public:f",
+          ),
+        ).toBe(true);
+      },
+    );
+
+    // View definition rewrite caught via pg_get_viewdef
+    {
+      const liveConn = await liveDriver.connect();
+      const refConn = await refDriver.connect();
+      try {
+        await liveConn.query("BEGIN");
+        await refConn.query("BEGIN");
+        await refConn.query(
+          "CREATE VIEW public.audit_v WITH (security_invoker=true) AS SELECT code FROM public.currencies;",
+        );
+        await liveConn.query(
+          "CREATE VIEW public.audit_v WITH (security_invoker=true) AS SELECT code FROM public.currencies WHERE code = 'USD';",
+        );
+        const report = await verifyAgainstReference(
+          liveConn,
+          { kind: "driver", driver: refConn },
+          { mode: "exact" },
+        );
+        expect(report.ok).toBe(false);
+        expect(
+          report.catalogDiagnostics.some(
+            (d) => d.code === "VIEW_DEFINITION_DRIFT" && d.object === "view:public.audit_v",
+          ),
+        ).toBe(true);
+      } finally {
+        await liveConn.query("ROLLBACK").catch(() => {});
+        await refConn.query("ROLLBACK").catch(() => {});
+        liveConn.release();
+        refConn.release();
+      }
+    }
+
+    // runtimeRoles not listed in trackedRoles must NOT be silently erased
+    {
+      const customSnap = await introspectCatalogRaw(liveDriver, {
+        trackedRoles: ["migrator"],
+        runtimeRoles: ["app_web"],
+      });
+      expect(customSnap.runtimeRoles).toEqual(["app_web"]);
+      expect(customSnap.roles.some((r) => r.name === "app_web")).toBe(true);
+    }
   });
 
   it("runCli diff exits 0 on clean DB, exits 1 on drifted DB (with --json & --overlay), and leaves zero pgc_ref_* databases", async () => {
@@ -972,12 +1597,14 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       ANTI_TODO_SQL_DIR,
       "--admin-url",
       adminUrl,
+      "--allow-same-cluster",
       "--overlay",
       overlayFile,
     ]);
     expect(cleanRes.stderr).toBe("");
     expect(cleanRes.code).toBe(0);
-    expect(cleanRes.stdout).toContain("pgcanon diff (exact): OK (0 errors, 0 warnings)");
+    expect(cleanRes.stdout).toContain("pgcanon diff (exact): OK (0 error(s), 1 warning(s))");
+    expect(cleanRes.stdout).toContain("SAME_CLUSTER_REFERENCE");
 
     await liveDriver.query("ALTER TABLE public.tenants NO FORCE ROW LEVEL SECURITY;");
     const driftRes = await execCli([
@@ -988,6 +1615,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       ANTI_TODO_SQL_DIR,
       "--admin-url",
       adminUrl,
+      "--allow-same-cluster",
       "--overlay",
       overlayFile,
       "--json",

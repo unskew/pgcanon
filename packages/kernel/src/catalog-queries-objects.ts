@@ -13,6 +13,7 @@ import {
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
   type CatalogPolicyInfo,
+  type CatalogSchemaInfo,
   type CatalogTableInfo,
   type CatalogTriggerInfo,
   type CatalogViewInfo,
@@ -25,6 +26,7 @@ import type { PgConnection } from "./driver.js";
 
 export interface CatalogObjectsPart {
   readonly schemas: readonly string[];
+  readonly schemaDetails: readonly CatalogSchemaInfo[];
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];
   readonly views: readonly CatalogViewInfo[];
@@ -43,12 +45,65 @@ export function userSchemaPredicate(alias: string): string {
            AND ${alias}.nspname !~ '^pg_temp_')`;
 }
 
-const NOT_EXTENSION_MEMBER = `NOT EXISTS (
+function notExtensionMember(alias: string): string {
+  return `NOT EXISTS (
           SELECT 1 FROM pg_catalog.pg_depend d
            WHERE d.classid = 'pg_catalog.pg_class'::regclass
-             AND d.objid = c.oid
+             AND d.objid = ${alias}.oid
              AND d.deptype = 'e'
         )`;
+}
+
+function classHasPublicGrantsExpr(alias: string): string {
+  return `(CASE
+              WHEN pg_catalog.array_ndims(
+                pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)
+              ) = 1 THEN EXISTS (
+                SELECT 1
+                  FROM pg_catalog.aclexplode(
+                    pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)
+                  ) a
+                 WHERE a.grantee = 0
+              )
+              ELSE false
+            END)`;
+}
+
+function classHasPublicColumnGrantsExpr(alias: string): string {
+  return `EXISTS (
+              SELECT 1
+                FROM pg_catalog.pg_attribute pa
+               WHERE pa.attrelid = ${alias}.oid
+                 AND pa.attnum > 0
+                 AND NOT pa.attisdropped
+                 AND pa.attacl IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.aclexplode(pa.attacl) ac
+                    WHERE ac.grantee = 0
+                 )
+            )`;
+}
+
+function roleFlagMap(
+  roles: readonly string[],
+  rawGranted: string | null,
+): Readonly<Record<string, boolean>> {
+  const granted = new Set(parsePgTextArray(rawGranted));
+  const out: Record<string, boolean> = {};
+  for (const role of roles) {
+    out[role] = granted.has(role);
+  }
+  return out;
+}
+
+function mapGeneratedKind(raw: string): "" | "s" | "v" {
+  return raw === "s" || raw === "v" ? raw : "";
+}
+
+function mapIdentityKind(raw: string): "" | "a" | "d" {
+  return raw === "a" || raw === "d" ? raw : "";
+}
 
 export async function introspectSchemaObjects(
   conn: PgConnection,
@@ -56,9 +111,24 @@ export async function introspectSchemaObjects(
 ): Promise<CatalogObjectsPart> {
   const userNs = userSchemaPredicate("n");
 
-  const schemasRes = await conn.query<{ readonly nspname: string }>(
-    `SELECT n.nspname
+  const schemasRes = await conn.query<{
+    readonly nspname: string;
+    readonly owner: string;
+    readonly has_public_usage: string;
+    readonly has_public_create: string;
+    readonly usage_roles: string | null;
+  }>(
+    `SELECT n.nspname,
+            r.rolname AS owner,
+            pg_catalog.has_schema_privilege('public', n.oid, 'USAGE')::text AS has_public_usage,
+            pg_catalog.has_schema_privilege('public', n.oid, 'CREATE')::text AS has_public_create,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_schema_privilege(rr, n.oid, 'USAGE')
+            ) AS usage_roles
        FROM pg_catalog.pg_namespace n
+       JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
       WHERE ${userNs}
         AND NOT EXISTS (
           SELECT 1 FROM pg_catalog.pg_depend d
@@ -67,6 +137,7 @@ export async function introspectSchemaObjects(
              AND d.deptype = 'e'
         )
       ORDER BY n.nspname`,
+    [runtimeRoles],
   );
 
   // 1. User tables in every non-system schema (excluding extensions, temp tables, child partitions)
@@ -77,6 +148,7 @@ export async function introspectSchemaObjects(
     readonly rls: string;
     readonly force_rls: string;
     readonly has_public_grants: string;
+    readonly has_public_col_grants: string;
     readonly comment: string | null;
     readonly relkind: string;
   }>(
@@ -85,18 +157,8 @@ export async function introspectSchemaObjects(
             r.rolname AS owner,
             c.relrowsecurity::text AS rls,
             c.relforcerowsecurity::text AS force_rls,
-            (CASE
-              WHEN pg_catalog.array_ndims(
-                pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, c.oid, 0)
-              ) = 1 THEN EXISTS (
-                SELECT 1
-                  FROM pg_catalog.aclexplode(
-                    pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, c.oid, 0)
-                  ) a
-                 WHERE a.grantee = 0
-              )
-              ELSE false
-            END)::text AS has_public_grants,
+            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
+            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
             c.relkind::text AS relkind
        FROM pg_catalog.pg_class c
@@ -106,11 +168,11 @@ export async function introspectSchemaObjects(
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
         AND NOT c.relispartition
-        AND ${NOT_EXTENSION_MEMBER}
+        AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname`,
   );
 
-  // 2. Child partitions (any role in `runtimeRoles` holding direct DML is a leak)
+  // 2. Child partitions (any role in `runtimeRoles` holding direct grants is a leak)
   const partitionsRes = await conn.query<{
     readonly nspname: string;
     readonly relname: string;
@@ -119,6 +181,8 @@ export async function introspectSchemaObjects(
     readonly rls: string;
     readonly force_rls: string;
     readonly direct_grants: string | null;
+    readonly has_public_grants: string;
+    readonly has_public_col_grants: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -129,8 +193,15 @@ export async function introspectSchemaObjects(
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
-               WHERE pg_catalog.has_table_privilege(rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
-            ) AS direct_grants
+               WHERE pg_catalog.has_table_privilege(
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+                     )
+                  OR pg_catalog.has_any_column_privilege(
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
+                     )
+            ) AS direct_grants,
+            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
+            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
@@ -139,6 +210,7 @@ export async function introspectSchemaObjects(
       WHERE ${userNs}
         AND c.relispartition
         AND c.relpersistence <> 't'
+        AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname`,
     [runtimeRoles],
   );
@@ -149,33 +221,49 @@ export async function introspectSchemaObjects(
     readonly relname: string;
     readonly owner: string;
     readonly reloptions: string | null;
+    readonly definition: string;
+    readonly has_public_grants: string;
+    readonly select_roles: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
             r.rolname AS owner,
-            c.reloptions::text AS reloptions
+            c.reloptions::text AS reloptions,
+            pg_catalog.pg_get_viewdef(c.oid, true) AS definition,
+            (${classHasPublicGrantsExpr("c")} OR ${classHasPublicColumnGrantsExpr("c")})::text AS has_public_grants,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_table_privilege(rr, c.oid, 'SELECT')
+                  OR pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')
+            ) AS select_roles
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
       WHERE ${userNs}
         AND c.relkind = 'v'
         AND c.relpersistence <> 't'
-        AND ${NOT_EXTENSION_MEMBER}
+        AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname`,
+    [runtimeRoles],
   );
 
   // Matviews: resolve base tables transitively through views / nested matviews (Fable L8).
   const matviewsRes = await conn.query<{
     readonly nspname: string;
     readonly relname: string;
+    readonly owner: string;
+    readonly definition: string;
+    readonly has_public_grants: string;
+    readonly select_roles: string | null;
     readonly ref_tables: string | null;
   }>(
-    `WITH RECURSIVE deps(root, relid, depth) AS (
-       SELECT mv.oid, mv.oid, 0
+    `WITH RECURSIVE deps(root, relid, visited) AS (
+       SELECT mv.oid, mv.oid, ARRAY[mv.oid]
          FROM pg_catalog.pg_class mv
         WHERE mv.relkind = 'm'
        UNION
-       SELECT d.root, dep.refobjid, d.depth + 1
+       SELECT d.root, dep.refobjid, d.visited || dep.refobjid
          FROM deps d
          JOIN pg_catalog.pg_class cur ON cur.oid = d.relid
          JOIN pg_catalog.pg_rewrite rw ON rw.ev_class = cur.oid
@@ -185,10 +273,20 @@ export async function introspectSchemaObjects(
           AND dep.refclassid = 'pg_catalog.pg_class'::regclass
           AND dep.refobjid <> cur.oid
         WHERE cur.relkind IN ('m', 'v')
-          AND d.depth < 32
+          AND pg_catalog.array_length(d.visited, 1) < 32
+          AND NOT (dep.refobjid = ANY(d.visited))
      )
      SELECT n.nspname,
             mv.relname,
+            r.rolname AS owner,
+            pg_catalog.pg_get_viewdef(mv.oid, true) AS definition,
+            (${classHasPublicGrantsExpr("mv")} OR ${classHasPublicColumnGrantsExpr("mv")})::text AS has_public_grants,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_table_privilege(rr, mv.oid, 'SELECT')
+                  OR pg_catalog.has_any_column_privilege(rr, mv.oid, 'SELECT')
+            ) AS select_roles,
             (
               SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
                 FROM deps d
@@ -199,9 +297,12 @@ export async function introspectSchemaObjects(
             ) AS ref_tables
        FROM pg_catalog.pg_class mv
        JOIN pg_catalog.pg_namespace n ON n.oid = mv.relnamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = mv.relowner
       WHERE ${userNs}
         AND mv.relkind = 'm'
+        AND ${notExtensionMember("mv")}
       ORDER BY n.nspname, mv.relname`,
+    [runtimeRoles],
   );
 
   // 4. Columns
@@ -213,6 +314,9 @@ export async function introspectSchemaObjects(
     readonly attnotnull: string;
     readonly atthasdef: string;
     readonly attgenerated: string;
+    readonly attidentity: string;
+    readonly default_expr: string | null;
+    readonly collation_name: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -220,10 +324,15 @@ export async function introspectSchemaObjects(
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type,
             a.attnotnull::text AS attnotnull,
             a.atthasdef::text AS atthasdef,
-            a.attgenerated::text AS attgenerated
+            a.attgenerated::text AS attgenerated,
+            a.attidentity::text AS attidentity,
+            pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
+            coll.collname AS collation_name
        FROM pg_catalog.pg_attribute a
        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+       LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
@@ -330,6 +439,7 @@ export async function introspectSchemaObjects(
     readonly key_cols: string | null;
     readonly predicate: string | null;
     readonly indexdef: string;
+    readonly backs_constraint: string;
   }>(
     `SELECT n.nspname,
             tc.relname AS tablename,
@@ -346,7 +456,15 @@ export async function introspectSchemaObjects(
                WHERE k.ord <= i.indnkeyatts
             ) AS key_cols,
             pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
-            pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef
+            pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef,
+            EXISTS (
+              SELECT 1
+                FROM pg_catalog.pg_depend d
+               WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                 AND d.objid = i.indexrelid
+                 AND d.refclassid = 'pg_catalog.pg_constraint'::regclass
+                 AND d.deptype = 'i'
+            )::text AS backs_constraint
        FROM pg_catalog.pg_index i
        JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
        JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
@@ -371,6 +489,7 @@ export async function introspectSchemaObjects(
     readonly tgnewtable: string | null;
     readonly tgoldtable: string | null;
     readonly func_name: string;
+    readonly tgdef: string;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -382,7 +501,8 @@ export async function introspectSchemaObjects(
             (t.tgconstraint <> 0)::text AS is_constraint,
             t.tgnewtable::text AS tgnewtable,
             t.tgoldtable::text AS tgoldtable,
-            fn.nspname || '.' || p.proname AS func_name
+            fn.nspname || '.' || p.proname AS func_name,
+            pg_catalog.pg_get_triggerdef(t.oid) AS tgdef
        FROM pg_catalog.pg_trigger t
        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -396,6 +516,13 @@ export async function introspectSchemaObjects(
 
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
+    schemaDetails: schemasRes.rows.map((s) => ({
+      name: s.nspname,
+      owner: s.owner,
+      hasPublicUsage: parsePgBool(s.has_public_usage),
+      hasPublicCreate: parsePgBool(s.has_public_create),
+      usageByRole: roleFlagMap(runtimeRoles, s.usage_roles),
+    })),
     tables: tablesRes.rows.map((t) => ({
       schema: t.nspname,
       name: t.relname,
@@ -403,6 +530,7 @@ export async function introspectSchemaObjects(
       rlsEnabled: parsePgBool(t.rls),
       rlsForced: parsePgBool(t.force_rls),
       hasPublicGrants: parsePgBool(t.has_public_grants),
+      hasPublicColumnGrants: parsePgBool(t.has_public_col_grants),
       comment: t.comment,
       isPartitioned: t.relkind === "p",
     })),
@@ -414,16 +542,25 @@ export async function introspectSchemaObjects(
       rlsEnabled: parsePgBool(p.rls),
       rlsForced: parsePgBool(p.force_rls),
       directAppGrants: parsePgTextArray(p.direct_grants),
+      hasPublicGrants: parsePgBool(p.has_public_grants),
+      hasPublicColumnGrants: parsePgBool(p.has_public_col_grants),
     })),
     views: viewsRes.rows.map((v) => ({
       schema: v.nspname,
       name: v.relname,
       owner: v.owner,
       reloptions: parsePgTextArray(v.reloptions),
+      definition: v.definition,
+      hasPublicGrants: parsePgBool(v.has_public_grants),
+      selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
     })),
     matviews: matviewsRes.rows.map((m) => ({
       schema: m.nspname,
       name: m.relname,
+      owner: m.owner,
+      definition: m.definition,
+      hasPublicGrants: parsePgBool(m.has_public_grants),
+      selectByRole: roleFlagMap(runtimeRoles, m.select_roles),
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
     })),
     columns: colsRes.rows.map((c) => ({
@@ -434,6 +571,10 @@ export async function introspectSchemaObjects(
       notNull: parsePgBool(c.attnotnull),
       hasDefault: parsePgBool(c.atthasdef),
       generated: c.attgenerated !== "",
+      defaultExpr: c.default_expr,
+      generatedKind: mapGeneratedKind(c.attgenerated),
+      identity: mapIdentityKind(c.attidentity),
+      collation: c.collation_name,
     })),
     policies: policiesRes.rows.map((p) => ({
       schema: p.nspname,
@@ -472,6 +613,7 @@ export async function introspectSchemaObjects(
       columns: parsePgTextArray(i.key_cols),
       predicate: i.predicate,
       definition: i.indexdef,
+      backsConstraint: parsePgBool(i.backs_constraint),
     })),
     triggers: triggersRes.rows.map((t) => {
       const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));
@@ -489,6 +631,7 @@ export async function introspectSchemaObjects(
         newTable: t.tgnewtable,
         oldTable: t.tgoldtable,
         functionName: t.func_name,
+        definition: t.tgdef,
       };
     }),
   };

@@ -15,11 +15,11 @@ Exit codes:
 - `1` — Drift or verification failed (`diff` and `verify` only).
 - `2` — Usage, config, module-load, file I/O, or database connection error.
 
-Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` userinfo (`://user:pass@`), URL password strings (4+ chars), and supplied `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
+Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` userinfo (`://user:pass@`), URL `?password=` params, libpq `password=...` strings, URL password strings (4+ chars), and supplied `PGPASSWORD` / `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
 
 ### `pgcanon diff` *(Primary Verification Architecture, ADR-002)*
 
-Diffs the live database's full `pg_catalog` snapshot (`introspectCatalogRaw` + `diffCatalogSnapshots` via `verifyAgainstReference`) directly against a freshly migrated PostgreSQL 18 reference database — checking tables, columns, defaults, constraints, indexes, triggers, deparsed RLS policies, grants, roles, and **exact whitespace-normalized `prosrc` SHA-256 hashes** — optionally paired with a compact `SemanticOverlay` (`--overlay`, built with `defineOverlay`). No full TypeScript `Graph` mirror is required.
+Diffs the live database's full `pg_catalog` snapshot (`introspectCatalogRaw` + `diffCatalogSnapshots` via `verifyAgainstReference`) directly against a freshly migrated PostgreSQL 18 reference database — checking tables, partitions, columns (incl. `pg_get_expr` defaults, generated kind, identity, collation), constraints, indexes, `pg_get_triggerdef` triggers, `pg_get_viewdef` views/matviews, deparsed RLS policies, schema/table/column/PUBLIC grants, roles/memberships, database-level settings, schema-scoped default ACLs, and **`pg_get_functiondef` SHA-256 hashes** — optionally paired with a compact `SemanticOverlay` (`--overlay`, re-validated via `defineOverlay`). No full TypeScript `Graph` mirror is required.
 
 ```bash
 # Compare live DB against an already-migrated reference DB URL
@@ -29,7 +29,7 @@ pgcanon diff \
   --overlay dist/overlay.js \
   --mode exact
 
-# Or build a fresh ephemeral PG 18 reference DB from plain SQL migrations and diff against it
+# Or build a fresh ephemeral PG 18 reference DB on a separate PG 18 cluster from plain SQL migrations
 pgcanon diff \
   --url "$LIVE_MIGRATOR_URL" \
   --migrations sql/ \
@@ -42,9 +42,10 @@ pgcanon diff \
 Flags:
 - `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
 - `--ref-url <DATABASE_URL>` — Pre-migrated PG 18 reference database URL *(mutually exclusive with `--migrations` + `--admin-url`)*.
-- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral PG 18 reference database from plain `.sql` files before diffing and tear it down in `finally`.
+- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral PG 18 reference database from plain `.sql` files before diffing and tear it down in `finally`. Fails closed (`PGCANON_SAME_CLUSTER_REFERENCE`) if `--url` and `--admin-url` point to the same PostgreSQL cluster (`pg_control_system().system_identifier`) so cluster-wide role/ACL migrations never mutate a live cluster or mask cluster-wide drift.
+- `--allow-same-cluster` — Explicit opt-in ONLY for disposable local/CI clusters where live and reference share a cluster (emits a `SAME_CLUSTER_REFERENCE` warning).
 - `--overlay <path>` — Optional path to compiled JS exporting a `SemanticOverlay` (`defineOverlay(...)`).
-- `--mode exact|compatible` — Verification strictness (default `exact`; `compatible` tolerates safe expand-phase drift while failing on security/integrity regressions).
+- `--mode exact|compatible` — Verification strictness (default `exact`; `compatible` tolerates safe expand-phase drift while failing closed on security-bearing extra objects such as `EXTRA_POLICY`, `SECURITY DEFINER`/`PUBLIC` functions, non-`security_invoker` views, granted matviews, or unprotected tables/partitions).
 - `--json` — Emit structured JSON diff output for CI pipelines.
 
 ### `pgcanon bootstrap`
