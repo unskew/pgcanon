@@ -512,6 +512,7 @@ export interface AntiTodoPort0a {
     readonly actor: string;
     readonly tenantId: string;
     readonly messageId: string;
+    readonly expectedAttempts?: number;
   }): Promise<TransitionResult<{ readonly deliveredAt: PgInstant }, never> & WithMetrics>;
 
   pruneExpiredWebhooks(input: {

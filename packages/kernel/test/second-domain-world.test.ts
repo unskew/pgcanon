@@ -1390,11 +1390,24 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       "UPDATE public.region_dirty_outbox SET dirty_rev = dirty_rev + 1 WHERE rx = 0 AND ry = 0",
     );
 
+    // Omitting expectedAttempts on a coalescing queue with `attempts` fails closed.
+    await expect(
+      completeCoalescingItem(worker, worldGraph, {
+        table: "region_dirty_outbox",
+        scope: asSystem("tile-worker"),
+        key: { rx: 0, ry: 0 },
+        claimedRev: 1n,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_MISSING_LEASE_FENCE",
+    );
+
     const requeued = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
       scope: asSystem("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 1n,
+      expectedAttempts: 1,
     });
     expect(requeued).toMatchObject({
       found: true,
@@ -1408,6 +1421,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       scope: asSystem("tile-worker"),
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
+      expectedAttempts: 1,
     });
     expect(completed).toMatchObject({
       found: true,
@@ -1430,6 +1444,48 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     });
     expect(reclaimed.items).toHaveLength(1);
     expect(reclaimed.items[0]).toMatchObject({ rx: 0, ry: 0, attempts: 2, dirty_rev: 2n });
+
+    // Stale expired worker (attempts = 1) cannot clobber active worker's processing lease (attempts = 2)!
+    const staleClobber = await completeCoalescingItem(worker, worldGraph, {
+      table: "region_dirty_outbox",
+      scope: asSystem("stale-worker"),
+      key: { rx: 0, ry: 0 },
+      claimedRev: 2n,
+      expectedAttempts: 1,
+    });
+    expect(staleClobber).toMatchObject({ found: false, requeued: false });
+
+    const stillProcessing = await admin.query<{
+      readonly status: string;
+      readonly attempts: string;
+    }>(
+      `SELECT status, attempts::text AS attempts FROM public.region_dirty_outbox WHERE rx = 0 AND ry = 0`,
+    );
+    expect(stillProcessing.rows[0]).toEqual({ status: "processing", attempts: "2" });
+
+    // Active worker (attempts = 2) completes cleanly, and a subsequent duplicate completion finds 0 rows.
+    const activeDone = await completeCoalescingItem(worker, worldGraph, {
+      table: "region_dirty_outbox",
+      scope: asSystem("tile-worker"),
+      key: { rx: 0, ry: 0 },
+      claimedRev: 2n,
+      expectedAttempts: 2,
+    });
+    expect(activeDone).toMatchObject({
+      found: true,
+      statusAfter: "done",
+      revAfter: 2n,
+      requeued: false,
+    });
+
+    const duplicateDone = await completeCoalescingItem(worker, worldGraph, {
+      table: "region_dirty_outbox",
+      scope: asSystem("tile-worker"),
+      key: { rx: 0, ry: 0 },
+      claimedRev: 2n,
+      expectedAttempts: 2,
+    });
+    expect(duplicateDone).toMatchObject({ found: false, requeued: false });
   });
 
   it("rotates scope secrets via app.rotate_scope_secrets() and keeps enter_guest/enter_actor working", async () => {

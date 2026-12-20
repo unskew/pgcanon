@@ -118,7 +118,15 @@ export function decodeShapeFromWire(
           `Expected wire array for field "${key}"`,
         );
       }
-      out[key] = rawVal.map((item) => decodeShapeFromWire(field.fields, item));
+      out[key] = rawVal.map((item, idx) => {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_WIRE_NULL_ROW",
+            `Expected non-null wire row object at index ${idx} for field "${key}"`,
+          );
+        }
+        return decodeShapeFromWire(field.fields, item);
+      });
     } else if (field.kind === "group" || field.kind === "one") {
       out[key] =
         rawVal === null || rawVal === undefined

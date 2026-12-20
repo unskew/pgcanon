@@ -90,34 +90,6 @@ const supersededCreditProjection = defineProjection(antiTodoGraph, {
   }),
 });
 
-const proposalIdOnlySchema: StandardSchemaV1<{ readonly proposalId: string }> = {
-  "~standard": {
-    version: 1,
-    vendor: "pgcanon-anti-todo",
-    validate(raw) {
-      const v = raw as { readonly proposalId?: unknown } | null;
-      if (!v || typeof v.proposalId !== "string") {
-        return { issues: [{ path: ["proposalId"], message: "Expected proposalId" }] };
-      }
-      return { value: { proposalId: v.proposalId } };
-    },
-  },
-};
-
-const proposalLineIdsProjection = defineProjection(antiTodoGraph, {
-  name: "w6.load_proposal_line_ids",
-  from: "proposal_lines",
-  alias: "pl",
-  cardinality: "many",
-  scopes: ["tenant"],
-  inputSchema: proposalIdOnlySchema,
-  limit: 10_000,
-  where: ({ cols, params, expr: e }) =>
-    e.eq(cols.proposal_id, e.param(params.proposalId, codecs.uuid)),
-  orderBy: ({ cols }) => [expr.asc(cols.position), expr.asc(cols.id)],
-  select: ({ cols }) => ({ id: cols.id }),
-});
-
 // ---------------------------------------------------------------------------
 // W3 — Post Double-Entry Ledger Transaction (`lockedTransition` + `lockPeers`
 //      + `unnest` + Advisory-Locked Applied-Only Receipts)
@@ -424,6 +396,39 @@ export const issueCreditAdjustmentTransition = transition(
         reason: { kind: "GuardFailed", guard: "proposalNotCreditable" },
         detail: { remainingCreditMinor: 0n },
       };
+    }
+    if (target.supersedesId !== undefined && target.supersedesId !== null) {
+      const superseded = await read.readProjection(supersededCreditProjection, {
+        proposalId: target.proposalId,
+        creditId: target.supersedesId,
+      });
+      if (superseded === null) {
+        return {
+          allowed: false,
+          reason: { kind: "GuardFailed", guard: "supersedesNotFound" },
+          detail: { remainingCreditMinor: remaining },
+        };
+      }
+      if (superseded.alreadySuperseded) {
+        return {
+          allowed: false,
+          reason: { kind: "GuardFailed", guard: "alreadySuperseded" },
+          detail: { remainingCreditMinor: remaining },
+        };
+      }
+      const priorCredited = credited - superseded.amountMinor;
+      const effectiveRemaining = total > priorCredited ? total - priorCredited : 0n;
+      if (
+        target.amountMinor !== undefined &&
+        credited + (target.amountMinor - superseded.amountMinor) > total
+      ) {
+        return {
+          allowed: false,
+          reason: { kind: "GuardFailed", guard: "exceedsProposalTotal" },
+          detail: { remainingCreditMinor: effectiveRemaining },
+        };
+      }
+      return { allowed: true, detail: { remainingCreditMinor: effectiveRemaining } };
     }
     if (target.amountMinor !== undefined && credited + target.amountMinor > total) {
       return {
@@ -808,12 +813,20 @@ export const editDraftProposalTransition = transition(antiTodoGraph, "w6.edit_dr
         ],
       },
     ],
-    loadState: async ({ lockedRows, read, input }) => {
+    loadState: async ({ lockedRows, read, runtime, input }) => {
       const p = lockedRows[0]?.[0];
       if (p === undefined) return null;
-      const lineRows = await read.readProjection(proposalLineIdsProjection, {
-        proposalId: input.proposalId,
-      });
+      // Load the complete line ID set via read.query() rather than a bounded
+      // presentation projection so membership validation and lineCount never
+      // truncate silently on proposals with >10,000 lines.
+      const lineRows = await read.query<{ readonly id: string }>(
+        `SELECT pl.id::text AS id
+           FROM public.proposal_lines pl
+          WHERE pl.tenant_id = $1::uuid
+            AND pl.proposal_id = $2::uuid
+          ORDER BY pl.position ASC, pl.id ASC`,
+        [runtime.tenantId, input.proposalId],
+      );
       return {
         id: p["id"] ?? "",
         customerCode: p["customer_code"] ?? "",

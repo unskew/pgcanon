@@ -231,12 +231,128 @@ function computeFkDepthMap(graph: Graph): ReadonlyMap<string, number> {
   return memo;
 }
 
+function buildTotalLockOrder(
+  graph: Graph,
+  fkDepth: ReadonlyMap<string, number>,
+): ReadonlyMap<string, number> {
+  const tableNames = Object.keys(graph.tables).sort(compareCodeUnits);
+  const adj = new Map<string, Set<string>>();
+  const indegree = new Map<string, number>();
+  for (const name of tableNames) {
+    adj.set(name, new Set());
+    indegree.set(name, 0);
+  }
+
+  const canReach = (start: string, target: string): boolean => {
+    const visited = new Set<string>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === undefined || visited.has(cur)) continue;
+      if (cur === target) return true;
+      visited.add(cur);
+      const nexts = adj.get(cur);
+      if (nexts !== undefined) {
+        for (const n of nexts) {
+          if (!visited.has(n)) stack.push(n);
+        }
+      }
+    }
+    return false;
+  };
+
+  const addEdgeIfAcyclic = (from: string, to: string): void => {
+    if (from === to) return;
+    const fromSet = adj.get(from);
+    if (fromSet === undefined || !adj.has(to)) return;
+    if (fromSet.has(to)) return;
+    // Skip any lower-priority edge that would introduce a cycle against higher-priority edges.
+    if (canReach(to, from)) return;
+    fromSet.add(to);
+    indegree.set(to, (indegree.get(to) ?? 0) + 1);
+  };
+
+  // Priority 1: Explicit consecutive Graph.spec.lockOrder edges.
+  const seenDeclared = new Set<string>();
+  const declaredOrder: string[] = [];
+  for (const name of graph.spec.lockOrder) {
+    if (adj.has(name) && !seenDeclared.has(name)) {
+      seenDeclared.add(name);
+      declaredOrder.push(name);
+    }
+  }
+  for (let i = 0; i + 1 < declaredOrder.length; i += 1) {
+    const from = declaredOrder[i];
+    const to = declaredOrder[i + 1];
+    if (from !== undefined && to !== undefined) addEdgeIfAcyclic(from, to);
+  }
+
+  // Priority 2: Counter anchor -> source edges (sorted deterministically).
+  const anchorEdges: { readonly from: string; readonly to: string }[] = [];
+  for (const inv of graph.spec.invariants) {
+    if (inv.kind === "counterOnAnchor" && inv.anchorTable !== inv.sourceTable) {
+      anchorEdges.push({ from: inv.anchorTable, to: inv.sourceTable });
+    }
+  }
+  anchorEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
+  for (const edge of anchorEdges) addEdgeIfAcyclic(edge.from, edge.to);
+
+  // Priority 3: FK parent -> child edges (ignoring self-FKs, sorted deterministically).
+  const fkEdges: { readonly from: string; readonly to: string }[] = [];
+  for (const name of tableNames) {
+    const tbl = graph.tables[name];
+    if (tbl === undefined) continue;
+    for (const fk of tbl.foreignKeys) {
+      if (fk.referencesTable !== tbl.name) {
+        fkEdges.push({ from: fk.referencesTable, to: tbl.name });
+      }
+    }
+  }
+  fkEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
+  for (const edge of fkEdges) addEdgeIfAcyclic(edge.from, edge.to);
+
+  // Kahn's topological sort with deterministic (fkDepth, codeUnits) tie-breaking.
+  const compareTables = (a: string, b: string): number => {
+    const depthDiff = (fkDepth.get(a) ?? 0) - (fkDepth.get(b) ?? 0);
+    return depthDiff !== 0 ? depthDiff : compareCodeUnits(a, b);
+  };
+  const ready: string[] = [];
+  for (const name of tableNames) {
+    if ((indegree.get(name) ?? 0) === 0) ready.push(name);
+  }
+  ready.sort(compareTables);
+
+  const rank = new Map<string, number>();
+  let nextRank = 0;
+  while (ready.length > 0) {
+    const current = ready.shift();
+    if (current === undefined) break;
+    rank.set(current, nextRank);
+    nextRank += 1;
+    const nexts = adj.get(current);
+    if (nexts !== undefined) {
+      let inserted = false;
+      for (const target of nexts) {
+        const nextDeg = (indegree.get(target) ?? 0) - 1;
+        indegree.set(target, nextDeg);
+        if (nextDeg === 0) {
+          ready.push(target);
+          inserted = true;
+        }
+      }
+      if (inserted) ready.sort(compareTables);
+    }
+  }
+  return rank;
+}
+
 /**
  * Validates and orders locks:
  * - Bans locking `appendOnly` / `appendOnlyWithRetention` tables (`PGCANON_APPEND_ONLY_LOCK`).
  * - Rejects declared `Graph.spec.lockOrder` inversions (`PGCANON_LOCK_ORDER_INVERSION`).
  * - Rejects counter `sourceTable` locked before its `anchorTable` (`PGCANON_ANCHOR_LOCK_ORDER`).
- * - Emits advisory locks first (sorted by key), then table locks in `lockOrder` -> FK-topological order.
+ * - Emits advisory locks first (sorted by key), then table locks by a single transitive
+ *   graph-wide topological rank combining `lockOrder`, counter anchors, and FK edges.
  */
 export function planLockOrder(
   graph: Graph,
@@ -295,23 +411,14 @@ export function planLockOrder(
   }
 
   const fkDepth = computeFkDepthMap(graph);
+  const totalOrder = buildTotalLockOrder(graph, fkDepth);
   const advisory = locks
     .filter((l) => l.kind === "advisoryLock")
     .sort((a, b) => compareCodeUnits(a.key, b.key));
 
   const tableLocks = locks
     .filter((l) => l.kind !== "advisoryLock")
-    .sort((a, b) => {
-      const rankA = lockOrderIndex.get(a.table);
-      const rankB = lockOrderIndex.get(b.table);
-      if (rankA !== undefined && rankB !== undefined && rankA !== rankB) {
-        return rankA - rankB;
-      }
-      const depthA = fkDepth.get(a.table) ?? 0;
-      const depthB = fkDepth.get(b.table) ?? 0;
-      if (depthA !== depthB) return depthA - depthB;
-      return compareCodeUnits(a.table, b.table);
-    });
+    .sort((a, b) => (totalOrder.get(a.table) ?? 0) - (totalOrder.get(b.table) ?? 0));
 
   return [...advisory, ...tableLocks];
 }
@@ -521,17 +628,23 @@ export function assertLockStrengthCoversUpdate(
   updatedColumns: readonly string[],
 ): void {
   const tbl = getTableOrThrow(graph, tableName);
-  if (deriveLockStrength(tbl, "update", updatedColumns) !== "FOR UPDATE") return;
+  const required = deriveLockStrength(tbl, "update", updatedColumns);
   for (const lock of heldLocks) {
     if (lock.kind === "advisoryLock" || lock.table !== tbl.name) continue;
     const held =
       lock.kind === "scopeLock"
         ? (lock.strength ?? deriveLockStrength(tbl, "update"))
         : lock.strength;
-    if (held !== "FOR UPDATE") {
+    if (required === "FOR UPDATE" && held !== "FOR UPDATE") {
       throw new PgCanonInvariantError(
         "PGCANON_LOCK_STRENGTH_TOO_WEAK",
         `UPDATE of key column(s) [${updatedColumns.join(", ")}] on "${tbl.name}" requires FOR UPDATE, but the transition holds ${held}`,
+      );
+    }
+    if (required === "FOR NO KEY UPDATE" && held === "FOR SHARE") {
+      throw new PgCanonInvariantError(
+        "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+        `UPDATE of column(s) [${updatedColumns.join(", ")}] on "${tbl.name}" requires at least FOR NO KEY UPDATE, but the transition holds ${held}`,
       );
     }
   }

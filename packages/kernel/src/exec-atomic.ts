@@ -35,6 +35,7 @@ import {
   resolveReceiptStore,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
+import { assertOperationLabel, opComment } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
@@ -61,6 +62,12 @@ export interface AtomicOptions {
   readonly onTrace?: (event: SqlTraceEvent) => void;
   /** Call-level idempotency descriptor for the whole composition (one shared receipt). */
   readonly idempotency?: IdempotencyDescriptor;
+  /**
+   * Optional composition-level constraint mapping used to disambiguate commit-time
+   * conflicts when multiple steps map the same constraint to different codes.
+   * During each step's own execution, that step's `onConstraint` still takes priority.
+   */
+  readonly onConstraint?: Readonly<Record<string, string>>;
 }
 
 /** Highest isolation demanded by any step (`SERIALIZABLE` wins over `READ COMMITTED`). */
@@ -130,6 +137,7 @@ export async function atomic(
   const primaryGraph = steps[0]?.[0].graph;
 
   const validatedInputs: unknown[] = [];
+  const explicitOnConstraint = options?.onConstraint ?? {};
   const mergedConstraintMap: Record<string, string> = {};
   for (const [stepIdx, [tr, rawInput]] of steps.entries()) {
     if (!tr.scopes.includes(validScope.kind)) {
@@ -144,7 +152,25 @@ export async function atomic(
         `Step ${stepIdx} ("${tr.name}") belongs to a different Graph; atomic(...) lock planning requires one Graph`,
       );
     }
-    Object.assign(mergedConstraintMap, tr.onConstraint);
+    assertOperationLabel(tr.name);
+    for (const [key, code] of Object.entries(tr.onConstraint)) {
+      const existing = Object.hasOwn(mergedConstraintMap, key)
+        ? mergedConstraintMap[key]
+        : undefined;
+      if (
+        existing !== undefined &&
+        existing !== code &&
+        !Object.hasOwn(explicitOnConstraint, key)
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_ATOMIC_CONSTRAINT_CONFLICT",
+          `atomic(...) constraint mapping conflict for "${key}": earlier step maps it to "${existing}", step ${stepIdx} ("${tr.name}") maps it to "${code}"; pass options.onConstraint to disambiguate`,
+        );
+      }
+      mergedConstraintMap[key] = Object.hasOwn(explicitOnConstraint, key)
+        ? (explicitOnConstraint[key] as string)
+        : code;
+    }
     if (tr.inputSchema !== undefined) {
       const check = await validateStandardSchema(tr.inputSchema, rawInput);
       if (!check.ok) {
@@ -176,10 +202,15 @@ export async function atomic(
   const isolation = resolveAtomicIsolation(transitions);
   const maxRetries = options?.maxRetries ?? 2;
   const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
+  const sqlOpLabel =
+    options?.operation !== undefined
+      ? assertOperationLabel(options.operation)
+      : assertOperationLabel(`atomic:${steps.map(([t]) => t.name).join(":")}`.slice(0, 200));
   const receiptStore = primaryGraph !== undefined ? resolveReceiptStore(primaryGraph) : undefined;
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
+  let commitUncertain = false;
 
   const resolveIdempotency = (runtime: ScopeRuntimeContext): IdempotencyDescriptor | undefined => {
     const stepLevel: { readonly stepIdx: number; readonly idem: IdempotencyDescriptor }[] = [];
@@ -192,7 +223,18 @@ export async function atomic(
       });
       if (idem !== undefined) stepLevel.push({ stepIdx: i, idem });
     }
-    return resolveAtomicIdempotency(opName, options?.idempotency, stepLevel);
+    const baseIdem = resolveAtomicIdempotency(opName, options?.idempotency, stepLevel);
+    if (baseIdem === undefined) return undefined;
+    return {
+      ...baseIdem,
+      canonicalInput: {
+        compositionKeyInput: baseIdem.canonicalInput,
+        steps: steps.map(([tr], i) => {
+          const input = validatedInputs[i];
+          return input !== undefined ? { transition: tr.name, input } : { transition: tr.name };
+        }),
+      },
+    };
   };
 
   const decodeReplay = (wire: unknown): readonly unknown[] => {
@@ -229,8 +271,9 @@ export async function atomic(
       return { status: "rejected", reason, metrics: { envelopeRoundTrips, bodyRoundTrips } };
     };
 
+    let activeStepConstraintMap: Readonly<Record<string, string>> | undefined;
     try {
-      const plan = await prepareScopedTransaction(conn, effectiveScope, opName, {
+      const plan = await prepareScopedTransaction(conn, effectiveScope, sqlOpLabel, {
         readOnly: false,
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,
@@ -239,12 +282,12 @@ export async function atomic(
       systemTicket = plan.ticket;
 
       onEnvelope();
-      await conn.query(`/* pgcanon:op=${opName} */ BEGIN ISOLATION LEVEL ${isolation} READ WRITE`);
+      await conn.query(`${opComment(sqlOpLabel)} BEGIN ISOLATION LEVEL ${isolation} READ WRITE`);
       txOpen = true;
 
       await applyLocalApplicationName(
         conn,
-        opName,
+        sqlOpLabel,
         options?.applicationName,
         onEnvelope,
         options?.onTrace,
@@ -254,12 +297,14 @@ export async function atomic(
       const entry = await enterScopeOnConn(
         conn,
         effectiveScope,
-        opName,
+        sqlOpLabel,
         options?.onTrace,
         plan.ticket,
       );
       if (entry === null) {
-        return await rollbackWith({ kind: "NotFound" });
+        return await rollbackWith(
+          commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
+        );
       }
 
       for (const tr of transitions) {
@@ -287,12 +332,16 @@ export async function atomic(
           onBodyQuery: onBody,
         });
         if (lookup.kind === "contended") {
-          return await rollbackWith({ kind: "Contended", code: "55P03" });
+          return await rollbackWith(
+            commitUncertain ? { kind: "CommitUnknown" } : { kind: "Contended", code: "55P03" },
+          );
         }
         if (lookup.kind === "conflict") {
+          commitUncertain = false;
           return await rollbackWith({ kind: "IdempotencyConflict", key: idem.key });
         }
         if (lookup.kind === "replay") {
+          commitUncertain = false;
           onEnvelope();
           await conn.query("ROLLBACK");
           txOpen = false;
@@ -350,12 +399,13 @@ export async function atomic(
       const stepLockedRows: (readonly Readonly<Record<string, string | null>>[])[][] = steps.map(
         () => [],
       );
+      let orderedLocks: readonly LockSpec[] = [];
       if (primaryGraph !== undefined && hoistedLocks.length > 0) {
-        const ordered = planLockOrder(
+        orderedLocks = planLockOrder(
           primaryGraph,
           hoistedLocks.map((h) => h.lock),
         );
-        const orderedWithMeta = ordered.map((lock) => {
+        const orderedWithMeta = orderedLocks.map((lock) => {
           const match = hoistedLocks.find((h) => h.lock === lock);
           return { lock, stepIdx: match?.stepIdx ?? 0, lockIdx: match?.lockIdx ?? 0 };
         });
@@ -415,6 +465,7 @@ export async function atomic(
           currentLockedRows = [...refreshed.rows];
         }
 
+        activeStepConstraintMap = tr.onConstraint;
         const outcome = await executeTransitionBody(
           conn,
           tr,
@@ -423,7 +474,9 @@ export async function atomic(
           "apply",
           onBody,
           options?.onTrace,
+          { heldLocks: orderedLocks, effectiveIsolation: isolation },
         );
+        activeStepConstraintMap = undefined;
         if (outcome.kind === "rejected") {
           return await rollbackWith(outcome.reason);
         }
@@ -441,6 +494,7 @@ export async function atomic(
       const commitRes = await conn.query("COMMIT");
       txOpen = false;
       assertCommitTag(commitRes, opName);
+      commitUncertain = false;
       return {
         status: "applied",
         value: values,
@@ -457,11 +511,14 @@ export async function atomic(
       if (isConnectionLossError(error)) {
         destroyOnRelease = true;
         txOpen = false;
+        if (commitSent) {
+          commitUncertain = true;
+        }
         if (!commitSent) {
           if (attempt < maxRetries) continue;
           return {
             status: "rejected",
-            reason: { kind: "ConnectionLost" },
+            reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -495,11 +552,20 @@ export async function atomic(
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {
           continue;
         }
-        const mapped = mapWriteSqlState<string, string>(error, mergedConstraintMap);
+        const mapped =
+          (activeStepConstraintMap !== undefined
+            ? mapWriteSqlState<string, string>(error, activeStepConstraintMap)
+            : undefined) ?? mapWriteSqlState<string, string>(error, mergedConstraintMap);
         if (mapped !== undefined) {
+          const preserveUnknown =
+            commitUncertain &&
+            (mapped.kind === "Contended" ||
+              mapped.kind === "TimedOut" ||
+              mapped.kind === "ConnectionLost" ||
+              mapped.kind === "NotFound");
           return {
             status: "rejected",
-            reason: mapped,
+            reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -512,7 +578,7 @@ export async function atomic(
 
   return {
     status: "rejected",
-    reason: { kind: "Contended", code: "40001" },
+    reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Contended", code: "40001" },
     metrics: { envelopeRoundTrips, bodyRoundTrips },
   };
 }
@@ -541,7 +607,7 @@ export async function unsafeSql<TValue>(
     }
   }
 
-  const operation = options?.operation ?? "unsafe_sql";
+  const operation = assertOperationLabel(options?.operation ?? "unsafe_sql");
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {
@@ -559,9 +625,7 @@ export async function unsafeSql<TValue>(
       onTrace: options?.onTrace,
     });
     onEnvelope();
-    await conn.query(
-      `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`,
-    );
+    await conn.query(`${opComment(operation)} BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
     txOpen = true;
 
     await applyLocalApplicationName(
@@ -591,7 +655,7 @@ export async function unsafeSql<TValue>(
       };
     }
 
-    const bodySql = `/* pgcanon:op=${operation} */\n${sql}`;
+    const bodySql = `${opComment(operation)}\n${sql}`;
     // Opus L4: the escape-hatch body is always traced; raw params carry no
     // sensitivity metadata, so every value is redacted (fail closed).
     options?.onTrace?.({

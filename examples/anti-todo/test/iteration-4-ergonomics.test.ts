@@ -184,6 +184,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
       scope: asSystem("worker-c"),
       key: { tenant_id: acmeId, id: pendingId },
       status: "delivered",
+      expectedAttempts: 0,
     });
     expect(unclaimedComplete.updated).toBe(false);
 

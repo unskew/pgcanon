@@ -48,9 +48,29 @@ export type TableColumnRefs<TTable extends AnyTableDef> = {
     readonly string[] | undefined,
     boolean
   >
-    ? ColumnExprNode<TNull extends true ? TVal | null : TVal, unknown>
+    ? ColumnExprNode<TNull extends true ? TVal | null : TVal, unknown, TNull>
     : never;
 };
+
+type ExprNullable<T> = [T] extends [string]
+  ? false
+  : T extends { readonly kind: "col"; readonly nullable: infer TN extends boolean }
+    ? TN
+    : T extends ParamExprNode<infer TVal, unknown>
+      ? null extends TVal
+        ? true
+        : false
+      : T extends { readonly nullable: infer TN extends boolean }
+        ? TN
+        : false;
+
+type OrBool<A extends boolean, B extends boolean> = [A] extends [true]
+  ? true
+  : [B] extends [true]
+    ? true
+    : [A | B] extends [false]
+      ? false
+      : boolean;
 
 /** Builds plain frozen column references for a table alias (zero Proxy). */
 export function makeTableRefs<TTable extends AnyTableDef>(
@@ -368,7 +388,7 @@ function pattern(
     left: sensitive ? markSensitive(left) : left,
     pattern: sensitive ? markSensitive(patternNode) : patternNode,
     codec: codecs.boolean,
-    nullable: false,
+    nullable: left.nullable || patternNode.nullable,
   };
 }
 
@@ -499,7 +519,7 @@ function jsonContainsOp(
         value: "null",
         sensitive,
         codec: codecs.boolean,
-        nullable: false,
+        nullable: target.nullable,
       };
     }
     throw new PgCanonInvariantError(
@@ -520,7 +540,7 @@ function jsonContainsOp(
     value: serialized,
     sensitive,
     codec: codecs.boolean,
-    nullable: false,
+    nullable: target.nullable,
   };
 }
 
@@ -615,10 +635,16 @@ export const expr = {
   gte: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode =>
     binary(">=", left, right),
 
-  like: (left: AnyExprNode, pat: AnyExprNode | string): PatternExprNode =>
-    pattern("LIKE", left, pat),
-  ilike: (left: AnyExprNode, pat: AnyExprNode | string): PatternExprNode =>
-    pattern("ILIKE", left, pat),
+  like: <TLeft extends AnyExprNode, TPat extends AnyExprNode | string>(
+    left: TLeft,
+    pat: TPat,
+  ): PatternExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TPat>>> =>
+    pattern("LIKE", left, pat) as PatternExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TPat>>>,
+  ilike: <TLeft extends AnyExprNode, TPat extends AnyExprNode | string>(
+    left: TLeft,
+    pat: TPat,
+  ): PatternExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TPat>>> =>
+    pattern("ILIKE", left, pat) as PatternExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TPat>>>,
 
   case: caseExpr,
 
@@ -629,7 +655,12 @@ export const expr = {
     keyOrIndex: string | number,
   ): JsonPathExprNode<string | null, string | null> =>
     jsonPathOp("->>", target, keyOrIndex) as JsonPathExprNode<string | null, string | null>,
-  jsonContains: jsonContainsOp,
+  jsonContains: <TTarget extends AnyExprNode>(
+    target: TTarget,
+    value: unknown,
+    options?: { readonly sensitive?: boolean },
+  ): JsonContainsExprNode<ExprNullable<TTarget>> =>
+    jsonContainsOp(target, value, options) as JsonContainsExprNode<ExprNullable<TTarget>>,
 
   isNull: (operand: AnyExprNode): UnaryExprNode => ({
     kind: "unary",
@@ -720,7 +751,7 @@ export const expr = {
     };
   },
 
-  collateC(target: AnyExprNode): CollateExprNode {
+  collateC<TTarget extends AnyExprNode>(target: TTarget): CollateExprNode<ExprNullable<TTarget>> {
     if (target.codec.pgType !== "text") {
       throw new PgCanonInvariantError(
         "PGCANON_COLLATE_NON_TEXT",
@@ -733,7 +764,7 @@ export const expr = {
       collation: "C",
       codec: codecs.text,
       nullable: target.nullable,
-    };
+    } as CollateExprNode<ExprNullable<TTarget>>;
   },
 
   now(): NowExprNode {

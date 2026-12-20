@@ -1732,7 +1732,13 @@ describe("Audit remediation: atomic isolation + shared receipts (D2) and receipt
       rows: [
         {
           id: ID_B,
-          command_fingerprint: computeCommandFingerprint({ k: "k1" }),
+          command_fingerprint: computeCommandFingerprint({
+            compositionKeyInput: { k: "k1" },
+            steps: [
+              { transition: step.name, input: {} },
+              { transition: rcStep.name, input: {} },
+            ],
+          }),
           fingerprint_version: "1",
           outcome_schema_version: "1",
           outcome_json: JSON.stringify([{ ok: true }, { ok: true }]),

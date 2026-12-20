@@ -12,7 +12,9 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "../src/bootstrap-sql.js";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
-import { createPgDriver, type PgDriver } from "../src/index.js";
+import { emitCatalogGuards } from "../src/emit-guards.js";
+import { PgCanonInvariantError } from "../src/errors.js";
+import { createPgDriver, type Graph, type PgDriver } from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
 declare module "vitest" {
@@ -99,6 +101,7 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
       ["bogus"],
       ["bootstrap", "--unknown-flag"],
       ["bootstrap", "extra-pos"],
+      ["bootstrap", "--schema", "custom"],
       ["scaffold"],
       ["scaffold", "--url", "postgres://u:p@127.0.0.1:1/db", "--export-name", "123bad"],
       ["verify"],
@@ -297,6 +300,55 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     const dupRefRes = await execCli(["guards", "--graph", dupRefMod]);
     expect(dupRefRes.code).toBe(0);
     expect(dupRefRes.stdout).toContain("COMMENT ON TABLE public.gamma");
+
+    // Unsupported --schema explains that runtime kernel targets "app" while --table-schema is configurable.
+    const badSchemaRes = await execCli(["bootstrap", "--schema", "custom"]);
+    expect(badSchemaRes.code).toBe(2);
+    expect(badSchemaRes.stderr).toContain('"app"');
+    expect(badSchemaRes.stderr).toContain("--table-schema");
+
+    // --schema app is accepted, and --rotate-passwords emits PASSWORD on existing roles.
+    const rotateRes = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"]);
+    expect(rotateRes.code).toBe(0);
+    expect(rotateRes.stdout).toMatch(/ELSE\s+ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD '/);
+
+    // Default bootstrap omits PASSWORD on the existing-role ELSE branch (and skips no-op ALTER ROLE).
+    const noRotateRes = await execCli(["bootstrap"]);
+    expect(noRotateRes.code).toBe(0);
+    expect(noRotateRes.stdout).toContain("ALTER ROLE app_web WITH LOGIN NOBYPASSRLS;");
+    expect(noRotateRes.stdout).not.toMatch(
+      /ELSE[\s\S]{0,200}ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD '/,
+    );
+
+    // emitCatalogGuards validates lockTimeout directly (not only in cli.ts).
+    const minimalGraph: Graph = {
+      tables: {},
+      spec: {
+        relations: {},
+        invariants: [],
+        policies: [],
+        roles: [],
+        functions: [],
+        views: [],
+        lockOrder: [],
+        triggerConstraints: [],
+      },
+    };
+    let caught: unknown;
+    try {
+      emitCatalogGuards(minimalGraph, { lockTimeout: "2s; DROP TABLE x" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PgCanonInvariantError);
+    expect((caught as PgCanonInvariantError).code).toBe("PGCANON_INVALID_LOCK_TIMEOUT");
+    expect(() => emitCatalogGuards(minimalGraph, { lockTimeout: "2\ns" })).toThrow(
+      PgCanonInvariantError,
+    );
+    expect(() => emitCatalogGuards(minimalGraph, { lockTimeout: "" })).toThrow(
+      PgCanonInvariantError,
+    );
+    expect(emitCatalogGuards(minimalGraph, { lockTimeout: "1.5s" }).totalStatements).toBe(0);
   });
 });
 
@@ -399,6 +451,48 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
         `SELECT rolbypassrls::text AS rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = 'search_owner'`,
       );
       expect(roleRes.rows[0]?.rolbypassrls).toBe("false");
+
+      // Password preservation: default rotatePasswords=false keeps externally managed password hash;
+      // rotatePasswords=true updates it. Rolled back so cluster-wide role password stays intact.
+      await conn.query("ALTER ROLE app_web WITH PASSWORD 'external_managed_pw_1'");
+      const beforeHash = (
+        await conn.query<{ readonly rolpassword: string | null }>(
+          `SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'app_web'`,
+        )
+      ).rows[0]?.rolpassword;
+      expect(beforeHash).toBeTruthy();
+
+      const preserveSql = emitKernelBootstrapSql({
+        tableSchema: "app",
+        managePublicSchema: false,
+        createRoles: true,
+        pinRoleSettings: false,
+        passwords: { appWeb: "should_not_overwrite_pw" },
+      });
+      await conn.query(preserveSql);
+      const preservedHash = (
+        await conn.query<{ readonly rolpassword: string | null }>(
+          `SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'app_web'`,
+        )
+      ).rows[0]?.rolpassword;
+      expect(preservedHash).toBe(beforeHash);
+
+      const rotateSql = emitKernelBootstrapSql({
+        tableSchema: "app",
+        managePublicSchema: false,
+        createRoles: true,
+        pinRoleSettings: false,
+        rotatePasswords: true,
+        passwords: { appWeb: "rotated_pw_2" },
+      });
+      await conn.query(rotateSql);
+      const rotatedHash = (
+        await conn.query<{ readonly rolpassword: string | null }>(
+          `SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'app_web'`,
+        )
+      ).rows[0]?.rolpassword;
+      expect(rotatedHash).toBeTruthy();
+      expect(rotatedHash).not.toBe(beforeHash);
     } finally {
       await conn.query("ROLLBACK").catch(() => {});
       conn.release();
@@ -507,10 +601,42 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       expect(diffGuards.code).toBe(0);
       expect(diffGuards.stdout).toContain("COMMENT ON TABLE public.tenants");
       expect(diffGuards.stdout).not.toContain("ALTER POLICY");
+
+      // Restore comment, then drop a non-guard constraint to verify `guards --url` does NOT claim convergence.
+      await cloneAdmin.query(
+        `COMMENT ON TABLE public.tenants IS 'pgcanon:scope=tenant lifecycle=mutable tenantKey=id'`,
+      );
+      await cloneAdmin.query(
+        `ALTER TABLE public.proposals DROP CONSTRAINT proposals_credited_le_total`,
+      );
+      const nonConvergedGuards = await execCli([
+        "guards",
+        "--graph",
+        ANTI_TODO_COMPILED_GRAPH,
+        "--url",
+        migratorUrl,
+      ]);
+      expect(nonConvergedGuards.code).toBe(0);
+      expect(nonConvergedGuards.stdout).not.toContain("schema converged");
+      expect(nonConvergedGuards.stdout).toContain("non-guard verify error(s) remain");
+      expect(nonConvergedGuards.stdout).toContain("pgcanon verify");
     } finally {
       await cloneAdmin
         .query(
           `COMMENT ON TABLE public.tenants IS 'pgcanon:scope=tenant lifecycle=mutable tenantKey=id'`,
+        )
+        .catch(() => {});
+      await cloneAdmin
+        .query(
+          `DO $$ BEGIN
+             IF NOT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_constraint
+                WHERE conname = 'proposals_credited_le_total'
+                  AND conrelid = 'public.proposals'::regclass
+             ) THEN
+               ALTER TABLE public.proposals ADD CONSTRAINT proposals_credited_le_total CHECK (credited_minor <= total_minor);
+             END IF;
+           END $$;`,
         )
         .catch(() => {});
       await cloneAdmin.close();

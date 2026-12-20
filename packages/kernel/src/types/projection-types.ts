@@ -5,7 +5,30 @@
  * on unauthorized capability scopes (e.g., `share` tokens in R2).
  */
 
-import type { AnyExprNode, ColumnExprNode, ExprNode, OrderBySpec } from "../ast.js";
+import type {
+  AggregateExprNode,
+  AnyArrayExprNode,
+  AnyExprNode,
+  BinaryExprNode,
+  CaseExprNode,
+  CoalesceExprNode,
+  CollateExprNode,
+  ColumnExprNode,
+  ExistsExprNode,
+  InSetFunctionExprNode,
+  JsonContainsExprNode,
+  JsonPathExprNode,
+  LiteralExprNode,
+  LogicExprNode,
+  NowExprNode,
+  OrderBySpec,
+  ParamExprNode,
+  PatternExprNode,
+  RawSqlExprNode,
+  ScalarSubqueryExprNode,
+  TupleCmpExprNode,
+  UnaryExprNode,
+} from "../ast.js";
 import type { AnyScope } from "../scopes.js";
 import type { AnyTableDef, ColumnDef, Graph, ScopeKind } from "./graph-types.js";
 import type { StandardSchemaV1 } from "./standard-schema.js";
@@ -97,7 +120,8 @@ export type ScopedColumnRefs<
             : TVisible extends readonly string[]
               ? TVal | null // SQL role mask may return NULL for unauthorized tenant roles (e.g. viewer)
               : TVal,
-          unknown
+          unknown,
+          TNull extends true ? true : TVisible extends readonly string[] ? true : false
         >
       : never
     : never;
@@ -140,7 +164,7 @@ export type OuterJoinedColumnRefs<
           infer TVal,
           unknown
         >
-      ? ColumnExprNode<TVal | null, unknown> & {
+      ? ColumnExprNode<TVal | null, unknown, true> & {
           readonly __pgcanonOuterJoinBase: { readonly base: TVal };
         }
       : never;
@@ -210,6 +234,52 @@ type PresentFieldWire<F> = F extends {
   ? WireOfValue<TBase>
   : FieldWire<F>;
 
+type ExprOutput<F> =
+  F extends ColumnExprNode<infer TVal, unknown>
+    ? TVal
+    : F extends ParamExprNode<infer TVal, unknown>
+      ? TVal
+      : F extends LiteralExprNode<infer TVal, unknown>
+        ? TVal
+        : F extends CaseExprNode<infer TVal, unknown>
+          ? TVal
+          : F extends JsonPathExprNode<infer TVal, unknown>
+            ? TVal
+            : F extends CoalesceExprNode<infer TVal, unknown>
+              ? TVal
+              : F extends AggregateExprNode<infer TVal, unknown>
+                ? TVal
+                : F extends ScalarSubqueryExprNode<infer TVal, unknown>
+                  ? TVal
+                  : F extends RawSqlExprNode<infer TVal, unknown>
+                    ? TVal
+                    : F extends CollateExprNode<infer TNull>
+                      ? TNull extends true
+                        ? string | null
+                        : string
+                      : F extends NowExprNode
+                        ? string
+                        : F extends
+                              | BinaryExprNode
+                              | UnaryExprNode
+                              | LogicExprNode
+                              | AnyArrayExprNode
+                              | TupleCmpExprNode
+                              | ExistsExprNode
+                              | InSetFunctionExprNode
+                          ? F["nullable"] extends true
+                            ? boolean | null
+                            : boolean
+                          : F extends PatternExprNode<infer TNull>
+                            ? TNull extends true
+                              ? boolean | null
+                              : boolean
+                            : F extends JsonContainsExprNode<infer TNull>
+                              ? TNull extends true
+                                ? boolean | null
+                                : boolean
+                              : never;
+
 export type FieldOutput<F> =
   F extends GroupFieldNode<infer TFields, infer TNull>
     ? TNull extends true
@@ -221,9 +291,7 @@ export type FieldOutput<F> =
         : { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }
       : F extends ManyFieldNode<infer TFields>
         ? readonly { readonly [K in keyof TFields]: FieldOutput<TFields[K]> }[]
-        : F extends ExprNode<infer TVal, unknown>
-          ? TVal
-          : never;
+        : ExprOutput<F>;
 
 type WireOfValue<V> = [V] extends [bigint]
   ? string
@@ -244,9 +312,7 @@ export type FieldWire<F> =
         : { readonly [K in keyof TFields]: FieldWire<TFields[K]> }
       : F extends ManyFieldNode<infer TFields>
         ? readonly { readonly [K in keyof TFields]: FieldWire<TFields[K]> }[]
-        : F extends ExprNode<infer TVal, unknown>
-          ? WireOfValue<TVal>
-          : never;
+        : WireOfValue<ExprOutput<F>>;
 
 export type ProjectionRowOutput<TShape extends SelectShape> = {
   readonly [K in keyof TShape]: FieldOutput<TShape[K]>;

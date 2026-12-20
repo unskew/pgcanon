@@ -38,7 +38,7 @@ const EXIT_VERIFY_FAILED = 1;
 const EXIT_USAGE_ERROR = 2;
 
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const LOCK_TIMEOUT_RE = /^[0-9]+(?:us|ms|s|min|h|d)?$/;
+const LOCK_TIMEOUT_RE = /^[0-9]+(?:\.[0-9]+)?[ \t]*(?:us|ms|s|min|h|d)?$/i;
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
 
 const TOP_HELP = `pgcanon — PostgreSQL 18+ kernel CLI
@@ -64,10 +64,11 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
   bootstrap: `Usage: pgcanon bootstrap [options]
 
 Options:
-  --schema <name>           Kernel helper/secret schema (default: app)
+  --schema <name>           Kernel helper/secret schema (must be "app"; default: app)
   --table-schema <name>     Schema for system_access_log & command_receipts (default: public)
   --tenants-table <s.t>     Optional schema-qualified tenants table for FKs/checks
   --actors-table <s.t>      Optional schema-qualified actors table for enter_actor()
+  --rotate-passwords        Update passwords on existing LOGIN roles during re-run
   --no-system-tables        Omit system_access_log and command_receipts
   --no-manage-public        Do not alter/revoke/grant on schema public
   --no-create-roles         Omit CREATE ROLE / ALTER ROLE WITH blocks
@@ -263,6 +264,7 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
       "table-schema": { type: "string" },
       "tenants-table": { type: "string" },
       "actors-table": { type: "string" },
+      "rotate-passwords": { type: "boolean", default: false },
       "system-tables": { type: "boolean", default: true },
       "manage-public": { type: "boolean", default: true },
       "create-roles": { type: "boolean", default: true },
@@ -278,11 +280,18 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
   }
   rejectPositionals("bootstrap", positionals);
 
+  if (values.schema !== undefined && values.schema !== "app") {
+    throw new Error(
+      `Unsupported --schema ${JSON.stringify(values.schema)}: the runtime kernel (exec-scope/codecs) currently targets helper schema "app". Omit --schema or pass --schema app; use --table-schema <name> for application/system tables.`,
+    );
+  }
+
   const sql = emitKernelBootstrapSql({
     ...(values.schema !== undefined ? { schema: values.schema } : {}),
     ...(values["table-schema"] !== undefined ? { tableSchema: values["table-schema"] } : {}),
     ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
     ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
+    rotatePasswords: values["rotate-passwords"],
     includeSystemTables: values["system-tables"],
     managePublicSchema: values["manage-public"],
     createRoles: values["create-roles"],
@@ -473,7 +482,7 @@ async function cmdGuards(args: readonly string[], io: ResolvedCliIo): Promise<nu
     });
     const out =
       guards.totalStatements === 0
-        ? "-- pgcanon: schema converged (0 guard statements)\n"
+        ? "-- pgcanon: 0 guard statements emitted\n"
         : `${guards.toSql()}\n`;
     await emitOutput(io, out, values.out);
     return EXIT_OK;
@@ -499,7 +508,9 @@ async function cmdGuards(args: readonly string[], io: ResolvedCliIo): Promise<nu
     });
     const out =
       guards.totalStatements === 0
-        ? "-- pgcanon: schema converged (0 guard statements)\n"
+        ? report.ok && report.errors.length === 0
+          ? "-- pgcanon: schema converged (0 guard statements)\n"
+          : `-- pgcanon: 0 guard statements emitted (${report.errors.length} non-guard verify error(s) remain; run \`pgcanon verify\`)\n`
         : `${guards.toSql()}\n`;
     await emitOutput(io, out, values.out);
     return EXIT_OK;

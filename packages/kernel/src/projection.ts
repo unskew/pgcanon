@@ -575,7 +575,15 @@ export function defineProjection<
             `Expected array wire payload for list projection "${spec.name}"`,
           );
         }
-        return wire.map((row) => decodeShapeFromWire(shape, row)) as unknown as TOut;
+        return wire.map((row, idx) => {
+          if (row === null || typeof row !== "object" || Array.isArray(row)) {
+            throw new PgCanonInvariantError(
+              "PGCANON_WIRE_NULL_ROW",
+              `Expected non-null wire row object at index ${idx} for list projection "${spec.name}"`,
+            );
+          }
+          return decodeShapeFromWire(shape, row);
+        }) as unknown as TOut;
       }
       return decodeShapeFromWire(shape, wire) as unknown as TOut;
     },

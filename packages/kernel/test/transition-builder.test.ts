@@ -610,6 +610,60 @@ describe("transition(graph, name) fluent builder — types & pure invariants", (
           }),
       "PGCANON_NOT_SECURITY_DEFINER",
     );
+
+    // Prevent unsound .input() / .guards() rebinding after dependent steps are attached.
+    const baseInputBuilder = transition(builderGraph, "tb.rebind_base")
+      .scopes("tenant")
+      .input<{ readonly id: string }>()
+      .guards<"a">();
+    const afterIdem = baseInputBuilder.idempotency(({ input }) => ({
+      key: input.id,
+      canonicalInput: { id: input.id },
+      outcomeSchemaVersion: 1,
+    }));
+    const afterIdemAndRoles = afterIdem.requiredRoles("owner");
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .input() after .idempotency()
+        afterIdem.input<{ readonly other: number }>(),
+      "PGCANON_BUILDER_REBIND",
+    );
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .input() after .idempotency() even via intermediate step
+        afterIdemAndRoles.input(proposalIdSchema),
+      "PGCANON_BUILDER_REBIND",
+    );
+    // Original branch before .idempotency() remains freely rebindable.
+    expect(() => baseInputBuilder.input<{ readonly ok: boolean }>()).not.toThrow();
+
+    const afterAnchors = baseInputBuilder.derivedCanAnchors([]);
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .input() after .derivedCanAnchors()
+        afterAnchors.input<{ readonly other: number }>(),
+      "PGCANON_BUILDER_REBIND",
+    );
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .guards() after .derivedCanAnchors()
+        afterAnchors.guards<"b">(),
+      "PGCANON_BUILDER_REBIND",
+    );
+
+    const afterEvalCan = baseInputBuilder.evaluateCan(async () => ({ allowed: true }));
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .input() after .evaluateCan()
+        afterEvalCan.input(proposalIdSchema),
+      "PGCANON_BUILDER_REBIND",
+    );
+    expectInvariantCode(
+      () =>
+        // @ts-expect-error cannot rebind .guards() after .evaluateCan()
+        afterEvalCan.guards<"b">(),
+      "PGCANON_BUILDER_REBIND",
+    );
   });
 
   it("runProjectionOnConn executes lateral & batched without BEGIN/COMMIT, counts bodyRoundTrips, validates scope/input, and preserves poison tracking", async () => {
@@ -662,6 +716,7 @@ describe("transition(graph, name) fluent builder — types & pure invariants", (
       { proposalId: PROPOSAL_ID },
       {
         strategy: "batched",
+        snapshotIsolated: true,
         runtimeContext: { tenantId: TENANT_ID, userId: USER_ID },
         onBodyQuery: () => {
           bodyQueries += 1;
@@ -693,6 +748,7 @@ describe("transition(graph, name) fluent builder — types & pure invariants", (
       { proposalId: PROPOSAL_ID },
       {
         strategy: "batched",
+        snapshotIsolated: true,
         runtimeContext: { tenantId: TENANT_ID, userId: USER_ID },
         onBodyQuery: () => {
           bodyQueries += 1;
@@ -701,6 +757,24 @@ describe("transition(graph, name) fluent builder — types & pure invariants", (
     );
     expect(missing).toBeNull();
     expect(bodyQueries).toBe(1);
+
+    // 2b. Rejects strategy: "batched" without snapshotIsolated: true
+    await expectAsyncInvariantCode(
+      () =>
+        runProjectionOnConn(
+          fakeConn,
+          proposalWithLinesProjection,
+          asTenant(TENANT_ID, USER_ID),
+          {
+            proposalId: PROPOSAL_ID,
+          },
+          {
+            strategy: "batched",
+            runtimeContext: { tenantId: TENANT_ID, userId: USER_ID },
+          },
+        ),
+      "PGCANON_BATCHED_REQUIRES_SNAPSHOT",
+    );
 
     // 3. Rejects unauthorized scope & invalid Standard Schema input
     await expectAsyncInvariantCode(
@@ -940,11 +1014,18 @@ describe("transition(graph, name) fluent builder — live PostgreSQL 18.7", () =
     });
     expect(seededProp.status).toBe("applied");
 
-    // 3. .locked() with read.readProjection (`lateral` + `batched`), evaluateCan, preview(), and apply()
-    const renameProposalTr = (strategy: "lateral" | "batched") =>
+    // 3. .locked() with read.readProjection (`lateral` + `batched` under SERIALIZABLE), evaluateCan, preview(), and apply()
+    const renameProposalTr = (
+      strategy: "lateral" | "batched",
+      isolation: "READ COMMITTED" | "SERIALIZABLE" = strategy === "batched"
+        ? "SERIALIZABLE"
+        : "READ COMMITTED",
+      canStrategy: "lateral" | "batched" = "lateral",
+    ) =>
       transition(builderGraph, `tb.rename_${strategy}`)
         .scopes("tenant")
         .requiredRoles("owner")
+        .isolation(isolation)
         .touchesTables("proposals", "outbox_messages")
         .input<{ readonly proposalId: string; readonly nextTitle: string }>()
         .guards<"emptyTitle">()
@@ -964,7 +1045,7 @@ describe("transition(graph, name) fluent builder — live PostgreSQL 18.7", () =
           const proj = await read.readProjection(
             proposalWithLinesProjection,
             { proposalId: target.proposalId },
-            { strategy },
+            { strategy: canStrategy },
           );
           if (proj === null) {
             return { allowed: false, reason: { kind: "NotFound" } };
@@ -1038,7 +1119,20 @@ describe("transition(graph, name) fluent builder — live PostgreSQL 18.7", () =
     const canBad = await canApply(web, batTr, scope, { proposalId: PROPOSAL_ID, nextTitle: "   " });
     expect(canBad.allowed).toBe(false);
     expect(canBad.reasons).toEqual([{ kind: "GuardFailed", guard: "emptyTitle" }]);
-    expect(canBad.metrics.bodyRoundTrips).toBe(2);
+    expect(canBad.metrics.bodyRoundTrips).toBe(1);
+
+    // Negative controls: strategy: "batched" inside READ COMMITTED transition or can() fails closed!
+    const webDriver = web;
+    const rcBatchedTr = renameProposalTr("batched", "READ COMMITTED", "batched");
+    await expectAsyncInvariantCode(
+      () => apply(webDriver, rcBatchedTr, scope, { proposalId: PROPOSAL_ID, nextTitle: "Blocked" }),
+      "PGCANON_BATCHED_REQUIRES_SNAPSHOT",
+    );
+    await expectAsyncInvariantCode(
+      () =>
+        canApply(webDriver, rcBatchedTr, scope, { proposalId: PROPOSAL_ID, nextTitle: "Blocked" }),
+      "PGCANON_BATCHED_REQUIRES_SNAPSHOT",
+    );
 
     // preview() runs exact body & rolls back
     const latTraces: SqlTraceEvent[] = [];

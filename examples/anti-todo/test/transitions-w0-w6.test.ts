@@ -756,6 +756,172 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     }
   });
 
+  it("W4 evaluateCan/canApply matches apply on supersedesId (including fully credited proposal)", async () => {
+    const db = await openTestDatabase("it3_w4_supersede_can");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: { alice: { email: "alice@example.com", name: "Alice" } },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-1",
+          title: "Fully Credited Proposal",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [{ position: 1, description: "Item", qtyFixed4: 10_000n, unitPriceMinor: 1_000n }],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const p1 = seeded.proposals.p1;
+
+    // Fully credit the proposal (1000 / 1000).
+    const c1 = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 1_000n,
+      reason: "Full initial credit",
+    });
+    expect(c1.status).toBe("applied");
+    if (c1.status !== "applied") return;
+
+    // Non-superseding credit is blocked with exceedsProposalTotal.
+    const nonSupersedeCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 100n,
+      reason: "Extra credit",
+    });
+    expect(nonSupersedeCan.allowed).toBe(false);
+    expect(nonSupersedeCan.reasons[0]).toEqual({
+      kind: "GuardFailed",
+      guard: "exceedsProposalTotal",
+    });
+
+    // Superseding with equal amount (delta = 0) passes canApply.
+    const equalCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 1_000n,
+      reason: "Replace with equal amount",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(equalCan.allowed).toBe(true);
+    expect(equalCan.detail?.["remainingCreditMinor"]).toBe(1_000n);
+
+    // Superseding above total (delta = +1) fails canApply with exceedsProposalTotal.
+    const overCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 1_001n,
+      reason: "Replace over total",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(overCan.allowed).toBe(false);
+    expect(overCan.reasons[0]).toEqual({
+      kind: "GuardFailed",
+      guard: "exceedsProposalTotal",
+    });
+    expect(overCan.detail?.["remainingCreditMinor"]).toBe(1_000n);
+
+    // Nonexistent supersedesId returns GuardFailed("supersedesNotFound") in BOTH canApply and apply.
+    const missingId = "01950000-0000-7000-8000-00000000dead";
+    const missingCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 500n,
+      reason: "Missing superseded credit",
+      supersedesId: missingId,
+    });
+    expect(missingCan.allowed).toBe(false);
+    expect(missingCan.reasons[0]).toEqual({
+      kind: "GuardFailed",
+      guard: "supersedesNotFound",
+    });
+    const missingApply = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 500n,
+      reason: "Missing superseded credit",
+      supersedesId: missingId,
+    });
+    expect(missingApply.status).toBe("rejected");
+    if (missingApply.status === "rejected") {
+      expect(missingApply.reason.kind).toBe("GuardFailed");
+      if (missingApply.reason.kind === "GuardFailed") {
+        expect(missingApply.reason.guard).toBe("supersedesNotFound");
+      }
+    }
+
+    // Superseding with smaller amount (delta = -500) passes BOTH canApply and apply!
+    const reduceCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 500n,
+      reason: "Reduce full credit",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(reduceCan.allowed).toBe(true);
+    expect(reduceCan.detail?.["remainingCreditMinor"]).toBe(1_000n);
+
+    const c2 = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 500n,
+      reason: "Reduce full credit",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(c2.status).toBe("applied");
+    if (c2.status !== "applied") return;
+    expect(c2.value.creditedMinorAfter).toBe(500n);
+
+    // Already-superseded supersedesId returns GuardFailed("alreadySuperseded") in BOTH canApply and apply.
+    const dupCan = await runW4CanApplyIssueCredit(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 250n,
+      reason: "Supersede again",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(dupCan.allowed).toBe(false);
+    expect(dupCan.reasons[0]).toEqual({
+      kind: "GuardFailed",
+      guard: "alreadySuperseded",
+    });
+    const dupApply = await runW4Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      amountMinor: 250n,
+      reason: "Supersede again",
+      supersedesId: c1.value.adjustmentId,
+    });
+    expect(dupApply.status).toBe("rejected");
+    if (dupApply.status === "rejected") {
+      expect(dupApply.reason.kind).toBe("GuardFailed");
+      if (dupApply.reason.kind === "GuardFailed") {
+        expect(dupApply.reason.guard).toBe("alreadySuperseded");
+      }
+    }
+  });
+
   it("atomic([...]) hoists locks, refreshes intra-tx snapshots, rolls back all on step-2 rejection; unsafeSql works inside scope", async () => {
     const db = await openTestDatabase("it3_atomic");
     ctx = db;
@@ -786,28 +952,33 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     const scope = asTenant(acmeId, aliceId);
 
     // 1. Atomic rollback: Step 1 raises total to 2000, Step 2 asks for 5000 (> 2000) -> BOTH roll back!
-    const aborted = await atomic(db.web, scope, [
+    const aborted = await atomic(
+      db.web,
+      scope,
       [
-        editDraftProposalTransition as never,
-        {
-          proposalId: p1.id,
-          expectedVersion: 1,
-          lines: [
-            {
-              id: line1Id,
-              position: 1,
-              description: "Raised to 2000",
-              qtyFixed4: 10_000n,
-              unitPriceMinor: 2_000n,
-            },
-          ],
-        },
+        [
+          editDraftProposalTransition as never,
+          {
+            proposalId: p1.id,
+            expectedVersion: 1,
+            lines: [
+              {
+                id: line1Id,
+                position: 1,
+                description: "Raised to 2000",
+                qtyFixed4: 10_000n,
+                unitPriceMinor: 2_000n,
+              },
+            ],
+          },
+        ],
+        [
+          issueCreditAdjustmentTransition as never,
+          { proposalId: p1.id, amountMinor: 5_000n, reason: "Too big" },
+        ],
       ],
-      [
-        issueCreditAdjustmentTransition as never,
-        { proposalId: p1.id, amountMinor: 5_000n, reason: "Too big" },
-      ],
-    ]);
+      { onConstraint: { proposals_credited_le_total: "CreditExceedsTotal" } },
+    );
     expect(aborted.status).toBe("rejected");
     if (aborted.status === "rejected") {
       expect(aborted.reason.kind).toBe("GuardFailed");
@@ -826,28 +997,33 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     }
 
     // 2. Atomic commit: Step 1 raises total to 2000, Step 2 credits 1800 (only legal because Step 2 sees Step 1's new total!)
-    const committed = await atomic(db.web, scope, [
+    const committed = await atomic(
+      db.web,
+      scope,
       [
-        editDraftProposalTransition as never,
-        {
-          proposalId: p1.id,
-          expectedVersion: 1,
-          lines: [
-            {
-              id: line1Id,
-              position: 1,
-              description: "Raised to 2000",
-              qtyFixed4: 10_000n,
-              unitPriceMinor: 2_000n,
-            },
-          ],
-        },
+        [
+          editDraftProposalTransition as never,
+          {
+            proposalId: p1.id,
+            expectedVersion: 1,
+            lines: [
+              {
+                id: line1Id,
+                position: 1,
+                description: "Raised to 2000",
+                qtyFixed4: 10_000n,
+                unitPriceMinor: 2_000n,
+              },
+            ],
+          },
+        ],
+        [
+          issueCreditAdjustmentTransition as never,
+          { proposalId: p1.id, amountMinor: 1_800n, reason: "Fits under new 2000 total" },
+        ],
       ],
-      [
-        issueCreditAdjustmentTransition as never,
-        { proposalId: p1.id, amountMinor: 1_800n, reason: "Fits under new 2000 total" },
-      ],
-    ]);
+      { onConstraint: { proposals_credited_le_total: "CreditExceedsTotal" } },
+    );
     expect(committed.status).toBe("applied");
 
     // 3. Traced unsafeSql inside tenant scope with whitelist codec
@@ -1340,12 +1516,18 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
         { proposalId: p1.id, amountMinor: 1_500n, reason: "Shared atomic receipt" },
       ],
     ] as const;
-    const firstAtomic = await atomic(db.web, ownerScope, steps, { idempotency: atomicIdem });
+    const firstAtomic = await atomic(db.web, ownerScope, steps, {
+      idempotency: atomicIdem,
+      onConstraint: { proposals_credited_le_total: "CreditExceedsTotal" },
+    });
     expect(firstAtomic.status).toBe("applied");
     if (firstAtomic.status !== "applied") return;
     expect(firstAtomic.receiptId).toBeDefined();
 
-    const replayAtomic = await atomic(db.web, ownerScope, steps, { idempotency: atomicIdem });
+    const replayAtomic = await atomic(db.web, ownerScope, steps, {
+      idempotency: atomicIdem,
+      onConstraint: { proposals_credited_le_total: "CreditExceedsTotal" },
+    });
     expect(replayAtomic.status).toBe("replayed");
     if (replayAtomic.status === "replayed") {
       expect(replayAtomic.receiptId).toBe(firstAtomic.receiptId);

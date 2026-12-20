@@ -963,7 +963,7 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
         creator: { relation: "creator", table: sampleGraph.tables.users, alias: "u" },
       },
       select: ({ cols, joined }) => {
-        expectTypeOf(joined.account.code.nullable).toEqualTypeOf<boolean>();
+        expectTypeOf(joined.account.code.nullable).toEqualTypeOf<true>();
         return {
           id: cols.id,
           accountCode: joined.account.code,

@@ -17,7 +17,7 @@ import {
   type ReadTraceEvent,
   securityBreachToThrow,
 } from "./exec-scope.js";
-import { assertSqlIdentifier, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
+import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { PgInstant, RoundTripMetrics } from "./types.js";
@@ -79,7 +79,7 @@ async function runQueueStatement<TRow>(
       onTrace,
     });
     onEnvelope();
-    await conn.query(`/* pgcanon:op=${op} */ BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
+    await conn.query(`${opComment(op)} BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
     txOpen = true;
 
     onEnvelope();
@@ -136,6 +136,8 @@ export interface ClaimQueueOptions {
   readonly statusColumn?: string;
   readonly availableAtColumn?: string;
   readonly attemptsColumn?: string;
+  /** Excludes rows whose `attempts` count has reached or exceeded this cap (dead-letter cutoff). */
+  readonly maxAttempts?: number | undefined;
   readonly pendingStatus?: string;
   readonly processingStatus?: string;
   /** Defaults to `delivered_at` when the table declares it (claimable rows require `IS NULL`). */
@@ -182,6 +184,20 @@ export async function claimQueueBatch(
       : tbl.columns["attempts"] !== undefined
         ? "attempts"
         : undefined;
+  if (options.maxAttempts !== undefined) {
+    if (!Number.isInteger(options.maxAttempts) || options.maxAttempts < 1) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_MAX_ATTEMPTS",
+        "maxAttempts must be a positive integer",
+      );
+    }
+    if (attemptsCol === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_MAX_ATTEMPTS",
+        `Queue table "${tbl.name}" has no attempts column to enforce maxAttempts`,
+      );
+    }
+  }
   const deliveredAtCol =
     options.deliveredAtColumn !== undefined
       ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
@@ -211,6 +227,10 @@ export async function claimQueueBatch(
   const params = new ParamCollector();
   const pPending = params.add(pendingStatus, "text", false);
   const pProcessing = params.add(processingStatus, "text", false);
+  const pMaxAttempts =
+    options.maxAttempts !== undefined && attemptsCol !== undefined
+      ? params.add(options.maxAttempts, "integer", false)
+      : undefined;
   const pLease = params.add(options.leaseSeconds, "double precision", false);
   const pLimit = params.add(options.limit, "integer", false);
 
@@ -223,13 +243,14 @@ export async function claimQueueBatch(
 
   const op = `queue.claim.${tbl.name}`;
   const sql = [
-    `/* pgcanon:op=${op} */`,
+    opComment(op),
     `WITH claimed AS (`,
     `  SELECT ${pkCols.join(", ")}`,
     `    FROM ${tbl.schema}.${tbl.name}`,
     `   WHERE ${statusCol} IN (${pPending}, ${pProcessing})`,
     `     AND ${availCol} <= pg_catalog.now()`,
     ...(deliveredAtCol !== undefined ? [`     AND ${deliveredAtCol} IS NULL`] : []),
+    ...(pMaxAttempts !== undefined ? [`     AND ${attemptsCol} < ${pMaxAttempts}`] : []),
     `   ORDER BY ${orderCols.map((c) => `${c} ASC`).join(", ")}`,
     `   LIMIT ${pLimit}`,
     `     FOR NO KEY UPDATE SKIP LOCKED`,
@@ -273,6 +294,16 @@ export interface CompleteCoalescingOptions {
   readonly updatedAtColumn?: string;
   readonly doneStatus?: string;
   readonly pendingStatus?: string;
+  /** Precondition status of a leased row (default `'processing'`). */
+  readonly processingStatus?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  /**
+   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required whenever
+   * the queue table declares an `attempts` column unless `unsafeAllowUnfenced: true`.
+   */
+  readonly expectedAttempts?: number | undefined;
+  /** Explicit opt-out permitting completion without an `attempts` fence on tables with `attempts`. */
+  readonly unsafeAllowUnfenced?: boolean | undefined;
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
@@ -321,8 +352,35 @@ export async function completeCoalescingItem(
         ? "updated_at"
         : undefined;
 
+  const attemptsCol =
+    options.attemptsColumn !== undefined
+      ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
+      : tbl.columns["attempts"] !== undefined
+        ? "attempts"
+        : undefined;
+  if (options.expectedAttempts !== undefined) {
+    if (!Number.isInteger(options.expectedAttempts) || options.expectedAttempts < 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        "expectedAttempts must be a non-negative integer",
+      );
+    }
+    if (attemptsCol === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        `Queue table "${tbl.name}" has no attempts column to fence completion on`,
+      );
+    }
+  } else if (attemptsCol !== undefined && options.unsafeAllowUnfenced !== true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_LEASE_FENCE",
+      `completeCoalescingItem on "${tbl.name}" requires expectedAttempts because column "${attemptsCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
+    );
+  }
+
   const doneStatus = options.doneStatus ?? "done";
   const pendingStatus = options.pendingStatus ?? "pending";
+  const processingStatus = options.processingStatus ?? "processing";
 
   const params = new ParamCollector();
   const pClaimedRev = params.add(options.claimedRev.toString(), "bigint", false);
@@ -342,6 +400,10 @@ export async function completeCoalescingItem(
     const pKey = params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive);
     whereParts.push(`${assertSqlIdentifier(pkCol, "pkKey")} = ${pKey}`);
   }
+  whereParts.push(`${statusCol} = ${params.add(processingStatus, "text", false)}`);
+  if (options.expectedAttempts !== undefined && attemptsCol !== undefined) {
+    whereParts.push(`${attemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  }
 
   const setParts = [
     `${statusCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
@@ -355,7 +417,7 @@ export async function completeCoalescingItem(
 
   const op = `queue.complete_coalescing.${tbl.name}`;
   const sql = [
-    `/* pgcanon:op=${op} */`,
+    opComment(op),
     `UPDATE ${tbl.schema}.${tbl.name}`,
     `   SET ${setParts.join(",\n       ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
@@ -401,10 +463,12 @@ export interface CompleteQueueOptions {
   readonly updatedAtColumn?: string | undefined;
   readonly attemptsColumn?: string | undefined;
   /**
-   * Lease fence: the `attempts` value returned by `claimQueueBatch`. A stale worker
-   * whose lease expired and was reclaimed (attempts incremented) completes nothing.
+   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required whenever
+   * the queue table declares an `attempts` column unless `unsafeAllowUnfenced: true`.
    */
   readonly expectedAttempts?: number | undefined;
+  /** Explicit opt-out permitting completion without an `attempts` fence on tables with `attempts`. */
+  readonly unsafeAllowUnfenced?: boolean | undefined;
   readonly retryDelaySeconds?: number | undefined;
   readonly lastErrorColumn?: string | undefined;
   readonly lastError?: string | null | undefined;
@@ -498,6 +562,11 @@ export async function completeQueueItem(
         `Queue table "${tbl.name}" has no attempts column to fence completion on`,
       );
     }
+  } else if (attemptsCol !== undefined && options.unsafeAllowUnfenced !== true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_LEASE_FENCE",
+      `completeQueueItem on "${tbl.name}" requires expectedAttempts because column "${attemptsCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
+    );
   }
   const processingStatus = options.processingStatus ?? "processing";
 
@@ -547,7 +616,7 @@ export async function completeQueueItem(
 
   const op = `queue.complete.${tbl.name}`;
   const sql = [
-    `/* pgcanon:op=${op} */`,
+    opComment(op),
     `UPDATE ${tbl.schema}.${tbl.name}`,
     `   SET ${setParts.join(", ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,

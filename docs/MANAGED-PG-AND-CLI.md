@@ -41,7 +41,7 @@ pgcanon bootstrap \
   --out sql/0001_bootstrap.sql
 ```
 
-Flags: `--schema` (default `app`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
+Flags: `--schema` (must be `app`; the runtime kernel currently targets helper schema `app`, while `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--rotate-passwords` (default off; preserves externally managed passwords on existing `LOGIN` roles during re-runs), `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
 
 ### `pgcanon scaffold`
 
@@ -68,7 +68,7 @@ Runs `verifySchema(driver, graph, { mode })` inside a rolled-back catalog sessio
 # CI / deploy gate (zero errors allowed)
 pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode exact
 
-# Expand-phase rollout check (security errors fail; safe expand drift warns)
+# Expand-phase rollout check (safe expand drift warns; security and missing/incompatible integrity errors fail)
 pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible --json
 ```
 
@@ -79,7 +79,7 @@ Flags: `--graph <path>` (required), `--export <name>`, `--url <DATABASE_URL>` (f
 Emits per-table, `SET LOCAL lock_timeout`-scoped guard DDL (`COMMENT ON TABLE`, `ENABLE`/`FORCE ROW LEVEL SECURITY`, grant diffs, policies preferring `ALTER POLICY`, view `security_invoker = true`, function `REVOKE EXECUTE FROM PUBLIC`, and optional guard triggers).
 
 - Without `--url` / `DATABASE_URL`: emits fresh full guard SQL.
-- With `--url` / `DATABASE_URL`: runs `verifySchema(..., { mode: "compatible" })` first and feeds both the live `CatalogSnapshot` and PG-deparsed `expectedPolicies` into `emitCatalogGuards`, emitting minimal catalog-diffed SQL (and emitting `-- pgcanon: schema converged (0 guard statements)` when already converged).
+- With `--url` / `DATABASE_URL`: runs `verifySchema(..., { mode: "compatible" })` first and feeds both the live `CatalogSnapshot` and PG-deparsed `expectedPolicies` into `emitCatalogGuards`, emitting minimal catalog-diffed SQL (emitting `-- pgcanon: schema converged (0 guard statements)` only when `report.ok && report.errors.length === 0`, otherwise reporting the count of remaining non-guard verify errors).
 
 ```bash
 # Offline fresh guards SQL
@@ -145,7 +145,7 @@ If you keep domain tables and kernel objects together in `app` (`--table-schema 
    ```bash
    pgcanon verify --graph dist/graph/index.js --url "$MIGRATOR_URL" --mode compatible
    ```
-   Resolve `security` errors first (missing `FORCE RLS`, `PUBLIC` grants, unsafe `SECURITY DEFINER` `search_path`, unclassified tables reachable by runtime roles). Safe nullable/defaulted expand-phase columns only warn in `compatible` mode.
+   Resolve `security` and `integrity` errors (missing `FORCE RLS`, `PUBLIC` grants, unsafe `SECURITY DEFINER` `search_path`, unclassified tables reachable by runtime roles, and missing/incompatible tables, columns, types, constraints, or indexes). Safe nullable/defaulted expand-phase columns, locked undeclared staging tables, comment drift, invalid concurrent indexes, and `NOT VALID` constraints only warn in `compatible` mode.
 5. **Emit and apply minimal guards:**
    ```bash
    pgcanon guards --graph dist/graph/index.js --url "$MIGRATOR_URL" --lock-timeout 2s --out sql/guards.sql

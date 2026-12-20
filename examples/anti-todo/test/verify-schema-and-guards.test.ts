@@ -421,6 +421,63 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       "GRANT REFERENCES ON TABLE public.proposals TO PUBLIC;",
       "PUBLIC_TABLE_GRANT",
     );
+
+    // 33. Partial index WHERE predicate drift (archived_at IS NOT NULL instead of IS NULL) — caught!
+    await expectPlantedViolation(
+      db,
+      `DROP INDEX public.idx_ledger_accounts_tenant_active;
+       CREATE INDEX idx_ledger_accounts_tenant_active
+         ON public.ledger_accounts (tenant_id, code)
+         WHERE archived_at IS NOT NULL;`,
+      "INDEX_DEFINITION_DRIFT",
+      "integrity",
+    );
+
+    // 34. Neutered counterOnAnchor trigger function retaining a RAISE and comment/string decoys — caught!
+    await expectPlantedViolation(
+      db,
+      `CREATE OR REPLACE FUNCTION app.sync_tenant_owner_count()
+         RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+         SET search_path = pg_catalog, app, pg_temp
+         AS $$
+         BEGIN
+           -- UPDATE public.tenants SET owner_count = owner_count + 1;
+           IF TG_OP = 'UPDATE' AND OLD.tenant_id <> NEW.tenant_id THEN
+             RAISE EXCEPTION 'UPDATE public.tenants SET owner_count forbidden'
+               USING ERRCODE = '23514', CONSTRAINT = 'tenant_members_immutable_tenant';
+           END IF;
+           RETURN NULL;
+         END;
+         $$;`,
+      "COUNTER_TRIGGER_BODY_DRIFT",
+      "security",
+    );
+
+    // 35. Reference catalog CHECK comparison catches drifted expression even without inline Graph expression!
+    const refCatalog = await introspectCatalog(db.admin, antiTodoGraph);
+    const refConn = await db.admin.connect();
+    try {
+      await refConn.query("BEGIN");
+      await refConn.query(`
+        ALTER TABLE public.proposals DROP CONSTRAINT proposals_credited_le_total;
+        ALTER TABLE public.proposals ADD CONSTRAINT proposals_credited_le_total CHECK (credited_minor <= total_minor + 1);
+      `);
+      const refReport = await verifySchema(refConn as PgConnection, antiTodoGraph, {
+        mode: "exact",
+        referenceCatalog: refCatalog,
+      });
+      expect(refReport.ok).toBe(false);
+      expect(
+        refReport.errors.some(
+          (e) =>
+            e.code === "CHECK_DEFINITION_DRIFT" &&
+            e.object === "constraint:proposals.proposals_credited_le_total",
+        ),
+      ).toBe(true);
+      await refConn.query("ROLLBACK");
+    } finally {
+      refConn.release();
+    }
   });
 
   it("catches invalid concurrent index in exact mode and tolerates expand-phase INVALID_INDEX + CONSTRAINT_NOT_VALID in compatible mode", async () => {
@@ -478,6 +535,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       await conn.query(`
         ALTER TABLE public.proposals ADD COLUMN expand_note text;
         ALTER TABLE public.proposals ADD COLUMN expand_flag boolean NOT NULL DEFAULT false;
+        CREATE INDEX idx_proposals_expand_note ON public.proposals (tenant_id, expand_note);
         CREATE TABLE public.expand_staging (id uuid PRIMARY KEY);
         ALTER TABLE public.expand_staging ENABLE ROW LEVEL SECURITY;
         ALTER TABLE public.expand_staging FORCE ROW LEVEL SECURITY;
@@ -500,6 +558,36 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       const exact = await verifySchema(conn as PgConnection, antiTodoGraph, { mode: "exact" });
       expect(exact.ok).toBe(false);
       expect(exact.errors.length).toBeGreaterThanOrEqual(3);
+
+      // Missing/dropped declared constraint MUST fail compatible mode too (not just security errors).
+      await conn.query("SAVEPOINT compat_drop_con;");
+      await conn.query("ALTER TABLE public.proposals DROP CONSTRAINT proposals_credited_le_total;");
+      const compatMissingCon = await verifySchema(conn as PgConnection, antiTodoGraph, {
+        mode: "compatible",
+      });
+      expect(compatMissingCon.ok).toBe(false);
+      expect(
+        compatMissingCon.errors.some(
+          (e) =>
+            e.code === "MISSING_OR_RENAMED_CONSTRAINT" &&
+            e.object === "constraint:proposals.proposals_credited_le_total",
+        ),
+      ).toBe(true);
+      await conn.query("ROLLBACK TO SAVEPOINT compat_drop_con; RELEASE SAVEPOINT compat_drop_con;");
+
+      // Missing declared column MUST fail compatible mode too.
+      await conn.query("SAVEPOINT compat_drop_col;");
+      await conn.query("ALTER TABLE public.proposals DROP COLUMN title;");
+      const compatMissingCol = await verifySchema(conn as PgConnection, antiTodoGraph, {
+        mode: "compatible",
+      });
+      expect(compatMissingCol.ok).toBe(false);
+      expect(
+        compatMissingCol.errors.some(
+          (e) => e.code === "MISSING_COLUMN" && e.object === "column:proposals.title",
+        ),
+      ).toBe(true);
+      await conn.query("ROLLBACK TO SAVEPOINT compat_drop_col; RELEASE SAVEPOINT compat_drop_col;");
 
       await conn.query("ALTER TABLE public.proposals NO FORCE ROW LEVEL SECURITY;");
       const compatAfterSecurityRegression = await verifySchema(

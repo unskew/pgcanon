@@ -136,6 +136,195 @@ export interface FormatContext {
   readonly scope: AnyScope;
   readonly params: ParamCollector;
   readonly aliases: AliasRegistry;
+  /**
+   * Optional per-query structural expression cache populated strictly for projections
+   * using `distinctOn` or `groupBy`, so identical parameterized expressions across
+   * `DISTINCT ON` / `GROUP BY` / `HAVING` / `ORDER BY` / `SELECT` reuse the exact
+   * same `$n::type` placeholder (preventing PG `42P10` / `42803`).
+   */
+  readonly sharedExprSql?: Map<string, string> | undefined;
+}
+
+const NON_SHARED_EXPR_KINDS = new Set<AnyExprNode["kind"]>(["col", "param", "literal", "now"]);
+
+function exprContainsVisibleTo(node: AnyExprNode): boolean {
+  switch (node.kind) {
+    case "col":
+      return node.allowedRoles !== undefined;
+    case "param":
+    case "literal":
+    case "now":
+      return false;
+    case "binary":
+      return exprContainsVisibleTo(node.left) || exprContainsVisibleTo(node.right);
+    case "unary":
+      return exprContainsVisibleTo(node.operand);
+    case "logic":
+      return node.operands.some(exprContainsVisibleTo);
+    case "anyArray":
+      return exprContainsVisibleTo(node.left);
+    case "tupleCmp":
+      return node.left.some(exprContainsVisibleTo) || node.right.some(exprContainsVisibleTo);
+    case "collate":
+    case "jsonPath":
+    case "jsonContains":
+      return exprContainsVisibleTo(node.target);
+    case "pattern":
+      return exprContainsVisibleTo(node.left) || exprContainsVisibleTo(node.pattern);
+    case "case":
+      return (
+        node.branches.some(
+          (b) => exprContainsVisibleTo(b.when) || exprContainsVisibleTo(b.value),
+        ) || exprContainsVisibleTo(node.elseExpr)
+      );
+    case "coalesce":
+      return exprContainsVisibleTo(node.target) || exprContainsVisibleTo(node.fallback);
+    case "agg":
+      return node.target !== null && exprContainsVisibleTo(node.target);
+    case "exists":
+      return (
+        exprContainsVisibleTo(node.where) ||
+        (node.scopePredicate !== null && exprContainsVisibleTo(node.scopePredicate))
+      );
+    case "inSetFunction":
+      return exprContainsVisibleTo(node.left) || node.args.some(exprContainsVisibleTo);
+    case "scalarSubquery":
+      return (
+        exprContainsVisibleTo(node.selectExpr) ||
+        exprContainsVisibleTo(node.where) ||
+        (node.scopePredicate !== null && exprContainsVisibleTo(node.scopePredicate))
+      );
+    case "rawSql":
+      return node.interpolations.some(exprContainsVisibleTo);
+    default:
+      return assertNever(node);
+  }
+}
+
+function canonicalExprKeyPart(node: AnyExprNode): unknown {
+  switch (node.kind) {
+    case "col":
+      return ["col", node.tableAlias, node.tableName, node.columnName, node.allowedRoles ?? null];
+    case "param":
+      return [
+        "param",
+        node.codec.pgType,
+        node.sensitive,
+        node.value === null ? null : node.codec.encode(node.value),
+      ];
+    case "literal":
+      return ["literal", node.codec.pgType, node.value];
+    case "binary":
+      return ["binary", node.op, canonicalExprKeyPart(node.left), canonicalExprKeyPart(node.right)];
+    case "unary":
+      return ["unary", node.op, canonicalExprKeyPart(node.operand)];
+    case "logic":
+      return ["logic", node.op, node.operands.map(canonicalExprKeyPart)];
+    case "anyArray":
+      return [
+        "anyArray",
+        canonicalExprKeyPart(node.left),
+        node.itemCodec.pgType,
+        node.sensitive,
+        node.values.map((v) => {
+          if (v === undefined) {
+            throw new PgCanonInvariantError(
+              "PGCANON_UNDEFINED_PARAM",
+              "Undefined element inside expr.anyArray()",
+            );
+          }
+          return node.itemCodec.encode(v);
+        }),
+      ];
+    case "tupleCmp":
+      return [
+        "tupleCmp",
+        node.op,
+        node.left.map(canonicalExprKeyPart),
+        node.right.map(canonicalExprKeyPart),
+      ];
+    case "collate":
+      return ["collate", node.collation, canonicalExprKeyPart(node.target)];
+    case "pattern":
+      return [
+        "pattern",
+        node.op,
+        canonicalExprKeyPart(node.left),
+        canonicalExprKeyPart(node.pattern),
+      ];
+    case "case":
+      return [
+        "case",
+        node.codec.pgType,
+        node.branches.map((b) => [canonicalExprKeyPart(b.when), canonicalExprKeyPart(b.value)]),
+        canonicalExprKeyPart(node.elseExpr),
+      ];
+    case "jsonPath":
+      return ["jsonPath", node.op, canonicalExprKeyPart(node.target), typeof node.key, node.key];
+    case "jsonContains":
+      return ["jsonContains", canonicalExprKeyPart(node.target), node.sensitive, node.value];
+    case "now":
+      return ["now"];
+    case "coalesce":
+      return [
+        "coalesce",
+        node.codec.pgType,
+        canonicalExprKeyPart(node.target),
+        canonicalExprKeyPart(node.fallback),
+      ];
+    case "agg":
+      return [
+        "agg",
+        node.fn,
+        node.distinct,
+        node.castPgType ?? null,
+        node.codec.pgType,
+        node.target === null ? null : canonicalExprKeyPart(node.target),
+      ];
+    case "exists":
+      return [
+        "exists",
+        node.tableName,
+        node.tableAlias,
+        canonicalExprKeyPart(node.where),
+        node.scopePredicate === null ? null : canonicalExprKeyPart(node.scopePredicate),
+      ];
+    case "inSetFunction":
+      return [
+        "inSetFunction",
+        node.functionName,
+        node.returnColumn,
+        canonicalExprKeyPart(node.left),
+        node.args.map(canonicalExprKeyPart),
+      ];
+    case "scalarSubquery":
+      return [
+        "scalarSubquery",
+        node.tableName,
+        node.tableAlias,
+        node.codec.pgType,
+        canonicalExprKeyPart(node.selectExpr),
+        canonicalExprKeyPart(node.where),
+        node.scopePredicate === null ? null : canonicalExprKeyPart(node.scopePredicate),
+      ];
+    case "rawSql":
+      return [
+        "rawSql",
+        node.codec.pgType,
+        node.fragments,
+        node.interpolations.map(canonicalExprKeyPart),
+      ];
+    default:
+      return assertNever(node);
+  }
+}
+
+function canonicalExprKey(node: AnyExprNode, position: ExprPosition): string {
+  const base = JSON.stringify(canonicalExprKeyPart(node), (_k, v: unknown) =>
+    typeof v === "bigint" ? { __bigint: v.toString() } : v,
+  );
+  // Role masks only apply in SELECT position, so never reuse unmasked predicate SQL for gated SELECT exprs.
+  return exprContainsVisibleTo(node) ? `${base}:${position}` : base;
 }
 
 function extractTenantRoles(allowedRoles: readonly string[]): readonly string[] {
@@ -252,6 +441,24 @@ function unauthorizedGatedColumns(ctx: FormatContext): readonly string[] {
 export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: ExprPosition): string {
   assertValidCodec(node.codec, `expr(${node.kind})`);
 
+  let sharedKey: string | undefined;
+  if (ctx.sharedExprSql !== undefined && !NON_SHARED_EXPR_KINDS.has(node.kind)) {
+    const key = canonicalExprKey(node, position);
+    const cached = ctx.sharedExprSql.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    sharedKey = key;
+  }
+
+  const sql = formatExprInner(node, ctx, position);
+  if (sharedKey !== undefined && ctx.sharedExprSql !== undefined) {
+    ctx.sharedExprSql.set(sharedKey, sql);
+  }
+  return sql;
+}
+
+function formatExprInner(node: AnyExprNode, ctx: FormatContext, position: ExprPosition): string {
   switch (node.kind) {
     case "col": {
       assertSqlIdentifier(node.tableAlias, "tableAlias");

@@ -158,20 +158,22 @@ function formatNestedOneJson(
   ctx: FormatContext,
   runtimeCtx: ScopeRuntimeContext,
 ): string {
-  const rel = resolveRelation(ctx.graph, parentTable.name, oneNode.relation, "one");
-  const targetTable = ctx.graph.tables[rel.toTable];
+  const subCtx: FormatContext =
+    ctx.sharedExprSql !== undefined ? { ...ctx, sharedExprSql: undefined } : ctx;
+  const rel = resolveRelation(subCtx.graph, parentTable.name, oneNode.relation, "one");
+  const targetTable = subCtx.graph.tables[rel.toTable];
   if (targetTable === undefined) {
     throw new PgCanonInvariantError("PGCANON_UNKNOWN_TABLE", `Unknown table "${rel.toTable}"`);
   }
-  const alias = ctx.aliases.register(oneNode.alias, `one:${oneNode.relation}`);
+  const alias = subCtx.aliases.register(oneNode.alias, `one:${oneNode.relation}`);
   const { joins } = resolveOneJoins(
-    ctx.graph,
+    subCtx.graph,
     targetTable,
     alias,
     oneNode.joins,
-    ctx.scope,
+    subCtx.scope,
     runtimeCtx,
-    ctx.aliases,
+    subCtx.aliases,
     true,
   );
 
@@ -180,11 +182,11 @@ function formatNestedOneJson(
     oneNode.fields,
     targetTable,
     alias,
-    ctx,
+    subCtx,
     runtimeCtx,
     nestedLaterals,
   );
-  const joinClauses = buildJoinClauses(joins, ctx);
+  const joinClauses = buildJoinClauses(joins, subCtx);
   const latClauses = nestedLaterals.map((l) => l.sql);
 
   const corrParts = rel.fromColumns.map((fc, i) => {
@@ -197,14 +199,20 @@ function formatNestedOneJson(
     }
     return `${alias}.${tc} = ${parentAlias}.${fc}`;
   });
-  const scopePred = buildTableScopePredicate(ctx.graph, targetTable, alias, ctx.scope, runtimeCtx);
+  const scopePred = buildTableScopePredicate(
+    subCtx.graph,
+    targetTable,
+    alias,
+    subCtx.scope,
+    runtimeCtx,
+  );
   const archivePred = buildSoftArchivePredicate(
     targetTable,
     alias,
     oneNode.includeArchived ?? true,
   );
-  if (scopePred !== null) corrParts.push(formatExpr(scopePred, ctx, "predicate"));
-  if (archivePred !== null) corrParts.push(formatExpr(archivePred, ctx, "predicate"));
+  if (scopePred !== null) corrParts.push(formatExpr(scopePred, subCtx, "predicate"));
+  if (archivePred !== null) corrParts.push(formatExpr(archivePred, subCtx, "predicate"));
 
   const objSql = formatJsonObject(objFields);
   return `(SELECT ${objSql} FROM ${targetTable.schema}.${targetTable.name} ${alias} ${[...joinClauses, ...latClauses].join(" ")} WHERE ${corrParts.join(" AND ")} LIMIT 1)`;
@@ -222,25 +230,27 @@ function compileManyLateral(
   ctx: FormatContext,
   runtimeCtx: ScopeRuntimeContext,
 ): LateralJoinSql {
-  const rel = resolveRelation(ctx.graph, parentTable.name, manyNode.relation, "many");
-  const childTable = ctx.graph.tables[rel.toTable];
+  const subCtx: FormatContext =
+    ctx.sharedExprSql !== undefined ? { ...ctx, sharedExprSql: undefined } : ctx;
+  const rel = resolveRelation(subCtx.graph, parentTable.name, manyNode.relation, "many");
+  const childTable = subCtx.graph.tables[rel.toTable];
   if (childTable === undefined) {
     throw new PgCanonInvariantError("PGCANON_UNKNOWN_TABLE", `Unknown table "${rel.toTable}"`);
   }
 
   const snakeKey = toSnakeIdent(fieldKey);
-  const branchAlias = ctx.aliases.register(`${snakeKey}_branch`, `lateral:${fieldKey}`);
-  const childAlias = ctx.aliases.register(manyNode.alias, `many:${fieldKey}`);
+  const branchAlias = subCtx.aliases.register(`${snakeKey}_branch`, `lateral:${fieldKey}`);
+  const childAlias = subCtx.aliases.register(manyNode.alias, `many:${fieldKey}`);
   const jsonColumnAlias = assertSqlIdentifier(`${snakeKey}_json`, `jsonCol:${fieldKey}`);
 
   const { joins } = resolveOneJoins(
-    ctx.graph,
+    subCtx.graph,
     childTable,
     childAlias,
     manyNode.joins,
-    ctx.scope,
+    subCtx.scope,
     runtimeCtx,
-    ctx.aliases,
+    subCtx.aliases,
   );
 
   const nestedLaterals: LateralJoinSql[] = [];
@@ -248,11 +258,11 @@ function compileManyLateral(
     manyNode.fields,
     childTable,
     childAlias,
-    ctx,
+    subCtx,
     runtimeCtx,
     nestedLaterals,
   );
-  const joinClauses = buildJoinClauses(joins, ctx);
+  const joinClauses = buildJoinClauses(joins, subCtx);
   const latClauses = nestedLaterals.map((l) => l.sql);
 
   const whereParts: string[] = [];
@@ -263,10 +273,10 @@ function compileManyLateral(
     whereParts.push(`${childAlias}.${tc} = ${parentAlias}.${fc}`);
   }
   const scopePred = buildTableScopePredicate(
-    ctx.graph,
+    subCtx.graph,
     childTable,
     childAlias,
-    ctx.scope,
+    subCtx.scope,
     runtimeCtx,
   );
   const archPred = buildSoftArchivePredicate(
@@ -274,13 +284,13 @@ function compileManyLateral(
     childAlias,
     manyNode.includeArchived ?? false,
   );
-  if (scopePred !== null) whereParts.push(formatExpr(scopePred, ctx, "predicate"));
-  if (archPred !== null) whereParts.push(formatExpr(archPred, ctx, "predicate"));
+  if (scopePred !== null) whereParts.push(formatExpr(scopePred, subCtx, "predicate"));
+  if (archPred !== null) whereParts.push(formatExpr(archPred, subCtx, "predicate"));
   if (manyNode.where !== undefined) {
     whereParts.push(
       formatExpr(
-        weaveExprScopes(manyNode.where, ctx.graph, ctx.scope, runtimeCtx),
-        ctx,
+        weaveExprScopes(manyNode.where, subCtx.graph, subCtx.scope, runtimeCtx),
+        subCtx,
         "predicate",
       ),
     );
@@ -288,7 +298,7 @@ function compileManyLateral(
 
   const branchOrderBy = effectiveBranchOrderBy(manyNode, childTable, childAlias);
   const orderBySql =
-    branchOrderBy.length > 0 ? ` ORDER BY ${formatOrderBy(branchOrderBy, ctx)}` : "";
+    branchOrderBy.length > 0 ? ` ORDER BY ${formatOrderBy(branchOrderBy, subCtx)}` : "";
   const objSql = formatJsonObject(objFields);
   const fromJoined = [
     `${childTable.schema}.${childTable.name} ${childAlias}`,
@@ -298,8 +308,8 @@ function compileManyLateral(
 
   let innerSql: string;
   if (manyNode.limit !== undefined) {
-    const limitParam = ctx.params.add(manyNode.limit, "int", false);
-    const subAlias = ctx.aliases.register(`${childAlias}_limited`, `limitSub:${fieldKey}`);
+    const limitParam = subCtx.params.add(manyNode.limit, "int", false);
+    const subAlias = subCtx.aliases.register(`${childAlias}_limited`, `limitSub:${fieldKey}`);
     innerSql = [
       `SELECT coalesce(pg_catalog.json_agg(${subAlias}.__obj${orderBySql ? ` ORDER BY ${subAlias}.__ord` : ""}), '[]'::json) AS ${jsonColumnAlias}`,
       "  FROM (",
@@ -363,7 +373,7 @@ export function compileLateralProjection<TOutput>(
   aliases: AliasRegistry,
 ): CompiledLateralPlan<TOutput> {
   const params = new ParamCollector();
-  const ctx: FormatContext = {
+  const baseCtx: FormatContext = {
     graph: tree.graph,
     scope: tree.scope,
     params,
@@ -374,6 +384,8 @@ export function compileLateralProjection<TOutput>(
   const hasDistinctOn = distinctOnNodes !== undefined && distinctOnNodes.length > 0;
   const groupByNodes = tree.groupBy;
   const hasGroupBy = groupByNodes !== undefined && groupByNodes.length > 0;
+  const ctx: FormatContext =
+    hasDistinctOn || hasGroupBy ? { ...baseCtx, sharedExprSql: new Map() } : baseCtx;
 
   if (tree.having !== undefined && !hasGroupBy) {
     throw new PgCanonInvariantError(
@@ -432,7 +444,7 @@ export function compileLateralProjection<TOutput>(
       : undefined;
 
   const rootPred = expr.and(rootScopePred, rootArchPred, wovenReadPolicy, wovenWhere);
-  const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, ctx, "predicate") : "true";
+  const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, baseCtx, "predicate") : "true";
   const rootGroupBySql = hasGroupBy
     ? groupByNodes
         .map((node) =>
@@ -457,7 +469,7 @@ export function compileLateralProjection<TOutput>(
     expr: weaveExprScopes(item.expr, tree.graph, tree.scope, tree.runtimeCtx),
   }));
   const rootOrderBySql = wovenOrderBy.length > 0 ? formatOrderBy(wovenOrderBy, ctx) : undefined;
-  const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
+  const rootJoinClauses = buildJoinClauses(tree.joins, baseCtx);
 
   // Wrap root ORDER BY ... LIMIT inside a CTE before LATERAL joins (also when the root has
   // `one` joins: they are re-applied inside the CTE so join-dependent filters/ordering hold,

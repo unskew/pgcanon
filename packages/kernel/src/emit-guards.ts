@@ -12,6 +12,7 @@ import {
   qualifiedName,
   quoteIdent,
 } from "./catalog-types.js";
+import { PgCanonInvariantError } from "./errors.js";
 import { validateGraph } from "./graph.js";
 import type {
   AnyTableDef,
@@ -514,10 +515,18 @@ function appendTriggerGuards(
   }
 }
 
+const LOCK_TIMEOUT_RE = /^[0-9]+(?:\.[0-9]+)?[ \t]*(?:us|ms|s|min|h|d)?$/i;
+
 export function emitCatalogGuards(graph: Graph, options?: EmitGuardsOptions): EmittedCatalogGuards {
   validateGraph(graph);
 
   const lockTimeout = options?.lockTimeout ?? "2s";
+  if (!LOCK_TIMEOUT_RE.test(lockTimeout)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_TIMEOUT",
+      `Invalid lockTimeout ${JSON.stringify(lockTimeout)}; expected a PostgreSQL duration literal like "2s" or "500ms".`,
+    );
+  }
   const existing = options?.existingCatalog;
   const referencePolicies = options?.expectedPolicies ?? options?.referenceCatalog?.policies ?? [];
   const triggersMode = options?.triggers ?? (existing !== undefined ? "missing" : "all");

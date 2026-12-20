@@ -28,6 +28,8 @@ export interface KernelBootstrapOptions {
   readonly tableSchema?: string;
   /** Optional passwords for the three `LOGIN` roles (safe dev defaults when omitted). */
   readonly passwords?: KernelBootstrapPasswords;
+  /** Rotate passwords on existing `LOGIN` roles during re-run (default `false` preserves externally managed credentials). */
+  readonly rotatePasswords?: boolean;
   /** Optional schema-qualified tenants table (e.g. `"public.tenants"`) for FK and audit checks. */
   readonly tenantsTable?: string;
   /** Optional schema-qualified actors table (e.g. `"public.world_actors"`) verified in `enter_actor`. */
@@ -78,13 +80,28 @@ function assertQualifiedTable(value: string, label: string): string {
   return value;
 }
 
-function roleEnsureSql(name: string, flags: string, password?: string): string {
+function roleEnsureSql(
+  name: string,
+  flags: string,
+  password?: string,
+  rotatePasswords = false,
+): string {
   const pwClause = password !== undefined ? ` PASSWORD ${sqlLit(password)}` : "";
+  const wantLogin = /\bLOGIN\b/.test(flags) && !/\bNOLOGIN\b/.test(flags);
+  const wantBypass = /\bBYPASSRLS\b/.test(flags) && !/\bNOBYPASSRLS\b/.test(flags);
+  const alterBranch =
+    rotatePasswords && pwClause !== ""
+      ? `    ALTER ROLE ${name} WITH ${flags}${pwClause};`
+      : [
+          `    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ${sqlLit(name)} AND (rolcanlogin <> ${wantLogin ? "true" : "false"} OR rolbypassrls <> ${wantBypass ? "true" : "false"})) THEN`,
+          `      ALTER ROLE ${name} WITH ${flags};`,
+          "    END IF;",
+        ].join("\n");
   return [
     `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ${sqlLit(name)}) THEN`,
     `    CREATE ROLE ${name} ${flags}${pwClause};`,
     "  ELSE",
-    `    ALTER ROLE ${name} WITH ${flags}${pwClause};`,
+    alterBranch,
     "  END IF;",
   ].join("\n");
 }
@@ -184,6 +201,7 @@ function emitRolesAndSettingsSql(
   searchBypass: boolean,
   createRoles: boolean,
   pinRoleSettings: boolean,
+  rotatePasswords: boolean,
 ): string {
   const searchFlags = searchBypass ? "NOLOGIN BYPASSRLS" : "NOLOGIN NOBYPASSRLS";
   const parts = [
@@ -202,9 +220,9 @@ function emitRolesAndSettingsSql(
       "DO $$",
       "BEGIN",
       "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
-      roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator),
-      roleEnsureSql("app_web", "LOGIN NOBYPASSRLS", passwords.appWeb),
-      roleEnsureSql("app_worker", "LOGIN NOBYPASSRLS", passwords.appWorker),
+      roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator, rotatePasswords),
+      roleEnsureSql("app_web", "LOGIN NOBYPASSRLS", passwords.appWeb, rotatePasswords),
+      roleEnsureSql("app_worker", "LOGIN NOBYPASSRLS", passwords.appWorker, rotatePasswords),
       roleEnsureSql("invariant_owner", "NOLOGIN NOBYPASSRLS"),
       roleEnsureSql("audit_writer", "NOLOGIN NOBYPASSRLS"),
       roleEnsureSql("retention_owner", "NOLOGIN NOBYPASSRLS"),
@@ -1297,6 +1315,7 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
   const managePublicSchema = options?.managePublicSchema ?? true;
   const createRoles = options?.createRoles ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
+  const rotatePasswords = options?.rotatePasswords ?? false;
   const tenantsTable =
     options?.tenantsTable !== undefined
       ? assertQualifiedTable(options.tenantsTable, "bootstrap.tenantsTable")
@@ -1323,7 +1342,13 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
     "END",
     "$$;",
     "",
-    emitRolesAndSettingsSql(passwords, allowSearchOwnerBypassRls, createRoles, pinRoleSettings),
+    emitRolesAndSettingsSql(
+      passwords,
+      allowSearchOwnerBypassRls,
+      createRoles,
+      pinRoleSettings,
+      rotatePasswords,
+    ),
     "",
     emitSchemasAndDefaultPrivilegesSql(s, ts, managePublicSchema),
     "",

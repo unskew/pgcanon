@@ -128,67 +128,141 @@ export interface TransitionBuilder<
   TGuard extends string = never,
   TConstraint extends string = never,
   TScopes extends readonly [ScopeKind, ...ScopeKind[]] | undefined = undefined,
+  THasInputDeps extends boolean = false,
+  THasGuardDeps extends boolean = false,
 > {
   /** Declares the TypeScript input type with no runtime validator. */
-  input<TNextInput>(): TransitionBuilder<
+  input<TNextInput>(
+    ...args: THasInputDeps extends true
+      ? [
+          error: "pgcanon: cannot rebind .input() after .idempotency(), .derivedCanAnchors(), or .evaluateCan()",
+        ]
+      : []
+  ): TransitionBuilder<
     TGraph,
     TNextInput,
     TOutputSpec,
     TGuard,
     TConstraint,
-    TScopes
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
   >;
   /** Attaches a Standard Schema v1 validator and infers `TInput` from its output type. */
   input<TSchema extends StandardSchemaV1<unknown, unknown>>(
-    schema: TSchema,
+    schema: THasInputDeps extends true
+      ? "pgcanon: cannot rebind .input() after .idempotency(), .derivedCanAnchors(), or .evaluateCan()"
+      : TSchema,
   ): TransitionBuilder<
     TGraph,
     InferStandardOutput<TSchema>,
     TOutputSpec,
     TGuard,
     TConstraint,
-    TScopes
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
   >;
 
   /** Declares allowed capability scopes as a literal tuple (no `as const` needed). */
   scopes<const TNextScopes extends readonly [ScopeKind, ...ScopeKind[]]>(
     ...scopes: TNextScopes
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TNextScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TNextScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Restricts execution to actors holding at least one declared role. */
   requiredRoles(
     ...roles: readonly [string, ...string[]]
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Overrides the transaction isolation level (defaults to `"READ COMMITTED"`). */
   isolation(
     isolation: TransitionIsolation,
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Declares all tables mutated by this transition (checked against `Graph`). */
   touchesTables<const TTable extends keyof GraphTablesOf<TGraph> & string>(
     ...tables: readonly TTable[]
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Maps Graph-declared constraint names to literal domain codes (no `as const` needed). */
   onConstraint<const TMap extends Readonly<Record<string, string>>>(
     map: TMap,
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TMap[keyof TMap] & string, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TMap[keyof TMap] & string,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Declares the domain guard string-literal union returned by `guardFailed`. */
-  guards<TNextGuard extends string>(): TransitionBuilder<
+  guards<TNextGuard extends string>(
+    ...args: THasGuardDeps extends true
+      ? [error: "pgcanon: cannot rebind .guards() after .derivedCanAnchors() or .evaluateCan()"]
+      : []
+  ): TransitionBuilder<
     TGraph,
     TInput,
     TOutputSpec,
     TNextGuard,
     TConstraint,
-    TScopes
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
   >;
 
   /** Sets the codec-backed `outputShape(...)` and infers `TOutputSpec` automatically. */
   output<const TNextOutputSpec extends OutputShapeSpec>(
     output: CodecObjectShape<TNextOutputSpec>,
-  ): TransitionBuilder<TGraph, TInput, TNextOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TNextOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  >;
 
   /** Attaches an applied-only command receipt idempotency descriptor. */
   idempotency(
@@ -197,12 +271,21 @@ export interface TransitionBuilder<
       readonly runtime: ScopeRuntimeContext;
       readonly input: TInput;
     }) => IdempotencyDescriptor | undefined,
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    true,
+    THasGuardDeps
+  >;
 
   /** Declares read-side `can()`/`canApply()` checks derived from `counterOnAnchor` invariants. */
   derivedCanAnchors(
     anchors: readonly DerivedCanAnchorSpec<TInput, TGuard>[],
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes, true, true>;
 
   /** Attaches a read-only `can()`/`canApply()` evaluator (`READ COMMITTED READ ONLY`). */
   evaluateCan(
@@ -213,7 +296,7 @@ export interface TransitionBuilder<
       readonly actorRole?: string | undefined;
       readonly target: Partial<TInput>;
     }) => Promise<CanEvaluationResult<TGuard>>,
-  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes, true, true>;
 
   /** Finalizes a Tier 1 `sqlTransition` with graph-typed `effects`. */
   sql(
@@ -297,20 +380,52 @@ function makeBuilder<
   TGuard extends string,
   TConstraint extends string,
   TScopes extends readonly [ScopeKind, ...ScopeKind[]] | undefined,
+  THasInputDeps extends boolean,
+  THasGuardDeps extends boolean,
 >(
   graph: TGraph,
   name: string,
   state: BuilderState,
-): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes> {
+): TransitionBuilder<
+  TGraph,
+  TInput,
+  TOutputSpec,
+  TGuard,
+  TConstraint,
+  TScopes,
+  THasInputDeps,
+  THasGuardDeps
+> {
   const frozenState = Object.freeze(state);
 
-  const builder: TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
-    input(schema?: StandardSchemaV1<unknown, unknown>) {
+  const builder: TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    THasInputDeps,
+    THasGuardDeps
+  > = {
+    input(schema?: StandardSchemaV1<unknown, unknown> | string) {
+      if (
+        frozenState.idempotency !== undefined ||
+        frozenState.derivedCanAnchors !== undefined ||
+        frozenState.evaluateCan !== undefined
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_BUILDER_REBIND",
+          `Transition "${name}" cannot rebind .input() after .idempotency(), .derivedCanAnchors(), or .evaluateCan()`,
+        );
+      }
       const { inputSchema: _prev, ...rest } = frozenState;
       return makeBuilder(
         graph,
         name,
-        schema !== undefined ? { ...rest, inputSchema: schema } : rest,
+        schema !== undefined && typeof schema !== "string"
+          ? { ...rest, inputSchema: schema }
+          : rest,
       ) as never;
     },
 
@@ -350,6 +465,12 @@ function makeBuilder<
     },
 
     guards() {
+      if (frozenState.derivedCanAnchors !== undefined || frozenState.evaluateCan !== undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_BUILDER_REBIND",
+          `Transition "${name}" cannot rebind .guards() after .derivedCanAnchors() or .evaluateCan()`,
+        );
+      }
       return builder as never;
     },
 
@@ -364,7 +485,7 @@ function makeBuilder<
       return makeBuilder(graph, name, {
         ...frozenState,
         idempotency: fn as NonNullable<BuilderState["idempotency"]>,
-      });
+      }) as never;
     },
 
     derivedCanAnchors(anchors) {
@@ -374,14 +495,14 @@ function makeBuilder<
           unknown,
           string
         >[],
-      });
+      }) as never;
     },
 
     evaluateCan(fn) {
       return makeBuilder(graph, name, {
         ...frozenState,
         evaluateCan: fn as NonNullable<BuilderState["evaluateCan"]>,
-      });
+      }) as never;
     },
 
     sql(spec) {
@@ -421,9 +542,14 @@ export function transition<TGraph extends Graph>(
   graph: TGraph,
   name: string,
 ): TransitionBuilder<TGraph> {
-  return makeBuilder<TGraph, Record<string, never>, undefined, never, never, undefined>(
-    graph,
-    name,
-    { touchesTables: Object.freeze([]) },
-  );
+  return makeBuilder<
+    TGraph,
+    Record<string, never>,
+    undefined,
+    never,
+    never,
+    undefined,
+    false,
+    false
+  >(graph, name, { touchesTables: Object.freeze([]) });
 }

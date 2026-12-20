@@ -1,9 +1,10 @@
 /**
  * Core invariant: Independent PostgreSQL-deparsed reference builder for declared
- * `Graph` policies and `CHECK` constraints. Replays Graph expression strings onto
- * rolled-back scratch tables (preferring `pg_temp`, else a non-shadowing schema
- * where the caller holds `CREATE`) and reads PostgreSQL's own `pg_get_expr` /
- * `pg_get_constraintdef` output so `verifySchema` never trusts a self-snapshot.
+ * `Graph` policies, `CHECK` constraints, and partial-index `WHERE` predicates.
+ * Replays Graph expression strings onto rolled-back scratch tables (preferring
+ * `pg_temp`, else a non-shadowing schema where the caller holds `CREATE`) and
+ * reads PostgreSQL's own `pg_get_expr` / `pg_get_constraintdef` output so
+ * `verifySchema` never trusts a self-snapshot.
  */
 
 import { userSchemaPredicate } from "./catalog-queries-objects.js";
@@ -26,11 +27,20 @@ export interface DeparsedCheckInfo {
   readonly definition: string;
 }
 
+export interface DeparsedIndexPredicateInfo {
+  readonly schema: string;
+  readonly table: string;
+  readonly name: string;
+  readonly predicate: string;
+}
+
 export interface DeparsedDeclaredDefinitions {
   /** Declared policies rendered by PostgreSQL's own deparser (`pg_get_expr`). */
   readonly policies: readonly CatalogPolicyInfo[];
   /** Declared CHECK expressions rendered by `pg_get_constraintdef`. */
   readonly checks: readonly DeparsedCheckInfo[];
+  /** Declared partial-index WHERE predicates rendered by `pg_get_expr(indpred, indrelid)`. */
+  readonly indexPredicates?: readonly DeparsedIndexPredicateInfo[];
   /** Per-object replay failures (declared expression rejected by PostgreSQL). */
   readonly failures: readonly { readonly object: string; readonly message: string }[];
   /** Non-null when no scratch location / replay could run at all (fail closed). */
@@ -308,19 +318,30 @@ function makeScratchTableName(tblName: string, idx: number, hex: string): string
   return `${prefix}${tblName}`.slice(0, 63);
 }
 
+function makeScratchIndexName(tblIdx: number, itemIdx: number, hex: string): string {
+  return `__pgcanon_ix_${hex}_${tblIdx}_${itemIdx}`.slice(0, 63);
+}
+
 interface ScratchPlan {
   readonly tbl: AnyTableDef;
   readonly scratchSchema: string;
   readonly scratchTable: string;
   readonly createTable: string;
   readonly items: readonly { readonly object: string; readonly sql: string }[];
+  readonly scratchIndexToName: ReadonlyMap<string, string>;
+}
+
+interface ScratchDeparseOutput {
+  readonly policies: CatalogPolicyInfo[];
+  readonly checks: DeparsedCheckInfo[];
+  readonly indexPredicates: DeparsedIndexPredicateInfo[];
 }
 
 async function readScratchDefinitions(
   conn: PgConnection,
   plan: ScratchPlan,
   graph: Graph,
-): Promise<{ policies: CatalogPolicyInfo[]; checks: DeparsedCheckInfo[] }> {
+): Promise<ScratchDeparseOutput> {
   const target = `${quoteIdent(plan.scratchSchema)}.${quoteIdent(plan.scratchTable)}`;
   const polRes = await conn.query<{
     readonly polname: string;
@@ -347,9 +368,34 @@ async function readScratchDefinitions(
       ORDER BY con.conname`,
     [target],
   );
+  const idxRes = await conn.query<{
+    readonly indexname: string;
+    readonly predicate: string | null;
+  }>(
+    `SELECT ic.relname AS indexname,
+            pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
+       FROM pg_catalog.pg_index i
+       JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+      WHERE i.indrelid = pg_catalog.to_regclass($1::text)
+        AND i.indpred IS NOT NULL
+      ORDER BY ic.relname`,
+    [target],
+  );
   const declared = new Map(
     graph.spec.policies.filter((p) => p.table === plan.tbl.name).map((p) => [p.name, p]),
   );
+  const indexPredicates: DeparsedIndexPredicateInfo[] = [];
+  for (const ix of idxRes.rows) {
+    const declaredName = plan.scratchIndexToName.get(ix.indexname);
+    if (declaredName === undefined || ix.predicate === null) continue;
+    indexPredicates.push({
+      schema: plan.tbl.schema,
+      table: plan.tbl.name,
+      name: declaredName,
+      predicate:
+        stripScratchQualifiers(ix.predicate, plan.scratchTable, plan.tbl.name) ?? ix.predicate,
+    });
+  }
   return {
     policies: polRes.rows.map((p) => ({
       schema: plan.tbl.schema,
@@ -367,6 +413,7 @@ async function readScratchDefinitions(
       name: c.conname,
       definition: stripScratchQualifiers(c.condef, plan.scratchTable, plan.tbl.name) ?? c.condef,
     })),
+    indexPredicates,
   };
 }
 
@@ -376,7 +423,7 @@ async function replayScratchPlan(
   graph: Graph,
   createSearchPath: string,
   failures: { object: string; message: string }[],
-): Promise<{ policies: CatalogPolicyInfo[]; checks: DeparsedCheckInfo[] }> {
+): Promise<ScratchDeparseOutput> {
   const setCreatePath = `SET LOCAL search_path = ${createSearchPath}`;
   const setReadPath = "SET LOCAL search_path = pg_catalog";
 
@@ -408,7 +455,7 @@ async function replayScratchPlan(
         message: `scratch copy of ${plan.tbl.schema}.${plan.tbl.name} could not be created: ${errorMessage(err)}`,
       });
     }
-    return { policies: [], checks: [] };
+    return { policies: [], checks: [], indexPredicates: [] };
   }
   for (const item of plan.items) {
     await conn.query(`SAVEPOINT ${SCRATCH_ITEM_SAVEPOINT}`);
@@ -448,11 +495,12 @@ export async function deparseOnConn(
     if (!liveTables.has(qualifiedName(tbl.schema, tbl.name))) return false;
     return (
       graph.spec.policies.some((p) => p.table === tbl.name) ||
-      tbl.checks.some((c) => c.expression !== undefined)
+      tbl.checks.some((c) => c.expression !== undefined) ||
+      tbl.indexes.some((idx) => idx.where !== undefined)
     );
   });
   if (targets.length === 0) {
-    return { policies: [], checks: [], failures: [], unavailable: null };
+    return { policies: [], checks: [], indexPredicates: [], failures: [], unavailable: null };
   }
 
   // Scratch-location capability probe (pg_temp preferred; else a CREATE-able schema).
@@ -515,6 +563,7 @@ export async function deparseOnConn(
   const createSearchPath = [...tableSchemas.map(quoteIdent), "pg_temp"].join(", ");
   const policies: CatalogPolicyInfo[] = [];
   const checks: DeparsedCheckInfo[] = [];
+  const indexPredicates: DeparsedIndexPredicateInfo[] = [];
   const failures: { object: string; message: string }[] = [];
 
   for (let i = 0; i < targets.length; i += 1) {
@@ -525,6 +574,7 @@ export async function deparseOnConn(
       return {
         policies: [],
         checks: [],
+        indexPredicates: [],
         failures: [],
         unavailable: `no scratch location for ${tbl.schema}.${tbl.name}: current_user lacks TEMP on the database and CREATE on any writable schema`,
       };
@@ -536,7 +586,8 @@ export async function deparseOnConn(
         ? (expr: string): string => rewriteSelfQualifiers(expr, tbl, scratchTable)
         : undefined;
     const cols = colsByTable.get(qualifiedName(tbl.schema, tbl.name)) ?? [];
-    const items = [
+    const scratchIndexToName = new Map<string, string>();
+    const items: { readonly object: string; readonly sql: string }[] = [
       ...graph.spec.policies
         .filter((p) => p.table === tbl.name)
         .map((p) => ({
@@ -554,6 +605,15 @@ export async function deparseOnConn(
             ],
       ),
     ];
+    for (const idx of tbl.indexes) {
+      if (idx.where === undefined) continue;
+      const scratchIdx = makeScratchIndexName(i, items.length, fallbackHex);
+      scratchIndexToName.set(scratchIdx, idx.name);
+      items.push({
+        object: `index:${tbl.name}.${idx.name}`,
+        sql: `CREATE INDEX ${quoteIdent(scratchIdx)} ON ${target} USING btree ((true)) WHERE (${rewrite !== undefined ? rewrite(idx.where) : idx.where})`,
+      });
+    }
     const out = await replayScratchPlan(
       conn,
       {
@@ -562,6 +622,7 @@ export async function deparseOnConn(
         scratchTable,
         createTable: `CREATE TABLE ${target} (${cols.join(", ")})`,
         items,
+        scratchIndexToName,
       },
       graph,
       createSearchPath,
@@ -569,6 +630,7 @@ export async function deparseOnConn(
     );
     policies.push(...out.policies);
     checks.push(...out.checks);
+    indexPredicates.push(...out.indexPredicates);
   }
-  return { policies, checks, failures, unavailable: null };
+  return { policies, checks, indexPredicates, failures, unavailable: null };
 }

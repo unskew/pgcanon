@@ -8,14 +8,18 @@
 
 import type { AnyPgCodec, PgCodec } from "./codecs.js";
 
-export interface ColumnExprNode<TValue = unknown, TWire = unknown> {
+export interface ColumnExprNode<
+  TValue = unknown,
+  TWire = unknown,
+  TNull extends boolean = boolean,
+> {
   readonly kind: "col";
   readonly tableAlias: string;
   readonly tableName: string;
   readonly columnName: string;
   readonly codec: PgCodec<TValue, TWire>;
   /** Effective nullability (declared nullability OR reached through a LEFT JOIN). */
-  readonly nullable: boolean;
+  readonly nullable: TNull;
   readonly allowedRoles?: readonly string[] | undefined;
   /** Mirrors `ColumnDef.sensitive`: values bound against this column are redacted in traces. */
   readonly isSensitive?: boolean | undefined;
@@ -84,21 +88,21 @@ export interface TupleCmpExprNode {
   readonly nullable: false;
 }
 
-export interface CollateExprNode {
+export interface CollateExprNode<TNull extends boolean = boolean> {
   readonly kind: "collate";
   readonly target: AnyExprNode;
   readonly collation: "C";
   readonly codec: PgCodec<string, string>;
-  readonly nullable: boolean;
+  readonly nullable: TNull;
 }
 
-export interface PatternExprNode {
+export interface PatternExprNode<TNull extends boolean = boolean> {
   readonly kind: "pattern";
   readonly op: "LIKE" | "ILIKE";
   readonly left: AnyExprNode;
   readonly pattern: AnyExprNode;
   readonly codec: PgCodec<boolean, boolean>;
-  readonly nullable: false;
+  readonly nullable: TNull;
 }
 
 export interface CaseBranch {
@@ -123,13 +127,13 @@ export interface JsonPathExprNode<TValue = unknown, TWire = unknown> {
   readonly nullable: true;
 }
 
-export interface JsonContainsExprNode {
+export interface JsonContainsExprNode<TNull extends boolean = boolean> {
   readonly kind: "jsonContains";
   readonly target: AnyExprNode;
   readonly value: string;
   readonly sensitive: boolean;
   readonly codec: PgCodec<boolean, boolean>;
-  readonly nullable: false;
+  readonly nullable: TNull;
 }
 
 export interface NowExprNode {

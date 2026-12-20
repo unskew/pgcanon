@@ -11,6 +11,7 @@ import { getTableOrThrow, isAppendOnlyTable } from "./compile-locks.js";
 import { PgCanonInvariantError } from "./errors.js";
 import { AliasRegistry, opComment, ParamCollector } from "./format-sql.js";
 import {
+  lexSqlSegments,
   mapSqlCodeSegments,
   type PgQueryParseResult,
   type PgQueryParserPort,
@@ -23,6 +24,11 @@ import type { CteStageSpec } from "./types/transition-types.js";
 export interface CompileCteOptions {
   /** Optional `libpg_query`-compatible parser for authoritative PG AST extraction. */
   readonly sqlParser?: PgQueryParserPort | undefined;
+}
+
+export interface CompiledCteStatementResult extends CompiledSqlQuery {
+  /** Deduplicated graph table names written by any CTE stage (declared or extracted from SQL). */
+  readonly writtenTables: readonly string[];
 }
 
 const CTE_TOKEN_RE = /[a-z_][a-z0-9_$]*|[(),;.]|[^\s(),;.]+/gi;
@@ -658,15 +664,111 @@ function analyzeCteSql(
   return analyzeCteSqlTokens(graph, stripped, precedingCtes, label);
 }
 
+const READ_ONLY_BANNED_KEYWORDS = new Set([
+  "insert",
+  "delete",
+  "merge",
+  "truncate",
+  "create",
+  "alter",
+  "drop",
+  "grant",
+  "revoke",
+  "copy",
+  "lock",
+  "call",
+]);
+
 /**
- * Compiles a multi-CTE `sqlTransition` statement after running fail-closed SQL
- * analysis (via `options.sqlParser` PG AST when provided, else the zero-dep
- * token analyzer — never trusting self-declared metadata alone): bans `appendOnly`
- * mutations/locks, `sink` `RETURNING`, DML in `finalSelectSql`, sibling-CTE
- * read-after-write on mutated base tables, unconsumed locking CTEs, out-of-range
- * placeholders, and duplicate / `> 63`-byte names.
+ * Verifies a raw SQL query passed to `loadState.read.query` is strictly
+ * single-statement and read-only (allowing row-locking clauses `FOR UPDATE` /
+ * `FOR NO KEY UPDATE`, while rejecting DML/DDL/multi-statement `;` with
+ * `PGCANON_READ_ONLY_VIOLATION`).
  */
-export function compileCteStatement(
+export function assertReadOnlySql(
+  graph: Graph,
+  sql: string,
+  label: string,
+  options?: CompileCteOptions,
+): void {
+  const segments = lexSqlSegments(sql);
+  const codeText = segments
+    .filter((s) => s.kind === "code")
+    .map((s) => s.text)
+    .join(" ");
+  const tokens = [...codeText.matchAll(CTE_TOKEN_RE)].map((m) => m[0]);
+  if (tokens.includes(";")) {
+    throw new PgCanonInvariantError(
+      "PGCANON_READ_ONLY_VIOLATION",
+      `Multi-statement SQL (';') is forbidden in read-only query "${label}"`,
+    );
+  }
+  const sqlParser = options?.sqlParser;
+  if (sqlParser !== undefined) {
+    const parsed = parseCteWithPort(sqlParser, sql, label);
+    const stmts = parsed.stmts ?? [];
+    if (stmts.length !== 1) {
+      throw new PgCanonInvariantError(
+        "PGCANON_READ_ONLY_VIOLATION",
+        `Expected exactly 1 statement in read-only query "${label}", got ${stmts.length}`,
+      );
+    }
+    const rootStmt = asRecord(stmts[0]?.stmt);
+    const rootKeys = rootStmt !== undefined ? Object.keys(rootStmt) : [];
+    const rootKey = rootKeys.length === 1 ? rootKeys[0] : undefined;
+    if (rootKey !== "SelectStmt") {
+      throw new PgCanonInvariantError(
+        "PGCANON_READ_ONLY_VIOLATION",
+        `Read-only query "${label}" must be a SELECT statement, got "${rootKey ?? "unknown"}"`,
+      );
+    }
+    const analysis = analyzeCteSqlWithParser(
+      graph,
+      sql,
+      stripSqlLiterals(sql),
+      new Set(),
+      sqlParser,
+      label,
+    );
+    if (analysis.writes.length > 0) {
+      const first = analysis.writes[0];
+      throw new PgCanonInvariantError(
+        "PGCANON_READ_ONLY_VIOLATION",
+        `Read-only query "${label}" contains ${first?.op.toUpperCase()} on "${first?.table.name}"`,
+      );
+    }
+    return;
+  }
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const lower = tokens[i]?.toLowerCase() ?? "";
+    if (READ_ONLY_BANNED_KEYWORDS.has(lower)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_READ_ONLY_VIOLATION",
+        `Read-only query "${label}" forbids "${lower.toUpperCase()}"`,
+      );
+    }
+    if (lower === "update") {
+      const prev = tokens[i - 1]?.toLowerCase() ?? "";
+      const prev2 = tokens[i - 2]?.toLowerCase() ?? "";
+      const prev3 = tokens[i - 3]?.toLowerCase() ?? "";
+      const isRowLock = prev === "for" || (prev === "key" && prev2 === "no" && prev3 === "for");
+      if (!isRowLock) {
+        throw new PgCanonInvariantError(
+          "PGCANON_READ_ONLY_VIOLATION",
+          `Read-only query "${label}" forbids "UPDATE"`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Compiles a multi-CTE `sqlTransition` statement and returns both the compiled
+ * query and the full set of graph tables written by any stage (combining
+ * declared `stage.writesTable` and SQL-extracted DML targets).
+ */
+export function compileCteStatementWithAnalysis(
   graph: Graph,
   label: string,
   stages: readonly CteStageSpec[],
@@ -677,7 +779,7 @@ export function compileCteStatement(
     readonly sensitive?: boolean;
   }[],
   options?: CompileCteOptions,
-): CompiledSqlQuery {
+): CompiledCteStatementResult {
   const aliases = new AliasRegistry();
   const writtenByStageIdx = new Map<string, { readonly stageName: string; readonly idx: number }>();
   const precedingCtes = new Set<string>();
@@ -880,5 +982,37 @@ export function compileCteStatement(
     sql: [opComment(label), `WITH ${renderedStages.join(",\n")}`, renderedFinal.trim()].join("\n"),
     params: params.params,
     redactedParams: params.redactedParams,
+    writtenTables: [...writtenByStageIdx.keys()],
   };
+}
+
+/**
+ * Compiles a multi-CTE `sqlTransition` statement after running fail-closed SQL
+ * analysis (via `options.sqlParser` PG AST when provided, else the zero-dep
+ * token analyzer — never trusting self-declared metadata alone): bans `appendOnly`
+ * mutations/locks, `sink` `RETURNING`, DML in `finalSelectSql`, sibling-CTE
+ * read-after-write on mutated base tables, unconsumed locking CTEs, out-of-range
+ * placeholders, and duplicate / `> 63`-byte names.
+ */
+export function compileCteStatement(
+  graph: Graph,
+  label: string,
+  stages: readonly CteStageSpec[],
+  finalSelectSql: string,
+  finalParams?: readonly {
+    readonly value: unknown;
+    readonly pgType: string;
+    readonly sensitive?: boolean;
+  }[],
+  options?: CompileCteOptions,
+): CompiledSqlQuery {
+  const { writtenTables: _writtenTables, ...compiled } = compileCteStatementWithAnalysis(
+    graph,
+    label,
+    stages,
+    finalSelectSql,
+    finalParams,
+    options,
+  );
+  return compiled;
 }

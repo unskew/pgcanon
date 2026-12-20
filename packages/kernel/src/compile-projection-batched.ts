@@ -370,7 +370,7 @@ export function compileBatchedProjection<TOutput>(
   aliases: AliasRegistry,
 ): CompiledBatchedPlan<TOutput> {
   const params = new ParamCollector();
-  const ctx: FormatContext = {
+  const baseCtx: FormatContext = {
     graph: tree.graph,
     scope: tree.scope,
     params,
@@ -381,6 +381,7 @@ export function compileBatchedProjection<TOutput>(
   const hasDistinctOn = distinctOnNodes !== undefined && distinctOnNodes.length > 0;
   const groupByNodes = tree.groupBy;
   const hasGroupBy = groupByNodes !== undefined && groupByNodes.length > 0;
+  const ctx: FormatContext = hasDistinctOn ? { ...baseCtx, sharedExprSql: new Map() } : baseCtx;
   if (tree.having !== undefined && !hasGroupBy) {
     throw new PgCanonInvariantError(
       "PGCANON_HAVING_WITHOUT_GROUP_BY",
@@ -457,8 +458,8 @@ export function compileBatchedProjection<TOutput>(
       ? weaveExprScopes(tree.where, tree.graph, tree.scope, tree.runtimeCtx)
       : undefined;
   const rootPred = expr.and(rootScopePred, rootArchPred, wovenReadPolicy, wovenWhere);
-  const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, ctx, "predicate") : "true";
-  const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
+  const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, baseCtx, "predicate") : "true";
+  const rootJoinClauses = buildJoinClauses(tree.joins, baseCtx);
   const wovenOrderBy = tree.orderBy.map((item) => ({
     ...item,
     expr: weaveExprScopes(item.expr, tree.graph, tree.scope, tree.runtimeCtx),

@@ -30,6 +30,7 @@ import {
   type SystemAuditTicket,
   securityBreachToThrow,
 } from "./exec-scope.js";
+import { assertOperationLabel, opComment } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   AnyProjection,
@@ -145,7 +146,7 @@ async function checkMinLsnOnConn(
   onEnvelope: () => void,
   onTrace?: (event: ReadTraceEvent) => void,
 ): Promise<ReadFailure | null> {
-  const sql = `/* pgcanon:op=${operation}.check_min_lsn */
+  const sql = `${opComment(`${operation}.check_min_lsn`)}
          SELECT pg_catalog.pg_is_in_recovery()::text AS in_recovery,
                 pg_catalog.pg_last_wal_replay_lsn()::text AS replayed_lsn,
                 (CASE WHEN NOT pg_catalog.pg_is_in_recovery() THEN true
@@ -278,7 +279,7 @@ async function runPipelinedSingleRead<TParams, TOutput, TWire, TCard extends Pro
     );
   }
 
-  const beginSql = `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`;
+  const beginSql = `${opComment(operation)} BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`;
   const appNameStmt = buildApplicationNameStatement(operation, config.applicationName);
   const entryStmt = buildScopeEntryStatement(scope, operation);
   const stmts: PgStatement[] = [{ sql: beginSql }];
@@ -368,6 +369,7 @@ async function runWithReadRetries<TValue>(
     readonly entry?: ScopeEntryResult | undefined;
   } | null>,
 ): Promise<RunReadResult<TValue>> {
+  assertOperationLabel(config.operation);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {
@@ -424,7 +426,7 @@ async function runWithReadRetries<TValue>(
 
       onEnvelope();
       await conn.query(
-        `/* pgcanon:op=${config.operation} */ BEGIN ISOLATION LEVEL ${config.isolationLevel} ${plan.accessMode}`,
+        `${opComment(config.operation)} BEGIN ISOLATION LEVEL ${config.isolationLevel} ${plan.accessMode}`,
       );
       txOpen = true;
 
@@ -523,6 +525,7 @@ async function runWithReadRetries<TValue>(
 export interface RunProjectionOnConnOptions {
   readonly strategy?: ProjectionStrategy | undefined;
   readonly runtimeContext?: ScopeRuntimeContext | undefined;
+  readonly snapshotIsolated?: boolean | undefined;
   readonly onBodyQuery?: (() => void) | undefined;
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
@@ -568,6 +571,12 @@ export async function runProjectionOnConn<
   }
 
   const strategy = options?.strategy ?? projection.defaultStrategy;
+  if (strategy === "batched" && options?.snapshotIsolated !== true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_BATCHED_REQUIRES_SNAPSHOT",
+      "Batched projections inside an active transaction require REPEATABLE READ or SERIALIZABLE snapshot isolation; use strategy: 'lateral' under READ COMMITTED.",
+    );
+  }
   const plan = projection.compile(validScope, validatedParams, {
     strategy,
     runtimeContext: options?.runtimeContext,
@@ -720,7 +729,14 @@ export async function runAll<TEntries extends RunAllEntries>(
     };
   }
 
-  const operation = options?.operation ?? `runAll(${pairs.map(([k]) => k).join(",")})`;
+  const operation =
+    options?.operation ??
+    (pairs.length > 0
+      ? `runAll.${pairs.map(([k]) => k.replaceAll(/[^A-Za-z0-9_.:-]/g, "_")).join(".")}`.slice(
+          0,
+          200,
+        )
+      : "runAll");
 
   return await runWithReadRetries<RunAllOutput<TEntries>>(
     driver,

@@ -10,10 +10,14 @@
  * (security error) whenever independent policy verification cannot run.
  */
 
+import type {
+  DeparsedCheckInfo,
+  DeparsedDeclaredDefinitions,
+  DeparsedIndexPredicateInfo,
+} from "./catalog-deparse.js";
 import {
   type CatalogPolicyInfo,
   type CatalogSnapshot,
-  type DeparsedDeclaredDefinitions,
   introspectCatalog,
   introspectCatalogWithDeparse,
 } from "./catalog-introspect.js";
@@ -42,7 +46,11 @@ export interface VerifySchemaOptions {
 }
 
 export interface VerifySchemaReport {
-  /** exact: zero errors. compatible: zero `security` errors (expand-phase drift is tolerated). */
+  /**
+   * exact: zero errors. compatible: zero errors outside `COMPATIBLE_TOLERATED_ERROR_CODES`
+   * (expand-phase drift is emitted as warnings, while missing/incompatible schema objects
+   * and security regressions still fail).
+   */
   readonly ok: boolean;
   readonly mode: VerifyMode;
   readonly diagnostics: readonly VerifyDiagnostic[];
@@ -56,6 +64,14 @@ export interface VerifySchemaReport {
    */
   readonly expectedPolicies: readonly CatalogPolicyInfo[];
 }
+
+/**
+ * Error codes tolerated by `mode: "compatible"`. All expected expand-phase drift
+ * (`EXTRA_EXPAND_COLUMN`, `UNDECLARED_LOCKED_TABLE`, `TABLE_COMMENT_DRIFT`,
+ * `INVALID_INDEX`, `CONSTRAINT_NOT_VALID`) is already emitted as `severity: "warning"`,
+ * so `compatible` fails closed on every remaining `security` and `integrity` error.
+ */
+const COMPATIBLE_TOLERATED_ERROR_CODES: ReadonlySet<string> = new Set();
 
 const CANONICAL_PG_TYPES: Readonly<Record<string, string>> = {
   timestamptz: "timestamp with time zone",
@@ -294,10 +310,12 @@ function checkPolicies(
     failedObjects.add(failure.object);
     out.push({
       severity: "error",
-      category: "security",
+      category: failure.object.startsWith("index:") ? "integrity" : "security",
       code: failure.object.startsWith("policy:")
         ? "POLICY_EXPRESSION_UNVERIFIABLE"
-        : "CHECK_EXPRESSION_UNVERIFIABLE",
+        : failure.object.startsWith("index:")
+          ? "INDEX_PREDICATE_UNVERIFIABLE"
+          : "CHECK_EXPRESSION_UNVERIFIABLE",
       object: failure.object,
       message: `PostgreSQL rejected the declared definition of ${failure.object} during scratch replay: ${failure.message}`,
       remediationSql: `-- Fix the declared Graph expression for ${failure.object}`,
@@ -543,6 +561,29 @@ export async function verifySchema(
     expectedPolicies = deparsed.policies;
   }
 
+  const deparsedChecks: readonly DeparsedCheckInfo[] =
+    options.referenceCatalog !== undefined
+      ? options.referenceCatalog.constraints
+          .filter((c) => c.type === "c")
+          .map((c) => ({
+            schema: c.schema,
+            table: c.table,
+            name: c.name,
+            definition: c.definition,
+          }))
+      : (deparsed?.checks ?? []);
+  const deparsedIndexPredicates: readonly DeparsedIndexPredicateInfo[] =
+    options.referenceCatalog !== undefined
+      ? options.referenceCatalog.indexes
+          .filter((i): i is typeof i & { readonly predicate: string } => i.predicate !== null)
+          .map((i) => ({
+            schema: i.schema,
+            table: i.table,
+            name: i.name,
+            predicate: i.predicate,
+          }))
+      : (deparsed?.indexPredicates ?? []);
+
   const diagnostics: VerifyDiagnostic[] = [];
   checkUndeclaredTables(snapshot, graph, options.mode, diagnostics);
   checkDeclaredTablesAndColumns(snapshot, graph, options.mode, diagnostics);
@@ -554,14 +595,17 @@ export async function verifySchema(
     snapshot,
     graph,
     options.mode,
-    deparsed?.checks ?? [],
+    deparsedChecks,
     diagnostics,
+    deparsedIndexPredicates,
   );
 
   const errors = diagnostics.filter((d) => d.severity === "error");
   const warnings = diagnostics.filter((d) => d.severity === "warning");
   const ok =
-    options.mode === "exact" ? errors.length === 0 : errors.every((d) => d.category !== "security");
+    options.mode === "exact"
+      ? errors.length === 0
+      : errors.every((d) => COMPATIBLE_TOLERATED_ERROR_CODES.has(d.code));
 
   return {
     ok,

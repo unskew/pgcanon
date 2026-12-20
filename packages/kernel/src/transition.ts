@@ -9,6 +9,7 @@
 import type { OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
 import { createEffectBuilders, type EffectBuilders } from "./compile-write.js";
 import { PgCanonInvariantError } from "./errors.js";
+import { assertOperationLabel } from "./format-sql.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
   DefinerTransitionSpec,
@@ -21,23 +22,38 @@ import type {
 
 function collectKnownConstraints(graph: Graph): ReadonlySet<string> {
   const known = new Set<string>();
+  const addForTable = (schema: string, table: string, constraint: string): void => {
+    known.add(constraint);
+    known.add(`${table}.${constraint}`);
+    known.add(`${schema}.${table}.${constraint}`);
+  };
+  const addByTableName = (tableName: string, constraint: string): void => {
+    const tbl = graph.tables[tableName];
+    if (tbl !== undefined) {
+      addForTable(tbl.schema, tbl.name, constraint);
+    } else {
+      known.add(constraint);
+    }
+  };
   for (const tbl of Object.values(graph.tables)) {
-    known.add(`${tbl.name}_pkey`);
-    for (const fk of tbl.foreignKeys) known.add(fk.name);
-    for (const uq of tbl.uniques) known.add(uq.name);
-    for (const chk of tbl.checks) known.add(chk.name);
+    addForTable(tbl.schema, tbl.name, `${tbl.name}_pkey`);
+    for (const fk of tbl.foreignKeys) addForTable(tbl.schema, tbl.name, fk.name);
+    for (const uq of tbl.uniques) addForTable(tbl.schema, tbl.name, uq.name);
+    for (const chk of tbl.checks) addForTable(tbl.schema, tbl.name, chk.name);
     for (const idx of tbl.indexes) {
-      if (idx.unique === true) known.add(idx.name);
+      if (idx.unique === true) addForTable(tbl.schema, tbl.name, idx.name);
     }
   }
   for (const tc of graph.spec.triggerConstraints) {
-    known.add(tc.constraint);
+    addByTableName(tc.table, tc.constraint);
   }
   for (const inv of graph.spec.invariants) {
-    if (inv.kind === "states" || inv.kind === "counterOnAnchor") {
-      known.add(inv.constraintName);
+    if (inv.kind === "states") {
+      addByTableName(inv.table, inv.constraintName);
+    } else if (inv.kind === "counterOnAnchor") {
+      addByTableName(inv.anchorTable, inv.constraintName);
     } else if (inv.kind === "setInvariant") {
-      for (const c of inv.constraintNames) known.add(c);
+      for (const c of inv.constraintNames) addByTableName(inv.table, c);
     }
   }
   return known;
@@ -57,6 +73,7 @@ function validateBaseTransition(
       "Transition name must be non-empty",
     );
   }
+  assertOperationLabel(name);
   for (const tblName of touchesTables) {
     if (graph.tables[tblName] === undefined) {
       throw new PgCanonInvariantError(

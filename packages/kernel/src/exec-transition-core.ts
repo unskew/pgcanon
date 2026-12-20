@@ -136,7 +136,14 @@ export function mapWriteSqlState<TGuard extends string, TConstraint extends stri
     (error.code === "23505" || error.code === "23503" || error.code === "23514") &&
     error.constraint !== undefined
   ) {
-    const mapped = onConstraint[error.constraint];
+    const lookup = (key: string): TConstraint | undefined =>
+      Object.hasOwn(onConstraint, key) ? onConstraint[key] : undefined;
+    const mapped =
+      (error.schema !== undefined && error.table !== undefined
+        ? lookup(`${error.schema}.${error.table}.${error.constraint}`)
+        : undefined) ??
+      (error.table !== undefined ? lookup(`${error.table}.${error.constraint}`) : undefined) ??
+      lookup(error.constraint);
     if (mapped !== undefined) {
       return { kind: "ConstraintViolation", code: mapped, constraint: error.constraint };
     }

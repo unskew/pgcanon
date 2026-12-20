@@ -2,14 +2,16 @@
  * Core invariant: Pure integrity diagnostic checks over a PG 18 `CatalogSnapshot`
  * for `verifySchema` — covering enabled triggers (`tgenabled IN ('O','A')`) and
  * their full definitions (timing / events / level / deferral / target function),
- * neutered guard functions (no reachable `RAISE`), append-only guard coverage,
- * PG 18 `conenforced`/`convalidated`/`contype='n'` constraints, declared FK /
- * UNIQUE (`NULLS NOT DISTINCT`) / CHECK definitions, constant (`CHECK (true)`)
- * weakening, composite tenant PK/FK shapes, cross-tenant unique indexes, and
+ * neutered guard functions (no reachable `RAISE`), neutered `counterOnAnchor`
+ * trigger bodies (missing `UPDATE`, anchor table, or counter column reference),
+ * append-only guard coverage, PG 18 `conenforced`/`convalidated`/`contype='n'`
+ * constraints, declared FK / UNIQUE (`NULLS NOT DISTINCT`) / CHECK definitions,
+ * constant (`CHECK (true)`) weakening, composite tenant PK/FK shapes,
+ * cross-tenant unique indexes, partial-index `WHERE` predicate parity, and
  * `indisvalid AND indisready` index contracts.
  */
 
-import type { DeparsedCheckInfo } from "./catalog-introspect.js";
+import type { DeparsedCheckInfo, DeparsedIndexPredicateInfo } from "./catalog-deparse.js";
 import {
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
@@ -33,15 +35,86 @@ const DELETE_ACTION_CODES: Readonly<Record<ForeignKeyDeleteAction, string>> = {
   "SET NULL": "n",
 };
 
+function stripSqlCommentsAndStrings(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "-" && source[i + 1] === "-") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      i = close === -1 ? source.length : close + 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < source.length) {
+        if (source[j] === "'" && source[j + 1] === "'") {
+          j += 2;
+          continue;
+        }
+        if (source[j] === "'") {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += "''";
+      i = j;
+      continue;
+    }
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i));
+      if (m !== null) {
+        const tag = m[0];
+        const close = source.indexOf(tag, i + tag.length);
+        i = close === -1 ? source.length : close + tag.length;
+        out += "''";
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function identRegex(ident: string): RegExp {
+  const escaped = ident.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}\\b`, "i");
+}
+
+function counterTriggerBodyProblems(
+  source: string,
+  anchorTable: string,
+  counterColumn: string,
+): readonly string[] {
+  const stripped = stripSqlCommentsAndStrings(source);
+  const problems: string[] = [];
+  if (!/\bupdate\b/i.test(stripped)) {
+    problems.push("missing UPDATE statement");
+  }
+  if (!identRegex(anchorTable).test(stripped)) {
+    problems.push(`does not reference anchor table "${anchorTable}"`);
+  }
+  if (!identRegex(counterColumn).test(stripped)) {
+    problems.push(`does not reference counter column "${counterColumn}"`);
+  }
+  return problems;
+}
+
 /**
  * True when a PL/pgSQL body contains a reachable-looking error-level `RAISE`
  * (comments and string literals stripped; NOTICE/WARNING/INFO/LOG/DEBUG ignored).
  */
 export function functionBodyRaises(source: string): boolean {
-  const stripped = source
-    .replaceAll(/\/\*[\s\S]*?\*\//g, " ")
-    .replaceAll(/--[^\n]*/g, " ")
-    .replaceAll(/'(?:[^']|'')*'/g, "''");
+  const stripped = stripSqlCommentsAndStrings(source);
   return /\braise\b(?!\s+(?:notice|warning|info|log|debug)\b)/i.test(stripped);
 }
 
@@ -195,7 +268,8 @@ function checkTriggers(
           ? inv.table
           : undefined;
     if (target === undefined || inv.kind === "footprint") continue;
-    if (liveTrigger(target, inv.triggerName) === undefined) {
+    const live = liveTrigger(target, inv.triggerName);
+    if (live === undefined) {
       out.push({
         severity: "error",
         category: "security",
@@ -204,6 +278,23 @@ function checkTriggers(
         message: `Invariant trigger ${inv.triggerName} is missing on ${target}`,
         remediationSql: `-- Re-create invariant trigger ${inv.triggerName} ON ${tableByName.get(target)?.schema ?? "public"}.${target}`,
       });
+      continue;
+    }
+    if (inv.kind === "counterOnAnchor") {
+      const fn = findTriggerFunction(snap, live.functionName);
+      if (fn !== undefined && (fn.language === "plpgsql" || fn.language === "sql")) {
+        const problems = counterTriggerBodyProblems(fn.source, inv.anchorTable, inv.counterColumn);
+        if (problems.length > 0) {
+          out.push({
+            severity: "error",
+            category: "security",
+            code: "COUNTER_TRIGGER_BODY_DRIFT",
+            object: `function:${live.functionName}()`,
+            message: `Counter-on-anchor trigger function ${live.functionName}() (used by ${target}.${inv.triggerName} -> ${inv.anchorTable}.${inv.counterColumn}) drifted: ${problems.join("; ")}`,
+            remediationSql: `-- Re-apply the migration defining ${live.functionName}() so it updates ${inv.anchorTable}.${inv.counterColumn}`,
+          });
+        }
+      }
     }
   }
 }
@@ -313,19 +404,18 @@ function checkDeclaredConstraintDefinitions(
       });
       continue;
     }
-    const expected = deparsedChecks.get(`${tbl.name}.${chk.name}`);
-    if (
-      chk.expression !== undefined &&
-      expected !== undefined &&
-      expected.definition !== live.definition
-    ) {
+    const expected = deparsedChecks.get(`${qualifiedName(tbl.schema, tbl.name)}.${chk.name}`);
+    if (expected !== undefined && expected.definition !== live.definition) {
       out.push({
         severity: "error",
         category: "security",
         code: "CHECK_DEFINITION_DRIFT",
         object: `constraint:${tbl.name}.${chk.name}`,
         message: `Check constraint ${chk.name} on ${tbl.name} drifted: live "${live.definition}", expected "${expected.definition}"`,
-        remediationSql: `ALTER TABLE ${tbl.schema}.${tbl.name} DROP CONSTRAINT ${chk.name}, ADD CONSTRAINT ${chk.name} CHECK (${chk.expression});`,
+        remediationSql:
+          chk.expression !== undefined
+            ? `ALTER TABLE ${tbl.schema}.${tbl.name} DROP CONSTRAINT ${chk.name}, ADD CONSTRAINT ${chk.name} CHECK (${chk.expression});`
+            : `ALTER TABLE ${tbl.schema}.${tbl.name} DROP CONSTRAINT ${chk.name}, ADD CONSTRAINT ${chk.name} ${expected.definition};`,
       });
     }
   }
@@ -335,6 +425,7 @@ function checkIndexes(
   snap: CatalogSnapshot,
   tables: readonly AnyTableDef[],
   mode: "exact" | "compatible",
+  deparsedIndexPredicates: ReadonlyMap<string, DeparsedIndexPredicateInfo>,
   out: VerifyDiagnostic[],
 ): void {
   const liveIndexMap = new Map<string, CatalogIndexInfo>();
@@ -393,18 +484,30 @@ function checkIndexes(
         });
         continue;
       }
+      const expectedPredicate =
+        idxSpec.where !== undefined
+          ? deparsedIndexPredicates.get(`${qualifiedName(tbl.schema, tbl.name)}.${idxSpec.name}`)
+          : undefined;
+      const predicateDrifted =
+        idxSpec.where !== undefined &&
+        expectedPredicate !== undefined &&
+        live.predicate !== expectedPredicate.predicate;
       if (
         live.columns.join(",") !== idxSpec.columns.join(",") ||
         live.unique !== (idxSpec.unique === true) ||
         live.method !== (idxSpec.using ?? "btree") ||
-        (live.predicate !== null) !== (idxSpec.where !== undefined)
+        (live.predicate !== null) !== (idxSpec.where !== undefined) ||
+        predicateDrifted
       ) {
+        const message = predicateDrifted
+          ? `Index ${idxSpec.name} on ${tbl.name} predicate drifted: live "${live.predicate ?? "<none>"}", expected "${expectedPredicate.predicate}" (live def: "${live.definition}")`
+          : `Index ${idxSpec.name} on ${tbl.name} drifted: live "${live.definition}"`;
         out.push({
           severity: "error",
           category: "integrity",
           code: "INDEX_DEFINITION_DRIFT",
           object: `index:${tbl.name}.${idxSpec.name}`,
-          message: `Index ${idxSpec.name} on ${tbl.name} drifted: live "${live.definition}"`,
+          message,
           remediationSql: `DROP INDEX CONCURRENTLY ${tbl.schema}.${idxSpec.name}; ${createSql}`,
         });
       }
@@ -418,6 +521,7 @@ export function checkConstraintsTriggersIndexes(
   mode: "exact" | "compatible",
   deparsedChecks: readonly DeparsedCheckInfo[],
   out: VerifyDiagnostic[],
+  deparsedIndexPredicates: readonly DeparsedIndexPredicateInfo[] = [],
 ): void {
   const tables = Object.values(graph.tables);
   const tableMap = new Map<string, AnyTableDef>(tables.map((t) => [t.name, t]));
@@ -508,7 +612,12 @@ export function checkConstraintsTriggersIndexes(
     }
   }
 
-  const deparsedByName = new Map(deparsedChecks.map((c) => [`${c.table}.${c.name}`, c]));
+  const deparsedByName = new Map(
+    deparsedChecks.map((c) => [`${qualifiedName(c.schema, c.table)}.${c.name}`, c]),
+  );
+  const deparsedPredicatesByName = new Map(
+    deparsedIndexPredicates.map((p) => [`${qualifiedName(p.schema, p.table)}.${p.name}`, p]),
+  );
   for (const tbl of tables) {
     const liveCons = liveConstraintsByTable.get(qualifiedName(tbl.schema, tbl.name));
     if (liveCons === undefined) continue;
@@ -587,5 +696,5 @@ export function checkConstraintsTriggersIndexes(
   }
 
   // 3. Indexes
-  checkIndexes(snap, tables, mode, out);
+  checkIndexes(snap, tables, mode, deparsedPredicatesByName, out);
 }

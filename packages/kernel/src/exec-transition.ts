@@ -43,7 +43,12 @@ import {
   resolveReceiptStore,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
-import { assertSqlIdentifier, ParamCollector } from "./format-sql.js";
+import {
+  assertOperationLabel,
+  assertSqlIdentifier,
+  opComment,
+  ParamCollector,
+} from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
@@ -200,7 +205,7 @@ async function evaluateDerivedCanAnchors<
       },
     );
 
-    const sql = `/* pgcanon:op=${transition.name}.can.${inv.name} */
+    const sql = `${opComment(`${transition.name}.can.${inv.name}`)}
 SELECT COALESCE((${predicateSql}), false)::text AS allowed
   FROM ${tbl.schema}.${tbl.name}${whereClauses.length > 0 ? `\n WHERE ${whereClauses.join(" AND ")}` : ""}
  LIMIT 2`;
@@ -268,6 +273,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     ) & { readonly metrics: RoundTripMetrics })
 > {
   const validScope = assertValidScope(scope);
+  assertOperationLabel(transition.name);
   if (!transition.scopes.includes(validScope.kind)) {
     throw new PgCanonInvariantError(
       "PGCANON_SCOPE_NOT_ALLOWED",
@@ -305,6 +311,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
+  let commitUncertain = false;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const conn: PgLeasedConnection = await driver.connect();
@@ -333,7 +340,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       // Phase 2: Explicit isolation level on every BEGIN.
       onEnvelope();
       await conn.query(
-        `/* pgcanon:op=${transition.name}${mode === "preview" ? ".preview" : ""} */ BEGIN ISOLATION LEVEL ${transition.isolation} READ WRITE`,
+        `${opComment(`${transition.name}${mode === "preview" ? ".preview" : ""}`)} BEGIN ISOLATION LEVEL ${transition.isolation} READ WRITE`,
       );
       txOpen = true;
 
@@ -368,7 +375,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         txOpen = false;
         return {
           status: "rejected",
-          reason: { kind: "NotFound" },
+          reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
@@ -417,11 +424,14 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           txOpen = false;
           return {
             status: "rejected",
-            reason: { kind: "Contended", code: "55P03" },
+            reason: commitUncertain
+              ? { kind: "CommitUnknown" }
+              : { kind: "Contended", code: "55P03" },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
         if (lookup.kind === "conflict") {
+          commitUncertain = false;
           onEnvelope();
           await conn.query("ROLLBACK");
           txOpen = false;
@@ -432,6 +442,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           };
         }
         if (lookup.kind === "replay") {
+          commitUncertain = false;
           onEnvelope();
           await conn.query("ROLLBACK");
           txOpen = false;
@@ -505,6 +516,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         mode,
         onBody,
         options?.onTrace,
+        { heldLocks: orderedLocks, effectiveIsolation: transition.isolation },
       );
 
       if (bodyOutcome.kind === "rejected") {
@@ -552,6 +564,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       txOpen = false;
       // U7: PostgreSQL answers COMMIT on an aborted transaction with tag ROLLBACK (no error).
       assertCommitTag(commitRes, transition.name);
+      commitUncertain = false;
 
       // D12: the WAL position is read AFTER COMMIT on the same connection, so it is
       // >= the commit record (safe for replica read-your-writes routing).
@@ -560,7 +573,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         try {
           onEnvelope();
           const lsnRes = await conn.query<{ readonly lsn: string }>(
-            `/* pgcanon:op=${transition.name}.commit_lsn */ SELECT pg_catalog.pg_current_wal_lsn()::text AS lsn`,
+            `${opComment(`${transition.name}.commit_lsn`)} SELECT pg_catalog.pg_current_wal_lsn()::text AS lsn`,
           );
           commitLsn = lsnRes.rows[0]?.lsn;
         } catch (lsnError) {
@@ -588,11 +601,14 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       if (isConnectionLossError(error)) {
         destroyOnRelease = true;
         txOpen = false;
+        if (commitSent) {
+          commitUncertain = true;
+        }
         if (!commitSent) {
           if (attempt < maxRetries) continue;
           return {
             status: "rejected",
-            reason: { kind: "ConnectionLost" },
+            reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -633,9 +649,15 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         }
         const mapped = mapWriteSqlState<TGuard, TConstraint>(error, transition.onConstraint);
         if (mapped !== undefined) {
+          const preserveUnknown =
+            commitUncertain &&
+            (mapped.kind === "Contended" ||
+              mapped.kind === "TimedOut" ||
+              mapped.kind === "ConnectionLost" ||
+              mapped.kind === "NotFound");
           return {
             status: "rejected",
-            reason: mapped,
+            reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -649,7 +671,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
   return {
     status: "rejected",
-    reason: { kind: "Contended", code: "40001" },
+    reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Contended", code: "40001" },
     metrics: { envelopeRoundTrips, bodyRoundTrips },
   };
 }
@@ -698,6 +720,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
   ) & { readonly metrics: RoundTripMetrics }
 > {
   const validScope = assertValidScope(scope);
+  assertOperationLabel(transition.name);
   if (!transition.scopes.includes(validScope.kind)) {
     return {
       status: "ok",
@@ -716,7 +739,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
     };
   }
 
-  const operation = `${transition.name}.can`;
+  const operation = assertOperationLabel(`${transition.name}.can`);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {
@@ -734,7 +757,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
     });
     onEnvelope();
     await conn.query(
-      `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
+      `${opComment(operation)} BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
     );
     txOpen = true;
 

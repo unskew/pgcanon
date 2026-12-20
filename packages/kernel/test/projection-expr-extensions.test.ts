@@ -6,7 +6,7 @@
  * DB-stamped canonical `PgInstant` returns from `completeQueueItem`.
  */
 
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, expectTypeOf, inject, it } from "vitest";
 import { emitKernelBootstrapSql } from "../src/bootstrap-sql.js";
 import { assertCanonicalPgInstant } from "../src/canonical-json.js";
 import { codecs } from "../src/codecs.js";
@@ -531,6 +531,85 @@ describe("Slice 2 — Pure golden SQL, codecs, sensitivity, and fail-closed AST"
     expect(plan.query.redactedParams[2]).toBe("[REDACTED]");
     expect(plan.query.redactedParams[3]).toBe('{"tier":"enterprise"}');
     expect(plan.query.redactedParams[4]).toBe("[REDACTED]");
+
+    const typeCheckProj = defineProjection(extGraph, {
+      name: "ext.type_inference",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 5,
+      select: ({ cols }) => ({
+        likeNonNull: expr.like(cols.title, "Alpha%"),
+        ilikeNonNull: expr.ilike(cols.title, "alpha%"),
+        likeNullable: expr.like(cols.secret_note, "%x%"),
+        ilikeNullable: expr.ilike(cols.secret_note, "%x%"),
+        likeNullablePat: expr.like(cols.title, cols.secret_note),
+        jsonContainsNonNull: expr.jsonContains(cols.meta, { tier: "enterprise" }),
+        jsonContainsNullableTarget: expr.jsonContains(expr.jsonGet(cols.meta, "nested"), { a: 1 }),
+        jsonContainsNullableCol: expr.jsonContains(cols.secret_meta, { a: 1 }),
+        eqFlag: expr.eq(cols.title, "Alpha"),
+        isNullFlag: expr.isNull(cols.secret_note),
+        existsFlag: expr.exists({
+          table: extGraph.tables.proposal_lines,
+          alias: "pl_t",
+          where: (lc) => expr.eq(lc.label, "vip"),
+        }),
+        caseText: expr.case([{ when: expr.eq(cols.title, "A"), value: "a" }], "b", codecs.text),
+        caseOptBool: expr.case(
+          [{ when: expr.eq(cols.title, "A"), value: true }],
+          null,
+          codecs.boolean,
+        ),
+        jsonTextVal: expr.jsonText(cols.meta, "region"),
+        minAmount: expr.min(cols.amount_minor),
+        maxAmount: expr.max(cols.amount_minor),
+        collatedTitle: expr.collateC(cols.title),
+        collatedNote: expr.collateC(cols.secret_note),
+      }),
+    });
+    type TypeCheckRow = ReturnType<typeof typeCheckProj.fromWire>[number];
+    expectTypeOf<TypeCheckRow["likeNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["ilikeNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["likeNullable"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["ilikeNullable"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["likeNullablePat"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["jsonContainsNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["jsonContainsNullableTarget"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["jsonContainsNullableCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["eqFlag"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["isNullFlag"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["existsFlag"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<TypeCheckRow["caseText"]>().toEqualTypeOf<string>();
+    expectTypeOf<TypeCheckRow["caseOptBool"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<TypeCheckRow["jsonTextVal"]>().toEqualTypeOf<string | null>();
+    expectTypeOf<TypeCheckRow["minAmount"]>().toEqualTypeOf<bigint | null>();
+    expectTypeOf<TypeCheckRow["maxAmount"]>().toEqualTypeOf<bigint | null>();
+    expectTypeOf<TypeCheckRow["collatedTitle"]>().toEqualTypeOf<string>();
+    expectTypeOf<TypeCheckRow["collatedNote"]>().toEqualTypeOf<string | null>();
+
+    // fromWire rejects null or non-object rows inside cardinality: "many" arrays (top-level & nested).
+    expectInvariantCode(() => typeCheckProj.fromWire([null]), "PGCANON_WIRE_NULL_ROW");
+    expectInvariantCode(() => typeCheckProj.fromWire(["bad"]), "PGCANON_WIRE_NULL_ROW");
+    const nestedManyProj = defineProjection(extGraph, {
+      name: "ext.nested_wire_null_row",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols, many }) => ({
+        id: cols.id,
+        lines: many("lines", {
+          table: extGraph.tables.proposal_lines,
+          alias: "pl",
+          select: ({ cols: lc }) => ({ id: lc.id }),
+        }),
+      }),
+    });
+    expectInvariantCode(
+      () => nestedManyProj.fromWire({ id: PROP_1, lines: [null] }),
+      "PGCANON_WIRE_NULL_ROW",
+    );
 
     // Nullability inference on expr.case, expr.jsonGet, expr.jsonText, expr.min, expr.max
     const cols = {
@@ -1352,5 +1431,149 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
     expect(done.deliveredAt).toBe(dbDone.rows[0]?.delivered_at);
     expect(done.updatedAt).toBe(dbDone.rows[0]?.updated_at);
     expect(done.deliveredAt).toBe(done.updatedAt);
+  });
+
+  it("reuses parameterized expression placeholders across DISTINCT ON/ORDER BY and GROUP BY/SELECT/HAVING on PG 18.7", async () => {
+    const scope = asTenant(TENANT_ID, USER_ID).requireRole("owner");
+
+    // 1. DISTINCT ON + ORDER BY sharing parameterized expr.jsonText(cols.meta, "region")
+    const distinctJsonProj = defineProjection(extGraph, {
+      name: "live.distinct_on_json_region",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 10,
+      distinctOn: ({ cols }) => [expr.jsonText(cols.meta, "region")],
+      orderBy: ({ cols }) => [
+        expr.asc(expr.jsonText(cols.meta, "region")),
+        expr.desc(cols.created_at),
+      ],
+      select: ({ cols }) => ({
+        region: expr.jsonText(cols.meta, "region"),
+        title: cols.title,
+      }),
+    });
+    const distinctPlan = distinctJsonProj.compile(scope, {});
+    expect(distinctPlan.strategy).toBe("lateral");
+    if (distinctPlan.strategy === "lateral") {
+      expect(distinctPlan.query.sql).toContain("DISTINCT ON ((p.meta ->> $1::text))");
+      expect(distinctPlan.query.sql).toContain("ORDER BY (p.meta ->> $1::text) ASC");
+      expect(distinctPlan.query.sql).toContain('(p.meta ->> $1::text) AS "region"');
+      expect(distinctPlan.query.params).toEqual(["region", TENANT_ID, 10]);
+    }
+    const distinctRes = await run(web, distinctJsonProj, scope, {});
+    expect(distinctRes.status).toBe("ok");
+    if (distinctRes.status === "ok") {
+      expect(distinctRes.value).toEqual([
+        { region: "apac", title: "Beta Pilot" },
+        { region: "eu", title: "Alpha Renewal" },
+        { region: "us", title: "Alpha Launch" },
+      ]);
+    }
+
+    // 2. GROUP BY + SELECT + HAVING sharing parameterized expr.jsonText(cols.meta, "region")
+    const groupJsonProj = defineProjection(extGraph, {
+      name: "live.group_by_json_region",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 10,
+      groupBy: ({ cols }) => [expr.jsonText(cols.meta, "region")],
+      having: ({ cols }) => expr.neq(expr.jsonText(cols.meta, "region"), "apac"),
+      orderBy: ({ cols }) => [expr.asc(expr.jsonText(cols.meta, "region"))],
+      select: ({ cols }) => ({
+        region: expr.jsonText(cols.meta, "region"),
+        cnt: expr.count({ as: "number" }),
+      }),
+    });
+    const groupPlan = groupJsonProj.compile(scope, {});
+    expect(groupPlan.strategy).toBe("lateral");
+    if (groupPlan.strategy === "lateral") {
+      expect(groupPlan.query.sql).toContain("GROUP BY (p.meta ->> $2::text)");
+      expect(groupPlan.query.sql).toContain("HAVING ((p.meta ->> $2::text) <> $3::text)");
+      expect(groupPlan.query.sql).toContain("ORDER BY (p.meta ->> $2::text) ASC");
+      expect(groupPlan.query.sql).toContain('(p.meta ->> $2::text) AS "region"');
+      expect(groupPlan.query.params).toEqual([TENANT_ID, "region", "apac", 10]);
+    }
+    const groupRes = await run(web, groupJsonProj, scope, {});
+    expect(groupRes.status).toBe("ok");
+    if (groupRes.status === "ok") {
+      expect(groupRes.value).toEqual([
+        { region: "eu", cnt: 1 },
+        { region: "us", cnt: 1 },
+      ]);
+    }
+  });
+
+  it("enforces mandatory expectedAttempts lease fencing on completeQueueItem and maxAttempts cutoff on claimQueueBatch", async () => {
+    const workerScope = asSystem("worker:fence-test");
+    const poisonId = "01970000-0000-7000-8000-000000000402";
+    await admin.query(
+      `INSERT INTO app.delivery_queue (id, status, attempts, available_at, delivered_at, updated_at)
+       VALUES ($1::uuid, 'pending', 0, pg_catalog.now() - interval '5 seconds', NULL, '2020-01-01T00:00:00Z')`,
+      [poisonId],
+    );
+
+    // Omitting expectedAttempts on a queue table declaring `attempts` fails closed.
+    await expect(
+      completeQueueItem(worker, extGraph, {
+        table: "delivery_queue",
+        scope: workerScope,
+        key: { id: poisonId },
+        outcome: "delivered",
+      }),
+    ).rejects.toMatchObject({ code: "PGCANON_MISSING_LEASE_FENCE" });
+
+    // maxAttempts: 2 allows claims 1 and 2, then stops reclaiming the poison row.
+    const c1 = await claimQueueBatch(worker, extGraph, {
+      table: "delivery_queue",
+      scope: workerScope,
+      limit: 5,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+    });
+    expect(c1.items).toHaveLength(1);
+    expect(c1.items[0]?.["id"]).toBe(poisonId);
+    expect(c1.items[0]?.["attempts"]).toBe(1);
+
+    await admin.query(
+      `UPDATE app.delivery_queue SET available_at = pg_catalog.now() - interval '5 seconds' WHERE id = $1::uuid`,
+      [poisonId],
+    );
+    const c2 = await claimQueueBatch(worker, extGraph, {
+      table: "delivery_queue",
+      scope: workerScope,
+      limit: 5,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+    });
+    expect(c2.items).toHaveLength(1);
+    expect(c2.items[0]?.["attempts"]).toBe(2);
+
+    await admin.query(
+      `UPDATE app.delivery_queue SET available_at = pg_catalog.now() - interval '5 seconds' WHERE id = $1::uuid`,
+      [poisonId],
+    );
+    const c3 = await claimQueueBatch(worker, extGraph, {
+      table: "delivery_queue",
+      scope: workerScope,
+      limit: 5,
+      leaseSeconds: 30,
+      maxAttempts: 2,
+    });
+    expect(c3.items).toHaveLength(0);
+
+    // Explicit unsafeAllowUnfenced: true still works when opted into.
+    const unfenced = await completeQueueItem(worker, extGraph, {
+      table: "delivery_queue",
+      scope: workerScope,
+      key: { id: poisonId },
+      outcome: "failed",
+      unsafeAllowUnfenced: true,
+    });
+    expect(unfenced.updated).toBe(true);
+    expect(unfenced.statusAfter).toBe("failed");
   });
 });

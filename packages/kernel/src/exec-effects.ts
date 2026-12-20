@@ -5,14 +5,11 @@
  * swallowed SQL failure or a zero-row OCC update as `applied`.
  */
 
-import {
-  compileCteStatement,
-  compileEffect,
-  compileLockStatement,
-  createEffectBuilders,
-} from "./compile-write.js";
+import { assertReadOnlySql, compileCteStatementWithAnalysis } from "./compile-cte.js";
+import { compileEffect, compileLockStatement, createEffectBuilders } from "./compile-write.js";
 import type { PgConnection, PgQueryResult } from "./driver.js";
 import { PgCanonInvariantError } from "./errors.js";
+import { assertCounterAnchorsLocked } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
 import { mintUuidV7 } from "./exec-receipts.js";
 import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
@@ -21,9 +18,11 @@ import type {
   CanReadExecutor,
   CteStageSpec,
   EffectNode,
+  LockSpec,
   SqlTraceEvent,
   Transition,
   TransitionContext,
+  TransitionIsolation,
 } from "./types/transition-types.js";
 import type { TransitionFailure } from "./types.js";
 
@@ -53,8 +52,14 @@ export async function executeTransitionBody<
   mode: "apply" | "preview",
   onBodyQuery: () => void,
   onTrace?: (event: SqlTraceEvent) => void,
+  options?: {
+    readonly heldLocks?: readonly LockSpec[] | undefined;
+    readonly effectiveIsolation?: TransitionIsolation | undefined;
+  },
 ): Promise<BodyOutcome<TValue, TGuard, TConstraint>> {
   const anyTransition = transition as AnyTransition;
+  const heldLocks = options?.heldLocks;
+  const effectiveIsolation = options?.effectiveIsolation ?? transition.isolation;
 
   // Poison tracking: the first failed statement aborts the PostgreSQL transaction.
   // Even if author code swallows it, the body can never report `applied`.
@@ -133,7 +138,10 @@ export async function executeTransitionBody<
       txCtx.scope,
       txCtx.runtime,
       transition.name,
+      heldLocks,
     );
+    const expectedUpdateCount =
+      effect.kind === "reconcileChildren" ? effect.rows.filter((r) => r.id !== null).length : 0;
     let lastRows: readonly Readonly<Record<string, string | null>>[] = [];
     let lastRowCount: number | null = null;
     for (const q of queries) {
@@ -146,6 +154,30 @@ export async function executeTransitionBody<
       });
       onBodyQuery();
       const res = await tracked.query<Readonly<Record<string, string | null>>>(q.sql, q.params);
+      if (effect.kind === "reconcileChildren" && expectedUpdateCount > 0) {
+        const mode = effect.mode ?? "three-step";
+        if (mode === "merge" && q.label.includes(".reconcile_merge.")) {
+          const updatedCount = res.rows.filter((r) => r["merge_action"] === "UPDATE").length;
+          if (updatedCount !== expectedUpdateCount) {
+            const err = new PgCanonInvariantError(
+              "PGCANON_RECONCILE_UNKNOWN_ID",
+              `reconcileChildren (merge) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
+            );
+            poison = { error: err };
+            throw err;
+          }
+        } else if (mode === "three-step" && q.label.includes(".reconcile_3step.update.")) {
+          const updatedCount = res.rowCount ?? res.rows.length;
+          if (updatedCount !== expectedUpdateCount) {
+            const err = new PgCanonInvariantError(
+              "PGCANON_RECONCILE_UNKNOWN_ID",
+              `reconcileChildren (three-step) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
+            );
+            poison = { error: err };
+            throw err;
+          }
+        }
+      }
       lastRows = res.rows;
       lastRowCount = res.rowCount;
     }
@@ -170,6 +202,7 @@ export async function executeTransitionBody<
       sql: string,
       params?: readonly unknown[],
     ): Promise<readonly TRow[]> {
+      assertReadOnlySql(transition.graph, sql, `${transition.name}.read.query`);
       onBodyQuery();
       const res = await tracked.query<TRow>(sql, params);
       return res.rows;
@@ -178,6 +211,7 @@ export async function executeTransitionBody<
       return await runProjectionOnConn(tracked, projection, txCtx.scope, params, {
         strategy: opts?.strategy,
         runtimeContext: txCtx.runtime,
+        snapshotIsolated: effectiveIsolation === "SERIALIZABLE",
         onBodyQuery,
         onTrace,
       });
@@ -216,13 +250,25 @@ export async function executeTransitionBody<
           assertTouchDeclared(anyTransition, stage.writesTable, `queryCte stage "${stage.name}"`);
         }
       }
-      const compiled = compileCteStatement(
+      const compiled = compileCteStatementWithAnalysis(
         transition.graph,
         label,
         stages,
         finalSelectSql,
         finalParams,
       );
+      for (const writtenTable of compiled.writtenTables) {
+        assertTouchDeclared(anyTransition, writtenTable, `queryCte("${label}")`);
+      }
+      if (compiled.writtenTables.length > 0 && heldLocks !== undefined) {
+        assertCounterAnchorsLocked(
+          { ...anyTransition, touchesTables: compiled.writtenTables },
+          heldLocks,
+          txCtx.scope.kind,
+          txCtx.runtime,
+          effectiveIsolation,
+        );
+      }
       onTrace?.({
         operation: transition.name,
         label: compiled.label,
