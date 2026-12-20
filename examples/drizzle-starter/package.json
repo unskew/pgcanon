@@ -1,0 +1,24 @@
+{
+  "name": "@pgcanon/example-drizzle-starter",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Graph-free Drizzle + plain SQL migrations starter using @pgcanon/tx, @pgcanon/verify, and @pgcanon/pgtest.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@pgcanon/pgtest": "workspace:*",
+    "@pgcanon/tx": "workspace:*",
+    "@pgcanon/verify": "workspace:*",
+    "drizzle-orm": "^0.45.1",
+    "pg": "^8.15.0"
+  }
+}

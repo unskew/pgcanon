@@ -8,7 +8,7 @@ After two independent adversarial audits and a completed 4-way Rosetta benchmark
 
 | Layer | Import Paths | What It Owns | Status |
 |---|---|---|---|
-| **Execution & Custody** | `@pgcanon/tx` (`@pgcanon/kernel/tx`) | `withScope`, `asPgClient` (`tx.pgClient` for Drizzle/Kysely/`pg` with in-flight leak tracking & manual tx-control blocking), `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`. Zero runtime AST imports. | Active |
+| **Execution & Custody** | `@pgcanon/tx` (`@pgcanon/kernel/tx`) | `withScope`, `asPgClient` (`tx.pgClient` for Drizzle/Kysely/`pg` with in-flight leak tracking & manual tx-control blocking), `acquireLocks` / `planOverlayLockOrder`, `defineQueue` / `queueFromOverlay`, `scopes`, `driver`, `codecs`, `receipts`, `queues`, `locks`, `transition`, `atomic`. Zero runtime AST imports. | Active |
 | **Verification & Bootstrap** | `@pgcanon/verify` (`@pgcanon/kernel/verify`) | `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `emitCatalogGuards`, `verifySchema`, `reconcileCounters`, and CLI `pgcanon diff` / `bootstrap` / `verify` / `guards`. Zero runtime AST imports. | Active |
 | **Concurrency Test Harness** | `@pgcanon/pgtest` (`@pgcanon/kernel/pgtest` / `./testing`) | `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` and `pg_locks` verification + optional PgBouncer lane. | Active |
 | **Read Projection Companion** | `@pgcanon/kernel/projection` | Optional `LATERAL` / `batched` `Projection` DSL, `expr.sql(codec)`, `defineViewProjection`, `defineFunctionProjection`. | Frozen / optional (ADR-003) |
@@ -21,33 +21,44 @@ After two independent adversarial audits and a completed 4-way Rosetta benchmark
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
-import { asTenant, withScope } from "@pgcanon/tx"; // or "@pgcanon/kernel/tx"
+import { acquireLocks, asTenant, codecs, withScope } from "@pgcanon/tx"; // or "@pgcanon/kernel/tx"
+import { billingOverlay } from "./overlay.js";
 import * as schema from "./schema.js";
 
-const result = await withScope(driver, asTenant(tenantId, userId), { mode: "readWrite" }, async (tx) => {
-  const db = drizzle(tx.pgClient, { schema }); // works equally with Kysely or raw pg queries
-  const [proposal] = await db.select().from(schema.proposals).where(/* ... */);
-  return proposal;
-});
+const result = await withScope(
+  driver,
+  asTenant(tenantId, userId),
+  { operation: "billing.transfer", allowedScopes: ["tenant"], requiredRoles: ["owner", "admin"] },
+  async (tx) => {
+    await acquireLocks(tx, [{ kind: "rows", table: "wallets", keys: [{ id: fromId }, { id: toId }], keyCodecs: { id: codecs.uuid } }], billingOverlay);
+    const db = drizzle(tx.pgClient as never, { schema }); // works equally with Kysely or raw pg queries
+    return await db.select().from(schema.wallets);
+  },
+);
 ```
 
 ### 2. `@pgcanon/verify` — Reference-DB Catalog Oracle + Compact `SemanticOverlay`
 
-Diff your live database's full `pg_catalog` snapshot (tables, constraints, indexes, triggers, deparsed RLS policies, grants, roles, and normalized `prosrc` SHA-256 hashes) against a freshly migrated ephemeral PG 18 reference DB, paired with a compact ~50–120 LOC `defineOverlay` declaring only what PostgreSQL cannot infer:
+Diff your live database's full `pg_catalog` snapshot (tables, partitions, columns + `pg_get_expr` defaults, constraints, indexes, `pg_get_triggerdef` triggers, `pg_get_viewdef` views/matviews, deparsed RLS policies, schema/table/column/`PUBLIC` grants, roles, DB-level settings, and `pg_get_functiondef` SHA-256 hashes) against a freshly migrated ephemeral PG 18 reference DB, paired with a compact ~50–120 LOC `defineOverlay` declaring only what PostgreSQL cannot infer:
 
 ```ts
 import { defineOverlay, verifyAgainstReference } from "@pgcanon/verify"; // or "@pgcanon/kernel/verify"
 
 export const overlay = defineOverlay({
   tables: {
-    proposals: { scope: "tenant", lifecycle: "softArchivable", visibleTo: { margin_notes: ["tenant:owner"] } },
-    outbox_messages: { scope: "sink", lifecycle: "queue" },
-    command_receipts: { scope: "tenant", lifecycle: "appendOnlyWithRetention" },
+    wallets: { scope: { kind: "tenant" }, lifecycle: { kind: "mutable" } },
+    wallet_events: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
+    webhook_outbox: { scope: { kind: "sink" }, lifecycle: { kind: "queue", mode: "standard" } },
   },
+  lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
   receipts: { table: "public.command_receipts" },
 });
 
-const report = await verifyAgainstReference(liveDriver, referenceDriver, { overlay, mode: "exact" });
+const report = await verifyAgainstReference(
+  liveDriver,
+  { kind: "driver", driver: referenceDriver },
+  { overlay, mode: "exact" },
+);
 ```
 
 Or run the zero-dependency CLI directly in CI:
@@ -80,8 +91,9 @@ await waitUntilBlockedBy({ observer: adminDriver, blockedPid: pid2, expectedBloc
 const locks = await inspectActiveLocks(adminDriver, [pid1, pid2]);
 ```
 
-## Documentation
+## Documentation & Examples
 
+- **[Drizzle Custody Starter](examples/drizzle-starter/README.md)** — Complete, standalone `Graph`-free Drizzle ORM + plain SQL migrations example using `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest` (zero `defineGraph`, zero `Projection`, zero `envelope.ts`).
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-006: why regex SQL analyzers, dual schema mirroring, `Projection` AST growth, and `rosetta/` are frozen, how the toolkit is unbundled, and PG 18+ / future PG 16–17 gating.
 - **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff`, `bootstrap`, `scaffold`, `verify`, and `guards`; managed-host profiles (RDS, Cloud SQL, Neon, Supabase); incremental adoption without a full `Graph`.
 - **[North Star](docs/NORTH-STAR.md)** — Problem diagnosis grounded in real post-ORM PostgreSQL codebases, architectural pivot, success criteria, and non-goals.
