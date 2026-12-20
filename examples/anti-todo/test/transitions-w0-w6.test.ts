@@ -51,6 +51,8 @@ import {
   runW6Transition,
   seedScenario,
 } from "../src/index.js";
+import { decideEditDraftProposal } from "../src/oracles/w6-edit-proposal.js";
+import type { ProposalLinePatchInput } from "../src/port.js";
 import type { TestDbContext } from "./helpers.js";
 import { openTestDatabase } from "./helpers.js";
 
@@ -1583,16 +1585,52 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     expect(serAtomic.status).toBe("applied");
     expect(seenIsolation).toEqual(["serializable"]);
 
-    // 3. U6: can() / canApply() under system scope must succeed (never fail with 25006).
+    // 3. U6: can() / canApply() under system scope must succeed (never fail with 25006)
+    // and enforce deterministic input guards matching apply() (`minLegs`, `unbalanced`).
     const sysScope = asSystem("ops-auditor").forTenant(acmeId, "audit-can-check");
     const sysCan = await can(db.worker, postLedgerTransactionTransition, sysScope, {});
     expect(sysCan.status === "ok" && sysCan.value).toEqual({ allowed: true });
-    const sysCanApply = await canApply(db.worker, postLedgerTransactionTransition, sysScope, {
+    const sysCanApplyValid = await canApply(db.worker, postLedgerTransactionTransition, sysScope, {
+      description: "Check",
+      legs: [
+        { accountId: "01950000-0000-7000-8000-000000000001", amountMinor: 100n, currency: "USD" },
+        { accountId: "01950000-0000-7000-8000-000000000002", amountMinor: -100n, currency: "USD" },
+      ],
+    });
+    expect(sysCanApplyValid.allowed).toBe(true);
+    expect(sysCanApplyValid.reasons).toEqual([]);
+    const sysCanApplyEmpty = await canApply(db.worker, postLedgerTransactionTransition, sysScope, {
       description: "Check",
       legs: [],
     });
-    expect(sysCanApply.allowed).toBe(true);
-    expect(sysCanApply.reasons).toEqual([]);
+    expect(sysCanApplyEmpty.allowed).toBe(false);
+    expect(sysCanApplyEmpty.reasons).toEqual([
+      {
+        kind: "GuardFailed",
+        guard: "minLegs",
+        detail: "At least 2 ledger legs are required",
+      },
+    ]);
+    const sysCanApplyUnbalanced = await canApply(
+      db.worker,
+      postLedgerTransactionTransition,
+      sysScope,
+      {
+        description: "Check",
+        legs: [
+          { accountId: "01950000-0000-7000-8000-000000000001", amountMinor: 100n, currency: "USD" },
+          { accountId: "01950000-0000-7000-8000-000000000002", amountMinor: -50n, currency: "USD" },
+        ],
+      },
+    );
+    expect(sysCanApplyUnbalanced.allowed).toBe(false);
+    expect(sysCanApplyUnbalanced.reasons).toEqual([
+      {
+        kind: "GuardFailed",
+        guard: "unbalanced",
+        detail: "Currency USD legs sum to 50, expected 0",
+      },
+    ]);
 
     // 4. U2: PGC01 inside a single-connection pool destroys the aborted connection (no 25P02 leak).
     const oneConnWorker = createPgDriver({
@@ -2035,5 +2073,86 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     } finally {
       await db.migrator.query("GRANT SELECT ON public.proposals TO app_web");
     }
+  });
+
+  it("W6 sparse/malformed lines array returns InvalidInput and leaves existing proposal lines intact", async () => {
+    const db = await openTestDatabase("w6_sparse_lines");
+    ctx = db;
+    const seeded = await seedScenario(db.migrator, {
+      users: {
+        alice: { email: "alice@example.com", name: "Alice" },
+      },
+      tenants: {
+        acme: {
+          name: "Acme",
+          createdByKey: "alice",
+          members: [{ userKey: "alice", role: "owner" }],
+        },
+      },
+      proposals: {
+        p1: {
+          tenantKey: "acme",
+          customerCode: "CUST-SPARSE",
+          title: "Sparse Check",
+          status: "draft",
+          createdByKey: "alice",
+          lines: [
+            { position: 1, description: "Line 1", qtyFixed4: 10_000n, unitPriceMinor: 1_000n },
+            { position: 2, description: "Line 2", qtyFixed4: 10_000n, unitPriceMinor: 2_000n },
+          ],
+        },
+      },
+    });
+    const acmeId = seeded.tenants.acme.id;
+    const aliceId = seeded.users.alice.id;
+    const p1 = seeded.proposals.p1;
+    const sparseLines = new Array<ProposalLinePatchInput>(1);
+
+    // Pure oracle decision rejects sparse holes instead of dropping them to [].
+    const decided = decideEditDraftProposal({
+      proposal: {
+        id: p1.id,
+        customerCode: "CUST-SPARSE",
+        title: "Sparse Check",
+        notes: null,
+        status: "draft",
+        version: 1,
+        totalMinor: 3_000n,
+        creditedMinor: 0n,
+        existingLineIds: p1.lineIds,
+      },
+      expectedVersion: 1,
+      lines: sparseLines,
+    });
+    expect(decided).toEqual({
+      kind: "invalid",
+      issues: [{ path: ["lines", 0], message: "Line item must be a valid object" }],
+    });
+
+    // Live PG 18 transition rejects pre-BEGIN with InvalidInput and leaves all lines intact.
+    const res = await runW6Transition(db.web, {
+      tenantId: acmeId,
+      userId: aliceId,
+      proposalId: p1.id,
+      expectedVersion: 1,
+      lines: sparseLines,
+    });
+    expect(res.status).toBe("rejected");
+    if (res.status === "rejected") {
+      expect(res.reason).toEqual({
+        kind: "InvalidInput",
+        issues: [{ path: ["lines", 0], message: "Line item must be a valid object" }],
+      });
+    }
+    expect(res.metrics).toEqual({ envelopeRoundTrips: 0, bodyRoundTrips: 0 });
+
+    const remaining = await db.migrator.query<{ readonly id: string }>(
+      `SELECT id::text AS id
+         FROM public.proposal_lines
+        WHERE tenant_id = $1::uuid AND proposal_id = $2::uuid
+        ORDER BY position ASC`,
+      [acmeId, p1.id],
+    );
+    expect(remaining.rows.map((r) => r.id)).toEqual(p1.lineIds);
   });
 });

@@ -131,7 +131,13 @@ export function decideEditDraftProposal(args: {
 
   for (let i = 0; i < args.lines.length; i += 1) {
     const line = args.lines[i];
-    if (line === undefined) continue;
+    if (!(i in args.lines) || typeof line !== "object" || line === null) {
+      issues.push({
+        path: ["lines", i],
+        message: "Line item must be a valid object",
+      });
+      continue;
+    }
 
     if (line.id !== undefined) {
       if (!existingSet.has(line.id)) {

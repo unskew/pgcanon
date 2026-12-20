@@ -1237,13 +1237,22 @@ export async function drizzleW5SealExportBatch(
         .where(and(eq(exportBatches.tenantId, input.tenantId), eq(exportBatches.id, batchId)))
         .returning({ sealedAt: sql<string>`app.canonical_instant(${exportBatches.sealedAt})` });
 
+      const sealedAt = assertCanonicalPgInstant(sealed[0]?.sealedAt ?? "", "sealedAt");
+
       // Sink insert: Drizzle's `db.insert` binds defaulted columns (42501); drop to explicit SQL.
       await ctx.bodyQuery(
         `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
          VALUES ($1::uuid, 'export.batch.sealed'::text, $2::jsonb)`,
         [
           input.tenantId,
-          JSON.stringify({ batchId, batchCode: input.batchCode.trim(), itemCount: ids.length }),
+          JSON.stringify({
+            tenantId: input.tenantId,
+            batchId,
+            batchCode,
+            itemCount: ids.length,
+            totalAmountMinor: total.toString(),
+            sealedAt,
+          }),
         ],
       );
       const value: SealedExportBatchValue = {
@@ -1252,7 +1261,7 @@ export async function drizzleW5SealExportBatch(
         batchCode,
         itemCount: ids.length,
         totalAmountMinor: total,
-        sealedAt: assertCanonicalPgInstant(sealed[0]?.sealedAt ?? "", "sealedAt"),
+        sealedAt,
       };
 
       let receiptId: string | undefined;

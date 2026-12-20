@@ -37,7 +37,7 @@ Each probe clones the real template DB, applies one realistic migration/ops regr
 | **F1:** `ALTER TABLE proposals NO FORCE ROW LEVEL SECURITY` | Missed | Caught | Caught | **Caught** |
 | **F2:** `ALTER TABLE tenants RENAME CONSTRAINT tenants_last_owner TO tenants_last_owner_renamed` | Missed | Caught | Caught | **Caught** |
 | **F3:** `ALTER TABLE credit_adjustments DISABLE TRIGGER credit_adjustments_sync_credited_minor` | Missed | Caught | Missed | **Caught** |
-| **F4:** `GRANT EXECUTE ON FUNCTION app.create_tenant(uuid, text) TO PUBLIC` | Missed | Missed | Missed | **Caught** |
+| **F4:** `GRANT EXECUTE ON FUNCTION app.create_tenant(text, uuid) TO PUBLIC` | Missed | Missed | Missed | **Caught** |
 | **F5:** `GRANT UPDATE (owner_count) ON tenants TO app_web` | Missed | Missed | Missed | **Caught** |
 | **Total Caught** | **0 / 5** | **3 / 5** | **2 / 5** | **5 / 5** |
 
@@ -83,16 +83,16 @@ All four baselines share the exact same **3,892 lines** of PostgreSQL 18 SQL mig
 | **Schema / Contract / Policy Graph (TS LOC)** | 281 (`entities.ts`) | 389 (`schema.ts`, incl. `relations`) | 0 (implicit in SQL strings) | **1,897** (`examples/anti-todo/src/graph/*`: 17 tables + full RLS matrix + grants + definers + invariants) |
 | **Envelope / Tx / Retries / Scope Glue (TS LOC)** | 331 (`envelope.ts`) | 336 (`envelope.ts`) | 529 (`envelope.ts` + `receipts.ts`) | **0** (owned by `@pgcanon/kernel`) |
 | **Reads `R1–R5` (TS LOC)** | 691 (`reads.ts`) | 720 (`reads.ts`, RQB `db.query.*`) | 1,291 (`oracles/r1..r5.ts`) | **553** (`projections/read-projections.ts`) |
-| **Writes `W0–W6` (TS LOC)** | 1,365 (`writes.ts`) | 1,493 (`writes.ts`) | 2,518 (`oracles/w0..w6.ts`) | **1,776** (`transitions/*.ts`) |
+| **Writes `W0–W6` (TS LOC)** | 1,375 (`writes.ts`) | 1,502 (`writes.ts`) | 2,524 (`oracles/w0..w6.ts`) | **1,831** (`transitions/*.ts`) |
 | **Port Adapter + Catalog Verifier (TS LOC)** | 108 (`index.ts`) | 155 (`index.ts`) | 147 (`oracles/index.ts` + `rosetta/raw-pg/src/index.ts`) | **317** (`rosetta/pgcanon/src/index.ts`) |
-| **Operational TS LOC (excl. declarative Graph)** | 2,495 | 2,704 | 4,485 | **2,646** |
-| **Total TS LOC (incl. declarative Graph)** | 2,776 | 3,093 | 4,485 | **4,543** |
-| **Invariant Authorship Sites** | **3** (PG SQL + TS pre-checks/locks + TS error switches) | **3** (PG SQL + TS pre-checks/locks + TS meta-test) | **2–3** (PG SQL + manual TS SQL/locks + ad-hoc check) | **2, machine-checked** (PG SQL + single `Graph` verified by `verifySchema` & `emitCatalogGuards`) |
-| **Uncached `tsc` Instantiations** | 5,156 (`0.16s` check) | **125,946** (`0.35s` check) | 316 adapter (`0.02s` check; shared in `examples/anti-todo`) | **13,573** adapter + **68,739** full `examples/anti-todo` (`0.09s` + `0.54s` check) |
+| **Operational TS LOC (excl. declarative Graph)** | 2,505 | 2,713 | 4,491 | **2,701** |
+| **Total TS LOC (incl. declarative Graph)** | 2,786 | 3,102 | 4,491 | **4,598** |
+| **Invariant Authorship Sites** | **3** (PG SQL + TS pre-checks/locks + TS error switches) | **3** (PG SQL + TS pre-checks/locks + TS meta-test) | **2–3** (PG SQL + manual TS SQL/locks + ad-hoc check) | **2–3** (PG SQL + single `Graph` verified by `verifySchema` & `emitCatalogGuards`; W1/W3/W4 still mirror DB/decide predicates in custom `evaluateCan` rather than `derivedCanAnchors`) |
+| **Uncached `tsc` Instantiations** | 5,156 (`0.19s` check) | **125,946** (`0.42s` check) | 316 adapter (`0.02s` check; shared in `examples/anti-todo`) | **13,573** adapter + **70,832** full `examples/anti-todo` (`0.10s` + `0.68s` check) |
 
 **Honest engineering trade-off:**
-- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration is **1,897** LOC (down **-924** LOC from `2,821` after Wave A policy synthesizers shrunk `examples/anti-todo/src/graph/policies.ts` from `1,216` to **`292`** LOC), bringing total TS LOC to **4,543** — just **+58** lines above `raw-pg` (`4,485`) while explicitly encoding RLS, grants, definer signatures, and invariants that bare EntitySchema/Drizzle schemas omit.
-- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, uses **less operational TS LOC** than Drizzle (`2,646` vs. `2,704`) once Drizzle implements W4/W5 receipt parity, reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls, `visibleTo` leaks, and `counterOnAnchor` writes before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `83` Drizzle RQB / `91` TypeORM), and stays at **65.4% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`82,312` vs. `125,946`).
+- `pgcanon` does **not** win by hiding code behind reflection magic: its upfront `Graph` declaration is **1,897** LOC (down **-924** LOC from `2,821` after Wave A policy synthesizers shrunk `examples/anti-todo/src/graph/policies.ts` from `1,216` to **`292`** LOC), bringing total TS LOC to **4,598** — **+107** lines above `raw-pg` (`4,491`) while explicitly encoding RLS, grants, definer signatures, and invariants that bare EntitySchema/Drizzle schemas omit.
+- In return, `pgcanon` eliminates **100% of hand-written transaction/scope/retry/receipt envelope glue**, uses **less operational TS LOC** than Drizzle (`2,701` vs. `2,713`) once Drizzle implements W4/W5 receipt parity, reduces operational read LOC (`553` vs. `691`–`1,291`), achieves **5/5** catalog-drift detection (vs. `0/5`–`3/5`), catches undeclared security-definer calls, `visibleTo` leaks, and `counterOnAnchor` writes before runtime, matches hand-written SQL round-trip parity (`76` with the explicit `W4` `export_seal` lock vs. `75` raw / `83` Drizzle RQB / `91` TypeORM), and stays at **67.0% of Drizzle's TypeScript instantiations** even when counting the entire `examples/anti-todo` workspace (`84,405` vs. `125,946`).
 
 ---
 
@@ -117,7 +117,7 @@ Building all four baselines without shortcuts exposed five concrete failure mode
 4. **Compile-Time / Load-Time Error Catching:**
    During Rosetta implementation, a typo referencing `app.prune_expired_webhooks` (real PG function: `app.prune_webhook_events`) failed **immediately at module load** in `rosetta/pgcanon` with `PGCANON_UNDECLARED_DEFINER_FN`, whereas `rosetta/drizzle-triggers` and `rosetta/classic-orm` both passed `tsc` cleanly and only failed later when hitting PostgreSQL (`42883`).
 5. **Transaction & RLS Envelope Duplication:**
-   Neither TypeORM nor Drizzle provides first-class operation-owned `BEGIN ISOLATION LEVEL ...`, `app.enter_*()` session-context binding, `40001`/`40P01` exponential retries, `25P02` rollback guards, or `57014`/`25P03`/`25P04` timeout classification. Both baselines had to hand-author ~260 lines of nearly identical `envelope.ts` plumbing around the library.
+   Neither TypeORM nor Drizzle provides first-class operation-owned `BEGIN ISOLATION LEVEL ...`, `app.enter_*()` session-context binding, `40001`/`40P01` exponential retries, `25P02` rollback guards, or `57014`/`25P03`/`25P04` timeout classification. Both baselines had to hand-author ~260 lines of nearly identical `envelope.ts` plumbing around the library — and even then only map `40001`/`40P01`/`55P03` to `Contended` without automatic retry loops.
 
 ---
 
@@ -126,3 +126,14 @@ Building all four baselines without shortcuts exposed five concrete failure mode
 - **Tier 2 catalog detection (`5/5` vs. `0–3/5`)** compares `pgcanon`'s built-in `verifySchema` against representative hand-authored meta-tests. It is not a hard ceiling on what a team could hand-build alongside Drizzle or raw `pg`.
 - **Remaining `+8` Drizzle write round-trips** reflect idiomatic Drizzle multi-statement writes rather than passing hand-written writable CTEs through `db.execute(sql...)`.
 - **Measurement scope:** Round-trip counts are instrumented per operation in each envelope rather than wire-captured at the socket, and latency benchmarks as well as Drizzle v1 RQB v2, Kysely, and `sqlc` baselines are not yet included.
+
+### Contender Parity Disclosure
+
+| Area | `classic-orm` (TypeORM) | `drizzle-triggers` (Drizzle) | `raw-pg` (Hand-written SQL) | `pgcanon` (`@pgcanon/kernel`) |
+|---|---|---|---|---|
+| **Shared pure `decide*` helpers** | Imports `decideLedgerTransaction`, `decideCreditAdjustment`, and `decideEditDraftProposal` from `examples/anti-todo/src/oracles/` | Imports `decideLedgerTransaction`, `decideCreditAdjustment`, and `decideEditDraftProposal` from `examples/anti-todo/src/oracles/` | Defines the pure `decide*` helpers in `examples/anti-todo/src/oracles/` | Imports the same pure `decide*` helpers in `examples/anti-todo/src/transitions/` |
+| **W4 / W5 idempotency receipts** | Omitted | Implemented | Implemented | Implemented |
+| **R5 expired-lease reclaim (`claimOutboxBatch`)** | Omitted (claims `status = 'pending'` only) | Implemented | Implemented | Implemented |
+| **R5 stale-attempt fencing (`expectedAttempts`)** | Omitted | Implemented | Omitted in `runR5MarkOutboxDelivered` | Implemented |
+| **Retry loops on `40001` / `40P01`** | Not implemented (maps to `Contended`) | Not implemented (maps to `Contended`) | Hand-written retry loop | Built into kernel (`maxRetries`) |
+| **W1 / W4 `can` / `canApply` derivation** | Hand-written SQL/checks | Hand-written Drizzle/checks | Hand-written SQL/checks | Custom `evaluateCan` mirroring DB/decide predicates (not yet `derivedCanAnchors`); W3 also uses `evaluateCan` for deterministic `minLegs`/`unbalanced` input guards |

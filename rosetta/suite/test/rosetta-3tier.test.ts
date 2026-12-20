@@ -520,6 +520,18 @@ describe.each(ALL_BASELINES)(
       expect(claimed.status).toBe("ok");
       if (claimed.status === "ok") {
         expect(claimed.value.length).toBeGreaterThanOrEqual(1);
+        const sealedMsg = claimed.value.find((m) => m.topic === "export.batch.sealed");
+        expect(sealedMsg).toBeDefined();
+        if (sealedMsg !== undefined && w5.status === "applied") {
+          expect(sealedMsg.payload).toEqual({
+            tenantId: acmeId,
+            batchId: w5.value.batchId,
+            batchCode: "ROS-BATCH-1",
+            itemCount: 1,
+            totalAmountMinor: "1200",
+            sealedAt: w5.value.sealedAt,
+          });
+        }
         const firstMsg = claimed.value[0];
         expect(firstMsg).toBeDefined();
         if (firstMsg !== undefined) {
@@ -575,6 +587,12 @@ describe.each(ALL_BASELINES)(
             }
           }
         }
+      }
+
+      const pruned = await db.port.pruneExpiredWebhooks({ batchLimit: 100 });
+      expect(pruned.status).toBe("ok");
+      if (pruned.status === "ok") {
+        expect(typeof pruned.value.deletedCount).toBe("number");
       }
     });
 

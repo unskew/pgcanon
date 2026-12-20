@@ -183,6 +183,40 @@ export const postLedgerTransactionTransition = transition(
           },
         },
   )
+  .evaluateCan(async ({ target }) => {
+    if (target.legs !== undefined) {
+      if (target.legs.length < 2) {
+        return {
+          allowed: false,
+          reason: {
+            kind: "GuardFailed",
+            guard: "minLegs",
+            detail: "At least 2 ledger legs are required",
+          },
+        };
+      }
+      const sumsByCurrency = new Map<string, bigint>();
+      for (const leg of target.legs) {
+        sumsByCurrency.set(
+          leg.currency,
+          (sumsByCurrency.get(leg.currency) ?? 0n) + leg.amountMinor,
+        );
+      }
+      for (const [currency, sum] of sumsByCurrency.entries()) {
+        if (sum !== 0n) {
+          return {
+            allowed: false,
+            reason: {
+              kind: "GuardFailed",
+              guard: "unbalanced",
+              detail: `Currency ${currency} legs sum to ${sum.toString()}, expected 0`,
+            },
+          };
+        }
+      }
+    }
+    return { allowed: true };
+  })
   .locked({
     locks: ({ input }) => {
       const distinctIds = [...new Set(input.legs.map((l) => l.accountId))];
@@ -761,6 +795,27 @@ const editDraftSchema: StandardSchemaV1<EditDraftProposalInput> = {
         return {
           issues: [{ path: ["expectedVersion"], message: "expectedVersion must be integer >= 1" }],
         };
+      }
+      if (v.lines !== undefined) {
+        if (!Array.isArray(v.lines)) {
+          return { issues: [{ path: ["lines"], message: "lines must be an array" }] };
+        }
+        const lineIssues: {
+          readonly path: readonly (string | number)[];
+          readonly message: string;
+        }[] = [];
+        for (let i = 0; i < v.lines.length; i += 1) {
+          const line = v.lines[i];
+          if (!(i in v.lines) || typeof line !== "object" || line === null) {
+            lineIssues.push({
+              path: ["lines", i],
+              message: "Line item must be a valid object",
+            });
+          }
+        }
+        if (lineIssues.length > 0) {
+          return { issues: lineIssues };
+        }
       }
       return { value: v as EditDraftProposalInput };
     },

@@ -113,7 +113,22 @@ async function measureBaseline(
     const revId = seeded.ledgerAccounts.rev.id;
     const p1 = seeded.proposals.p1;
 
-    await port.createInvitation({
+    const recordMetrics = <
+      T extends { readonly status: string; readonly metrics: RoundTripMetrics },
+    >(
+      op: string,
+      res: T,
+      expected: T["status"],
+    ): RoundTripMetrics => {
+      if (res.status !== expected) {
+        throw new Error(
+          `Benchmark baseline "${baseline}" op "${op}" expected status "${expected}", got "${res.status}": ${JSON.stringify(res, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))}`,
+        );
+      }
+      return res.metrics;
+    };
+
+    const inv = await port.createInvitation({
       tenantId: acmeId,
       actorUserId: aliceId,
       email: "carol@example.com",
@@ -121,24 +136,36 @@ async function measureBaseline(
       token: "bench-inv-1",
       expiresAt: "2099-01-01T00:00:00.000000Z" as PgInstant,
     });
+    recordMetrics("createInvitation", inv, "applied");
 
     const out: Record<string, RoundTripMetrics> = {};
-    out["W0"] = (await port.createTenant({ userId: aliceId, name: "New" })).metrics;
-    out["W1"] = (
+    out["W0"] = recordMetrics(
+      "W0",
+      await port.createTenant({ userId: aliceId, name: "New" }),
+      "applied",
+    );
+    out["W1"] = recordMetrics(
+      "W1",
       await port.changeMemberRole({
         tenantId: acmeId,
         actorUserId: aliceId,
         targetUserId: bobId,
         newRole: "member",
-      })
-    ).metrics;
-    out["W2_preview"] = (
-      await port.previewAcceptInvitation({ userId: carolId, token: "bench-inv-1" })
-    ).metrics;
-    out["W2_apply"] = (
-      await port.acceptInvitation({ userId: carolId, token: "bench-inv-1" })
-    ).metrics;
-    out["W3"] = (
+      }),
+      "applied",
+    );
+    out["W2_preview"] = recordMetrics(
+      "W2_preview",
+      await port.previewAcceptInvitation({ userId: carolId, token: "bench-inv-1" }),
+      "applied",
+    );
+    out["W2_apply"] = recordMetrics(
+      "W2_apply",
+      await port.acceptInvitation({ userId: carolId, token: "bench-inv-1" }),
+      "applied",
+    );
+    out["W3"] = recordMetrics(
+      "W3",
       await port.postLedgerTransaction({
         scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
         description: "Bench needle tx",
@@ -147,21 +174,27 @@ async function measureBaseline(
           { accountId: cashId, amountMinor: 500n, currency: "USD" },
           { accountId: revId, amountMinor: -500n, currency: "USD" },
         ],
-      })
-    ).metrics;
-    out["W4"] = (
+      }),
+      "applied",
+    );
+    out["W4"] = recordMetrics(
+      "W4",
       await port.issueCreditAdjustment({
         tenantId: acmeId,
         userId: aliceId,
         proposalId: p1.id,
         amountMinor: 500n,
         reason: "Credit",
-      })
-    ).metrics;
-    out["W5"] = (
-      await port.sealExportBatch({ tenantId: acmeId, userId: aliceId, batchCode: "BENCH-1" })
-    ).metrics;
-    out["W6"] = (
+      }),
+      "applied",
+    );
+    out["W5"] = recordMetrics(
+      "W5",
+      await port.sealExportBatch({ tenantId: acmeId, userId: aliceId, batchCode: "BENCH-1" }),
+      "applied",
+    );
+    out["W6"] = recordMetrics(
+      "W6",
       await port.editDraftProposal({
         tenantId: acmeId,
         userId: aliceId,
@@ -184,24 +217,31 @@ async function measureBaseline(
             unitPriceMinor: 1_000n,
           },
         ],
-      })
-    ).metrics;
-    out["R1"] = (
-      await port.getProposalDetail({ tenantId: acmeId, userId: aliceId, proposalId: p1.id })
-    ).metrics;
-    out["R2"] = (await port.getSharedProposal({ token: "bench-share-1" })).metrics;
-    out["R3"] = (await port.listUserWorkspaces({ userId: aliceId })).metrics;
-    out["R4"] = (
+      }),
+      "applied",
+    );
+    out["R1"] = recordMetrics(
+      "R1",
+      await port.getProposalDetail({ tenantId: acmeId, userId: aliceId, proposalId: p1.id }),
+      "ok",
+    );
+    out["R2"] = recordMetrics("R2", await port.getSharedProposal({ token: "bench-share-1" }), "ok");
+    out["R3"] = recordMetrics("R3", await port.listUserWorkspaces({ userId: aliceId }), "ok");
+    out["R4"] = recordMetrics(
+      "R4",
       await port.exploreLedger({
         tenantId: acmeId,
         userId: aliceId,
         searchQuery: "needle",
         limit: 10,
-      })
-    ).metrics;
-    out["R5_overview"] = (
-      await port.readTenantSystemOverview({ tenantId: acmeId, actor: "ops", reason: "bench" })
-    ).metrics;
+      }),
+      "ok",
+    );
+    out["R5_overview"] = recordMetrics(
+      "R5_overview",
+      await port.readTenantSystemOverview({ tenantId: acmeId, actor: "ops", reason: "bench" }),
+      "ok",
+    );
     return out;
   } finally {
     await closeFn?.();

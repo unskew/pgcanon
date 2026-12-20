@@ -112,7 +112,7 @@ const pruneWebhooksTransition = transition(antiTodoGraph, "r5.prune_expired_webh
     functionName: "app.prune_webhook_events",
     argTypes: ["integer"],
     args: ({ input }) => [input.batchLimit],
-    selectColumns: [{ sqlExpr: "app.prune_webhook_events::text", alias: "deletedCount" }],
+    selectColumns: [{ sqlExpr: "prune_webhook_events::text", alias: "deletedCount" }],
   });
 
 export interface RosettaPgCanonDrivers {

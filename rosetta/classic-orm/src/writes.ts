@@ -1118,28 +1118,38 @@ export async function ormW5SealExportBatch(
         .returning("app.canonical_instant(sealed_at) AS sealed_at")
         .execute();
 
+      const batchCode = input.batchCode.trim();
+      const sealedAt = assertCanonicalPgInstant(
+        String((sealed.raw as readonly Record<string, unknown>[])[0]?.["sealed_at"] ?? ""),
+        "sealedAt",
+      );
+
       await ctx.bodyQuery(
         `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
          VALUES ($1::uuid, 'export.batch.sealed'::text, $2::jsonb)`,
         [
           input.tenantId,
-          JSON.stringify({ batchId, batchCode: input.batchCode.trim(), itemCount: ids.length }),
+          JSON.stringify({
+            tenantId: input.tenantId,
+            batchId,
+            batchCode,
+            itemCount: ids.length,
+            totalAmountMinor: total.toString(),
+            sealedAt,
+          }),
         ],
       );
       await opts?.testHooks?.beforeCommit?.(hookCtx);
 
-      const sealedAt = String(
-        (sealed.raw as readonly Record<string, unknown>[])[0]?.["sealed_at"] ?? "",
-      );
       return {
         status: "applied",
         value: {
           batchId,
           tenantId: input.tenantId,
-          batchCode: input.batchCode.trim(),
+          batchCode,
           itemCount: ids.length,
           totalAmountMinor: total,
-          sealedAt: assertCanonicalPgInstant(sealedAt, "sealedAt"),
+          sealedAt,
         },
       };
     },
