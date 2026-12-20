@@ -20,6 +20,7 @@ import {
   executeLocksOnConn,
   getBackendPidOnConn,
 } from "./exec-locks.js";
+import { runProjectionOnConn } from "./exec-read.js";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
@@ -795,6 +796,15 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
             bodyRoundTrips += 1;
             const res = await conn.query<TRow>(sql, params);
             return res.rows;
+          },
+          async readProjection(projection, params, opts) {
+            return await runProjectionOnConn(conn, projection, effectiveScope, params, {
+              strategy: opts?.strategy,
+              runtimeContext: entry.runtimeContext,
+              onBodyQuery: () => {
+                bodyRoundTrips += 1;
+              },
+            });
           },
         },
         ...canCtx,

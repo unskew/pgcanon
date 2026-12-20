@@ -8,7 +8,7 @@
  * write incremented `dirty_rev` during render/delivery).
  */
 
-import { parsePgBigInt } from "./canonical-json.js";
+import { assertCanonicalPgInstant, parsePgBigInt } from "./canonical-json.js";
 import type { PgDriver, PgQueryResult } from "./driver.js";
 import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
@@ -20,7 +20,7 @@ import {
 import { assertSqlIdentifier, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
-import type { RoundTripMetrics } from "./types.js";
+import type { PgInstant, RoundTripMetrics } from "./types.js";
 
 function assertQueueTable(
   graph: Graph,
@@ -411,6 +411,14 @@ export interface CompleteQueueOptions {
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
 
+export interface CompleteQueueResult {
+  readonly updated: boolean;
+  readonly statusAfter?: string;
+  readonly deliveredAt?: PgInstant | null;
+  readonly updatedAt?: PgInstant | null;
+  readonly metrics: RoundTripMetrics;
+}
+
 /**
  * Completes or requeues a LEASED queue item after external delivery I/O finishes.
  * Matches only rows still in `processing` (and, with `expectedAttempts`, still
@@ -420,7 +428,7 @@ export async function completeQueueItem(
   driver: PgDriver,
   graph: Graph,
   options: CompleteQueueOptions,
-): Promise<{ readonly updated: boolean; readonly metrics: RoundTripMetrics }> {
+): Promise<CompleteQueueResult> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(graph, options.table, false);
 
@@ -529,22 +537,51 @@ export async function completeQueueItem(
     whereParts.push(`${attemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
   }
 
+  const returningParts = [
+    `${statusCol}::text AS status_after`,
+    ...(deliveredAtCol !== undefined
+      ? [`app.canonical_instant(${deliveredAtCol}) AS delivered_at`]
+      : []),
+    ...(updatedAtCol !== undefined ? [`app.canonical_instant(${updatedAtCol}) AS updated_at`] : []),
+  ];
+
   const op = `queue.complete.${tbl.name}`;
   const sql = [
     `/* pgcanon:op=${op} */`,
     `UPDATE ${tbl.schema}.${tbl.name}`,
     `   SET ${setParts.join(", ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
+    `RETURNING ${returningParts.join(", ")}`,
   ].join("\n");
 
-  const { res, metrics } = await runQueueStatement(
-    driver,
-    validScope,
-    op,
-    sql,
-    params.params,
-    params.redactedParams,
-    options.onTrace,
-  );
-  return { updated: (res.rowCount ?? 0) > 0, metrics };
+  const { res, metrics } = await runQueueStatement<{
+    readonly status_after: string;
+    readonly delivered_at?: string | null;
+    readonly updated_at?: string | null;
+  }>(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace);
+  const row = res.rows[0];
+  if (row === undefined) {
+    return { updated: false, metrics };
+  }
+  return {
+    updated: true,
+    statusAfter: row.status_after,
+    ...(deliveredAtCol !== undefined
+      ? {
+          deliveredAt:
+            row.delivered_at === null || row.delivered_at === undefined
+              ? null
+              : assertCanonicalPgInstant(row.delivered_at, deliveredAtCol),
+        }
+      : {}),
+    ...(updatedAtCol !== undefined
+      ? {
+          updatedAt:
+            row.updated_at === null || row.updated_at === undefined
+              ? null
+              : assertCanonicalPgInstant(row.updated_at, updatedAtCol),
+        }
+      : {}),
+    metrics,
+  };
 }

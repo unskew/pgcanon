@@ -27,7 +27,8 @@ The dominant ORM mental model fails because it pretends a remote relational data
 - **[House Style](docs/HOUSE-STYLE.md)** — Kysely × Ecto × TigerStyle × Flat Functional TS conventions, pure compiler core, thin `PgDriver` port, fail-closed assertions, and template-DB / deterministic concurrency testing rules.
 - **[Iteration Plan (Iterations 0a/0b–5)](docs/ITERATION-PLAN.md)** — Vertical-slice roadmap from hand-written PG 18 SQL oracles to readable reference kernel and fair 3-tier, 4-way Rosetta benchmark.
 - **[Iteration 0 Domain & Torture Suite](docs/ITERATION-0-DOMAIN.md)** — The 17-table multi-tenant, ledger, proposal-visibility, draft-edit OCC, and credit-cap domain plus the 12 scenarios (`R1–R5`, `W0–W6`), deterministic 2-connection concurrency schedules, negative controls, and planted catalog probes.
-- **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Empirical 4-way comparison (`classic-orm`, `drizzle-triggers`, `raw-pg`, `pgcanon`) across Tier 1 black-box/concurrency parity, Tier 2 planted catalog-drift detection (0/5 vs. 3/5 vs. 2/5 vs. 5/5), live PG 18.7 round-trips (75 vs. 90), LOC, and uncached `tsc` instantiations.
+- **[Rosetta Report](docs/ROSETTA-REPORT.md)** — Empirical 4-way comparison (`classic-orm`, `drizzle-triggers` with Relational Query Builder, `raw-pg`, `pgcanon`) across Tier 1 black-box/concurrency parity, Tier 2 planted catalog-drift detection (0/5 vs. 3/5 vs. 2/5 vs. 5/5), live PG 18.7 round-trips (76 vs. 83 vs. 91), LOC, and uncached `tsc` instantiations.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — Zero-dependency `pgcanon` CLI (`bootstrap`, `scaffold`, `verify`, `guards`), managed-host role/schema profiles (RDS, Cloud SQL, Neon, Supabase), and progressive adoption checklist.
 
 ## Quickstart
 

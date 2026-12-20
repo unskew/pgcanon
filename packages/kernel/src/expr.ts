@@ -10,16 +10,21 @@ import type {
   AnyArrayExprNode,
   AnyExprNode,
   BinaryExprNode,
+  CaseExprNode,
   CoalesceExprNode,
   CollateExprNode,
   ColumnExprNode,
   ExistsExprNode,
+  ExprNode,
   InSetFunctionExprNode,
+  JsonContainsExprNode,
+  JsonPathExprNode,
   LiteralExprNode,
   LogicExprNode,
   NowExprNode,
   OrderBySpec,
   ParamExprNode,
+  PatternExprNode,
   RawSqlExprNode,
   ScalarSubqueryExprNode,
   TupleCmpExprNode,
@@ -109,6 +114,16 @@ function exprIsSensitive(node: AnyExprNode): boolean {
       return exprIsSensitive(node.target);
     case "coalesce":
       return exprIsSensitive(node.target) || exprIsSensitive(node.fallback);
+    case "pattern":
+      return exprIsSensitive(node.left) || exprIsSensitive(node.pattern);
+    case "case":
+      return node.branches.some((b) => exprIsSensitive(b.value)) || exprIsSensitive(node.elseExpr);
+    case "jsonPath":
+      return exprIsSensitive(node.target);
+    case "jsonContains":
+      return node.sensitive || exprIsSensitive(node.target);
+    case "agg":
+      return node.target !== null && exprIsSensitive(node.target);
     default:
       return false;
   }
@@ -127,6 +142,24 @@ function markSensitive(node: AnyExprNode): AnyExprNode {
         target: markSensitive(node.target),
         fallback: markSensitive(node.fallback),
       };
+    case "pattern":
+      return {
+        ...node,
+        left: markSensitive(node.left),
+        pattern: markSensitive(node.pattern),
+      };
+    case "case":
+      return {
+        ...node,
+        branches: node.branches.map((b) => ({ when: b.when, value: markSensitive(b.value) })),
+        elseExpr: markSensitive(node.elseExpr),
+      };
+    case "jsonPath":
+      return { ...node, target: markSensitive(node.target) };
+    case "jsonContains":
+      return { ...node, target: markSensitive(node.target), sensitive: true };
+    case "agg":
+      return { ...node, target: node.target === null ? null : markSensitive(node.target) };
     default:
       return node;
   }
@@ -310,6 +343,202 @@ function countAgg(options?: {
   };
 }
 
+function pattern(
+  op: "LIKE" | "ILIKE",
+  left: AnyExprNode,
+  pat: AnyExprNode | string,
+): PatternExprNode {
+  if (left.codec.pgType !== "text") {
+    throw new PgCanonInvariantError(
+      "PGCANON_PATTERN_NON_TEXT",
+      `expr.${op.toLowerCase()}() requires a text left operand, got pgType "${left.codec.pgType}"`,
+    );
+  }
+  const patternNode = asParamOrExpr(pat, codecs.text);
+  if (patternNode.codec.pgType !== "text") {
+    throw new PgCanonInvariantError(
+      "PGCANON_PATTERN_NON_TEXT",
+      `expr.${op.toLowerCase()}() requires a text pattern operand, got pgType "${patternNode.codec.pgType}"`,
+    );
+  }
+  const sensitive = exprIsSensitive(left) || exprIsSensitive(patternNode);
+  return {
+    kind: "pattern",
+    op,
+    left: sensitive ? markSensitive(left) : left,
+    pattern: sensitive ? markSensitive(patternNode) : patternNode,
+    codec: codecs.boolean,
+    nullable: false,
+  };
+}
+
+function caseExpr<TValue, TWire>(
+  branches: readonly {
+    readonly when: AnyExprNode;
+    readonly value: ExprNode<TValue, unknown> | TValue;
+  }[],
+  elseExpr: ExprNode<TValue, unknown> | TValue,
+  codec: PgCodec<TValue, TWire>,
+): CaseExprNode<TValue, TWire>;
+function caseExpr<TValue, TWire>(
+  branches: readonly {
+    readonly when: AnyExprNode;
+    readonly value: AnyExprNode | TValue | null;
+  }[],
+  elseExpr: AnyExprNode | TValue | null,
+  codec: PgCodec<TValue, TWire>,
+): CaseExprNode<TValue | null, TWire | null>;
+function caseExpr<TValue, TWire>(
+  branches: readonly {
+    readonly when: AnyExprNode;
+    readonly value: AnyExprNode | TValue | null;
+  }[],
+  elseExpr: AnyExprNode | TValue | null,
+  codec: PgCodec<TValue, TWire>,
+): CaseExprNode {
+  assertValidCodec(codec, "expr.case");
+  if (branches.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_CASE",
+      "expr.case(...) requires at least one WHEN/THEN branch",
+    );
+  }
+  const branchNodes = branches.map((b) => {
+    if (b.when === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CASE_BRANCH",
+        "expr.case(...) branch requires a `when` expression",
+      );
+    }
+    return {
+      when: b.when,
+      value: asParamOrExpr(b.value, codec),
+    };
+  });
+  const elseNode = asParamOrExpr(elseExpr, codec);
+  const valueSensitive =
+    branchNodes.some((b) => exprIsSensitive(b.value)) || exprIsSensitive(elseNode);
+  const nullable = elseNode.nullable || branchNodes.some((b) => b.value.nullable);
+  return {
+    kind: "case",
+    branches: valueSensitive
+      ? branchNodes.map((b) => ({ when: b.when, value: markSensitive(b.value) }))
+      : branchNodes,
+    elseExpr: valueSensitive ? markSensitive(elseNode) : elseNode,
+    codec,
+    nullable,
+  };
+}
+
+function assertJsonbTarget(target: AnyExprNode, opName: string): void {
+  if (target.codec.pgType !== "jsonb") {
+    throw new PgCanonInvariantError(
+      "PGCANON_JSON_NON_JSONB",
+      `${opName} requires a jsonb target expression, got pgType "${target.codec.pgType}"`,
+    );
+  }
+}
+
+function assertJsonKeyOrIndex(keyOrIndex: string | number, opName: string): string | number {
+  if (keyOrIndex === undefined) {
+    if (isStructuralEvaluation()) {
+      return "";
+    }
+    throw new PgCanonInvariantError(
+      "PGCANON_UNDEFINED_PARAM",
+      `Undefined key/index passed to ${opName}`,
+    );
+  }
+  if (typeof keyOrIndex === "string") {
+    return keyOrIndex;
+  }
+  if (
+    typeof keyOrIndex === "number" &&
+    Number.isInteger(keyOrIndex) &&
+    keyOrIndex >= -2_147_483_648 &&
+    keyOrIndex <= 2_147_483_647
+  ) {
+    return keyOrIndex;
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_JSON_KEY",
+    `${opName} requires a string key or 32-bit integer index, got ${JSON.stringify(keyOrIndex)}`,
+  );
+}
+
+function jsonPathOp(
+  op: "->" | "->>",
+  target: AnyExprNode,
+  keyOrIndex: string | number,
+): JsonPathExprNode {
+  const opName = op === "->" ? "expr.jsonGet" : "expr.jsonText";
+  assertJsonbTarget(target, opName);
+  const key = assertJsonKeyOrIndex(keyOrIndex, opName);
+  return {
+    kind: "jsonPath",
+    op,
+    target,
+    key,
+    codec: op === "->" ? codecs.jsonb : codecs.text,
+    nullable: true,
+  };
+}
+
+function jsonContainsOp(
+  target: AnyExprNode,
+  value: unknown,
+  options?: { readonly sensitive?: boolean },
+): JsonContainsExprNode {
+  assertJsonbTarget(target, "expr.jsonContains");
+  const sensitive = options?.sensitive === true || exprIsSensitive(target);
+  if (value === undefined) {
+    if (isStructuralEvaluation()) {
+      return {
+        kind: "jsonContains",
+        target,
+        value: "null",
+        sensitive,
+        codec: codecs.boolean,
+        nullable: false,
+      };
+    }
+    throw new PgCanonInvariantError(
+      "PGCANON_UNDEFINED_PARAM",
+      "Undefined value passed to expr.jsonContains(); omit optional predicates instead of binding undefined.",
+    );
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_JSON_VALUE",
+      "Value passed to expr.jsonContains() is not JSON-serializable",
+    );
+  }
+  return {
+    kind: "jsonContains",
+    target,
+    value: serialized,
+    sensitive,
+    codec: codecs.boolean,
+    nullable: false,
+  };
+}
+
+function minMaxAgg<TValue, TWire>(
+  fn: "min" | "max",
+  target: ExprNode<TValue, TWire>,
+): AggregateExprNode<TValue | null, TWire | null> {
+  assertValidCodec(target.codec, `expr.${fn}`);
+  return {
+    kind: "agg",
+    fn,
+    target,
+    distinct: false,
+    codec: target.codec as PgCodec<TValue | null, TWire | null>,
+    nullable: true,
+  };
+}
+
 function sumAgg(target: AnyExprNode): AggregateExprNode<PgNumeric | null, PgNumeric | null>;
 function sumAgg<TVal, TWire>(
   target: AnyExprNode,
@@ -385,6 +614,22 @@ export const expr = {
   gt: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode => binary(">", left, right),
   gte: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode =>
     binary(">=", left, right),
+
+  like: (left: AnyExprNode, pat: AnyExprNode | string): PatternExprNode =>
+    pattern("LIKE", left, pat),
+  ilike: (left: AnyExprNode, pat: AnyExprNode | string): PatternExprNode =>
+    pattern("ILIKE", left, pat),
+
+  case: caseExpr,
+
+  jsonGet: (target: AnyExprNode, keyOrIndex: string | number): JsonPathExprNode<unknown, unknown> =>
+    jsonPathOp("->", target, keyOrIndex),
+  jsonText: (
+    target: AnyExprNode,
+    keyOrIndex: string | number,
+  ): JsonPathExprNode<string | null, string | null> =>
+    jsonPathOp("->>", target, keyOrIndex) as JsonPathExprNode<string | null, string | null>,
+  jsonContains: jsonContainsOp,
 
   isNull: (operand: AnyExprNode): UnaryExprNode => ({
     kind: "unary",
@@ -514,6 +759,8 @@ export const expr = {
 
   count: countAgg,
   sum: sumAgg,
+  min: <TValue, TWire>(target: ExprNode<TValue, TWire>) => minMaxAgg("min", target),
+  max: <TValue, TWire>(target: ExprNode<TValue, TWire>) => minMaxAgg("max", target),
 
   exists<TTable extends AnyTableDef>(spec: {
     readonly table: TTable;

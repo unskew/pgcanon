@@ -175,7 +175,16 @@ export interface DefineProjectionSpec<
   readonly readPolicy?: (
     ctx: BranchContext<ScopedColumnRefs<TTables[TTableName], TScopes>, TParams, TJoins, TScopes>,
   ) => AnyExprNode | undefined;
+  readonly distinctOn?: (
+    ctx: BranchContext<ScopedColumnRefs<TTables[TTableName], TScopes>, TParams, TJoins, TScopes>,
+  ) => readonly AnyExprNode[];
   readonly where?: (
+    ctx: BranchContext<ScopedColumnRefs<TTables[TTableName], TScopes>, TParams, TJoins, TScopes>,
+  ) => AnyExprNode | undefined;
+  readonly groupBy?: (
+    ctx: BranchContext<ScopedColumnRefs<TTables[TTableName], TScopes>, TParams, TJoins, TScopes>,
+  ) => readonly AnyExprNode[];
+  readonly having?: (
     ctx: BranchContext<ScopedColumnRefs<TTables[TTableName], TScopes>, TParams, TJoins, TScopes>,
   ) => AnyExprNode | undefined;
   readonly orderBy?: (
@@ -513,6 +522,13 @@ export function defineProjection<
         }
       }
 
+      if (spec.having !== undefined && spec.groupBy === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_HAVING_WITHOUT_GROUP_BY",
+          `Projection "${spec.name}" declares \`having\` without \`groupBy\``,
+        );
+      }
+
       const tree: ResolvedProjectionTree = {
         name: spec.name,
         graph,
@@ -521,8 +537,11 @@ export function defineProjection<
         cardinality: spec.cardinality,
         includeArchived: resolvedIncludeArchived,
         joins,
+        distinctOn: spec.distinctOn?.(baseCtx),
         where: spec.where?.(baseCtx),
         readPolicy: spec.readPolicy?.(baseCtx),
+        groupBy: spec.groupBy?.(baseCtx),
+        having: spec.having?.(baseCtx),
         orderBy: spec.orderBy?.(baseCtx) ?? [],
         limit: resolvedLimit,
         shape,

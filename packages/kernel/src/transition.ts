@@ -7,11 +7,13 @@
  */
 
 import type { OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
+import { createEffectBuilders, type EffectBuilders } from "./compile-write.js";
 import { PgCanonInvariantError } from "./errors.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
   DefinerTransitionSpec,
   DerivedCanAnchorSpec,
+  LockedTransitionInputSpec,
   LockedTransitionSpec,
   SqlTransitionSpec,
   Transition,
@@ -102,9 +104,10 @@ export function sqlTransition<
   TGuard extends string = never,
   TConstraint extends string = never,
   const TScopes extends readonly [ScopeKind, ...ScopeKind[]] = readonly [ScopeKind, ...ScopeKind[]],
+  TGraph extends Graph = Graph,
 >(
-  graph: Graph,
-  spec: Omit<SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes>, "tier">,
+  graph: TGraph,
+  spec: Omit<SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes, TGraph>, "tier">,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
   validateBaseTransition(
     graph,
@@ -114,7 +117,7 @@ export function sqlTransition<
     spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
   );
 
-  const fullSpec: SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
+  const fullSpec: SqlTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes, TGraph> = {
     ...spec,
     tier: "sql",
   };
@@ -149,11 +152,17 @@ export function lockedTransition<
   TGuard extends string = never,
   TConstraint extends string = never,
   const TScopes extends readonly [ScopeKind, ...ScopeKind[]] = readonly [ScopeKind, ...ScopeKind[]],
+  TGraph extends Graph = Graph,
 >(
-  graph: Graph,
-  spec: Omit<
-    LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes>,
-    "tier"
+  graph: TGraph,
+  spec: LockedTransitionInputSpec<
+    TInput,
+    TState,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    TGraph
   >,
 ): Transition<TInput, OutputValueOf<TOutputSpec>, TGuard, TConstraint, TScopes> {
   validateBaseTransition(
@@ -164,11 +173,24 @@ export function lockedTransition<
     spec.derivedCanAnchors as readonly DerivedCanAnchorSpec<unknown, string>[] | undefined,
   );
 
-  const fullSpec: LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes> =
-    {
-      ...spec,
-      tier: "locked",
-    };
+  const effectBuilders: EffectBuilders<TGraph> = createEffectBuilders(graph);
+  const fullSpec: LockedTransitionSpec<
+    TInput,
+    TState,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes,
+    TGraph
+  > = {
+    ...spec,
+    tier: "locked",
+    decide: (args) =>
+      spec.decide({
+        ...args,
+        effects: args.effects ?? effectBuilders,
+      }),
+  };
   return Object.freeze({
     kind: "transition",
     tier: "locked",

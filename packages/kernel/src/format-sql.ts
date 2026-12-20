@@ -328,6 +328,66 @@ export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: Expr
       return `${formatExpr(node.target, ctx, position)} COLLATE "C"`;
     }
 
+    case "pattern": {
+      if (node.left.codec.pgType !== "text") {
+        throw new PgCanonInvariantError(
+          "PGCANON_PATTERN_NON_TEXT",
+          `${node.op} requires a text left operand, got "${node.left.codec.pgType}"`,
+        );
+      }
+      if (node.pattern.codec.pgType !== "text") {
+        throw new PgCanonInvariantError(
+          "PGCANON_PATTERN_NON_TEXT",
+          `${node.op} requires a text pattern operand, got "${node.pattern.codec.pgType}"`,
+        );
+      }
+      const leftSql = formatExpr(node.left, ctx, "predicate");
+      const patternSql = formatExpr(node.pattern, ctx, "predicate");
+      return `(${leftSql} ${node.op} ${patternSql})`;
+    }
+
+    case "case": {
+      if (node.branches.length === 0) {
+        throw new PgCanonInvariantError(
+          "PGCANON_EMPTY_CASE",
+          "CASE expression requires at least one WHEN/THEN branch",
+        );
+      }
+      // WHEN conditions always run in predicate position so gated columns fail closed;
+      // THEN/ELSE propagate caller position so gated columns stay SQL-masked in SELECT.
+      const whenParts = node.branches.map((b) => {
+        const whenSql = formatExpr(b.when, ctx, "predicate");
+        const thenSql = formatExpr(b.value, ctx, position);
+        return `WHEN ${whenSql} THEN ${thenSql}`;
+      });
+      const elseSql = formatExpr(node.elseExpr, ctx, position);
+      return `(CASE ${whenParts.join(" ")} ELSE ${elseSql} END)`;
+    }
+
+    case "jsonPath": {
+      if (node.target.codec.pgType !== "jsonb") {
+        throw new PgCanonInvariantError(
+          "PGCANON_JSON_NON_JSONB",
+          `JSON operator "${node.op}" requires a jsonb target, got "${node.target.codec.pgType}"`,
+        );
+      }
+      const targetSql = formatExpr(node.target, ctx, position);
+      const keySql = ctx.params.add(node.key, typeof node.key === "number" ? "int" : "text", false);
+      return `(${targetSql} ${node.op} ${keySql})`;
+    }
+
+    case "jsonContains": {
+      if (node.target.codec.pgType !== "jsonb") {
+        throw new PgCanonInvariantError(
+          "PGCANON_JSON_NON_JSONB",
+          `JSON operator "@>" requires a jsonb target, got "${node.target.codec.pgType}"`,
+        );
+      }
+      const targetSql = formatExpr(node.target, ctx, "predicate");
+      const valueSql = ctx.params.add(node.value, "jsonb", node.sensitive);
+      return `(${targetSql} @> ${valueSql})`;
+    }
+
     case "now": {
       return "pg_catalog.now()";
     }

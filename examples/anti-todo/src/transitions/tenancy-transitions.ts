@@ -12,21 +12,18 @@ import {
   can,
   canApply,
   codecs,
-  definerTransition,
   outputShape,
   type PgDriver,
   type PgInstant,
   preview,
   type StandardSchemaV1,
-  sqlTransition,
   type TransitionRunOptions,
+  transition,
 } from "@pgcanon/kernel";
 import { antiTodoGraph } from "../graph/index.js";
 import type {
   CreatedInvitationValue,
-  InvitationAcceptConstraint,
   InvitationAcceptGuard,
-  MemberMutationConstraint,
   MemberMutationGuard,
   TenantRole,
 } from "../port.js";
@@ -60,41 +57,32 @@ const createTenantSchema: StandardSchemaV1<CreateTenantInput> = {
   },
 };
 
-export const createTenantTransition = definerTransition<
-  CreateTenantInput,
-  {
-    readonly tenantId: typeof codecs.uuid;
-    readonly name: typeof codecs.text;
-    readonly ownerCount: typeof codecs.integer;
-    readonly createdAt: typeof codecs.timestamptz;
-  },
-  never,
-  "DuplicateTenantId",
-  readonly ["user"]
->(antiTodoGraph, {
-  name: "w0.create_tenant",
-  scopes: ["user"],
-  touchesTables: ["tenants", "tenant_members"],
-  inputSchema: createTenantSchema,
-  output: outputShape({
-    tenantId: codecs.uuid,
-    name: codecs.text,
-    ownerCount: codecs.integer,
-    createdAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const createTenantTransition = transition(antiTodoGraph, "w0.create_tenant")
+  .scopes("user")
+  .touchesTables("tenants", "tenant_members")
+  .input(createTenantSchema)
+  .output(
+    outputShape({
+      tenantId: codecs.uuid,
+      name: codecs.text,
+      ownerCount: codecs.integer,
+      createdAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     tenants_pkey: "DuplicateTenantId",
-  },
-  functionName: "app.create_tenant",
-  argTypes: ["text", "uuid"],
-  args: ({ input }) => [input.name, input.tenantId ?? null],
-  selectColumns: [
-    { sqlExpr: "tenant_id::text", alias: "tenantId" },
-    { sqlExpr: "name", alias: "name" },
-    { sqlExpr: "owner_count::text", alias: "ownerCount" },
-    { sqlExpr: "created_at", alias: "createdAt" },
-  ],
-});
+  })
+  .definer({
+    functionName: "app.create_tenant",
+    argTypes: ["text", "uuid"],
+    args: ({ input }) => [input.name, input.tenantId ?? null],
+    selectColumns: [
+      { sqlExpr: "tenant_id::text", alias: "tenantId" },
+      { sqlExpr: "name", alias: "name" },
+      { sqlExpr: "owner_count::text", alias: "ownerCount" },
+      { sqlExpr: "created_at", alias: "createdAt" },
+    ],
+  });
 
 // ---------------------------------------------------------------------------
 // W1 — Demote / Change Member Role & Remove Member (`sqlTransition` + Anchor Pre-Lock)
@@ -104,41 +92,24 @@ export interface ChangeMemberRoleInput {
   readonly newRole: TenantRole;
 }
 
-export const changeMemberRoleTransition = sqlTransition<
-  ChangeMemberRoleInput,
-  {
-    readonly tenantId: typeof codecs.uuid;
-    readonly targetUserId: typeof codecs.uuid;
-    readonly previousRole: typeof roleCodec;
-    readonly newRole: typeof roleCodec;
-  },
-  MemberMutationGuard,
-  MemberMutationConstraint,
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w1.change_member_role",
-  scopes: ["tenant"],
-  requiredRoles: ["owner"],
-  touchesTables: ["tenant_members"],
-  output: outputShape({
-    tenantId: codecs.uuid,
-    targetUserId: codecs.uuid,
-    previousRole: roleCodec,
-    newRole: roleCodec,
-  }),
-  onConstraint: {
+export const changeMemberRoleTransition = transition(antiTodoGraph, "w1.change_member_role")
+  .scopes("tenant")
+  .requiredRoles("owner")
+  .touchesTables("tenant_members")
+  .input<ChangeMemberRoleInput>()
+  .guards<MemberMutationGuard>()
+  .output(
+    outputShape({
+      tenantId: codecs.uuid,
+      targetUserId: codecs.uuid,
+      previousRole: roleCodec,
+      newRole: roleCodec,
+    }),
+  )
+  .onConstraint({
     tenants_last_owner: "LastOwnerViolation",
-  },
-  locks: ({ runtime }) => [
-    {
-      kind: "scopeLock",
-      table: "tenants",
-      where: { id: runtime.tenantId },
-      strength: "FOR NO KEY UPDATE",
-      assertExactlyOne: true,
-    },
-  ],
-  evaluateCan: async ({ read, runtime, actorRole, target }) => {
+  })
+  .evaluateCan(async ({ read, runtime, actorRole, target }) => {
     if (actorRole !== "owner") {
       return { allowed: false, reason: { kind: "Forbidden" } };
     }
@@ -168,384 +139,377 @@ export const changeMemberRoleTransition = sqlTransition<
       return { allowed: false, reason: { kind: "GuardFailed", guard: "lastOwner" } };
     }
     return { allowed: true };
-  },
-  execute: async ({ runtime, input, queryCte }) => {
-    const tenantId = runtime.tenantId ?? "";
-    const actorUserId = runtime.userId ?? "";
-    const rows = await queryCte(
-      "w1.change_member_role",
-      [
-        {
-          name: "tenant_anchor",
-          readsTables: ["tenants"],
-          sql: "SELECT id, owner_count FROM public.tenants WHERE id = $1::uuid",
-          params: [{ value: tenantId, pgType: "uuid" }],
-        },
-        {
-          name: "actor_row",
-          readsTables: ["tenant_members"],
-          sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: actorUserId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "target_member",
-          readsTables: ["tenant_members"],
-          locksTable: "tenant_members",
-          sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR NO KEY UPDATE",
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: input.targetUserId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "guard_eval",
-          readsTables: [],
-          sql: `SELECT CASE
-            WHEN (SELECT role FROM actor_row) IS DISTINCT FROM 'owner' THEN 'forbidden'
-            WHEN NOT EXISTS (SELECT 1 FROM target_member) THEN 'not_found'
-            WHEN (SELECT role FROM target_member) = $1::text THEN 'same_role'
-            WHEN (SELECT role FROM target_member) = 'owner'
-                 AND $1::text <> 'owner'
-                 AND (SELECT owner_count FROM tenant_anchor) - 1 < 1 THEN 'last_owner'
-            ELSE 'applied'
-          END AS outcome`,
-          params: [{ value: input.newRole, pgType: "text" }],
-        },
-        {
-          name: "updated_member",
-          writesTable: "tenant_members",
-          readsTables: [],
-          hasReturning: true,
-          sql: `UPDATE public.tenant_members tm
-            SET role = $1::text
-           FROM guard_eval g
-          WHERE g.outcome = 'applied'
-            AND tm.tenant_id = $2::uuid
-            AND tm.user_id = $3::uuid
-          RETURNING OLD.role AS previous_role, NEW.role AS new_role`,
-          params: [
-            { value: input.newRole, pgType: "text" },
-            { value: tenantId, pgType: "uuid" },
-            { value: input.targetUserId, pgType: "uuid" },
-          ],
-        },
-      ],
-      "SELECT g.outcome, u.previous_role, u.new_role FROM guard_eval g LEFT JOIN updated_member u ON true",
-    );
-
-    const row = rows[0];
-    if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
-    switch (row["outcome"]) {
-      case "forbidden":
-        return { kind: "rejected", reason: { kind: "Forbidden" } };
-      case "not_found":
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-      case "same_role":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "sameRole" } };
-      case "last_owner":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "lastOwner" } };
-      case "applied":
-        return {
-          kind: "applied",
-          value: {
-            tenantId,
-            targetUserId: input.targetUserId,
-            previousRole: roleCodec.decode(row["previous_role"] ?? ""),
-            newRole: roleCodec.decode(row["new_role"] ?? ""),
+  })
+  .sql({
+    locks: ({ runtime }) => [
+      {
+        kind: "scopeLock",
+        table: "tenants",
+        where: { id: runtime.tenantId },
+        strength: "FOR NO KEY UPDATE",
+        assertExactlyOne: true,
+      },
+    ],
+    execute: async ({ runtime, input, queryCte }) => {
+      const tenantId = runtime.tenantId ?? "";
+      const actorUserId = runtime.userId ?? "";
+      const rows = await queryCte(
+        "w1.change_member_role",
+        [
+          {
+            name: "tenant_anchor",
+            readsTables: ["tenants"],
+            sql: "SELECT id, owner_count FROM public.tenants WHERE id = $1::uuid",
+            params: [{ value: tenantId, pgType: "uuid" }],
           },
-        };
-      default:
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-    }
-  },
-});
+          {
+            name: "actor_row",
+            readsTables: ["tenant_members"],
+            sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: actorUserId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "target_member",
+            readsTables: ["tenant_members"],
+            locksTable: "tenant_members",
+            sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR NO KEY UPDATE",
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: input.targetUserId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "guard_eval",
+            readsTables: [],
+            sql: `SELECT CASE
+              WHEN (SELECT role FROM actor_row) IS DISTINCT FROM 'owner' THEN 'forbidden'
+              WHEN NOT EXISTS (SELECT 1 FROM target_member) THEN 'not_found'
+              WHEN (SELECT role FROM target_member) = $1::text THEN 'same_role'
+              WHEN (SELECT role FROM target_member) = 'owner'
+                   AND $1::text <> 'owner'
+                   AND (SELECT owner_count FROM tenant_anchor) - 1 < 1 THEN 'last_owner'
+              ELSE 'applied'
+            END AS outcome`,
+            params: [{ value: input.newRole, pgType: "text" }],
+          },
+          {
+            name: "updated_member",
+            writesTable: "tenant_members",
+            readsTables: [],
+            hasReturning: true,
+            sql: `UPDATE public.tenant_members tm
+              SET role = $1::text
+             FROM guard_eval g
+            WHERE g.outcome = 'applied'
+              AND tm.tenant_id = $2::uuid
+              AND tm.user_id = $3::uuid
+            RETURNING OLD.role AS previous_role, NEW.role AS new_role`,
+            params: [
+              { value: input.newRole, pgType: "text" },
+              { value: tenantId, pgType: "uuid" },
+              { value: input.targetUserId, pgType: "uuid" },
+            ],
+          },
+        ],
+        "SELECT g.outcome, u.previous_role, u.new_role FROM guard_eval g LEFT JOIN updated_member u ON true",
+      );
 
-export const removeMemberTransition = sqlTransition<
-  { readonly targetUserId: string },
-  {
-    readonly tenantId: typeof codecs.uuid;
-    readonly targetUserId: typeof codecs.uuid;
-    readonly previousRole: typeof roleCodec;
-  },
-  MemberMutationGuard,
-  MemberMutationConstraint,
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w1.remove_member",
-  scopes: ["tenant"],
-  requiredRoles: ["owner"],
-  touchesTables: ["tenant_members"],
-  output: outputShape({
-    tenantId: codecs.uuid,
-    targetUserId: codecs.uuid,
-    previousRole: roleCodec,
-  }),
-  onConstraint: {
-    tenants_last_owner: "LastOwnerViolation",
-  },
-  locks: ({ runtime }) => [
-    {
-      kind: "scopeLock",
-      table: "tenants",
-      where: { id: runtime.tenantId },
-      strength: "FOR NO KEY UPDATE",
-      assertExactlyOne: true,
+      const row = rows[0];
+      if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
+      switch (row["outcome"]) {
+        case "forbidden":
+          return { kind: "rejected", reason: { kind: "Forbidden" } };
+        case "not_found":
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+        case "same_role":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "sameRole" } };
+        case "last_owner":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "lastOwner" } };
+        case "applied":
+          return {
+            kind: "applied",
+            value: {
+              tenantId,
+              targetUserId: input.targetUserId,
+              previousRole: roleCodec.decode(row["previous_role"] ?? ""),
+              newRole: roleCodec.decode(row["new_role"] ?? ""),
+            },
+          };
+        default:
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
     },
-  ],
-  execute: async ({ runtime, input, queryCte }) => {
-    const tenantId = runtime.tenantId ?? "";
-    const actorUserId = runtime.userId ?? "";
-    const rows = await queryCte(
-      "w1.remove_member",
-      [
-        {
-          name: "tenant_anchor",
-          readsTables: ["tenants"],
-          sql: "SELECT id, owner_count FROM public.tenants WHERE id = $1::uuid",
-          params: [{ value: tenantId, pgType: "uuid" }],
-        },
-        {
-          name: "actor_row",
-          readsTables: ["tenant_members"],
-          sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: actorUserId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "target_member",
-          readsTables: ["tenant_members"],
-          locksTable: "tenant_members",
-          sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR UPDATE",
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: input.targetUserId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "guard_eval",
-          readsTables: [],
-          sql: `SELECT CASE
-            WHEN (SELECT role FROM actor_row) IS DISTINCT FROM 'owner' THEN 'forbidden'
-            WHEN NOT EXISTS (SELECT 1 FROM target_member) THEN 'not_found'
-            WHEN (SELECT role FROM target_member) = 'owner'
-                 AND (SELECT owner_count FROM tenant_anchor) - 1 < 1 THEN 'last_owner'
-            ELSE 'applied'
-          END AS outcome`,
-        },
-        {
-          name: "deleted_member",
-          writesTable: "tenant_members",
-          readsTables: [],
-          hasReturning: true,
-          sql: `DELETE FROM public.tenant_members tm
-           USING guard_eval g
-           WHERE g.outcome = 'applied'
-             AND tm.tenant_id = $1::uuid
-             AND tm.user_id = $2::uuid
-          RETURNING OLD.role AS previous_role`,
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: input.targetUserId, pgType: "uuid" },
-          ],
-        },
-      ],
-      "SELECT g.outcome, d.previous_role FROM guard_eval g LEFT JOIN deleted_member d ON true",
-    );
+  });
 
-    const row = rows[0];
-    if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
-    switch (row["outcome"]) {
-      case "forbidden":
-        return { kind: "rejected", reason: { kind: "Forbidden" } };
-      case "not_found":
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-      case "last_owner":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "lastOwner" } };
-      case "applied":
-        return {
-          kind: "applied",
-          value: {
-            tenantId,
-            targetUserId: input.targetUserId,
-            previousRole: roleCodec.decode(row["previous_role"] ?? ""),
+export const removeMemberTransition = transition(antiTodoGraph, "w1.remove_member")
+  .scopes("tenant")
+  .requiredRoles("owner")
+  .touchesTables("tenant_members")
+  .input<{ readonly targetUserId: string }>()
+  .guards<MemberMutationGuard>()
+  .output(
+    outputShape({
+      tenantId: codecs.uuid,
+      targetUserId: codecs.uuid,
+      previousRole: roleCodec,
+    }),
+  )
+  .onConstraint({
+    tenants_last_owner: "LastOwnerViolation",
+  })
+  .sql({
+    locks: ({ runtime }) => [
+      {
+        kind: "scopeLock",
+        table: "tenants",
+        where: { id: runtime.tenantId },
+        strength: "FOR NO KEY UPDATE",
+        assertExactlyOne: true,
+      },
+    ],
+    execute: async ({ runtime, input, queryCte }) => {
+      const tenantId = runtime.tenantId ?? "";
+      const actorUserId = runtime.userId ?? "";
+      const rows = await queryCte(
+        "w1.remove_member",
+        [
+          {
+            name: "tenant_anchor",
+            readsTables: ["tenants"],
+            sql: "SELECT id, owner_count FROM public.tenants WHERE id = $1::uuid",
+            params: [{ value: tenantId, pgType: "uuid" }],
           },
-        };
-      default:
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-    }
-  },
-});
+          {
+            name: "actor_row",
+            readsTables: ["tenant_members"],
+            sql: "SELECT role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: actorUserId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "target_member",
+            readsTables: ["tenant_members"],
+            locksTable: "tenant_members",
+            sql: "SELECT tenant_id, user_id, role FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid FOR UPDATE",
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: input.targetUserId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "guard_eval",
+            readsTables: [],
+            sql: `SELECT CASE
+              WHEN (SELECT role FROM actor_row) IS DISTINCT FROM 'owner' THEN 'forbidden'
+              WHEN NOT EXISTS (SELECT 1 FROM target_member) THEN 'not_found'
+              WHEN (SELECT role FROM target_member) = 'owner'
+                   AND (SELECT owner_count FROM tenant_anchor) - 1 < 1 THEN 'last_owner'
+              ELSE 'applied'
+            END AS outcome`,
+          },
+          {
+            name: "deleted_member",
+            writesTable: "tenant_members",
+            readsTables: [],
+            hasReturning: true,
+            sql: `DELETE FROM public.tenant_members tm
+             USING guard_eval g
+             WHERE g.outcome = 'applied'
+               AND tm.tenant_id = $1::uuid
+               AND tm.user_id = $2::uuid
+            RETURNING OLD.role AS previous_role`,
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: input.targetUserId, pgType: "uuid" },
+            ],
+          },
+        ],
+        "SELECT g.outcome, d.previous_role FROM guard_eval g LEFT JOIN deleted_member d ON true",
+      );
+
+      const row = rows[0];
+      if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
+      switch (row["outcome"]) {
+        case "forbidden":
+          return { kind: "rejected", reason: { kind: "Forbidden" } };
+        case "not_found":
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+        case "last_owner":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "lastOwner" } };
+        case "applied":
+          return {
+            kind: "applied",
+            value: {
+              tenantId,
+              targetUserId: input.targetUserId,
+              previousRole: roleCodec.decode(row["previous_role"] ?? ""),
+            },
+          };
+        default:
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
+    },
+  });
 
 // ---------------------------------------------------------------------------
 // W2 — Accept Invitation (`preview` + `apply` from 1 Spec, ZERO RETURNING on sink!)
 // ---------------------------------------------------------------------------
-export const acceptInvitationTransition = sqlTransition<
-  Record<string, never>,
-  {
-    readonly tenantId: typeof codecs.uuid;
-    readonly tenantName: typeof codecs.text;
-    readonly invitationId: typeof codecs.uuid;
-    readonly userId: typeof codecs.uuid;
-    readonly role: typeof roleCodec;
-    readonly acceptedAt: typeof codecs.timestamptz;
-    readonly preview: typeof codecs.boolean;
-  },
-  InvitationAcceptGuard,
-  InvitationAcceptConstraint,
-  readonly ["invite"]
->(antiTodoGraph, {
-  name: "w2.accept_invitation",
-  scopes: ["invite"],
-  touchesTables: ["tenant_invitations", "tenant_members", "outbox_messages"],
-  output: outputShape({
-    tenantId: codecs.uuid,
-    tenantName: codecs.text,
-    invitationId: codecs.uuid,
-    userId: codecs.uuid,
-    role: roleCodec,
-    acceptedAt: codecs.timestamptz,
-    preview: codecs.boolean,
-  }),
-  onConstraint: {
+export const acceptInvitationTransition = transition(antiTodoGraph, "w2.accept_invitation")
+  .scopes("invite")
+  .touchesTables("tenant_invitations", "tenant_members", "outbox_messages")
+  .guards<InvitationAcceptGuard>()
+  .output(
+    outputShape({
+      tenantId: codecs.uuid,
+      tenantName: codecs.text,
+      invitationId: codecs.uuid,
+      userId: codecs.uuid,
+      role: roleCodec,
+      acceptedAt: codecs.timestamptz,
+      preview: codecs.boolean,
+    }),
+  )
+  .onConstraint({
     tenant_members_pkey: "AlreadyMember",
     tenant_invitations_state_machine: "InvalidInvitationState",
-  },
-  locks: ({ runtime }) => [
-    {
-      kind: "scopeLock",
-      table: "tenant_invitations",
-      where: { id: runtime.inviteId },
-      strength: "FOR NO KEY UPDATE",
-      assertExactlyOne: false,
-    },
-  ],
-  execute: async ({ runtime, preview: isPreview, queryCte }) => {
-    const tenantId = runtime.tenantId ?? "";
-    const invitationId = runtime.inviteId ?? "";
-    const userId = runtime.userId ?? "";
+  })
+  .sql({
+    locks: ({ runtime }) => [
+      {
+        kind: "scopeLock",
+        table: "tenant_invitations",
+        where: { id: runtime.inviteId },
+        strength: "FOR NO KEY UPDATE",
+        assertExactlyOne: false,
+      },
+    ],
+    execute: async ({ runtime, preview: isPreview, queryCte }) => {
+      const tenantId = runtime.tenantId ?? "";
+      const invitationId = runtime.inviteId ?? "";
+      const userId = runtime.userId ?? "";
 
-    const rows = await queryCte(
-      "w2.accept_invitation",
-      [
-        {
-          name: "target_invitation",
-          readsTables: ["tenant_invitations", "tenants"],
-          sql: `SELECT ti.tenant_id, ti.id, ti.role, ti.status, ti.expires_at, t.name AS tenant_name
-                  FROM public.tenant_invitations ti
-                  INNER JOIN public.tenants t ON t.id = ti.tenant_id
-                 WHERE ti.tenant_id = $1::uuid AND ti.id = $2::uuid`,
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: invitationId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "existing_member",
-          readsTables: ["tenant_members"],
-          sql: "SELECT 1 AS present FROM public.tenant_members tm WHERE tm.tenant_id = $1::uuid AND tm.user_id = $2::uuid",
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: userId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "guard_eval",
-          readsTables: [],
-          sql: `SELECT CASE
-            WHEN NOT EXISTS (SELECT 1 FROM target_invitation) THEN 'not_found'
-            WHEN (SELECT status FROM target_invitation) = 'accepted' THEN 'already_accepted'
-            WHEN (SELECT status FROM target_invitation) = 'revoked' THEN 'revoked'
-            WHEN (SELECT expires_at FROM target_invitation) <= pg_catalog.now() THEN 'expired'
-            WHEN EXISTS (SELECT 1 FROM existing_member) THEN 'already_member'
-            ELSE 'applied'
-          END AS outcome,
-          (SELECT tenant_name FROM target_invitation) AS tenant_name,
-          (SELECT role FROM target_invitation) AS role`,
-        },
-        {
-          name: "accepted_invitation",
-          writesTable: "tenant_invitations",
-          readsTables: [],
-          hasReturning: true,
-          sql: `UPDATE public.tenant_invitations ti
-             SET status = 'accepted', accepted_at = pg_catalog.now()
-            FROM guard_eval g
-           WHERE g.outcome = 'applied'
-             AND ti.tenant_id = $1::uuid
-             AND ti.id = $2::uuid
-          RETURNING ti.tenant_id, ti.id, ti.role, app.canonical_instant(NEW.accepted_at) AS accepted_at`,
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: invitationId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "inserted_member",
-          writesTable: "tenant_members",
-          readsTables: [],
-          hasReturning: true,
-          sql: `INSERT INTO public.tenant_members (tenant_id, user_id, role)
-          SELECT ai.tenant_id, $1::uuid, ai.role FROM accepted_invitation ai
-          RETURNING tenant_id, user_id, role`,
-          params: [{ value: userId, pgType: "uuid" }],
-        },
-        {
-          name: "emit_outbox",
-          writesTable: "outbox_messages",
-          readsTables: [],
-          hasReturning: false, // ZERO RETURNING on sink!
-          sql: `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
-          SELECT im.tenant_id,
-                 'tenant.invitation.accepted'::text,
-                 pg_catalog.jsonb_build_object(
-                   'tenantId', im.tenant_id::text,
-                   'invitationId', $1::uuid::text,
-                   'userId', im.user_id::text,
-                   'role', im.role
-                 )
-            FROM inserted_member im`,
-          params: [{ value: invitationId, pgType: "uuid" }],
-        },
-      ],
-      "SELECT g.outcome, g.tenant_name, g.role, ai.accepted_at FROM guard_eval g LEFT JOIN accepted_invitation ai ON true",
-    );
-
-    const row = rows[0];
-    if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
-    switch (row["outcome"]) {
-      case "not_found":
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-      case "already_accepted":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "alreadyAccepted" } };
-      case "revoked":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "revoked" } };
-      case "expired":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "expired" } };
-      case "already_member":
-        return { kind: "rejected", reason: { kind: "GuardFailed", guard: "alreadyMember" } };
-      case "applied":
-        return {
-          kind: "applied",
-          value: {
-            tenantId,
-            tenantName: row["tenant_name"] ?? "",
-            invitationId,
-            userId,
-            role: roleCodec.decode(row["role"] ?? ""),
-            acceptedAt: codecs.timestamptz.decode(row["accepted_at"] ?? ""),
-            preview: isPreview,
+      const rows = await queryCte(
+        "w2.accept_invitation",
+        [
+          {
+            name: "target_invitation",
+            readsTables: ["tenant_invitations", "tenants"],
+            sql: `SELECT ti.tenant_id, ti.id, ti.role, ti.status, ti.expires_at, t.name AS tenant_name
+                    FROM public.tenant_invitations ti
+                    INNER JOIN public.tenants t ON t.id = ti.tenant_id
+                   WHERE ti.tenant_id = $1::uuid AND ti.id = $2::uuid`,
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: invitationId, pgType: "uuid" },
+            ],
           },
-        };
-      default:
-        return { kind: "rejected", reason: { kind: "NotFound" } };
-    }
-  },
-});
+          {
+            name: "existing_member",
+            readsTables: ["tenant_members"],
+            sql: "SELECT 1 AS present FROM public.tenant_members tm WHERE tm.tenant_id = $1::uuid AND tm.user_id = $2::uuid",
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: userId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "guard_eval",
+            readsTables: [],
+            sql: `SELECT CASE
+              WHEN NOT EXISTS (SELECT 1 FROM target_invitation) THEN 'not_found'
+              WHEN (SELECT status FROM target_invitation) = 'accepted' THEN 'already_accepted'
+              WHEN (SELECT status FROM target_invitation) = 'revoked' THEN 'revoked'
+              WHEN (SELECT expires_at FROM target_invitation) <= pg_catalog.now() THEN 'expired'
+              WHEN EXISTS (SELECT 1 FROM existing_member) THEN 'already_member'
+              ELSE 'applied'
+            END AS outcome,
+            (SELECT tenant_name FROM target_invitation) AS tenant_name,
+            (SELECT role FROM target_invitation) AS role`,
+          },
+          {
+            name: "accepted_invitation",
+            writesTable: "tenant_invitations",
+            readsTables: [],
+            hasReturning: true,
+            sql: `UPDATE public.tenant_invitations ti
+               SET status = 'accepted', accepted_at = pg_catalog.now()
+              FROM guard_eval g
+             WHERE g.outcome = 'applied'
+               AND ti.tenant_id = $1::uuid
+               AND ti.id = $2::uuid
+            RETURNING ti.tenant_id, ti.id, ti.role, app.canonical_instant(NEW.accepted_at) AS accepted_at`,
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: invitationId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "inserted_member",
+            writesTable: "tenant_members",
+            readsTables: [],
+            hasReturning: true,
+            sql: `INSERT INTO public.tenant_members (tenant_id, user_id, role)
+            SELECT ai.tenant_id, $1::uuid, ai.role FROM accepted_invitation ai
+            RETURNING tenant_id, user_id, role`,
+            params: [{ value: userId, pgType: "uuid" }],
+          },
+          {
+            name: "emit_outbox",
+            writesTable: "outbox_messages",
+            readsTables: [],
+            hasReturning: false, // ZERO RETURNING on sink!
+            sql: `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
+            SELECT im.tenant_id,
+                   'tenant.invitation.accepted'::text,
+                   pg_catalog.jsonb_build_object(
+                     'tenantId', im.tenant_id::text,
+                     'invitationId', $1::uuid::text,
+                     'userId', im.user_id::text,
+                     'role', im.role
+                   )
+              FROM inserted_member im`,
+            params: [{ value: invitationId, pgType: "uuid" }],
+          },
+        ],
+        "SELECT g.outcome, g.tenant_name, g.role, ai.accepted_at FROM guard_eval g LEFT JOIN accepted_invitation ai ON true",
+      );
+
+      const row = rows[0];
+      if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
+      switch (row["outcome"]) {
+        case "not_found":
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+        case "already_accepted":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "alreadyAccepted" } };
+        case "revoked":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "revoked" } };
+        case "expired":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "expired" } };
+        case "already_member":
+          return { kind: "rejected", reason: { kind: "GuardFailed", guard: "alreadyMember" } };
+        case "applied":
+          return {
+            kind: "applied",
+            value: {
+              tenantId,
+              tenantName: row["tenant_name"] ?? "",
+              invitationId,
+              userId,
+              role: roleCodec.decode(row["role"] ?? ""),
+              acceptedAt: codecs.timestamptz.decode(row["accepted_at"] ?? ""),
+              preview: isPreview,
+            },
+          };
+        default:
+          return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
+    },
+  });
 
 export interface CreateInvitationInput {
   readonly email: string;
@@ -554,81 +518,72 @@ export interface CreateInvitationInput {
   readonly expiresAt: PgInstant;
 }
 
-export const createInvitationTransition = sqlTransition<
-  CreateInvitationInput,
-  {
-    readonly tenantId: typeof codecs.uuid;
-    readonly invitationId: typeof codecs.uuid;
-    readonly email: typeof codecs.text;
-    readonly role: typeof roleCodec;
-    readonly expiresAt: typeof codecs.timestamptz;
-  },
-  never,
-  "DuplicateToken",
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w2.create_invitation",
-  scopes: ["tenant"],
-  requiredRoles: ["owner"],
-  touchesTables: ["tenant_invitations"],
-  output: outputShape({
-    tenantId: codecs.uuid,
-    invitationId: codecs.uuid,
-    email: codecs.text,
-    role: roleCodec,
-    expiresAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const createInvitationTransition = transition(antiTodoGraph, "w2.create_invitation")
+  .scopes("tenant")
+  .requiredRoles("owner")
+  .touchesTables("tenant_invitations")
+  .input<CreateInvitationInput>()
+  .output(
+    outputShape({
+      tenantId: codecs.uuid,
+      invitationId: codecs.uuid,
+      email: codecs.text,
+      role: roleCodec,
+      expiresAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     tenant_invitations_tenant_token_unique: "DuplicateToken",
-  },
-  execute: async ({ runtime, input, queryCte }) => {
-    const normalizedEmail = input.email.trim().toLowerCase();
-    if (normalizedEmail === "" || input.token.trim() === "") {
+  })
+  .sql({
+    execute: async ({ runtime, input, queryCte }) => {
+      const normalizedEmail = input.email.trim().toLowerCase();
+      if (normalizedEmail === "" || input.token.trim() === "") {
+        return {
+          kind: "rejected",
+          reason: {
+            kind: "InvalidInput",
+            issues: [{ path: ["email"], message: "email and token must be non-empty" }],
+          },
+        };
+      }
+      const rows = await queryCte(
+        "w2.create_invitation",
+        [
+          {
+            name: "inserted_invitation",
+            writesTable: "tenant_invitations",
+            readsTables: [],
+            hasReturning: true,
+            sql: `INSERT INTO public.tenant_invitations (tenant_id, token_hash, email, role, expires_at, created_by)
+                  VALUES ($1::uuid, app.sha256_hex($2::text), $3::text, $4::text, $5::timestamptz, $6::uuid)
+                  RETURNING tenant_id::text AS tenant_id, id::text AS id, email, role, app.canonical_instant(expires_at) AS expires_at`,
+            params: [
+              { value: runtime.tenantId ?? "", pgType: "uuid" },
+              { value: input.token, pgType: "text", sensitive: true },
+              { value: normalizedEmail, pgType: "text", sensitive: true },
+              { value: input.role, pgType: "text" },
+              { value: input.expiresAt, pgType: "timestamptz" },
+              { value: runtime.userId ?? "", pgType: "uuid" },
+            ],
+          },
+        ],
+        "SELECT tenant_id, id, email, role, expires_at FROM inserted_invitation",
+      );
+      const row = rows[0];
+      if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
       return {
-        kind: "rejected",
-        reason: {
-          kind: "InvalidInput",
-          issues: [{ path: ["email"], message: "email and token must be non-empty" }],
-        },
+        kind: "applied",
+        value: {
+          tenantId: row["tenant_id"] ?? "",
+          invitationId: row["id"] ?? "",
+          email: row["email"] ?? "",
+          role: roleCodec.decode(row["role"] ?? ""),
+          expiresAt: codecs.timestamptz.decode(row["expires_at"] ?? ""),
+        } satisfies CreatedInvitationValue,
       };
-    }
-    const rows = await queryCte(
-      "w2.create_invitation",
-      [
-        {
-          name: "inserted_invitation",
-          writesTable: "tenant_invitations",
-          readsTables: [],
-          hasReturning: true,
-          sql: `INSERT INTO public.tenant_invitations (tenant_id, token_hash, email, role, expires_at, created_by)
-                VALUES ($1::uuid, app.sha256_hex($2::text), $3::text, $4::text, $5::timestamptz, $6::uuid)
-                RETURNING tenant_id::text AS tenant_id, id::text AS id, email, role, app.canonical_instant(expires_at) AS expires_at`,
-          params: [
-            { value: runtime.tenantId ?? "", pgType: "uuid" },
-            { value: input.token, pgType: "text", sensitive: true },
-            { value: normalizedEmail, pgType: "text", sensitive: true },
-            { value: input.role, pgType: "text" },
-            { value: input.expiresAt, pgType: "timestamptz" },
-            { value: runtime.userId ?? "", pgType: "uuid" },
-          ],
-        },
-      ],
-      "SELECT tenant_id, id, email, role, expires_at FROM inserted_invitation",
-    );
-    const row = rows[0];
-    if (row === undefined) return { kind: "rejected", reason: { kind: "NotFound" } };
-    return {
-      kind: "applied",
-      value: {
-        tenantId: row["tenant_id"] ?? "",
-        invitationId: row["id"] ?? "",
-        email: row["email"] ?? "",
-        role: roleCodec.decode(row["role"] ?? ""),
-        expiresAt: codecs.timestamptz.decode(row["expires_at"] ?? ""),
-      } satisfies CreatedInvitationValue,
-    };
-  },
-});
+    },
+  });
 
 // Convenience port-shaped runners for W0–W2
 export async function runW0Transition(

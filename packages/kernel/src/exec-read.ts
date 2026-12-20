@@ -37,6 +37,7 @@ import type {
   Projection,
   ProjectionCardinality,
   ProjectionStrategy,
+  ScopeRuntimeContext,
 } from "./types/projection-types.js";
 import { validateStandardSchema } from "./types/standard-schema.js";
 import type { ReadFailure, ReadResult, RoundTripMetrics, ValidationIssue } from "./types.js";
@@ -517,6 +518,72 @@ async function runWithReadRetries<TValue>(
     reason: { kind: "Contended", code: "40001" },
     metrics: { envelopeRoundTrips, bodyRoundTrips },
   };
+}
+
+export interface RunProjectionOnConnOptions {
+  readonly strategy?: ProjectionStrategy | undefined;
+  readonly runtimeContext?: ScopeRuntimeContext | undefined;
+  readonly onBodyQuery?: (() => void) | undefined;
+  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+}
+
+/**
+ * Executes a `Projection` on an active scoped transaction connection without
+ * issuing `BEGIN`/`COMMIT` or `enter_*`. Shares the transaction's snapshot and
+ * locks, validates scope + `allowedScopes` + Standard Schema input, supports
+ * both `lateral` and `batched` plans, counts body round-trips accurately, and
+ * emits redacted `phase: "body"` traces. Returns `null` when a `cardinality: "one"`
+ * projection matches zero rows.
+ */
+export async function runProjectionOnConn<
+  TParams,
+  TOutput,
+  TWire,
+  TCard extends ProjectionCardinality,
+>(
+  conn: PgConnection,
+  projection: Projection<TParams, TOutput, TWire, TCard>,
+  scope: AnyScope,
+  params: TParams,
+  options?: RunProjectionOnConnOptions,
+): Promise<TCard extends "one" ? TOutput | null : TOutput> {
+  const validScope = assertValidScope(scope);
+  if (!projection.allowedScopes.includes(validScope.kind)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_SCOPE_NOT_ALLOWED",
+      `Projection "${projection.name}" allows scopes [${projection.allowedScopes.join(", ")}], received "${validScope.kind}"`,
+    );
+  }
+
+  let validatedParams = params;
+  if (projection.inputSchema !== undefined) {
+    const check = await validateStandardSchema(projection.inputSchema, params);
+    if (!check.ok) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_PROJECTION_INPUT",
+        `Projection "${projection.name}" input validation failed: ${check.issues.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`).join("; ")}`,
+      );
+    }
+    validatedParams = check.value;
+  }
+
+  const strategy = options?.strategy ?? projection.defaultStrategy;
+  const plan = projection.compile(validScope, validatedParams, {
+    strategy,
+    runtimeContext: options?.runtimeContext,
+  });
+  const onBody = options?.onBodyQuery ?? (() => {});
+  const bodyTrace =
+    options?.onTrace !== undefined
+      ? (event: ReadTraceEvent): void => {
+          options.onTrace?.({ ...event, phase: event.phase ?? "body" });
+        }
+      : undefined;
+  const decoded = await executeCompiledPlan(conn, plan, onBody, bodyTrace);
+  if (projection.cardinality === "one" && decoded === undefined) {
+    return null as TCard extends "one" ? TOutput | null : TOutput;
+  }
+  return decoded as TCard extends "one" ? TOutput | null : TOutput;
 }
 
 /**

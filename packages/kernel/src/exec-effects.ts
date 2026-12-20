@@ -5,9 +5,15 @@
  * swallowed SQL failure or a zero-row OCC update as `applied`.
  */
 
-import { compileCteStatement, compileEffect, compileLockStatement } from "./compile-write.js";
+import {
+  compileCteStatement,
+  compileEffect,
+  compileLockStatement,
+  createEffectBuilders,
+} from "./compile-write.js";
 import type { PgConnection, PgQueryResult } from "./driver.js";
 import { PgCanonInvariantError } from "./errors.js";
+import { runProjectionOnConn } from "./exec-read.js";
 import { mintUuidV7 } from "./exec-receipts.js";
 import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
 import type {
@@ -157,6 +163,8 @@ export async function executeTransitionBody<
     return lastRows;
   };
 
+  const effects = createEffectBuilders(transition.graph);
+
   const readExec: CanReadExecutor = {
     async query<TRow = Readonly<Record<string, string | null>>>(
       sql: string,
@@ -165,6 +173,14 @@ export async function executeTransitionBody<
       onBodyQuery();
       const res = await tracked.query<TRow>(sql, params);
       return res.rows;
+    },
+    async readProjection(projection, params, opts) {
+      return await runProjectionOnConn(tracked, projection, txCtx.scope, params, {
+        strategy: opts?.strategy,
+        runtimeContext: txCtx.runtime,
+        onBodyQuery,
+        onTrace,
+      });
     },
   };
 
@@ -227,6 +243,7 @@ export async function executeTransitionBody<
         ...txCtx,
         lockedRows,
         preview: mode === "preview",
+        effects,
         queryCte,
         runEffect,
       });
@@ -248,6 +265,7 @@ export async function executeTransitionBody<
         actorRole: txCtx.actorRole,
         now: txCtx.now,
         newId: () => mintUuidV7(),
+        effects,
       });
       if (
         typeof decision === "object" &&

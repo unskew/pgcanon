@@ -7,6 +7,7 @@
 
 import type { AnyExprNode } from "../ast.js";
 import type { CodecObjectShape, OutputShapeSpec, OutputValueOf } from "../codec-shape.js";
+import type { EffectBuilders } from "../compile-write.js";
 import type { AnyScope } from "../scopes.js";
 import type {
   PgInstant,
@@ -17,7 +18,12 @@ import type {
   ValidationIssue,
 } from "../types.js";
 import type { Graph, ScopeKind } from "./graph-types.js";
-import type { ScopeRuntimeContext } from "./projection-types.js";
+import type {
+  Projection,
+  ProjectionCardinality,
+  ProjectionStrategy,
+  ScopeRuntimeContext,
+} from "./projection-types.js";
 import type { StandardSchemaV1 } from "./standard-schema.js";
 
 export type LockStrength =
@@ -228,6 +234,11 @@ export interface CanReadExecutor {
     sql: string,
     params?: readonly unknown[],
   ): Promise<readonly TRow[]>;
+  readProjection<TParams, TOutput, TWire, TCard extends ProjectionCardinality>(
+    projection: Projection<TParams, TOutput, TWire, TCard>,
+    params: TParams,
+    options?: { readonly strategy?: ProjectionStrategy | undefined },
+  ): Promise<TCard extends "one" ? TOutput | null : TOutput>;
 }
 
 /**
@@ -309,6 +320,7 @@ export interface SqlTransitionSpec<
   TGuard extends string,
   TConstraint extends string,
   TScopes extends readonly [ScopeKind, ...ScopeKind[]],
+  TGraph extends Graph = Graph,
 > extends BaseTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> {
   readonly tier: "sql";
   readonly locks?: (ctx: TransitionContext<TInput>) => readonly LockSpec[];
@@ -316,6 +328,7 @@ export interface SqlTransitionSpec<
     ctx: TransitionContext<TInput> & {
       readonly lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[];
       readonly preview: boolean;
+      readonly effects: EffectBuilders<TGraph>;
       readonly queryCte: (
         label: string,
         stages: readonly CteStageSpec[],
@@ -343,6 +356,7 @@ export interface LockedTransitionSpec<
   TGuard extends string,
   TConstraint extends string,
   TScopes extends readonly [ScopeKind, ...ScopeKind[]],
+  TGraph extends Graph = Graph,
 > extends BaseTransitionSpec<TInput, TOutputSpec, TGuard, TConstraint, TScopes> {
   readonly tier: "locked";
   readonly locks: (ctx: TransitionContext<TInput>) => readonly LockSpec[];
@@ -361,8 +375,38 @@ export interface LockedTransitionSpec<
     readonly actorRole?: string | undefined;
     readonly now: PgInstant;
     readonly newId: () => string;
+    readonly effects?: EffectBuilders<TGraph> | undefined;
   }) => DecideOutcome<OutputValueOf<TOutputSpec>, TGuard>;
 }
+
+/**
+ * Author-facing input spec for `lockedTransition`: exposes non-optional typed
+ * `effects: EffectBuilders<TGraph>` while the stored `LockedTransitionSpec`
+ * accepts optional `effects` so zero-DB `dryRunDecide` stays compatible.
+ */
+export type LockedTransitionInputSpec<
+  TInput,
+  TState,
+  TOutputSpec extends OutputShapeSpec,
+  TGuard extends string,
+  TConstraint extends string,
+  TScopes extends readonly [ScopeKind, ...ScopeKind[]],
+  TGraph extends Graph = Graph,
+> = Omit<
+  LockedTransitionSpec<TInput, TState, TOutputSpec, TGuard, TConstraint, TScopes, TGraph>,
+  "tier" | "decide"
+> & {
+  readonly decide: (args: {
+    readonly state: TState;
+    readonly input: TInput;
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly now: PgInstant;
+    readonly newId: () => string;
+    readonly effects: EffectBuilders<TGraph>;
+  }) => DecideOutcome<OutputValueOf<TOutputSpec>, TGuard>;
+};
 
 export interface DefinerTransitionSpec<
   TInput,

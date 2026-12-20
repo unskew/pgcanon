@@ -3,6 +3,9 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
+  "bin": {
+    "pgcanon": "./dist/bin.js"
+  },
   "exports": {
     ".": {
       "pgcanon-source": {
@@ -19,6 +22,14 @@
       },
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
+    },
+    "./cli": {
+      "pgcanon-source": {
+        "types": "./src/cli.ts",
+        "default": "./src/cli.ts"
+      },
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
     }
   },
   "scripts": {

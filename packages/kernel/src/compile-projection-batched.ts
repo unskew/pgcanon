@@ -377,6 +377,29 @@ export function compileBatchedProjection<TOutput>(
     aliases,
   };
 
+  const distinctOnNodes = tree.distinctOn;
+  const hasDistinctOn = distinctOnNodes !== undefined && distinctOnNodes.length > 0;
+  const groupByNodes = tree.groupBy;
+  const hasGroupBy = groupByNodes !== undefined && groupByNodes.length > 0;
+  if (tree.having !== undefined && !hasGroupBy) {
+    throw new PgCanonInvariantError(
+      "PGCANON_HAVING_WITHOUT_GROUP_BY",
+      `Projection "${tree.name}" declares \`having\` without \`groupBy\``,
+    );
+  }
+  if (hasGroupBy) {
+    throw new PgCanonInvariantError(
+      "PGCANON_GROUP_BY_UNSUPPORTED_FEATURE",
+      `Projection "${tree.name}" cannot combine \`groupBy\` with strategy "batched"; use strategy "lateral"`,
+    );
+  }
+  if (hasDistinctOn && tree.orderBy.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_DISTINCT_ON_ORDER_BY",
+      `Projection "${tree.name}" declares \`distinctOn\` without a non-empty \`orderBy\`; PostgreSQL requires ORDER BY to lead with the DISTINCT ON expressions`,
+    );
+  }
+
   // Collect all unique parent join key columns required by `many` child branches.
   const parentKeyCols: string[] = [];
   const manyFields: { readonly key: string; readonly node: ManyFieldNode<SelectShape> }[] = [];
@@ -401,6 +424,18 @@ export function compileBatchedProjection<TOutput>(
     }
   }
 
+  const rootDistinctOnSql = hasDistinctOn
+    ? distinctOnNodes
+        .map((node) =>
+          formatExpr(
+            weaveExprScopes(node, tree.graph, tree.scope, tree.runtimeCtx),
+            ctx,
+            "predicate",
+          ),
+        )
+        .join(", ")
+    : undefined;
+
   const rootScopePred = buildTableScopePredicate(
     tree.graph,
     tree.rootTable,
@@ -424,8 +459,12 @@ export function compileBatchedProjection<TOutput>(
   const rootPred = expr.and(rootScopePred, rootArchPred, wovenReadPolicy, wovenWhere);
   const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, ctx, "predicate") : "true";
   const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
+  const wovenOrderBy = tree.orderBy.map((item) => ({
+    ...item,
+    expr: weaveExprScopes(item.expr, tree.graph, tree.scope, tree.runtimeCtx),
+  }));
   const rootOrderBySql =
-    tree.orderBy.length > 0 ? `ORDER BY ${formatOrderBy(tree.orderBy, ctx)}` : "";
+    wovenOrderBy.length > 0 ? `ORDER BY ${formatOrderBy(wovenOrderBy, ctx)}` : "";
   const effectiveLimit = tree.cardinality === "one" ? 1 : tree.limit;
   const limitSql =
     effectiveLimit !== undefined ? `LIMIT ${params.add(effectiveLimit, "int", false)}` : "";
@@ -451,7 +490,7 @@ export function compileBatchedProjection<TOutput>(
 
   const rootSqlLines = [
     opComment(`${tree.name}.batched.root`),
-    "SELECT",
+    rootDistinctOnSql !== undefined ? `SELECT DISTINCT ON (${rootDistinctOnSql})` : "SELECT",
     `  ${selectClauses.join(",\n  ")}`,
     `FROM ${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`,
     ...rootJoinClauses,

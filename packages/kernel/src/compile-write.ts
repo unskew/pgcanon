@@ -41,6 +41,7 @@ import type {
   InsertEffectNode,
   InsertManyEffectNode,
   LockSpec,
+  ReconcileChildrenEffectNode,
   UpdateEffectNode,
 } from "./types/transition-types.js";
 
@@ -484,6 +485,11 @@ export interface DeleteEffectOptions<TTable extends AnyTableDef> {
   readonly returningOld?: readonly (keyof TTable["columns"] & string)[] | undefined;
 }
 
+export interface ReconcileChildrenEffectOptions {
+  readonly mode?: "three-step" | "merge" | undefined;
+  readonly deferConstraint?: string | undefined;
+}
+
 export interface EffectBuilders<TGraph extends Graph> {
   insert<TTableName extends InsertableTableName<TGraph>>(
     table: TTableName,
@@ -510,6 +516,23 @@ export interface EffectBuilders<TGraph extends Graph> {
     where: TableWhereOf<GraphTablesOf<TGraph>[TTableName]>,
     opts?: DeleteEffectOptions<GraphTablesOf<TGraph>[TTableName]>,
   ): DeleteEffectNode;
+  reconcileChildren<
+    TTableName extends UpdatableTableName<TGraph> & DeletableTableName<TGraph>,
+    TCol extends WritableColumnKey<TGraph, GraphTablesOf<TGraph>[TTableName], TTableName>,
+  >(
+    table: TTableName,
+    spec: {
+      readonly parentKey: TableWhereOf<GraphTablesOf<TGraph>[TTableName]>;
+      readonly idColumn: keyof GraphTablesOf<TGraph>[TTableName]["columns"] & string;
+      readonly columns: readonly TCol[];
+      readonly rows: readonly {
+        readonly id: string | null;
+        readonly values: Pick<RowOf<GraphTablesOf<TGraph>[TTableName]>, TCol>;
+      }[];
+      readonly mode?: "three-step" | "merge" | undefined;
+      readonly deferConstraint?: string | undefined;
+    },
+  ): ReconcileChildrenEffectNode;
 }
 
 /**
@@ -603,6 +626,26 @@ export function createEffectBuilders<TGraph extends Graph>(graph: TGraph): Effec
         where: where as Readonly<Record<string, unknown>>,
         ...(opts?.returning !== undefined ? { returning: opts.returning } : {}),
         ...(opts?.returningOld !== undefined ? { returningOld: opts.returningOld } : {}),
+      };
+    },
+
+    reconcileChildren(table, spec) {
+      const tbl = getTableOrThrow(graph, table);
+      assertWritable(tbl, "update");
+      assertWritable(tbl, "delete");
+      assertNotCounterColumns(graph, tbl, "update", spec.columns);
+      return {
+        kind: "reconcileChildren",
+        table,
+        parentKey: spec.parentKey as Readonly<Record<string, unknown>>,
+        idColumn: spec.idColumn,
+        columns: spec.columns,
+        rows: spec.rows.map((r) => ({
+          id: r.id,
+          values: r.values as Readonly<Record<string, unknown>>,
+        })),
+        ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+        ...(spec.deferConstraint !== undefined ? { deferConstraint: spec.deferConstraint } : {}),
       };
     },
   };

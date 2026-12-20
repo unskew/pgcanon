@@ -56,8 +56,11 @@ export interface ResolvedProjectionTree {
   readonly cardinality: ProjectionCardinality;
   readonly includeArchived: boolean;
   readonly joins: readonly ResolvedJoin[];
+  readonly distinctOn?: readonly AnyExprNode[] | undefined;
   readonly where: AnyExprNode | undefined;
   readonly readPolicy: AnyExprNode | undefined;
+  readonly groupBy?: readonly AnyExprNode[] | undefined;
+  readonly having?: AnyExprNode | undefined;
   readonly orderBy: readonly OrderBySpec[];
   readonly limit: number | undefined;
   readonly shape: SelectShape;
@@ -344,6 +347,17 @@ function decodeJsonShape(shape: SelectShape, raw: unknown, presentGroup = false)
   return out;
 }
 
+function findNestedRelationKind(shape: SelectShape): "many" | "one" | null {
+  for (const field of Object.values(shape)) {
+    if (field.kind === "many" || field.kind === "one") return field.kind;
+    if (field.kind === "group") {
+      const nested = findNestedRelationKind(field.fields);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
 export function compileLateralProjection<TOutput>(
   tree: ResolvedProjectionTree,
   aliases: AliasRegistry,
@@ -355,6 +369,45 @@ export function compileLateralProjection<TOutput>(
     params,
     aliases,
   };
+
+  const distinctOnNodes = tree.distinctOn;
+  const hasDistinctOn = distinctOnNodes !== undefined && distinctOnNodes.length > 0;
+  const groupByNodes = tree.groupBy;
+  const hasGroupBy = groupByNodes !== undefined && groupByNodes.length > 0;
+
+  if (tree.having !== undefined && !hasGroupBy) {
+    throw new PgCanonInvariantError(
+      "PGCANON_HAVING_WITHOUT_GROUP_BY",
+      `Projection "${tree.name}" declares \`having\` without \`groupBy\``,
+    );
+  }
+  if (hasGroupBy) {
+    const nestedRel = findNestedRelationKind(tree.shape);
+    if (nestedRel !== null) {
+      throw new PgCanonInvariantError(
+        "PGCANON_GROUP_BY_UNSUPPORTED_FEATURE",
+        `Projection "${tree.name}" cannot combine \`groupBy\` with nested "${nestedRel}" relation branches`,
+      );
+    }
+  }
+  if (hasDistinctOn && tree.orderBy.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_DISTINCT_ON_ORDER_BY",
+      `Projection "${tree.name}" declares \`distinctOn\` without a non-empty \`orderBy\`; PostgreSQL requires ORDER BY to lead with the DISTINCT ON expressions`,
+    );
+  }
+
+  const rootDistinctOnSql = hasDistinctOn
+    ? distinctOnNodes
+        .map((node) =>
+          formatExpr(
+            weaveExprScopes(node, tree.graph, tree.scope, tree.runtimeCtx),
+            ctx,
+            "predicate",
+          ),
+        )
+        .join(", ")
+    : undefined;
 
   // Root visibility + soft-archive + readPolicy + user where
   const rootScopePred = buildTableScopePredicate(
@@ -380,7 +433,30 @@ export function compileLateralProjection<TOutput>(
 
   const rootPred = expr.and(rootScopePred, rootArchPred, wovenReadPolicy, wovenWhere);
   const rootWhereSql = rootPred !== undefined ? formatExpr(rootPred, ctx, "predicate") : "true";
-  const rootOrderBySql = tree.orderBy.length > 0 ? formatOrderBy(tree.orderBy, ctx) : undefined;
+  const rootGroupBySql = hasGroupBy
+    ? groupByNodes
+        .map((node) =>
+          formatExpr(
+            weaveExprScopes(node, tree.graph, tree.scope, tree.runtimeCtx),
+            ctx,
+            "predicate",
+          ),
+        )
+        .join(", ")
+    : undefined;
+  const rootHavingSql =
+    tree.having !== undefined
+      ? formatExpr(
+          weaveExprScopes(tree.having, tree.graph, tree.scope, tree.runtimeCtx),
+          ctx,
+          "predicate",
+        )
+      : undefined;
+  const wovenOrderBy = tree.orderBy.map((item) => ({
+    ...item,
+    expr: weaveExprScopes(item.expr, tree.graph, tree.scope, tree.runtimeCtx),
+  }));
+  const rootOrderBySql = wovenOrderBy.length > 0 ? formatOrderBy(wovenOrderBy, ctx) : undefined;
   const rootJoinClauses = buildJoinClauses(tree.joins, ctx);
 
   // Wrap root ORDER BY ... LIMIT inside a CTE before LATERAL joins (also when the root has
@@ -403,7 +479,7 @@ export function compileLateralProjection<TOutput>(
       tree.limit !== undefined ? ctx.params.add(tree.limit, "int", false) : undefined;
     cteSql = [
       `WITH ${cteName} AS (`,
-      `  SELECT ${rootCols}`,
+      `  SELECT ${rootDistinctOnSql !== undefined ? `DISTINCT ON (${rootDistinctOnSql}) ` : ""}${rootCols}`,
       `  FROM ${tree.rootTable.schema}.${tree.rootTable.name} ${tree.rootAlias}`,
       ...rootJoinClauses.map((j) => `  ${j}`),
       `  WHERE ${rootWhereSql}`,
@@ -462,12 +538,16 @@ export function compileLateralProjection<TOutput>(
   const sqlLines = [
     opComment(tree.name),
     ...(cteSql !== "" ? [cteSql] : []),
-    "SELECT",
+    !useRootCte && rootDistinctOnSql !== undefined
+      ? `SELECT DISTINCT ON (${rootDistinctOnSql})`
+      : "SELECT",
     `  ${selectClauses.join(",\n  ")}`,
     `FROM ${fromClause}`,
     ...rootJoinClauses,
     ...lateralJoins.map((l) => l.sql),
     ...(outerWhereClause !== "" ? [outerWhereClause] : []),
+    ...(rootGroupBySql !== undefined ? [`GROUP BY ${rootGroupBySql}`] : []),
+    ...(rootHavingSql !== undefined ? [`HAVING ${rootHavingSql}`] : []),
     ...(outerOrderByClause !== "" ? [outerOrderByClause] : []),
     ...(outerLimitClause !== "" ? [outerLimitClause] : []),
   ];

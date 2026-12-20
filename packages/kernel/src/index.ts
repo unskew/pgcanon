@@ -3,17 +3,22 @@ export type {
   AnyArrayExprNode,
   AnyExprNode,
   BinaryExprNode,
+  CaseBranch,
+  CaseExprNode,
   CoalesceExprNode,
   CollateExprNode,
   ColumnExprNode,
   ExistsExprNode,
   ExprNode,
   InSetFunctionExprNode,
+  JsonContainsExprNode,
+  JsonPathExprNode,
   LiteralExprNode,
   LogicExprNode,
   NowExprNode,
   OrderBySpec,
   ParamExprNode,
+  PatternExprNode,
   RawSqlExprNode,
   ScalarSubqueryExprNode,
   TupleCmpExprNode,
@@ -103,6 +108,7 @@ export type {
   DeleteEffectOptions,
   EffectBuilders,
   InsertableTableName,
+  ReconcileChildrenEffectOptions,
   UpdatableTableName,
   UpdateEffectOptions,
 } from "./compile-write.js";
@@ -144,6 +150,7 @@ export type {
   CompleteCoalescingOptions,
   CompleteCoalescingResult,
   CompleteQueueOptions,
+  CompleteQueueResult,
 } from "./exec-queues.js";
 export {
   claimQueueBatch,
@@ -155,11 +162,12 @@ export type {
   RunAllEntries,
   RunAllEntry,
   RunAllOutput,
+  RunProjectionOnConnOptions,
   RunReadOptions,
   RunReadResult,
   ScopeEntryResult,
 } from "./exec-read.js";
-export { enterScopeOnConn, run, runAll } from "./exec-read.js";
+export { enterScopeOnConn, run, runAll, runProjectionOnConn } from "./exec-read.js";
 export type { KernelReceiptDescriptor, KernelReceiptLookup } from "./exec-receipts.js";
 export {
   computeCommandFingerprint,
@@ -231,6 +239,13 @@ export {
 export type { PgQueryParseResult, PgQueryParserPort } from "./sql-fragment-check.js";
 export { assertSafeSqlFragment, validateSqlFragmentWithParser } from "./sql-fragment-check.js";
 export { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
+export type {
+  TransitionBuilder,
+  TransitionDefinerTerminalSpec,
+  TransitionLockedTerminalSpec,
+  TransitionSqlTerminalSpec,
+} from "./transition-builder.js";
+export { transition } from "./transition-builder.js";
 export type {
   AggregateFootprintInvariant,
   AnyColumnDef,

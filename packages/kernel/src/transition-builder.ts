@@ -1,0 +1,429 @@
+/**
+ * Core invariant: Pure, zero-`Proxy`, zero-I/O fluent `transition(graph, name)`
+ * builder returning frozen immutable descriptors. Infers `TGraph`, `TInput`,
+ * `TScopes`, `TConstraint`, `TOutputSpec`, and `TState` without manual generic
+ * lists, then delegates terminal `.sql()` / `.locked()` / `.definer()` calls to
+ * `sqlTransition` / `lockedTransition` / `definerTransition` so all existing
+ * definition-time validations remain intact.
+ */
+
+import type { CodecObjectShape, OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
+import type { EffectBuilders } from "./compile-write.js";
+import { PgCanonInvariantError } from "./errors.js";
+import type { AnyScope } from "./scopes.js";
+import { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
+import type { Graph, GraphTables, ScopeKind } from "./types/graph-types.js";
+import type { ScopeRuntimeContext } from "./types/projection-types.js";
+import type { InferStandardOutput, StandardSchemaV1 } from "./types/standard-schema.js";
+import type {
+  CanEvaluationResult,
+  CanReadExecutor,
+  CteStageSpec,
+  DecideOutcome,
+  DerivedCanAnchorSpec,
+  EffectNode,
+  IdempotencyDescriptor,
+  LockSpec,
+  Transition,
+  TransitionContext,
+  TransitionIsolation,
+} from "./types/transition-types.js";
+import type { PgInstant, TransitionFailure } from "./types.js";
+
+type GraphTablesOf<TGraph extends Graph> =
+  TGraph extends Graph<infer TTables> ? TTables : GraphTables;
+
+type ResolvedOutput<TOutputSpec> = TOutputSpec extends OutputShapeSpec
+  ? OutputValueOf<TOutputSpec>
+  : never;
+
+type ResolvedScopes<TScopes> = TScopes extends readonly [ScopeKind, ...ScopeKind[]]
+  ? TScopes
+  : readonly [ScopeKind, ...ScopeKind[]];
+
+type MissingRequiredMessage<
+  TScopes extends readonly [ScopeKind, ...ScopeKind[]] | undefined,
+  TOutputSpec extends OutputShapeSpec | undefined,
+  TTier extends "sql" | "locked" | "definer",
+> = [TScopes] extends [readonly [ScopeKind, ...ScopeKind[]]]
+  ? [TOutputSpec] extends [OutputShapeSpec]
+    ? never
+    : `pgcanon: call .output(outputShape(...)) before .${TTier}()`
+  : `pgcanon: call .scopes(...) before .${TTier}()`;
+
+export interface TransitionSqlTerminalSpec<
+  TGraph extends Graph,
+  TInput,
+  TOutputValue,
+  TGuard extends string,
+  TConstraint extends string,
+> {
+  readonly locks?: (ctx: TransitionContext<TInput>) => readonly LockSpec[];
+  readonly execute: (
+    ctx: TransitionContext<TInput> & {
+      readonly lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[];
+      readonly preview: boolean;
+      readonly effects: EffectBuilders<TGraph>;
+      readonly queryCte: (
+        label: string,
+        stages: readonly CteStageSpec[],
+        finalSelectSql: string,
+        finalParams?: readonly {
+          readonly value: unknown;
+          readonly pgType: string;
+          readonly sensitive?: boolean;
+        }[],
+      ) => Promise<readonly Readonly<Record<string, string | null>>[]>;
+      readonly runEffect: (
+        effect: EffectNode,
+      ) => Promise<readonly Readonly<Record<string, string | null>>[]>;
+    },
+  ) => Promise<
+    | { readonly kind: "applied"; readonly value: TOutputValue }
+    | { readonly kind: "rejected"; readonly reason: TransitionFailure<TGuard, TConstraint> }
+  >;
+}
+
+export interface TransitionLockedTerminalSpec<
+  TGraph extends Graph,
+  TInput,
+  TState,
+  TOutputValue,
+  TGuard extends string,
+> {
+  readonly locks: (ctx: TransitionContext<TInput>) => readonly LockSpec[];
+  readonly loadState: (
+    ctx: TransitionContext<TInput> & {
+      readonly lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[];
+      readonly read: CanReadExecutor;
+    },
+  ) => Promise<TState | null>;
+  readonly decide: (args: {
+    readonly state: NoInfer<TState>;
+    readonly input: TInput;
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly now: PgInstant;
+    readonly newId: () => string;
+    readonly effects: EffectBuilders<TGraph>;
+  }) => DecideOutcome<TOutputValue, TGuard>;
+}
+
+export interface TransitionDefinerTerminalSpec<TInput, TOutputValue> {
+  readonly functionName: string;
+  readonly argTypes: readonly string[];
+  readonly args: (ctx: TransitionContext<TInput>) => readonly unknown[];
+  readonly selectColumns: readonly { readonly sqlExpr: string; readonly alias: string }[];
+  readonly decodeRow?: (
+    row: Readonly<Record<string, string | null>>,
+    ctx: TransitionContext<TInput>,
+  ) => TOutputValue;
+}
+
+export interface TransitionBuilder<
+  TGraph extends Graph,
+  TInput = Record<string, never>,
+  TOutputSpec extends OutputShapeSpec | undefined = undefined,
+  TGuard extends string = never,
+  TConstraint extends string = never,
+  TScopes extends readonly [ScopeKind, ...ScopeKind[]] | undefined = undefined,
+> {
+  /** Declares the TypeScript input type with no runtime validator. */
+  input<TNextInput>(): TransitionBuilder<
+    TGraph,
+    TNextInput,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes
+  >;
+  /** Attaches a Standard Schema v1 validator and infers `TInput` from its output type. */
+  input<TSchema extends StandardSchemaV1<unknown, unknown>>(
+    schema: TSchema,
+  ): TransitionBuilder<
+    TGraph,
+    InferStandardOutput<TSchema>,
+    TOutputSpec,
+    TGuard,
+    TConstraint,
+    TScopes
+  >;
+
+  /** Declares allowed capability scopes as a literal tuple (no `as const` needed). */
+  scopes<const TNextScopes extends readonly [ScopeKind, ...ScopeKind[]]>(
+    ...scopes: TNextScopes
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TNextScopes>;
+
+  /** Restricts execution to actors holding at least one declared role. */
+  requiredRoles(
+    ...roles: readonly [string, ...string[]]
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Overrides the transaction isolation level (defaults to `"READ COMMITTED"`). */
+  isolation(
+    isolation: TransitionIsolation,
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Declares all tables mutated by this transition (checked against `Graph`). */
+  touchesTables<const TTable extends keyof GraphTablesOf<TGraph> & string>(
+    ...tables: readonly TTable[]
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Maps Graph-declared constraint names to literal domain codes (no `as const` needed). */
+  onConstraint<const TMap extends Readonly<Record<string, string>>>(
+    map: TMap,
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TMap[keyof TMap] & string, TScopes>;
+
+  /** Declares the domain guard string-literal union returned by `guardFailed`. */
+  guards<TNextGuard extends string>(): TransitionBuilder<
+    TGraph,
+    TInput,
+    TOutputSpec,
+    TNextGuard,
+    TConstraint,
+    TScopes
+  >;
+
+  /** Sets the codec-backed `outputShape(...)` and infers `TOutputSpec` automatically. */
+  output<const TNextOutputSpec extends OutputShapeSpec>(
+    output: CodecObjectShape<TNextOutputSpec>,
+  ): TransitionBuilder<TGraph, TInput, TNextOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Attaches an applied-only command receipt idempotency descriptor. */
+  idempotency(
+    fn: (ctx: {
+      readonly scope: AnyScope;
+      readonly runtime: ScopeRuntimeContext;
+      readonly input: TInput;
+    }) => IdempotencyDescriptor | undefined,
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Declares read-side `can()`/`canApply()` checks derived from `counterOnAnchor` invariants. */
+  derivedCanAnchors(
+    anchors: readonly DerivedCanAnchorSpec<TInput, TGuard>[],
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Attaches a read-only `can()`/`canApply()` evaluator (`READ COMMITTED READ ONLY`). */
+  evaluateCan(
+    fn: (ctx: {
+      readonly read: CanReadExecutor;
+      readonly scope: AnyScope;
+      readonly runtime: ScopeRuntimeContext;
+      readonly actorRole?: string | undefined;
+      readonly target: Partial<TInput>;
+    }) => Promise<CanEvaluationResult<TGuard>>,
+  ): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes>;
+
+  /** Finalizes a Tier 1 `sqlTransition` with graph-typed `effects`. */
+  sql(
+    spec: [MissingRequiredMessage<TScopes, TOutputSpec, "sql">] extends [never]
+      ? TransitionSqlTerminalSpec<TGraph, TInput, ResolvedOutput<TOutputSpec>, TGuard, TConstraint>
+      : MissingRequiredMessage<TScopes, TOutputSpec, "sql">,
+  ): Transition<TInput, ResolvedOutput<TOutputSpec>, TGuard, TConstraint, ResolvedScopes<TScopes>>;
+
+  /** Finalizes a Tier 2 `lockedTransition`, inferring `TState` from `loadState`. */
+  locked<TState>(
+    spec: [MissingRequiredMessage<TScopes, TOutputSpec, "locked">] extends [never]
+      ? TransitionLockedTerminalSpec<TGraph, TInput, TState, ResolvedOutput<TOutputSpec>, TGuard>
+      : MissingRequiredMessage<TScopes, TOutputSpec, "locked">,
+  ): Transition<TInput, ResolvedOutput<TOutputSpec>, TGuard, TConstraint, ResolvedScopes<TScopes>>;
+
+  /** Finalizes a Tier 3 `definerTransition` invoking a declared `SECURITY DEFINER` RPC. */
+  definer(
+    spec: [MissingRequiredMessage<TScopes, TOutputSpec, "definer">] extends [never]
+      ? TransitionDefinerTerminalSpec<TInput, ResolvedOutput<TOutputSpec>>
+      : MissingRequiredMessage<TScopes, TOutputSpec, "definer">,
+  ): Transition<TInput, ResolvedOutput<TOutputSpec>, TGuard, TConstraint, ResolvedScopes<TScopes>>;
+}
+
+interface BuilderState {
+  readonly scopes?: readonly [ScopeKind, ...ScopeKind[]];
+  readonly requiredRoles?: readonly string[];
+  readonly isolation?: TransitionIsolation;
+  readonly touchesTables: readonly string[];
+  readonly inputSchema?: StandardSchemaV1<unknown, unknown>;
+  readonly output?: CodecObjectShape<OutputShapeSpec>;
+  readonly onConstraint?: Readonly<Record<string, string>>;
+  readonly idempotency?: (ctx: {
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly input: unknown;
+  }) => IdempotencyDescriptor | undefined;
+  readonly derivedCanAnchors?: readonly DerivedCanAnchorSpec<unknown, string>[];
+  readonly evaluateCan?: (ctx: {
+    readonly read: CanReadExecutor;
+    readonly scope: AnyScope;
+    readonly runtime: ScopeRuntimeContext;
+    readonly actorRole?: string | undefined;
+    readonly target: Partial<unknown>;
+  }) => Promise<CanEvaluationResult<string>>;
+}
+
+function buildBaseSpec(name: string, state: BuilderState) {
+  if (state.scopes === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_SCOPES",
+      `Transition "${name}" must call .scopes(...) before finalizing`,
+    );
+  }
+  if (state.output === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_OUTPUT",
+      `Transition "${name}" must call .output(outputShape(...)) before finalizing`,
+    );
+  }
+  return {
+    name,
+    scopes: state.scopes,
+    touchesTables: state.touchesTables,
+    output: state.output,
+    ...(state.requiredRoles !== undefined ? { requiredRoles: state.requiredRoles } : {}),
+    ...(state.isolation !== undefined ? { isolation: state.isolation } : {}),
+    ...(state.inputSchema !== undefined ? { inputSchema: state.inputSchema } : {}),
+    ...(state.onConstraint !== undefined ? { onConstraint: state.onConstraint } : {}),
+    ...(state.idempotency !== undefined ? { idempotency: state.idempotency } : {}),
+    ...(state.derivedCanAnchors !== undefined
+      ? { derivedCanAnchors: state.derivedCanAnchors }
+      : {}),
+    ...(state.evaluateCan !== undefined ? { evaluateCan: state.evaluateCan } : {}),
+  };
+}
+
+function makeBuilder<
+  TGraph extends Graph,
+  TInput,
+  TOutputSpec extends OutputShapeSpec | undefined,
+  TGuard extends string,
+  TConstraint extends string,
+  TScopes extends readonly [ScopeKind, ...ScopeKind[]] | undefined,
+>(
+  graph: TGraph,
+  name: string,
+  state: BuilderState,
+): TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes> {
+  const frozenState = Object.freeze(state);
+
+  const builder: TransitionBuilder<TGraph, TInput, TOutputSpec, TGuard, TConstraint, TScopes> = {
+    input(schema?: StandardSchemaV1<unknown, unknown>) {
+      const { inputSchema: _prev, ...rest } = frozenState;
+      return makeBuilder(
+        graph,
+        name,
+        schema !== undefined ? { ...rest, inputSchema: schema } : rest,
+      ) as never;
+    },
+
+    scopes(...nextScopes) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        scopes: Object.freeze([...nextScopes]) as unknown as readonly [ScopeKind, ...ScopeKind[]],
+      }) as never;
+    },
+
+    requiredRoles(...roles) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        requiredRoles: Object.freeze([...roles]),
+      });
+    },
+
+    isolation(level) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        isolation: level,
+      });
+    },
+
+    touchesTables(...tables) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        touchesTables: Object.freeze([...tables]),
+      });
+    },
+
+    onConstraint(map) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        onConstraint: Object.freeze({ ...map }),
+      }) as never;
+    },
+
+    guards() {
+      return builder as never;
+    },
+
+    output(nextOutput) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        output: nextOutput as CodecObjectShape<OutputShapeSpec>,
+      }) as never;
+    },
+
+    idempotency(fn) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        idempotency: fn as NonNullable<BuilderState["idempotency"]>,
+      });
+    },
+
+    derivedCanAnchors(anchors) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        derivedCanAnchors: Object.freeze([...anchors]) as readonly DerivedCanAnchorSpec<
+          unknown,
+          string
+        >[],
+      });
+    },
+
+    evaluateCan(fn) {
+      return makeBuilder(graph, name, {
+        ...frozenState,
+        evaluateCan: fn as NonNullable<BuilderState["evaluateCan"]>,
+      });
+    },
+
+    sql(spec) {
+      const base = buildBaseSpec(name, frozenState);
+      return sqlTransition(graph, {
+        ...base,
+        ...(spec as object),
+      } as never) as never;
+    },
+
+    locked(spec) {
+      const base = buildBaseSpec(name, frozenState);
+      return lockedTransition(graph, {
+        ...base,
+        ...(spec as object),
+      } as never) as never;
+    },
+
+    definer(spec) {
+      const base = buildBaseSpec(name, frozenState);
+      return definerTransition(graph, {
+        ...base,
+        ...(spec as object),
+      } as never) as never;
+    },
+  };
+
+  return Object.freeze(builder);
+}
+
+/**
+ * Starts an immutable, zero-`Proxy` fluent `Transition` definition bound to
+ * `graph` so `TGraph`, `TInput`, `TScopes`, `TConstraint`, `TOutputSpec`, and
+ * `TState` are inferred cleanly without manual multi-parameter generic lists.
+ */
+export function transition<TGraph extends Graph>(
+  graph: TGraph,
+  name: string,
+): TransitionBuilder<TGraph> {
+  return makeBuilder<TGraph, Record<string, never>, undefined, never, never, undefined>(
+    graph,
+    name,
+    { touchesTables: Object.freeze([]) },
+  );
+}

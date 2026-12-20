@@ -92,6 +92,46 @@ export interface CollateExprNode {
   readonly nullable: boolean;
 }
 
+export interface PatternExprNode {
+  readonly kind: "pattern";
+  readonly op: "LIKE" | "ILIKE";
+  readonly left: AnyExprNode;
+  readonly pattern: AnyExprNode;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
+export interface CaseBranch {
+  readonly when: AnyExprNode;
+  readonly value: AnyExprNode;
+}
+
+export interface CaseExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "case";
+  readonly branches: readonly CaseBranch[];
+  readonly elseExpr: AnyExprNode;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: boolean;
+}
+
+export interface JsonPathExprNode<TValue = unknown, TWire = unknown> {
+  readonly kind: "jsonPath";
+  readonly op: "->" | "->>";
+  readonly target: AnyExprNode;
+  readonly key: string | number;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: true;
+}
+
+export interface JsonContainsExprNode {
+  readonly kind: "jsonContains";
+  readonly target: AnyExprNode;
+  readonly value: string;
+  readonly sensitive: boolean;
+  readonly codec: PgCodec<boolean, boolean>;
+  readonly nullable: false;
+}
+
 export interface NowExprNode {
   readonly kind: "now";
   readonly codec: PgCodec<string, string>;
@@ -165,6 +205,10 @@ export type ExprNode<TValue = unknown, TWire = unknown> =
   | AnyArrayExprNode
   | TupleCmpExprNode
   | CollateExprNode
+  | PatternExprNode
+  | CaseExprNode<TValue, TWire>
+  | JsonPathExprNode<TValue, TWire>
+  | JsonContainsExprNode
   | NowExprNode
   | CoalesceExprNode<TValue, TWire>
   | AggregateExprNode<TValue, TWire>
@@ -198,6 +242,20 @@ export type AnyExprNode =
   | AnyArrayExprNode
   | TupleCmpExprNode
   | CollateExprNode
+  | PatternExprNode
+  | CaseExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | JsonPathExprNode<
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any,
+      // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
+      any
+    >
+  | JsonContainsExprNode
   | NowExprNode
   | CoalesceExprNode<
       // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure

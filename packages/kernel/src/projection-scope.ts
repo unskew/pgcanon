@@ -451,6 +451,29 @@ export function weaveExprScopes(
     case "collate":
       return { ...node, target: weaveExprScopes(node.target, graph, scope, runtimeCtx) };
 
+    case "pattern":
+      return {
+        ...node,
+        left: weaveExprScopes(node.left, graph, scope, runtimeCtx),
+        pattern: weaveExprScopes(node.pattern, graph, scope, runtimeCtx),
+      };
+
+    case "case":
+      return {
+        ...node,
+        branches: node.branches.map((b) => ({
+          when: weaveExprScopes(b.when, graph, scope, runtimeCtx),
+          value: weaveExprScopes(b.value, graph, scope, runtimeCtx),
+        })),
+        elseExpr: weaveExprScopes(node.elseExpr, graph, scope, runtimeCtx),
+      };
+
+    case "jsonPath":
+      return { ...node, target: weaveExprScopes(node.target, graph, scope, runtimeCtx) };
+
+    case "jsonContains":
+      return { ...node, target: weaveExprScopes(node.target, graph, scope, runtimeCtx) };
+
     case "coalesce":
       return {
         ...node,

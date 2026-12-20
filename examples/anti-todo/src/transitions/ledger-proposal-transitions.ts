@@ -15,44 +15,108 @@ import {
   can,
   canApply,
   codecs,
+  defineProjection,
+  type EffectNode,
   expr,
-  lockedTransition,
   nullableField,
   outputShape,
   type PgDriver,
   parsePgBigInt,
   type StandardSchemaV1,
-  sqlTransition,
   type TransitionRunOptions,
+  transition,
 } from "@pgcanon/kernel";
 import { antiTodoGraph } from "../graph/index.js";
-import { decideLedgerTransaction, type LockedLedgerAccount } from "../oracles/w3-post-ledger.js";
+import { decideLedgerTransaction } from "../oracles/w3-post-ledger.js";
 import {
   decideCreditAdjustment,
-  type LockedProposalForCredit,
   type LockedSupersededCredit,
 } from "../oracles/w4-credit-adjustment.js";
 import { decideEditDraftProposal } from "../oracles/w6-edit-proposal.js";
 import type {
-  CreditConstraint,
   CreditGuard,
   EditedProposalValue,
-  EditProposalConstraint,
   EditProposalGuard,
   IssuedCreditAdjustmentValue,
   LedgerLegInput,
   LedgerScope,
   PostedLedgerTransactionValue,
-  PostLedgerConstraint,
   PostLedgerGuard,
   ProposalLinePatchInput,
   ProposalStatus,
-  SealBatchConstraint,
   SealBatchGuard,
   SealedExportBatchValue,
 } from "../port.js";
 
 const statusCodec = codecs.enum("draft", "sent", "approved");
+
+const supersededCreditParamsSchema: StandardSchemaV1<{
+  readonly proposalId: string;
+  readonly creditId: string;
+}> = {
+  "~standard": {
+    version: 1,
+    vendor: "pgcanon-anti-todo",
+    validate(raw) {
+      const v = raw as { readonly proposalId?: unknown; readonly creditId?: unknown } | null;
+      if (!v || typeof v.proposalId !== "string" || typeof v.creditId !== "string") {
+        return { issues: [{ path: [], message: "Expected proposalId and creditId" }] };
+      }
+      return { value: { proposalId: v.proposalId, creditId: v.creditId } };
+    },
+  },
+};
+
+const supersededCreditProjection = defineProjection(antiTodoGraph, {
+  name: "w4.load_superseded_credit",
+  from: "credit_adjustments",
+  alias: "ca",
+  cardinality: "one",
+  scopes: ["tenant"],
+  inputSchema: supersededCreditParamsSchema,
+  where: ({ cols, params, expr: e }) =>
+    e.and(
+      e.eq(cols.proposal_id, e.param(params.proposalId, codecs.uuid)),
+      e.eq(cols.id, e.param(params.creditId, codecs.uuid)),
+    ),
+  select: ({ cols, expr: e }) => ({
+    id: cols.id,
+    amountMinor: cols.amount_minor,
+    alreadySuperseded: e.exists({
+      table: antiTodoGraph.tables.credit_adjustments,
+      alias: "newer",
+      where: (nc) => e.and(e.eq(nc.proposal_id, cols.proposal_id), e.eq(nc.supersedes_id, cols.id)),
+    }),
+  }),
+});
+
+const proposalIdOnlySchema: StandardSchemaV1<{ readonly proposalId: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "pgcanon-anti-todo",
+    validate(raw) {
+      const v = raw as { readonly proposalId?: unknown } | null;
+      if (!v || typeof v.proposalId !== "string") {
+        return { issues: [{ path: ["proposalId"], message: "Expected proposalId" }] };
+      }
+      return { value: { proposalId: v.proposalId } };
+    },
+  },
+};
+
+const proposalLineIdsProjection = defineProjection(antiTodoGraph, {
+  name: "w6.load_proposal_line_ids",
+  from: "proposal_lines",
+  alias: "pl",
+  cardinality: "many",
+  scopes: ["tenant"],
+  inputSchema: proposalIdOnlySchema,
+  limit: 10_000,
+  where: ({ cols, params, expr: e }) =>
+    e.eq(cols.proposal_id, e.param(params.proposalId, codecs.uuid)),
+  orderBy: ({ cols }) => [expr.asc(cols.position), expr.asc(cols.id)],
+  select: ({ cols }) => ({ id: cols.id }),
+});
 
 // ---------------------------------------------------------------------------
 // W3 — Post Double-Entry Ledger Transaction (`lockedTransition` + `lockPeers`
@@ -102,44 +166,34 @@ const postLedgerSchema: StandardSchemaV1<PostLedgerInput> = {
   },
 };
 
-export const postLedgerTransactionTransition = lockedTransition<
-  PostLedgerInput,
-  readonly LockedLedgerAccount[],
-  {
-    readonly transactionId: typeof codecs.uuid;
-    readonly tenantId: typeof codecs.uuid;
-    readonly description: typeof codecs.text;
-    readonly externalRef: ReturnType<typeof nullableField<string, string>>;
-    readonly entryCount: typeof codecs.integer;
-    readonly totalDebitMinor: typeof codecs.bigint;
-    readonly createdAt: typeof codecs.timestamptz;
-  },
-  PostLedgerGuard,
-  PostLedgerConstraint,
-  readonly ["tenant", "system"]
->(antiTodoGraph, {
-  name: "w3.post_ledger_transaction",
-  scopes: ["tenant", "system"],
-  requiredRoles: ["owner", "member"],
-  touchesTables: ["ledger_transactions", "ledger_entries"],
-  inputSchema: postLedgerSchema,
-  output: outputShape({
-    transactionId: codecs.uuid,
-    tenantId: codecs.uuid,
-    description: codecs.text,
-    externalRef: nullableField(codecs.text),
-    entryCount: codecs.integer,
-    totalDebitMinor: codecs.bigint,
-    createdAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const postLedgerTransactionTransition = transition(
+  antiTodoGraph,
+  "w3.post_ledger_transaction",
+)
+  .scopes("tenant", "system")
+  .requiredRoles("owner", "member")
+  .touchesTables("ledger_transactions", "ledger_entries")
+  .input(postLedgerSchema)
+  .guards<PostLedgerGuard>()
+  .output(
+    outputShape({
+      transactionId: codecs.uuid,
+      tenantId: codecs.uuid,
+      description: codecs.text,
+      externalRef: nullableField(codecs.text),
+      entryCount: codecs.integer,
+      totalDebitMinor: codecs.bigint,
+      createdAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     ledger_transactions_tenant_external_ref_unique: "DuplicateExternalRef",
     ledger_transactions_tenant_reverses_unique: "AlreadyReversed",
     ledger_entries_account_currency_fk: "CurrencyMismatch",
     ledger_entries_archived_account: "AccountArchived",
     ledger_entries_zero_sum: "Unbalanced",
-  },
-  idempotency: ({ input }) =>
+  })
+  .idempotency(({ input }) =>
     input.idempotencyKey === undefined
       ? undefined
       : {
@@ -156,90 +210,90 @@ export const postLedgerTransactionTransition = lockedTransition<
             })),
           },
         },
-  locks: ({ input }) => {
-    const distinctIds = [...new Set(input.legs.map((l) => l.accountId))];
-    if (distinctIds.length === 0) return [];
-    return [
-      {
-        kind: "lockPeers",
-        table: "ledger_accounts",
-        keys: distinctIds.map((id) => ({ id })),
-        strength: "FOR SHARE",
-        selectColumns: ["id", "currency", "archived_at"],
-      },
-    ];
-  },
-  loadState: async ({ lockedRows }) => {
-    const rows = lockedRows[0] ?? [];
-    return rows.map((r) => ({
-      id: r["id"] ?? "",
-      currency: r["currency"] ?? "",
-      archivedAt:
-        r["archived_at"] === null || r["archived_at"] === undefined
-          ? null
-          : assertCanonicalPgInstant(r["archived_at"], "archived_at"),
-    }));
-  },
-  decide: ({ state, input, scope, runtime, newId }) => {
-    const decision = decideLedgerTransaction({ accounts: state, legs: input.legs, newId });
-    if (!decision.ok) {
-      if (decision.guard === "accountNotFound") return { kind: "notFound" };
-      return {
-        kind: "guardFailed",
-        guard: decision.guard,
-        ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
-      };
-    }
-
-    const tenantId = runtime.tenantId ?? "";
-    const recordedByUserId = scope.kind === "tenant" ? scope.userId : null;
-    const recordedByActor = scope.kind === "system" ? scope.actor : null;
-
-    return {
-      kind: "apply",
-      effects: [
+  )
+  .locked({
+    locks: ({ input }) => {
+      const distinctIds = [...new Set(input.legs.map((l) => l.accountId))];
+      if (distinctIds.length === 0) return [];
+      return [
         {
-          kind: "insert",
-          table: "ledger_transactions",
-          values: {
-            id: decision.transactionId,
-            description: input.description,
-            external_ref: input.externalRef ?? null,
-            entry_count: decision.entries.length,
-            reverses_tx_id: input.reversesTxId ?? null,
-            recorded_by_user_id: recordedByUserId,
-            recorded_by_actor: recordedByActor,
-          },
-          returning: ["id", "created_at"],
+          kind: "lockPeers",
+          table: "ledger_accounts",
+          keys: distinctIds.map((id) => ({ id })),
+          strength: "FOR SHARE",
+          selectColumns: ["id", "currency", "archived_at"],
         },
-        {
-          kind: "insertMany",
-          table: "ledger_entries",
-          columns: ["id", "transaction_id", "account_id", "amount_minor", "currency"],
-          rows: decision.entries.map((e) => ({
-            id: e.id,
-            transaction_id: decision.transactionId,
-            account_id: e.accountId,
-            amount_minor: e.amountMinor,
-            currency: e.currency,
-          })),
-        },
-      ],
-      buildValue: ({ effectRows }) => {
-        const headerRow = effectRows[0]?.[0];
+      ];
+    },
+    loadState: async ({ lockedRows }) => {
+      const rows = lockedRows[0] ?? [];
+      return rows.map((r) => ({
+        id: r["id"] ?? "",
+        currency: r["currency"] ?? "",
+        archivedAt:
+          r["archived_at"] === null || r["archived_at"] === undefined
+            ? null
+            : assertCanonicalPgInstant(r["archived_at"], "archived_at"),
+      }));
+    },
+    decide: ({ state, input, scope, runtime, newId, effects }) => {
+      const decision = decideLedgerTransaction({ accounts: state, legs: input.legs, newId });
+      if (!decision.ok) {
+        if (decision.guard === "accountNotFound") return { kind: "notFound" };
         return {
-          transactionId: headerRow?.["id"] ?? decision.transactionId,
-          tenantId,
-          description: input.description,
-          externalRef: input.externalRef ?? null,
-          entryCount: decision.entries.length,
-          totalDebitMinor: decision.totalDebitMinor,
-          createdAt: assertCanonicalPgInstant(headerRow?.["created_at"] ?? "", "createdAt"),
-        } satisfies PostedLedgerTransactionValue;
-      },
-    };
-  },
-});
+          kind: "guardFailed",
+          guard: decision.guard,
+          ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+        };
+      }
+
+      const tenantId = runtime.tenantId ?? "";
+      const recordedByUserId = scope.kind === "tenant" ? scope.userId : null;
+      const recordedByActor = scope.kind === "system" ? scope.actor : null;
+
+      return {
+        kind: "apply",
+        effects: [
+          effects.insert(
+            "ledger_transactions",
+            {
+              id: decision.transactionId,
+              description: input.description,
+              external_ref: input.externalRef ?? null,
+              entry_count: decision.entries.length,
+              reverses_tx_id: input.reversesTxId ?? null,
+              recorded_by_user_id: recordedByUserId,
+              recorded_by_actor: recordedByActor,
+            },
+            { returning: ["id", "created_at"] },
+          ),
+          effects.bulkInsert(
+            "ledger_entries",
+            ["id", "transaction_id", "account_id", "amount_minor", "currency"],
+            decision.entries.map((e) => ({
+              id: e.id,
+              transaction_id: decision.transactionId,
+              account_id: e.accountId,
+              amount_minor: e.amountMinor,
+              currency: e.currency,
+            })),
+          ),
+        ],
+        buildValue: ({ effectRows }) => {
+          const headerRow = effectRows[0]?.[0];
+          return {
+            transactionId: headerRow?.["id"] ?? decision.transactionId,
+            tenantId,
+            description: input.description,
+            externalRef: input.externalRef ?? null,
+            entryCount: decision.entries.length,
+            totalDebitMinor: decision.totalDebitMinor,
+            createdAt: assertCanonicalPgInstant(headerRow?.["created_at"] ?? "", "createdAt"),
+          } satisfies PostedLedgerTransactionValue;
+        },
+      };
+    },
+  });
 
 // ---------------------------------------------------------------------------
 // W4 — Issue Capped Credit Adjustment (`lockedTransition` + Proposal Anchor
@@ -288,45 +342,32 @@ const issueCreditSchema: StandardSchemaV1<IssueCreditInput> = {
   },
 };
 
-export const issueCreditAdjustmentTransition = lockedTransition<
-  IssueCreditInput,
-  {
-    readonly proposal: LockedProposalForCredit;
-    readonly superseded: LockedSupersededCredit | null;
-  },
-  {
-    readonly adjustmentId: typeof codecs.uuid;
-    readonly tenantId: typeof codecs.uuid;
-    readonly proposalId: typeof codecs.uuid;
-    readonly amountMinor: typeof codecs.bigint;
-    readonly creditedMinorAfter: typeof codecs.bigint;
-    readonly supersedesId: ReturnType<typeof nullableField<string, string>>;
-    readonly createdAt: typeof codecs.timestamptz;
-  },
-  CreditGuard,
-  CreditConstraint,
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w4.issue_credit_adjustment",
-  scopes: ["tenant"],
-  requiredRoles: ["owner", "member"],
-  touchesTables: ["credit_adjustments"],
-  inputSchema: issueCreditSchema,
-  output: outputShape({
-    adjustmentId: codecs.uuid,
-    tenantId: codecs.uuid,
-    proposalId: codecs.uuid,
-    amountMinor: codecs.bigint,
-    creditedMinorAfter: codecs.bigint,
-    supersedesId: nullableField(codecs.uuid),
-    createdAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const issueCreditAdjustmentTransition = transition(
+  antiTodoGraph,
+  "w4.issue_credit_adjustment",
+)
+  .scopes("tenant")
+  .requiredRoles("owner", "member")
+  .touchesTables("credit_adjustments")
+  .input(issueCreditSchema)
+  .guards<CreditGuard>()
+  .output(
+    outputShape({
+      adjustmentId: codecs.uuid,
+      tenantId: codecs.uuid,
+      proposalId: codecs.uuid,
+      amountMinor: codecs.bigint,
+      creditedMinorAfter: codecs.bigint,
+      supersedesId: nullableField(codecs.uuid),
+      createdAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     proposals_credited_le_total: "CreditExceedsTotal",
     credit_adjustments_tenant_supersedes_unique: "AlreadySuperseded",
     credit_adjustments_proposal_status: "ProposalNotCreditable",
-  },
-  idempotency: ({ input }) =>
+  })
+  .idempotency(({ input }) =>
     input.idempotencyKey === undefined
       ? undefined
       : {
@@ -339,26 +380,8 @@ export const issueCreditAdjustmentTransition = lockedTransition<
             supersedesId: input.supersedesId ?? null,
           },
         },
-  // `credit_adjustments` is covered by the `export_batch_seal` footprint: credit writers
-  // hold its advisory anchor SHARED (never blocking each other) so they serialize only
-  // against the exclusive W5 sealer. Advisory locks run first, so the proposal anchor
-  // row is `lockedRows[1]`.
-  locks: ({ input, runtime }) => [
-    {
-      kind: "advisoryLock",
-      key: `pgcanon:export_seal:${runtime.tenantId ?? ""}`,
-      shared: true,
-    },
-    {
-      kind: "scopeLock",
-      table: "proposals",
-      where: { id: input.proposalId },
-      strength: "FOR NO KEY UPDATE",
-      assertExactlyOne: false,
-      selectColumns: ["id", "status", "total_minor", "credited_minor"],
-    },
-  ],
-  evaluateCan: async ({ read, runtime, actorRole, target }) => {
+  )
+  .evaluateCan(async ({ read, runtime, actorRole, target }) => {
     if (actorRole !== "owner" && actorRole !== "member") {
       return {
         allowed: false,
@@ -417,98 +440,98 @@ export const issueCreditAdjustmentTransition = lockedTransition<
       };
     }
     return { allowed: true, detail: { remainingCreditMinor: remaining } };
-  },
-  loadState: async ({ lockedRows, read, runtime, input }) => {
-    const propRow = lockedRows[1]?.[0];
-    if (propRow === undefined) return null;
-    let superseded: LockedSupersededCredit | null = null;
-    if (input.supersedesId !== undefined && input.supersedesId !== null) {
-      const supRows = await read.query<{
-        readonly id: string;
-        readonly amount_minor: string;
-        readonly already_superseded: string;
-      }>(
-        `SELECT ca.id::text AS id,
-                ca.amount_minor::text AS amount_minor,
-                EXISTS (
-                  SELECT 1 FROM public.credit_adjustments newer
-                   WHERE newer.tenant_id = ca.tenant_id AND newer.supersedes_id = ca.id
-                )::text AS already_superseded
-           FROM public.credit_adjustments ca
-          WHERE ca.tenant_id = $1::uuid
-            AND ca.proposal_id = $2::uuid
-            AND ca.id = $3::uuid
-          LIMIT 1`,
-        [runtime.tenantId, input.proposalId, input.supersedesId],
-      );
-      const s = supRows[0];
-      if (s !== undefined) {
-        superseded = {
-          id: s.id,
-          amountMinor: parsePgBigInt(s.amount_minor, "superseded.amountMinor"),
-          alreadySuperseded: s.already_superseded === "true",
+  })
+  .locked({
+    // `credit_adjustments` is covered by the `export_batch_seal` footprint: credit writers
+    // hold its advisory anchor SHARED (never blocking each other) so they serialize only
+    // against the exclusive W5 sealer. Advisory locks run first, so the proposal anchor
+    // row is `lockedRows[1]`.
+    locks: ({ input, runtime }) => [
+      {
+        kind: "advisoryLock",
+        key: `pgcanon:export_seal:${runtime.tenantId ?? ""}`,
+        shared: true,
+      },
+      {
+        kind: "scopeLock",
+        table: "proposals",
+        where: { id: input.proposalId },
+        strength: "FOR NO KEY UPDATE",
+        assertExactlyOne: false,
+        selectColumns: ["id", "status", "total_minor", "credited_minor"],
+      },
+    ],
+    loadState: async ({ lockedRows, read, input }) => {
+      const propRow = lockedRows[1]?.[0];
+      if (propRow === undefined) return null;
+      let superseded: LockedSupersededCredit | null = null;
+      if (input.supersedesId !== undefined && input.supersedesId !== null) {
+        const supRow = await read.readProjection(supersededCreditProjection, {
+          proposalId: input.proposalId,
+          creditId: input.supersedesId,
+        });
+        if (supRow !== null) {
+          superseded = supRow;
+        }
+      }
+      return {
+        proposal: {
+          id: propRow["id"] ?? "",
+          status: statusCodec.decode(propRow["status"] ?? ""),
+          totalMinor: parsePgBigInt(propRow["total_minor"] ?? "0", "totalMinor"),
+          creditedMinor: parsePgBigInt(propRow["credited_minor"] ?? "0", "creditedMinor"),
+        },
+        superseded,
+      };
+    },
+    decide: ({ state, input, runtime, effects }) => {
+      const supersedesId = input.supersedesId ?? null;
+      const decision = decideCreditAdjustment({
+        proposal: state.proposal,
+        amountMinor: input.amountMinor,
+        supersedesId,
+        superseded: state.superseded,
+      });
+      if (!decision.ok) {
+        return {
+          kind: "guardFailed",
+          guard: decision.guard,
+          ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
         };
       }
-    }
-    return {
-      proposal: {
-        id: propRow["id"] ?? "",
-        status: statusCodec.decode(propRow["status"] ?? ""),
-        totalMinor: parsePgBigInt(propRow["total_minor"] ?? "0", "totalMinor"),
-        creditedMinor: parsePgBigInt(propRow["credited_minor"] ?? "0", "creditedMinor"),
-      },
-      superseded,
-    };
-  },
-  decide: ({ state, input, runtime }) => {
-    const supersedesId = input.supersedesId ?? null;
-    const decision = decideCreditAdjustment({
-      proposal: state.proposal,
-      amountMinor: input.amountMinor,
-      supersedesId,
-      superseded: state.superseded,
-    });
-    if (!decision.ok) {
-      return {
-        kind: "guardFailed",
-        guard: decision.guard,
-        ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
-      };
-    }
 
-    const tenantId = runtime.tenantId ?? "";
-    const userId = runtime.userId ?? "";
-    return {
-      kind: "apply",
-      effects: [
-        {
-          kind: "insert",
-          table: "credit_adjustments",
-          values: {
-            proposal_id: input.proposalId,
-            amount_minor: input.amountMinor,
-            reason: input.reason,
-            supersedes_id: supersedesId,
-            created_by: userId,
-          },
-          returning: ["id", "created_at"],
+      const tenantId = runtime.tenantId ?? "";
+      const userId = runtime.userId ?? "";
+      return {
+        kind: "apply",
+        effects: [
+          effects.insert(
+            "credit_adjustments",
+            {
+              proposal_id: input.proposalId,
+              amount_minor: input.amountMinor,
+              reason: input.reason,
+              supersedes_id: supersedesId,
+              created_by: userId,
+            },
+            { returning: ["id", "created_at"] },
+          ),
+        ],
+        buildValue: ({ effectRows }) => {
+          const ins = effectRows[0]?.[0];
+          return {
+            adjustmentId: ins?.["id"] ?? "",
+            tenantId,
+            proposalId: input.proposalId,
+            amountMinor: input.amountMinor,
+            creditedMinorAfter: decision.creditedMinorAfter,
+            supersedesId,
+            createdAt: assertCanonicalPgInstant(ins?.["created_at"] ?? "", "createdAt"),
+          } satisfies IssuedCreditAdjustmentValue;
         },
-      ],
-      buildValue: ({ effectRows }) => {
-        const ins = effectRows[0]?.[0];
-        return {
-          adjustmentId: ins?.["id"] ?? "",
-          tenantId,
-          proposalId: input.proposalId,
-          amountMinor: input.amountMinor,
-          creditedMinorAfter: decision.creditedMinorAfter,
-          supersedesId,
-          createdAt: assertCanonicalPgInstant(ins?.["created_at"] ?? "", "createdAt"),
-        } satisfies IssuedCreditAdjustmentValue;
-      },
-    };
-  },
-});
+      };
+    },
+  });
 
 // ---------------------------------------------------------------------------
 // W5 — Seal Export Batch & Emit Outbox (`sqlTransition` + Advisory Footprint
@@ -540,38 +563,27 @@ const sealBatchSchema: StandardSchemaV1<SealExportBatchInput> = {
   },
 };
 
-export const sealExportBatchTransition = sqlTransition<
-  SealExportBatchInput,
-  {
-    readonly batchId: typeof codecs.uuid;
-    readonly tenantId: typeof codecs.uuid;
-    readonly batchCode: typeof codecs.text;
-    readonly itemCount: typeof codecs.integer;
-    readonly totalAmountMinor: typeof codecs.bigint;
-    readonly sealedAt: typeof codecs.timestamptz;
-  },
-  SealBatchGuard,
-  SealBatchConstraint,
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w5.seal_export_batch",
-  scopes: ["tenant"],
-  requiredRoles: ["owner", "member"],
-  touchesTables: ["export_batches", "export_batch_items", "outbox_messages"],
-  inputSchema: sealBatchSchema,
-  output: outputShape({
-    batchId: codecs.uuid,
-    tenantId: codecs.uuid,
-    batchCode: codecs.text,
-    itemCount: codecs.integer,
-    totalAmountMinor: codecs.bigint,
-    sealedAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const sealExportBatchTransition = transition(antiTodoGraph, "w5.seal_export_batch")
+  .scopes("tenant")
+  .requiredRoles("owner", "member")
+  .touchesTables("export_batches", "export_batch_items", "outbox_messages")
+  .input(sealBatchSchema)
+  .guards<SealBatchGuard>()
+  .output(
+    outputShape({
+      batchId: codecs.uuid,
+      tenantId: codecs.uuid,
+      batchCode: codecs.text,
+      itemCount: codecs.integer,
+      totalAmountMinor: codecs.bigint,
+      sealedAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     export_batches_tenant_code_unique: "DuplicateBatchCode",
     export_batch_items_tenant_adjustment_unique: "AlreadyExported",
-  },
-  idempotency: ({ input }) =>
+  })
+  .idempotency(({ input }) =>
     input.idempotencyKey === undefined
       ? undefined
       : {
@@ -579,136 +591,140 @@ export const sealExportBatchTransition = sqlTransition<
           ...(input.idempotencyScope !== undefined ? { scope: input.idempotencyScope } : {}),
           canonicalInput: { batchCode: input.batchCode },
         },
-  locks: ({ runtime }) => [
-    {
-      kind: "advisoryLock",
-      key: `pgcanon:export_seal:${runtime.tenantId ?? ""}`,
-    },
-  ],
-  execute: async ({ runtime, input, queryCte, runEffect }) => {
-    const tenantId = runtime.tenantId ?? "";
-    const userId = runtime.userId ?? "";
+  )
+  .sql({
+    locks: ({ runtime }) => [
+      {
+        kind: "advisoryLock",
+        key: `pgcanon:export_seal:${runtime.tenantId ?? ""}`,
+      },
+    ],
+    execute: async ({ runtime, input, effects, queryCte, runEffect }) => {
+      const tenantId = runtime.tenantId ?? "";
+      const userId = runtime.userId ?? "";
 
-    const unbatched = await queryCte(
-      "w5.select_unbatched",
-      [
-        {
-          name: "unbatched_credits",
-          readsTables: ["credit_adjustments", "export_batch_items"],
-          sql: `SELECT ca.id::text AS id, ca.amount_minor::text AS amount_minor
-                  FROM public.credit_adjustments ca
-                 WHERE ca.tenant_id = $1::uuid
-                   AND NOT EXISTS (
-                     SELECT 1 FROM public.export_batch_items ebi
-                      WHERE ebi.tenant_id = ca.tenant_id
-                        AND ebi.credit_adjustment_id = ca.id
-                   )
-                 ORDER BY ca.created_at ASC, ca.id ASC`,
-          params: [{ value: tenantId, pgType: "uuid" }],
-        },
-      ],
-      "SELECT id, amount_minor FROM unbatched_credits",
-    );
+      const unbatched = await queryCte(
+        "w5.select_unbatched",
+        [
+          {
+            name: "unbatched_credits",
+            readsTables: ["credit_adjustments", "export_batch_items"],
+            sql: `SELECT ca.id::text AS id, ca.amount_minor::text AS amount_minor
+                    FROM public.credit_adjustments ca
+                   WHERE ca.tenant_id = $1::uuid
+                     AND NOT EXISTS (
+                       SELECT 1 FROM public.export_batch_items ebi
+                        WHERE ebi.tenant_id = ca.tenant_id
+                          AND ebi.credit_adjustment_id = ca.id
+                     )
+                   ORDER BY ca.created_at ASC, ca.id ASC`,
+            params: [{ value: tenantId, pgType: "uuid" }],
+          },
+        ],
+        "SELECT id, amount_minor FROM unbatched_credits",
+      );
 
-    if (unbatched.length === 0) {
+      if (unbatched.length === 0) {
+        return {
+          kind: "rejected",
+          reason: {
+            kind: "GuardFailed",
+            guard: "nothingToSeal",
+            detail: "No unbatched credit adjustments available to seal",
+          },
+        };
+      }
+
+      const adjustmentIds = unbatched.map((r) => r["id"] ?? "");
+      let totalAmountMinor = 0n;
+      for (const r of unbatched) {
+        totalAmountMinor += parsePgBigInt(r["amount_minor"] ?? "0", "amount_minor");
+      }
+
+      const batchRows = await runEffect(
+        effects.insert(
+          "export_batches",
+          { batch_code: input.batchCode, created_by: userId },
+          { returning: ["id"] },
+        ),
+      );
+      const batchId = batchRows[0]?.["id"];
+      if (batchId === undefined || batchId === null) {
+        return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
+
+      await runEffect(
+        effects.bulkInsert(
+          "export_batch_items",
+          ["export_batch_id", "credit_adjustment_id"],
+          adjustmentIds.map((creditAdjustmentId) => ({
+            export_batch_id: batchId,
+            credit_adjustment_id: creditAdjustmentId,
+          })),
+        ),
+      );
+
+      const sealedRows = await queryCte(
+        "w5.seal_and_emit_outbox",
+        [
+          {
+            name: "sealed",
+            writesTable: "export_batches",
+            readsTables: [],
+            hasReturning: true,
+            sql: `UPDATE public.export_batches
+                     SET sealed_at = pg_catalog.now()
+                   WHERE tenant_id = $1::uuid AND id = $2::uuid
+                  RETURNING id, batch_code, app.canonical_instant(NEW.sealed_at) AS sealed_at`,
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: batchId, pgType: "uuid" },
+            ],
+          },
+          {
+            name: "emit_outbox",
+            writesTable: "outbox_messages",
+            readsTables: [],
+            hasReturning: false, // ZERO RETURNING on sink!
+            sql: `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
+                  SELECT $1::uuid,
+                         'export.batch.sealed'::text,
+                         pg_catalog.jsonb_build_object(
+                           'tenantId', $1::uuid::text,
+                           'batchId', s.id::text,
+                           'batchCode', s.batch_code,
+                           'itemCount', $2::int,
+                           'totalAmountMinor', $3::text,
+                           'sealedAt', s.sealed_at
+                         )
+                    FROM sealed s`,
+            params: [
+              { value: tenantId, pgType: "uuid" },
+              { value: adjustmentIds.length, pgType: "int" },
+              { value: totalAmountMinor.toString(), pgType: "text" },
+            ],
+          },
+        ],
+        "SELECT sealed_at FROM sealed",
+      );
+
+      const sealedAtRaw = sealedRows[0]?.["sealed_at"];
+      if (sealedAtRaw === undefined || sealedAtRaw === null) {
+        return { kind: "rejected", reason: { kind: "NotFound" } };
+      }
       return {
-        kind: "rejected",
-        reason: {
-          kind: "GuardFailed",
-          guard: "nothingToSeal",
-          detail: "No unbatched credit adjustments available to seal",
-        },
+        kind: "applied",
+        value: {
+          batchId,
+          tenantId,
+          batchCode: input.batchCode,
+          itemCount: adjustmentIds.length,
+          totalAmountMinor,
+          sealedAt: assertCanonicalPgInstant(sealedAtRaw, "sealedAt"),
+        } satisfies SealedExportBatchValue,
       };
-    }
-
-    const adjustmentIds = unbatched.map((r) => r["id"] ?? "");
-    let totalAmountMinor = 0n;
-    for (const r of unbatched) {
-      totalAmountMinor += parsePgBigInt(r["amount_minor"] ?? "0", "amount_minor");
-    }
-
-    const batchRows = await runEffect({
-      kind: "insert",
-      table: "export_batches",
-      values: { batch_code: input.batchCode, created_by: userId },
-      returning: ["id"],
-    });
-    const batchId = batchRows[0]?.["id"];
-    if (batchId === undefined || batchId === null) {
-      return { kind: "rejected", reason: { kind: "NotFound" } };
-    }
-
-    await runEffect({
-      kind: "insertMany",
-      table: "export_batch_items",
-      columns: ["export_batch_id", "credit_adjustment_id"],
-      rows: adjustmentIds.map((creditAdjustmentId) => ({
-        export_batch_id: batchId,
-        credit_adjustment_id: creditAdjustmentId,
-      })),
-    });
-
-    const sealedRows = await queryCte(
-      "w5.seal_and_emit_outbox",
-      [
-        {
-          name: "sealed",
-          writesTable: "export_batches",
-          readsTables: [],
-          hasReturning: true,
-          sql: `UPDATE public.export_batches
-                   SET sealed_at = pg_catalog.now()
-                 WHERE tenant_id = $1::uuid AND id = $2::uuid
-                RETURNING id, batch_code, app.canonical_instant(NEW.sealed_at) AS sealed_at`,
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: batchId, pgType: "uuid" },
-          ],
-        },
-        {
-          name: "emit_outbox",
-          writesTable: "outbox_messages",
-          readsTables: [],
-          hasReturning: false, // ZERO RETURNING on sink!
-          sql: `INSERT INTO public.outbox_messages (tenant_id, topic, payload_json)
-                SELECT $1::uuid,
-                       'export.batch.sealed'::text,
-                       pg_catalog.jsonb_build_object(
-                         'tenantId', $1::uuid::text,
-                         'batchId', s.id::text,
-                         'batchCode', s.batch_code,
-                         'itemCount', $2::int,
-                         'totalAmountMinor', $3::text,
-                         'sealedAt', s.sealed_at
-                       )
-                  FROM sealed s`,
-          params: [
-            { value: tenantId, pgType: "uuid" },
-            { value: adjustmentIds.length, pgType: "int" },
-            { value: totalAmountMinor.toString(), pgType: "text" },
-          ],
-        },
-      ],
-      "SELECT sealed_at FROM sealed",
-    );
-
-    const sealedAtRaw = sealedRows[0]?.["sealed_at"];
-    if (sealedAtRaw === undefined || sealedAtRaw === null) {
-      return { kind: "rejected", reason: { kind: "NotFound" } };
-    }
-    return {
-      kind: "applied",
-      value: {
-        batchId,
-        tenantId,
-        batchCode: input.batchCode,
-        itemCount: adjustmentIds.length,
-        totalAmountMinor,
-        sealedAt: assertCanonicalPgInstant(sealedAtRaw, "sealedAt"),
-      } satisfies SealedExportBatchValue,
-    };
-  },
-});
+    },
+  });
 
 // ---------------------------------------------------------------------------
 // W6 — Edit Draft Proposal & Reconcile Line Items (`lockedTransition` + OCC
@@ -746,251 +762,201 @@ const editDraftSchema: StandardSchemaV1<EditDraftProposalInput> = {
   },
 };
 
-export const editDraftProposalTransition = lockedTransition<
-  EditDraftProposalInput,
-  {
-    readonly id: string;
-    readonly customerCode: string;
-    readonly title: string;
-    readonly notes: string | null;
-    readonly status: ProposalStatus;
-    readonly version: number;
-    readonly totalMinor: bigint;
-    readonly creditedMinor: bigint;
-    readonly updatedAt: string;
-    readonly existingLineIds: readonly string[];
-  },
-  {
-    readonly proposalId: typeof codecs.uuid;
-    readonly tenantId: typeof codecs.uuid;
-    readonly customerCode: typeof codecs.text;
-    readonly title: typeof codecs.text;
-    readonly notes: ReturnType<typeof nullableField<string, string>>;
-    readonly version: typeof codecs.integer;
-    readonly totalMinor: typeof codecs.bigint;
-    readonly creditedMinor: typeof codecs.bigint;
-    readonly lineCount: typeof codecs.integer;
-    readonly updatedAt: typeof codecs.timestamptz;
-  },
-  EditProposalGuard,
-  EditProposalConstraint,
-  readonly ["tenant"]
->(antiTodoGraph, {
-  name: "w6.edit_draft_proposal",
-  scopes: ["tenant"],
-  requiredRoles: ["owner", "member"],
-  touchesTables: ["proposals", "proposal_lines"],
-  inputSchema: editDraftSchema,
-  output: outputShape({
-    proposalId: codecs.uuid,
-    tenantId: codecs.uuid,
-    customerCode: codecs.text,
-    title: codecs.text,
-    notes: nullableField(codecs.text),
-    version: codecs.integer,
-    totalMinor: codecs.bigint,
-    creditedMinor: codecs.bigint,
-    lineCount: codecs.integer,
-    updatedAt: codecs.timestamptz,
-  }),
-  onConstraint: {
+export const editDraftProposalTransition = transition(antiTodoGraph, "w6.edit_draft_proposal")
+  .scopes("tenant")
+  .requiredRoles("owner", "member")
+  .touchesTables("proposals", "proposal_lines")
+  .input(editDraftSchema)
+  .guards<EditProposalGuard>()
+  .output(
+    outputShape({
+      proposalId: codecs.uuid,
+      tenantId: codecs.uuid,
+      customerCode: codecs.text,
+      title: codecs.text,
+      notes: nullableField(codecs.text),
+      version: codecs.integer,
+      totalMinor: codecs.bigint,
+      creditedMinor: codecs.bigint,
+      lineCount: codecs.integer,
+      updatedAt: codecs.timestamptz,
+    }),
+  )
+  .onConstraint({
     proposals_credited_le_total: "BelowCreditedAmount",
     proposals_frozen_after_draft: "ProposalFrozen",
     proposal_lines_parent_not_draft: "ProposalFrozen",
-  },
-  locks: ({ input }) => [
-    {
-      kind: "scopeLock",
-      table: "proposals",
-      where: { id: input.proposalId },
-      strength: "FOR NO KEY UPDATE",
-      assertExactlyOne: false,
-      selectColumns: [
-        "id",
-        "customer_code",
-        "title",
-        "notes",
-        "status",
-        "version",
-        "total_minor",
-        "credited_minor",
-        "updated_at",
-      ],
-    },
-  ],
-  loadState: async ({ lockedRows, read, runtime, input }) => {
-    const p = lockedRows[0]?.[0];
-    if (p === undefined) return null;
-    const lineRows = await read.query<{ readonly id: string }>(
-      `SELECT pl.id::text AS id
-         FROM public.proposal_lines pl
-        WHERE pl.tenant_id = $1::uuid AND pl.proposal_id = $2::uuid
-        ORDER BY pl.position ASC, pl.id ASC`,
-      [runtime.tenantId, input.proposalId],
-    );
-    return {
-      id: p["id"] ?? "",
-      customerCode: p["customer_code"] ?? "",
-      title: p["title"] ?? "",
-      notes: p["notes"] ?? null,
-      status: statusCodec.decode(p["status"] ?? ""),
-      version: Number.parseInt(p["version"] ?? "0", 10),
-      totalMinor: parsePgBigInt(p["total_minor"] ?? "0", "totalMinor"),
-      creditedMinor: parsePgBigInt(p["credited_minor"] ?? "0", "creditedMinor"),
-      updatedAt: assertCanonicalPgInstant(p["updated_at"] ?? "", "updatedAt"),
-      existingLineIds: lineRows.map((r) => r.id),
-    };
-  },
-  decide: ({ state, input, runtime }) => {
-    const decision = decideEditDraftProposal({
-      proposal: state,
-      expectedVersion: input.expectedVersion,
-      ...(input.customerCode !== undefined ? { customerCode: input.customerCode } : {}),
-      ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(input.notes !== undefined ? { notes: input.notes } : {}),
-      ...(input.lines !== undefined ? { lines: input.lines } : {}),
-    });
-
-    if (decision.kind === "stale") {
-      return { kind: "staleVersion", expected: decision.expected, current: decision.current };
-    }
-    if (decision.kind === "invalid") {
-      return { kind: "invalidInput", issues: decision.issues };
-    }
-    if (decision.kind === "guard") {
+  })
+  .locked({
+    locks: ({ input }) => [
+      {
+        kind: "scopeLock",
+        table: "proposals",
+        where: { id: input.proposalId },
+        strength: "FOR NO KEY UPDATE",
+        assertExactlyOne: false,
+        selectColumns: [
+          "id",
+          "customer_code",
+          "title",
+          "notes",
+          "status",
+          "version",
+          "total_minor",
+          "credited_minor",
+          "updated_at",
+        ],
+      },
+    ],
+    loadState: async ({ lockedRows, read, input }) => {
+      const p = lockedRows[0]?.[0];
+      if (p === undefined) return null;
+      const lineRows = await read.readProjection(proposalLineIdsProjection, {
+        proposalId: input.proposalId,
+      });
       return {
-        kind: "guardFailed",
-        guard: decision.guard,
-        ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+        id: p["id"] ?? "",
+        customerCode: p["customer_code"] ?? "",
+        title: p["title"] ?? "",
+        notes: p["notes"] ?? null,
+        status: statusCodec.decode(p["status"] ?? ""),
+        version: Number.parseInt(p["version"] ?? "0", 10),
+        totalMinor: parsePgBigInt(p["total_minor"] ?? "0", "totalMinor"),
+        creditedMinor: parsePgBigInt(p["credited_minor"] ?? "0", "creditedMinor"),
+        updatedAt: assertCanonicalPgInstant(p["updated_at"] ?? "", "updatedAt"),
+        existingLineIds: lineRows.map((r) => r.id),
       };
-    }
+    },
+    decide: ({ state, input, runtime, effects }) => {
+      const decision = decideEditDraftProposal({
+        proposal: state,
+        expectedVersion: input.expectedVersion,
+        ...(input.customerCode !== undefined ? { customerCode: input.customerCode } : {}),
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.notes !== undefined ? { notes: input.notes } : {}),
+        ...(input.lines !== undefined ? { lines: input.lines } : {}),
+      });
 
-    const tenantId = runtime.tenantId ?? "";
-    if (decision.isEmptyPatch) {
+      if (decision.kind === "stale") {
+        return { kind: "staleVersion", expected: decision.expected, current: decision.current };
+      }
+      if (decision.kind === "invalid") {
+        return { kind: "invalidInput", issues: decision.issues };
+      }
+      if (decision.kind === "guard") {
+        return {
+          kind: "guardFailed",
+          guard: decision.guard,
+          ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+        };
+      }
+
+      const tenantId = runtime.tenantId ?? "";
+      if (decision.isEmptyPatch) {
+        return {
+          kind: "apply",
+          effects: [],
+          buildValue: () => ({
+            proposalId: state.id,
+            tenantId,
+            customerCode: decision.customerCode,
+            title: decision.title,
+            notes: decision.notes,
+            version: decision.nextVersion,
+            totalMinor: decision.totalMinor,
+            creditedMinor: state.creditedMinor,
+            lineCount: state.existingLineIds.length,
+            updatedAt: state.updatedAt,
+          }),
+        };
+      }
+
+      const effectList: EffectNode[] = [];
+      if (decision.linesToReconcile !== null) {
+        effectList.push(
+          effects.reconcileChildren("proposal_lines", {
+            parentKey: { proposal_id: state.id },
+            idColumn: "id",
+            columns: [
+              "position",
+              "description",
+              "qty_fixed4",
+              "unit_price_minor",
+              "line_total_minor",
+              "internal_cost_minor",
+              "margin_notes",
+            ],
+            rows: decision.linesToReconcile.map((l) => ({
+              id: l.id,
+              values: {
+                position: l.position,
+                description: l.description,
+                qty_fixed4: l.qtyFixed4,
+                unit_price_minor: l.unitPriceMinor,
+                line_total_minor: l.lineTotalMinor,
+                internal_cost_minor: l.internalCostMinor,
+                margin_notes: l.marginNotes,
+              },
+            })),
+            mode: input.reconcileMode ?? "three-step",
+            deferConstraint: "proposal_lines_position_unique",
+          }),
+        );
+      }
+
+      const updateIdx = effectList.length;
+      effectList.push(
+        effects.update(
+          "proposals",
+          {
+            customer_code: decision.customerCode,
+            title: decision.title,
+            notes: decision.notes,
+            total_minor: decision.totalMinor,
+            version: decision.nextVersion,
+          },
+          { id: state.id },
+          {
+            setExprs: { updated_at: expr.now() },
+            expectedVersion: { column: "version", value: input.expectedVersion },
+            returning: ["version", "total_minor", "credited_minor", "updated_at"],
+          },
+        ),
+      );
+
       return {
         kind: "apply",
-        effects: [],
-        buildValue: () => ({
-          proposalId: state.id,
-          tenantId,
-          customerCode: decision.customerCode,
-          title: decision.title,
-          notes: decision.notes,
-          version: decision.nextVersion,
-          totalMinor: decision.totalMinor,
-          creditedMinor: state.creditedMinor,
-          lineCount: state.existingLineIds.length,
-          updatedAt: state.updatedAt,
-        }),
+        effects: effectList,
+        buildValue: ({ effectRows }) => {
+          const upd = effectRows[updateIdx]?.[0];
+          return {
+            proposalId: state.id,
+            tenantId,
+            customerCode: decision.customerCode,
+            title: decision.title,
+            notes: decision.notes,
+            version: Number.parseInt(upd?.["version"] ?? String(decision.nextVersion), 10),
+            totalMinor: parsePgBigInt(
+              upd?.["total_minor"] ?? decision.totalMinor.toString(),
+              "totalMinor",
+            ),
+            creditedMinor: parsePgBigInt(
+              upd?.["credited_minor"] ?? state.creditedMinor.toString(),
+              "creditedMinor",
+            ),
+            lineCount:
+              decision.linesToReconcile === null
+                ? state.existingLineIds.length
+                : decision.linesToReconcile.length,
+            updatedAt: assertCanonicalPgInstant(
+              upd?.["updated_at"] ?? state.updatedAt,
+              "updatedAt",
+            ),
+          } satisfies EditedProposalValue;
+        },
       };
-    }
-
-    const effects: (
-      | {
-          readonly kind: "reconcileChildren";
-          readonly table: string;
-          readonly parentKey: Readonly<Record<string, unknown>>;
-          readonly idColumn: string;
-          readonly columns: readonly string[];
-          readonly rows: readonly {
-            readonly id: string | null;
-            readonly values: Readonly<Record<string, unknown>>;
-          }[];
-          readonly mode: "merge" | "three-step";
-          readonly deferConstraint: string;
-        }
-      | {
-          readonly kind: "update";
-          readonly table: string;
-          readonly set: Readonly<Record<string, unknown>>;
-          readonly setExprs: Readonly<Record<string, ReturnType<typeof expr.now>>>;
-          readonly where: Readonly<Record<string, unknown>>;
-          readonly expectedVersion: { readonly column: string; readonly value: number };
-          readonly returning: readonly string[];
-        }
-    )[] = [];
-
-    if (decision.linesToReconcile !== null) {
-      effects.push({
-        kind: "reconcileChildren",
-        table: "proposal_lines",
-        parentKey: { proposal_id: state.id },
-        idColumn: "id",
-        columns: [
-          "position",
-          "description",
-          "qty_fixed4",
-          "unit_price_minor",
-          "line_total_minor",
-          "internal_cost_minor",
-          "margin_notes",
-        ],
-        rows: decision.linesToReconcile.map((l) => ({
-          id: l.id,
-          values: {
-            position: l.position,
-            description: l.description,
-            qty_fixed4: l.qtyFixed4,
-            unit_price_minor: l.unitPriceMinor,
-            line_total_minor: l.lineTotalMinor,
-            internal_cost_minor: l.internalCostMinor,
-            margin_notes: l.marginNotes,
-          },
-        })),
-        mode: input.reconcileMode ?? "three-step",
-        deferConstraint: "proposal_lines_position_unique",
-      });
-    }
-
-    const updateIdx = effects.length;
-    effects.push({
-      kind: "update",
-      table: "proposals",
-      set: {
-        customer_code: decision.customerCode,
-        title: decision.title,
-        notes: decision.notes,
-        total_minor: decision.totalMinor,
-        version: decision.nextVersion,
-      },
-      setExprs: {
-        updated_at: expr.now(),
-      },
-      where: { id: state.id },
-      expectedVersion: { column: "version", value: input.expectedVersion },
-      returning: ["version", "total_minor", "credited_minor", "updated_at"],
-    });
-
-    return {
-      kind: "apply",
-      effects,
-      buildValue: ({ effectRows }) => {
-        const upd = effectRows[updateIdx]?.[0];
-        return {
-          proposalId: state.id,
-          tenantId,
-          customerCode: decision.customerCode,
-          title: decision.title,
-          notes: decision.notes,
-          version: Number.parseInt(upd?.["version"] ?? String(decision.nextVersion), 10),
-          totalMinor: parsePgBigInt(
-            upd?.["total_minor"] ?? decision.totalMinor.toString(),
-            "totalMinor",
-          ),
-          creditedMinor: parsePgBigInt(
-            upd?.["credited_minor"] ?? state.creditedMinor.toString(),
-            "creditedMinor",
-          ),
-          lineCount:
-            decision.linesToReconcile === null
-              ? state.existingLineIds.length
-              : decision.linesToReconcile.length,
-          updatedAt: assertCanonicalPgInstant(upd?.["updated_at"] ?? state.updatedAt, "updatedAt"),
-        } satisfies EditedProposalValue;
-      },
-    };
-  },
-});
+    },
+  });
 
 // Convenience port-shaped runners for W3–W6
 export async function runW3Transition(
