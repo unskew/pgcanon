@@ -213,19 +213,6 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
           readPredicateSql: "entry_count >= 0",
           recomputeSql: "SELECT 1",
         },
-        // Contradicts explicit lockOrder (wallets -> accounts), so must be ignored as lower priority.
-        {
-          kind: "counterOnAnchor",
-          name: "conflicting_anchor",
-          anchorTable: "wallets",
-          counterColumn: "acct_count",
-          sourceTable: "accounts",
-          ownerRole: "invariant_owner",
-          triggerName: "tr_conflict",
-          constraintName: "chk_conflict",
-          readPredicateSql: "acct_count >= 0",
-          recomputeSql: "SELECT 1",
-        },
       ],
     });
 
@@ -299,6 +286,33 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
     expectInvariantCode(
       () => planOverlayLockOrder([], selfLoopOverlay),
       "PGCANON_LOCK_ORDER_CYCLE",
+    );
+
+    // Explicit lockOrder contradicting a counterOnAnchor edge fails closed (prevents trigger deadlocks).
+    const conflictOverlay = defineOverlay({
+      tables: {
+        accounts: { scope: { kind: "tenant" } },
+        wallets: { scope: { kind: "tenant" } },
+      },
+      lockOrder: [["accounts", "wallets"]],
+      invariants: [
+        {
+          kind: "counterOnAnchor",
+          name: "conflicting_anchor",
+          anchorTable: "wallets",
+          counterColumn: "acct_count",
+          sourceTable: "accounts",
+          ownerRole: "invariant_owner",
+          triggerName: "tr_conflict",
+          constraintName: "chk_conflict",
+          readPredicateSql: "acct_count >= 0",
+          recomputeSql: "SELECT 1",
+        },
+      ],
+    });
+    expectInvariantCode(
+      () => planOverlayLockOrder([], conflictOverlay),
+      "PGCANON_LOCK_ORDER_CONFLICT",
     );
   });
 

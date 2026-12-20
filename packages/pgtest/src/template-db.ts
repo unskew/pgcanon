@@ -5,7 +5,7 @@
  */
 
 import { createPgDriver, isPgDatabaseError, PgCanonInvariantError } from "@pgcanon/core";
-import { buildConnectionUrl } from "./cluster.js";
+import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -22,16 +22,24 @@ export function assertPgIdentifier(ident: string, label: string): string {
 export interface SqlMigrationStep {
   readonly name: string;
   readonly sql: string;
-  /** Role executing this step: `"admin"` (superuser) or `"migrator"`. */
-  readonly runAs: "admin" | "migrator";
+  /** Role executing this step: `"admin"` (default) or `"migrator"`. */
+  readonly runAs?: "admin" | "migrator" | undefined;
 }
 
 export interface PrepareTemplateOptions {
   readonly adminUrl: string;
   readonly templateName: string;
   readonly migrations: readonly SqlMigrationStep[];
-  readonly migratorPassword: string;
-  readonly connectRoles: readonly string[];
+  /** Required only when at least one migration step specifies `runAs: "migrator"`. */
+  readonly migratorPassword?: string | undefined;
+  /** Optional roles granted `CONNECT` (when provided & non-empty, `PUBLIC` connect is revoked). */
+  readonly connectRoles?: readonly string[] | undefined;
+  /**
+   * Explicit opt-in to terminate connections and drop a pre-existing database
+   * named `templateName` (default `false`: fails closed with `PGCANON_TEMPLATE_EXISTS`
+   * so an externally supplied cluster can never lose an unowned database).
+   */
+  readonly replaceExisting?: boolean | undefined;
 }
 
 export interface TemplateDatabaseHandle {
@@ -68,7 +76,7 @@ async function dropDatabaseForce(adminUrl: string, dbName: string): Promise<void
   await terminateDatabaseConnections(adminUrl, safeName);
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
   try {
-    await driver.query(`DROP DATABASE IF EXISTS "${safeName}"`);
+    await driver.query(`DROP DATABASE IF EXISTS "${safeName}" WITH (FORCE)`);
   } finally {
     await driver.close();
   }
@@ -78,60 +86,89 @@ export async function prepareTemplateDatabase(
   options: PrepareTemplateOptions,
 ): Promise<TemplateDatabaseHandle> {
   const templateName = assertPgIdentifier(options.templateName, "templateName");
-  const connectRoles = options.connectRoles.map((r) => assertPgIdentifier(r, "connectRole"));
+  const connectRoles = (options.connectRoles ?? []).map((r) =>
+    assertPgIdentifier(r, "connectRole"),
+  );
 
-  await dropDatabaseForce(options.adminUrl, templateName);
+  await verifyPg18Server(options.adminUrl);
 
   const adminDriver = createPgDriver({ connectionString: options.adminUrl, max: 1 });
+  let created = false;
   try {
+    const existing = await adminDriver.query<{ readonly exists: string }>(
+      "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
+      [templateName],
+    );
+    if (existing.rows.length > 0) {
+      if (options.replaceExisting !== true) {
+        throw new PgCanonInvariantError(
+          "PGCANON_TEMPLATE_EXISTS",
+          `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
+        );
+      }
+      await dropDatabaseForce(options.adminUrl, templateName);
+    }
     await adminDriver.query(`CREATE DATABASE "${templateName}"`);
+    created = true;
   } finally {
     await adminDriver.close();
   }
 
-  for (const step of options.migrations) {
-    const stepUrl =
-      step.runAs === "admin"
-        ? buildConnectionUrl(options.adminUrl, { database: templateName })
-        : buildConnectionUrl(options.adminUrl, {
-            database: templateName,
-            user: "migrator",
-            password: options.migratorPassword,
-          });
-    const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
-    try {
-      await driver.query(step.sql);
-    } catch (error) {
-      const detail = isPgDatabaseError(error)
-        ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
-        : "";
-      throw new PgCanonInvariantError(
-        "PGCANON_MIGRATION_FAILED",
-        `Migration ${step.name} (as ${step.runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    } finally {
-      await driver.close();
-    }
-  }
-
-  // Apply database-level ACLs on template and flush before disconnecting all backends.
-  const templateAdminDriver = createPgDriver({
-    connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
-    max: 1,
-  });
   try {
-    await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
-    if (connectRoles.length > 0) {
-      const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-      await templateAdminDriver.query(`GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`);
+    for (const step of options.migrations) {
+      const runAs = step.runAs ?? "admin";
+      const stepUrl =
+        runAs === "admin"
+          ? buildConnectionUrl(options.adminUrl, { database: templateName })
+          : buildConnectionUrl(options.adminUrl, {
+              database: templateName,
+              user: "migrator",
+              ...(options.migratorPassword !== undefined
+                ? { password: options.migratorPassword }
+                : {}),
+            });
+      const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
+      try {
+        await driver.query(step.sql);
+      } catch (error) {
+        const detail = isPgDatabaseError(error)
+          ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
+          : "";
+        throw new PgCanonInvariantError(
+          "PGCANON_MIGRATION_FAILED",
+          `Migration ${step.name} (as ${runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      } finally {
+        await driver.close();
+      }
     }
-    await templateAdminDriver.query("CHECKPOINT");
-  } finally {
-    await templateAdminDriver.close();
-  }
 
-  await terminateDatabaseConnections(options.adminUrl, templateName);
+    // Apply database-level ACLs on template when connectRoles are declared, then flush cleanly.
+    const templateAdminDriver = createPgDriver({
+      connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
+      max: 1,
+    });
+    try {
+      if (connectRoles.length > 0) {
+        await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
+        const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
+        await templateAdminDriver.query(
+          `GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`,
+        );
+      }
+      await templateAdminDriver.query("CHECKPOINT");
+    } finally {
+      await templateAdminDriver.close();
+    }
+
+    await terminateDatabaseConnections(options.adminUrl, templateName);
+  } catch (error) {
+    if (created) {
+      await dropDatabaseForce(options.adminUrl, templateName).catch(() => {});
+    }
+    throw error;
+  }
 
   return {
     adminUrl: options.adminUrl,
@@ -147,13 +184,17 @@ export async function cloneTemplateDatabase(
   template: {
     readonly adminUrl: string;
     readonly templateName: string;
-    readonly connectRoles: readonly string[];
+    readonly connectRoles?: readonly string[] | undefined;
   },
   dbName: string,
 ): Promise<ClonedDatabaseHandle> {
   const safeClone = assertPgIdentifier(dbName, "cloneDbName");
   const safeTemplate = assertPgIdentifier(template.templateName, "templateName");
-  const connectRoles = template.connectRoles.map((r) => assertPgIdentifier(r, "connectRole"));
+  const connectRoles = (template.connectRoles ?? []).map((r) =>
+    assertPgIdentifier(r, "connectRole"),
+  );
+
+  await verifyPg18Server(template.adminUrl);
 
   const driver = createPgDriver({ connectionString: template.adminUrl, max: 1 });
   let fileCopyMethod: "clone" | "copy" = "clone";
@@ -181,9 +222,9 @@ export async function cloneTemplateDatabase(
         }
       }
 
-      // Database-level ACLs are per-database and must be enforced on every clone.
-      await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+      // Database-level ACLs are per-database and must be enforced on every clone when declared.
       if (connectRoles.length > 0) {
+        await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
         const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
         await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
       }

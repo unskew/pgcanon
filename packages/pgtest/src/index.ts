@@ -3,8 +3,17 @@
  * Concurrency Test Harness (ADR-005).
  */
 
+export type {
+  FromPgPoolOptions,
+  PgConnection,
+  PgDriver,
+  PgDriverConfig,
+  PgLeasedConnection,
+  PgQueryResult,
+} from "@pgcanon/core";
+export { createPgDriver, fromPgPool } from "@pgcanon/core";
 export type { ConnectionUrlOverride, PgClusterHandle } from "./cluster.js";
-export { buildConnectionUrl, ensurePg18Cluster } from "./cluster.js";
+export { buildConnectionUrl, ensurePg18Cluster, verifyPg18Server } from "./cluster.js";
 export type { ActiveLockRow, SyncBarrier, WaitBlockedOptions } from "./concurrency.js";
 export {
   createBarrier,

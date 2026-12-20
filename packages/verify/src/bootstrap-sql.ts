@@ -14,9 +14,9 @@ import {
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
-  type PgLeasedConnection,
   type VerifyDiagnostic,
 } from "@pgcanon/core";
+import { withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray } from "./catalog-types.js";
 
 export interface KernelBootstrapPasswords {
@@ -59,8 +59,29 @@ export interface VerifyKernelContractOptions {
   readonly tableSchema?: string;
   readonly includeSystemTables?: boolean;
   readonly allowSearchOwnerBypassRls?: boolean;
+  /** Require `migrator` to have `BYPASSRLS` (default `true`; set `false` on managed hosts forbidding `BYPASSRLS`). */
+  readonly allowMigratorBypassRls?: boolean;
   /** Require role-level `ALTER ROLE ... SET` pinning on login roles (default `true`). */
   readonly pinRoleSettings?: boolean;
+}
+
+export interface TenantEntrySqlOptions {
+  /** Schema holding kernel helper functions (default `"app"`). */
+  readonly schema?: string | undefined;
+  /** Optional schema-qualified users table (e.g. `"public.users"`) to emit `app.enter_user(uuid)`. */
+  readonly usersTable?: string | undefined;
+  /** Primary key column on `usersTable` (default `"id"`). */
+  readonly userIdColumn?: string | undefined;
+  /** Optional schema-qualified tenant membership table (e.g. `"public.tenant_members"`) to emit `app.enter_tenant_user(uuid, uuid, text[])`. */
+  readonly membersTable?: string | undefined;
+  /** Tenant column on `membersTable` (default `"tenant_id"`). */
+  readonly memberTenantIdColumn?: string | undefined;
+  /** User column on `membersTable` (default `"user_id"`). */
+  readonly memberUserIdColumn?: string | undefined;
+  /** Role column on `membersTable` (default `"role"`). */
+  readonly memberRoleColumn?: string | undefined;
+  /** Optional schema-qualified tenants table (e.g. `"public.tenants"`) to emit `audit_writer`/`invariant_owner` SELECT grants & policies. */
+  readonly tenantsTable?: string | undefined;
 }
 
 export interface VerifyKernelContractReport {
@@ -1069,6 +1090,19 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
   ].join("\n");
 }
 
+function runtimeRoleGuardSql(): string {
+  return [
+    "  IF EXISTS (",
+    "    SELECT 1 FROM pg_catalog.pg_roles r",
+    "     WHERE r.rolname = session_user",
+    "       AND (r.rolsuper OR r.rolbypassrls)",
+    "  ) THEN",
+    "    RAISE EXCEPTION 'Runtime scope entry forbidden for SUPERUSER or BYPASSRLS role %', session_user",
+    "      USING ERRCODE = 'PGC02';",
+    "  END IF;",
+  ].join("\n");
+}
+
 function emitEntryFunctionsSql(
   s: string,
   ts: string,
@@ -1132,6 +1166,7 @@ function emitEntryFunctionsSql(
         `SET search_path = pg_catalog, ${s}, pg_temp`,
         "AS $$",
         "BEGIN",
+        runtimeRoleGuardSql(),
         "  PERFORM pg_catalog.set_config('app.scope_kind', 'guest', true);",
         "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
         "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
@@ -1163,6 +1198,7 @@ function emitEntryFunctionsSql(
         `SET search_path = pg_catalog, ${s}, pg_temp`,
         "AS $$",
         "BEGIN",
+        runtimeRoleGuardSql(),
         "  IF p_actor_id IS NULL THEN",
         "    RAISE EXCEPTION 'Actor id must be non-null' USING ERRCODE = '22023';",
         "  END IF;",
@@ -1191,6 +1227,7 @@ function emitEntryFunctionsSql(
     `SET search_path = pg_catalog, ${s}, pg_temp`,
     "AS $$",
     "BEGIN",
+    runtimeRoleGuardSql(),
     "  IF p_actor IS NULL OR pg_catalog.btrim(p_actor) = '' THEN",
     "    RAISE EXCEPTION 'Worker actor must be non-empty' USING ERRCODE = '22023';",
     "  END IF;",
@@ -1235,6 +1272,7 @@ function emitEntryFunctionsSql(
         "  v_reason text := pg_catalog.btrim(p_reason);",
         "  v_audit_id uuid;",
         "BEGIN",
+        runtimeRoleGuardSql(),
         "  IF v_actor IS NULL OR v_actor = '' THEN",
         "    RAISE EXCEPTION 'System actor must be non-empty' USING ERRCODE = '22023';",
         "  END IF;",
@@ -1272,6 +1310,7 @@ function emitEntryFunctionsSql(
         "  v_actor text := pg_catalog.btrim(p_actor);",
         "  v_xid xid8;",
         "BEGIN",
+        runtimeRoleGuardSql(),
         `  IF ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
         "    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to a system tenant scope' USING ERRCODE = 'PGC01';",
         "  END IF;",
@@ -1450,6 +1489,215 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
   return parts.join("\n");
 }
 
+/**
+ * Emits idempotent, `invariant_owner`-owned `app.enter_user(uuid)` and/or
+ * `app.enter_tenant_user(uuid, uuid, text[])` entry functions along with the
+ * `SELECT` grants and permissive RLS policies required under `FORCE ROW LEVEL SECURITY`.
+ */
+export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
+  const s = assertSqlIdentifier(options.schema ?? "app", "tenantEntry.schema");
+  const usersTable =
+    options.usersTable !== undefined
+      ? assertQualifiedTable(options.usersTable, "tenantEntry.usersTable")
+      : undefined;
+  const membersTable =
+    options.membersTable !== undefined
+      ? assertQualifiedTable(options.membersTable, "tenantEntry.membersTable")
+      : undefined;
+  const tenantsTable =
+    options.tenantsTable !== undefined
+      ? assertQualifiedTable(options.tenantsTable, "tenantEntry.tenantsTable")
+      : undefined;
+  if (usersTable === undefined && membersTable === undefined && tenantsTable === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_TENANT_ENTRY_SPEC",
+      "emitTenantEntrySql requires at least one of usersTable, membersTable, or tenantsTable",
+    );
+  }
+  const userIdCol = assertSqlIdentifier(options.userIdColumn ?? "id", "tenantEntry.userIdColumn");
+  const memberTenantCol = assertSqlIdentifier(
+    options.memberTenantIdColumn ?? "tenant_id",
+    "tenantEntry.memberTenantIdColumn",
+  );
+  const memberUserCol = assertSqlIdentifier(
+    options.memberUserIdColumn ?? "user_id",
+    "tenantEntry.memberUserIdColumn",
+  );
+  const memberRoleCol = assertSqlIdentifier(
+    options.memberRoleColumn ?? "role",
+    "tenantEntry.memberRoleColumn",
+  );
+
+  const splitQualified = (fq: string): readonly [string, string] => {
+    const dot = fq.indexOf(".");
+    return [fq.slice(0, dot), fq.slice(dot + 1)];
+  };
+
+  const parts: string[] = [
+    "-- pgcanon tenant/user scope entrypoints (PostgreSQL 18+, zero extensions)",
+    "-- Execute after domain users/tenants/members tables exist.",
+    "",
+    "SET ROLE migrator;",
+    "",
+  ];
+
+  if (tenantsTable !== undefined) {
+    const [tSchema, tName] = splitQualified(tenantsTable);
+    parts.push(
+      `GRANT SELECT ON TABLE ${tenantsTable} TO invariant_owner, audit_writer;`,
+      createPolicyIfNotExistsSql(
+        tSchema,
+        tName,
+        `${tName}_invariant_select`,
+        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      ),
+      createPolicyIfNotExistsSql(
+        tSchema,
+        tName,
+        `${tName}_audit_select`,
+        "AS PERMISSIVE FOR SELECT TO audit_writer USING (true)",
+      ),
+      "",
+    );
+  }
+
+  if (usersTable !== undefined) {
+    const [uSchema, uName] = splitQualified(usersTable);
+    parts.push(
+      `GRANT SELECT ON TABLE ${usersTable} TO invariant_owner;`,
+      createPolicyIfNotExistsSql(
+        uSchema,
+        uName,
+        `${uName}_invariant_select`,
+        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      ),
+      "",
+      replaceOwnedFunctionSql(
+        s,
+        "enter_user",
+        "uuid",
+        "invariant_owner",
+        [
+          `CREATE OR REPLACE FUNCTION ${s}.enter_user(p_user_id uuid)`,
+          "RETURNS TABLE (now_utc text, user_id uuid)",
+          "LANGUAGE plpgsql",
+          "SECURITY DEFINER",
+          `SET search_path = pg_catalog, ${s}, pg_temp`,
+          "AS $$",
+          "BEGIN",
+          runtimeRoleGuardSql(),
+          "  IF p_user_id IS NULL THEN",
+          "    RAISE EXCEPTION 'User id must be non-null' USING ERRCODE = '22023';",
+          "  END IF;",
+          `  IF NOT EXISTS (SELECT 1 FROM ${usersTable} u WHERE u.${userIdCol} = p_user_id) THEN`,
+          "    RAISE EXCEPTION 'User not found' USING ERRCODE = 'P0002';",
+          "  END IF;",
+          "  PERFORM pg_catalog.set_config('app.scope_kind', 'user', true);",
+          "  PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
+          "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_actor', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
+          `  PERFORM pg_catalog.set_config('app.web_scope_proof', ${s}._web_scope_mac(), true);`,
+          "  RETURN QUERY",
+          `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp()), p_user_id;`,
+          "END;",
+          "$$;",
+        ].join("\n"),
+      ),
+      "",
+    );
+  }
+
+  if (membersTable !== undefined) {
+    const [mSchema, mName] = splitQualified(membersTable);
+    parts.push(
+      `GRANT SELECT ON TABLE ${membersTable} TO invariant_owner;`,
+      createPolicyIfNotExistsSql(
+        mSchema,
+        mName,
+        `${mName}_invariant_select`,
+        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      ),
+      "",
+      replaceOwnedFunctionSql(
+        s,
+        "enter_tenant_user",
+        "uuid, uuid, text[]",
+        "invariant_owner",
+        [
+          `CREATE OR REPLACE FUNCTION ${s}.enter_tenant_user(`,
+          "  p_tenant_id uuid,",
+          "  p_user_id uuid,",
+          "  p_required_roles text[] DEFAULT NULL",
+          ")",
+          "RETURNS TABLE (now_utc text, actor_role text)",
+          "LANGUAGE plpgsql",
+          "SECURITY DEFINER",
+          `SET search_path = pg_catalog, ${s}, pg_temp`,
+          "AS $$",
+          "DECLARE",
+          "  v_role text;",
+          "BEGIN",
+          runtimeRoleGuardSql(),
+          "  IF p_tenant_id IS NULL OR p_user_id IS NULL THEN",
+          "    RAISE EXCEPTION 'Tenant and user ids must be non-null' USING ERRCODE = '22023';",
+          "  END IF;",
+          `  SELECT tm.${memberRoleCol}`,
+          "    INTO v_role",
+          `    FROM ${membersTable} tm`,
+          `   WHERE tm.${memberTenantCol} = p_tenant_id`,
+          `     AND tm.${memberUserCol} = p_user_id;`,
+          "  IF NOT FOUND THEN",
+          "    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';",
+          "  END IF;",
+          "  IF p_required_roles IS NOT NULL AND NOT coalesce(v_role = ANY(p_required_roles), false) THEN",
+          "    RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';",
+          "  END IF;",
+          "  PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);",
+          "  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.actor_role', v_role, true);",
+          "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_actor', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);",
+          "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
+          `  PERFORM pg_catalog.set_config('app.web_scope_proof', ${s}._web_scope_mac(), true);`,
+          "  RETURN QUERY",
+          `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp()), v_role;`,
+          "END;",
+          "$$;",
+        ].join("\n"),
+      ),
+      "",
+    );
+  }
+
+  parts.push("RESET ROLE;", "");
+  if (usersTable !== undefined) {
+    parts.push(
+      `ALTER FUNCTION ${s}.enter_user(uuid) OWNER TO invariant_owner;`,
+      `REVOKE ALL ON FUNCTION ${s}.enter_user(uuid) FROM PUBLIC;`,
+      `GRANT EXECUTE ON FUNCTION ${s}.enter_user(uuid) TO app_web;`,
+    );
+  }
+  if (membersTable !== undefined) {
+    parts.push(
+      `ALTER FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) OWNER TO invariant_owner;`,
+      `REVOKE ALL ON FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;`,
+      `GRANT EXECUTE ON FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) TO app_web;`,
+    );
+  }
+  parts.push("");
+  return parts.join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Live Runtime Contract Verification
 // ---------------------------------------------------------------------------
@@ -1462,10 +1710,6 @@ interface ExpectedBootstrapFunction {
   readonly checkSearchPath: boolean;
   readonly appWebExec?: boolean;
   readonly appWorkerExec?: boolean;
-}
-
-function isDriver(target: PgDriver | PgConnection): target is PgDriver {
-  return "connect" in target && typeof target.connect === "function";
 }
 
 function parseRoleConfig(raw: string | null): Readonly<Record<string, string>> {
@@ -1507,12 +1751,9 @@ export async function verifyKernelRuntimeContract(
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
   const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
+  const allowMigratorBypassRls = options?.allowMigratorBypassRls ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
 
-  const leased: PgLeasedConnection | undefined = isDriver(driverOrConn)
-    ? await driverOrConn.connect()
-    : undefined;
-  const conn: PgConnection = leased ?? (driverOrConn as PgConnection);
   const diagnostics: VerifyDiagnostic[] = [];
   const push = (
     code: string,
@@ -1524,12 +1765,9 @@ export async function verifyKernelRuntimeContract(
     diagnostics.push({ severity: "error", category, code, object, message, remediationSql });
   };
 
-  try {
-    await conn.query("BEGIN READ ONLY");
-    await conn.query("SET LOCAL search_path = pg_catalog");
-
+  await withCatalogSession(driverOrConn, async (conn) => {
     const verRes = await conn.query<{ readonly version_num: string }>(
-      "SELECT current_setting('server_version_num') AS version_num",
+      "SELECT pg_catalog.current_setting('server_version_num') AS version_num",
     );
     const verNum = Number.parseInt(verRes.rows[0]?.version_num ?? "0", 10);
     if (!Number.isFinite(verNum) || verNum < 180_000) {
@@ -1540,10 +1778,11 @@ export async function verifyKernelRuntimeContract(
         "-- Upgrade cluster to PostgreSQL 18+",
         "integrity",
       );
+      return;
     }
 
     const expectedRoles = [
-      { name: "migrator", login: true, bypassRls: true, pinned: pinRoleSettings },
+      { name: "migrator", login: true, bypassRls: allowMigratorBypassRls, pinned: pinRoleSettings },
       { name: "app_web", login: true, bypassRls: false, pinned: pinRoleSettings },
       { name: "app_worker", login: true, bypassRls: false, pinned: pinRoleSettings },
       { name: "invariant_owner", login: false, bypassRls: false, pinned: false },
@@ -1562,7 +1801,12 @@ export async function verifyKernelRuntimeContract(
       readonly rolreplication: string;
       readonly rolconfig: string | null;
     }>(
-      `SELECT r.rolname, r.rolcanlogin, r.rolbypassrls, r.rolsuper, r.rolcreaterole, r.rolreplication,
+      `SELECT r.rolname,
+              r.rolcanlogin::text AS rolcanlogin,
+              r.rolbypassrls::text AS rolbypassrls,
+              r.rolsuper::text AS rolsuper,
+              r.rolcreaterole::text AS rolcreaterole,
+              r.rolreplication::text AS rolreplication,
               dr.setconfig::text AS rolconfig
          FROM pg_catalog.pg_roles r
          LEFT JOIN pg_catalog.pg_db_role_setting dr
@@ -1630,14 +1874,14 @@ export async function verifyKernelRuntimeContract(
             AND d.defaclobjtype = 'f'
             AND a.grantee = 0
             AND a.privilege_type = 'EXECUTE'
-       ) AS public_exec`,
+       )::text AS public_exec`,
     );
     const hasMigratorAclRes = await conn.query<{ readonly exists: string }>(
       `SELECT EXISTS (
          SELECT 1 FROM pg_catalog.pg_default_acl d
            JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
           WHERE r.rolname = 'migrator' AND d.defaclobjtype = 'f'
-       ) AS exists`,
+       )::text AS exists`,
     );
     if (
       !parsePgBool(hasMigratorAclRes.rows[0]?.exists ?? "f") ||
@@ -1663,9 +1907,9 @@ export async function verifyKernelRuntimeContract(
               EXISTS (
                 SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
                  WHERE a.grantee = 0
-              ) AS public_priv,
-              pg_catalog.has_table_privilege('app_web', c.oid, 'SELECT,INSERT,UPDATE,DELETE') AS web_priv,
-              pg_catalog.has_table_privilege('app_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE') AS worker_priv
+              )::text AS public_priv,
+              pg_catalog.has_table_privilege('app_web', c.oid, 'SELECT,INSERT,UPDATE,DELETE')::text AS web_priv,
+              pg_catalog.has_table_privilege('app_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE')::text AS worker_priv
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1::text
@@ -1945,14 +2189,14 @@ export async function verifyKernelRuntimeContract(
       `SELECT p.proname,
               pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
               pg_catalog.pg_get_userbyid(p.proowner) AS owner,
-              p.prosecdef,
+              p.prosecdef::text AS prosecdef,
               p.proconfig::text AS proconfig,
               EXISTS (
                 SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, '{}'::aclitem[])) a
                  WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
-              ) AS public_exec,
-              pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE') AS web_exec,
-              pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE') AS worker_exec
+              )::text AS public_exec,
+              pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE')::text AS web_exec,
+              pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE')::text AS worker_exec
          FROM pg_catalog.pg_proc p
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = $1::text`,
@@ -2026,12 +2270,12 @@ export async function verifyKernelRuntimeContract(
         readonly public_priv: string;
       }>(
         `SELECT c.relname,
-                c.relrowsecurity,
-                c.relforcerowsecurity,
+                c.relrowsecurity::text AS relrowsecurity,
+                c.relforcerowsecurity::text AS relforcerowsecurity,
                 EXISTS (
                   SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
                    WHERE a.grantee = 0
-                ) AS public_priv
+                )::text AS public_priv
            FROM pg_catalog.pg_class c
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
           WHERE n.nspname = $1::text
@@ -2064,8 +2308,21 @@ export async function verifyKernelRuntimeContract(
         }
       }
 
-      const uqRes = await conn.query<{ readonly def: string }>(
-        `SELECT pg_catalog.pg_get_constraintdef(con.oid) AS def
+      const uqRes = await conn.query<{
+        readonly def: string;
+        readonly cols: string | null;
+        readonly validated: string;
+        readonly enforced: string;
+      }>(
+        `SELECT pg_catalog.pg_get_constraintdef(con.oid) AS def,
+                (
+                  SELECT pg_catalog.array_agg(a.attname ORDER BY u.ord)::text
+                    FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+                    JOIN pg_catalog.pg_attribute a
+                      ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+                ) AS cols,
+                con.convalidated::text AS validated,
+                con.conenforced::text AS enforced
            FROM pg_catalog.pg_constraint con
            JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2075,27 +2332,32 @@ export async function verifyKernelRuntimeContract(
             AND con.contype = 'u'`,
         [ts],
       );
-      const def = uqRes.rows[0]?.def ?? "";
-      if (!/UNIQUE\s+NULLS\s+NOT\s+DISTINCT/i.test(def)) {
+      const uqRow = uqRes.rows[0];
+      const def = uqRow?.def ?? "";
+      const cols = parsePgTextArray(uqRow?.cols ?? null);
+      const expectedReceiptCols = [
+        "tenant_id",
+        "scope_kind",
+        "principal_key",
+        "transition_name",
+        "idempotency_key",
+      ];
+      const colsOk =
+        cols.length === expectedReceiptCols.length &&
+        expectedReceiptCols.every((c) => cols.includes(c));
+      const validOk =
+        uqRow !== undefined && parsePgBool(uqRow.validated) && parsePgBool(uqRow.enforced);
+      if (!validOk || !colsOk || !/UNIQUE\s+NULLS\s+NOT\s+DISTINCT/i.test(def)) {
         push(
           "KERNEL_RECEIPT_UNIQUE",
           `constraint:${ts}.command_receipts_idempotency_unique`,
-          `command_receipts_idempotency_unique must be UNIQUE NULLS NOT DISTINCT (got ${JSON.stringify(def)})`,
-          "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT",
+          `command_receipts_idempotency_unique must be a validated, enforced UNIQUE NULLS NOT DISTINCT over (${expectedReceiptCols.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
+          "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT over all 5 identity columns",
           "integrity",
         );
       }
     }
-
-    await conn.query("ROLLBACK");
-  } catch (error) {
-    await conn.query("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    if (leased !== undefined) {
-      leased.release();
-    }
-  }
+  });
 
   return { ok: diagnostics.length === 0, diagnostics };
 }

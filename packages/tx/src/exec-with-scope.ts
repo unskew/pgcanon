@@ -40,6 +40,7 @@ import {
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
 import {
+  computeCommandFingerprint,
   insertCommandReceipt,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
@@ -150,12 +151,19 @@ export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
 
-export interface ScopedTxContext {
-  /** Guarded `PgConnection` bound to the active scoped transaction. */
+export interface ScopedTxContext<TGuard extends string = string> {
+  /** Guarded `PgConnection` bound to the active scoped transaction (raw PostgreSQL text decoding). */
   readonly conn: PgConnection;
-  /** `pg.ClientBase`-compatible adapter over `conn` for Drizzle (`drizzle(tx.pgClient)`), Kysely, or raw `pg`. */
+  /**
+   * `pg.PoolClient`-compatible query facade over `conn` for Drizzle (`drizzle(tx.pgClient)`),
+   * raw `pg`, or third-party clients. Uses standard `pg` type parsers (real JS `boolean`, `number`,
+   * parsed `jsonb`) while blocking manual tx/role control and lifecycle calls (`connect`/`release`/`end`).
+   */
   readonly pgClient: PgClientLike;
-  /** Convenience parameterized query on `conn`. */
+  /**
+   * Convenience parameterized query on `conn`. Returns lossless raw PostgreSQL text values
+   * (for pgcanon codecs); use `tx.pgClient.query(...)` when standard `pg` JS type parsing is desired.
+   */
   query<TRow = Record<string, unknown>>(
     sql: string,
     params?: readonly unknown[],
@@ -173,7 +181,7 @@ export interface ScopedTxContext {
   /** True when running in rollback-only preview mode. */
   readonly preview: boolean;
   /** Signal a clean domain guard rejection (triggers immediate `ROLLBACK`, never inserts receipt). */
-  reject<TGuard extends string>(guard: TGuard, detail?: string): never;
+  reject(guard: TGuard, detail?: string): never;
 }
 
 export type WithScopeResult<
@@ -607,7 +615,7 @@ export async function withScope<
   driver: PgDriver,
   scope: AnyScope,
   options: WithScopeOptions<TValue, TConstraint>,
-  body: (tx: ScopedTxContext) => Promise<TValue>,
+  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
   const validScope = assertValidScope(scope);
   assertOperationLabel(options.operation);
@@ -690,6 +698,16 @@ export async function withScope<
   let systemTicket: SystemAuditTicket | undefined;
   let commitUncertain = false;
   let lastContendedCode: "40001" | "40P01" | "55P03" | "23505" = "40001";
+  // Lock resolved idempotency identity + canonical fingerprint on first evaluation so retries
+  // (especially after an uncertain commit) can never switch keys, inputs, or disable idempotency.
+  let lockedIdempotency:
+    | {
+        readonly hasIdempotency: true;
+        readonly desc: KernelReceiptDescriptor;
+        readonly fingerprint: string;
+      }
+    | { readonly hasIdempotency: false }
+    | undefined;
 
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
@@ -783,11 +801,32 @@ export async function withScope<
 
       let receiptDesc: KernelReceiptDescriptor | undefined;
       let fingerprint: string | undefined;
-      const idem = options.idempotency?.({
-        scope: effectiveScope,
-        runtime: entry.runtimeContext,
-      });
-      if (idem !== undefined) {
+      if (lockedIdempotency === undefined) {
+        const idem = options.idempotency?.({
+          scope: effectiveScope,
+          runtime: entry.runtimeContext,
+        });
+        if (idem !== undefined) {
+          if (options.output === undefined) {
+            throw new PgCanonInvariantError(
+              "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
+              `withScope("${options.operation}") specified idempotency without a canonical output codec shape`,
+            );
+          }
+          const desc = toReceiptDescriptor(
+            effectiveScope,
+            entry.runtimeContext,
+            options.operation,
+            idem,
+            receiptStore,
+          );
+          const fp = computeCommandFingerprint(desc.canonicalInput);
+          lockedIdempotency = { hasIdempotency: true, desc, fingerprint: fp };
+        } else {
+          lockedIdempotency = { hasIdempotency: false };
+        }
+      }
+      if (lockedIdempotency.hasIdempotency) {
         const outputCodec = options.output;
         if (outputCodec === undefined) {
           throw new PgCanonInvariantError(
@@ -796,18 +835,17 @@ export async function withScope<
           );
         }
         isKeyedIdempotent = true;
-        receiptDesc = toReceiptDescriptor(
-          effectiveScope,
-          entry.runtimeContext,
-          options.operation,
-          idem,
-          receiptStore,
-        );
+        receiptDesc = lockedIdempotency.desc;
         const lookup = await lockAndLookupReceipt(
           conn,
           receiptDesc,
           (wire) => outputCodec.fromWire(wire),
-          { preview: isPreview, onEnvelopeQuery: onEnvelope, onBodyQuery: onBody },
+          {
+            preview: isPreview,
+            onEnvelopeQuery: onEnvelope,
+            onBodyQuery: onBody,
+            precomputedFingerprint: lockedIdempotency.fingerprint,
+          },
         );
         if (lookup.kind === "contended") {
           await rollbackQuietly(conn, `${options.operation}.rollback`);
@@ -826,7 +864,7 @@ export async function withScope<
           txOpen = false;
           return {
             status: "rejected",
-            reason: { kind: "IdempotencyConflict", key: idem.key },
+            reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -841,14 +879,14 @@ export async function withScope<
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        fingerprint = lookup.fingerprint;
+        fingerprint = lockedIdempotency.fingerprint;
       }
 
       const guard = createGuardedConnection(conn, options.operation, onBody, options.onTrace);
       let latchedReject:
         | { readonly guard: string; readonly detail?: string | undefined }
         | undefined;
-      const tx: ScopedTxContext = {
+      const tx: ScopedTxContext<TGuard> = {
         conn: guard.guarded,
         pgClient: asPgClient(guard.guarded),
         query<TRow = Record<string, unknown>>(
@@ -863,7 +901,7 @@ export async function withScope<
         ...(entry.actorRole !== undefined ? { actorRole: entry.actorRole } : {}),
         ...(entry.auditId !== undefined ? { auditId: entry.auditId } : {}),
         preview: isPreview,
-        reject<TRejectGuard extends string>(guardCode: TRejectGuard, detail?: string): never {
+        reject(guardCode: TGuard, detail?: string): never {
           if (latchedReject === undefined) {
             latchedReject = { guard: guardCode, detail };
           }

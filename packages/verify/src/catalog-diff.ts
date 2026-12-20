@@ -34,8 +34,10 @@ import {
 
 export interface CatalogDiffOptions {
   readonly mode?: VerifyMode | undefined;
+  readonly defaultSchema?: string | undefined;
   readonly ignoreSchemas?: readonly string[] | undefined;
   readonly ignoreTables?: readonly string[] | undefined;
+  readonly ignoreOwners?: boolean | undefined;
   readonly checkFunctionBodies?: boolean | undefined;
   readonly checkComments?: boolean | undefined;
   readonly checkRoleSettings?: boolean | undefined;
@@ -148,6 +150,7 @@ function compareSchemas(
   ref: CatalogSnapshot,
   ignoreSchemas: ReadonlySet<string>,
   extraSeverity: VerifySeverity,
+  ignoreOwners: boolean,
   out: VerifyDiagnostic[],
 ): void {
   const liveNames = new Set(live.schemas.filter((s) => !ignoreSchemas.has(s)));
@@ -176,7 +179,7 @@ function compareSchemas(
     const rd = refDetails.get(name);
     if (ld === undefined || rd === undefined) continue;
 
-    if (ld.owner !== rd.owner) {
+    if (!ignoreOwners && ld.owner !== rd.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -253,6 +256,7 @@ function compareTables(
   refTables: ReadonlyMap<string, CatalogTableInfo>,
   extraSeverity: VerifySeverity,
   checkComments: boolean,
+  ignoreOwners: boolean,
   out: VerifyDiagnostic[],
 ): string[] {
   const matched: string[] = [];
@@ -273,7 +277,7 @@ function compareTables(
     }
     matched.push(key);
 
-    if (live.owner !== ref.owner) {
+    if (!ignoreOwners && live.owner !== ref.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -618,13 +622,19 @@ function compareColumns(
 
   for (const [key, col] of liveMap) {
     if (!refMap.has(key)) {
+      const writeBreaking =
+        col.notNull && !col.hasDefault && !col.generated && (col.identity ?? "") === "";
       out.push({
-        severity: extraSeverity,
+        severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
-        code: "EXTRA_COLUMN",
+        code: writeBreaking ? "INCOMPATIBLE_EXTRA_COLUMN" : "EXTRA_COLUMN",
         object: `column:${key}`,
-        message: `Extra column ${key} exists in live database but not in reference catalog`,
-        remediationSql: `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
+        message: writeBreaking
+          ? `Extra column ${key} is NOT NULL with no DEFAULT/identity/generation expression and will break existing INSERTs`
+          : `Extra column ${key} exists in live database but not in reference catalog`,
+        remediationSql: writeBreaking
+          ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a DEFAULT / drop column`
+          : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
       });
     }
   }
@@ -965,6 +975,7 @@ function compareFunctions(
   ignoreSchemas: ReadonlySet<string>,
   checkFunctionBodies: boolean,
   extraSeverity: VerifySeverity,
+  ignoreOwners: boolean,
   out: VerifyDiagnostic[],
 ): void {
   const liveMap = new Map<string, CatalogFunctionInfo>();
@@ -1001,7 +1012,7 @@ function compareFunctions(
         remediationSql: `-- Re-apply migration defining ${qsig} as ${kindWord}`,
       });
     }
-    if (l.owner !== r.owner) {
+    if (!ignoreOwners && l.owner !== r.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -1143,6 +1154,7 @@ function compareViewsAndMatviews(
   ref: CatalogSnapshot,
   isIgnored: (schema: string, name: string) => boolean,
   extraSeverity: VerifySeverity,
+  ignoreOwners: boolean,
   out: VerifyDiagnostic[],
 ): void {
   const liveViews = new Map<string, CatalogViewInfo>();
@@ -1168,7 +1180,7 @@ function compareViewsAndMatviews(
       });
       continue;
     }
-    if (l.owner !== r.owner) {
+    if (!ignoreOwners && l.owner !== r.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -1277,7 +1289,7 @@ function compareViewsAndMatviews(
       });
       continue;
     }
-    if (l.owner !== undefined && r.owner !== undefined && l.owner !== r.owner) {
+    if (!ignoreOwners && l.owner !== undefined && r.owner !== undefined && l.owner !== r.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -1774,7 +1786,8 @@ export function diffCatalogSnapshots(
   const mode: VerifyMode = options?.mode ?? "exact";
   const extraSeverity: VerifySeverity = mode === "exact" ? "error" : "warning";
   const ignoreSchemas = new Set(options?.ignoreSchemas ?? []);
-  const ignoreTables = normalizeTableSet(options?.ignoreTables, "public");
+  const ignoreTables = normalizeTableSet(options?.ignoreTables, options?.defaultSchema ?? "public");
+  const ignoreOwners = options?.ignoreOwners === true;
   const checkFunctionBodies = options?.checkFunctionBodies ?? true;
   const checkComments = options?.checkComments ?? true;
   const checkRoleSettings = options?.checkRoleSettings ?? true;
@@ -1792,9 +1805,9 @@ export function diffCatalogSnapshots(
   }
 
   const diagnostics: VerifyDiagnostic[] = [];
-  compareSchemas(live, reference, ignoreSchemas, extraSeverity, diagnostics);
+  compareSchemas(live, reference, ignoreSchemas, extraSeverity, ignoreOwners, diagnostics);
   const matched = new Set(
-    compareTables(liveTables, refTables, extraSeverity, checkComments, diagnostics),
+    compareTables(liveTables, refTables, extraSeverity, checkComments, ignoreOwners, diagnostics),
   );
   const matchedPartitions = comparePartitions(
     live.partitions,
@@ -1810,8 +1823,16 @@ export function diffCatalogSnapshots(
   compareIndexes(live, reference, matched, extraSeverity, diagnostics);
   compareTriggers(live, reference, matchedRelations, extraSeverity, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
-  compareFunctions(live, reference, ignoreSchemas, checkFunctionBodies, extraSeverity, diagnostics);
-  compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, diagnostics);
+  compareFunctions(
+    live,
+    reference,
+    ignoreSchemas,
+    checkFunctionBodies,
+    extraSeverity,
+    ignoreOwners,
+    diagnostics,
+  );
+  compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   compareRolesAndAcls(live, reference, checkRoleSettings, diagnostics);
   comparePrivileges(live, reference, matched, ignoreSchemas, mode, diagnostics);
 

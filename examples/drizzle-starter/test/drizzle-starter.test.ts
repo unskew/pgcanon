@@ -19,9 +19,24 @@ import {
   claimQueueBatch,
   completeQueueItem,
   createPgDriver,
+  fromPgPool,
   type PgDriver,
+  withScope,
 } from "@pgcanon/tx";
 import { verifyAgainstReference, verifyKernelRuntimeContract } from "@pgcanon/verify";
+import { sql as drizzleSql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import {
+  bigint as pgBigint,
+  boolean as pgBoolean,
+  integer as pgInteger,
+  jsonb as pgJsonb,
+  serial as pgSerial,
+  pgTable,
+  timestamp as pgTimestamp,
+  uuid as pgUuid,
+} from "drizzle-orm/pg-core";
+import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   billingOverlay,
@@ -605,5 +620,96 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(processed).toHaveLength(1);
     expect(processed[0]?.updated).toBe(true);
     expect(processed[0]?.deliveredAt).toMatch(CANONICAL_INSTANT_RE);
+  });
+
+  it("parses Drizzle boolean, serial, integer, bigint, jsonb, timestamptz, and db.execute natively on both borrowed and owned pools", async () => {
+    const h = await openHarness("drizzle_types");
+    harness = h;
+
+    await h.migrator.query(`
+      CREATE TABLE public.typed_probe (
+        seq serial PRIMARY KEY,
+        tenant_id uuid NOT NULL REFERENCES public.tenants(id),
+        flag boolean NOT NULL,
+        qty integer NOT NULL,
+        big_amount bigint NOT NULL,
+        meta jsonb NOT NULL,
+        created_at timestamptz NOT NULL
+      );
+      ALTER TABLE public.typed_probe ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.typed_probe FORCE ROW LEVEL SECURITY;
+      REVOKE ALL ON TABLE public.typed_probe FROM PUBLIC;
+      GRANT SELECT, INSERT ON TABLE public.typed_probe TO app_web;
+      GRANT USAGE, SELECT ON SEQUENCE public.typed_probe_seq_seq TO app_web;
+      CREATE POLICY typed_probe_allow ON public.typed_probe
+        AS PERMISSIVE FOR ALL TO app_web
+        USING (tenant_id = (SELECT app.current_tenant_id()))
+        WITH CHECK (tenant_id = (SELECT app.current_tenant_id()));
+      CREATE POLICY typed_probe_ceiling ON public.typed_probe
+        AS RESTRICTIVE FOR ALL TO app_web
+        USING ((SELECT app.scope_kind()) = 'tenant')
+        WITH CHECK ((SELECT app.scope_kind()) = 'tenant');
+    `);
+
+    const typedProbe = pgTable("typed_probe", {
+      seq: pgSerial("seq").primaryKey(),
+      tenantId: pgUuid("tenant_id").notNull(),
+      flag: pgBoolean("flag").notNull(),
+      qty: pgInteger("qty").notNull(),
+      bigAmount: pgBigint("big_amount", { mode: "bigint" }).notNull(),
+      meta: pgJsonb("meta").$type<{ readonly ok: boolean; readonly n: number }>().notNull(),
+      createdAt: pgTimestamp("created_at", { withTimezone: true }).notNull(),
+    });
+    const hugeBigInt = 9007199254740995n;
+    const insertedAt = new Date("2026-06-15T12:34:56.123Z");
+
+    const borrowedPool = new pg.Pool({
+      connectionString: h.clone.urlFor("app_web", TEST_PASSWORDS.appWeb),
+      max: 2,
+    });
+    const borrowedDriver = fromPgPool(borrowedPool);
+    try {
+      for (const driver of [h.web, borrowedDriver]) {
+        const res = await withScope(
+          driver,
+          asTenant(TENANT_A, USER_OWNER_A),
+          { operation: "drizzle.typed_probe", requiredRoles: ["owner"] },
+          async (tx) => {
+            const db = drizzle(tx.pgClient, { schema: { typedProbe } });
+            const [inserted] = await db
+              .insert(typedProbe)
+              .values({
+                tenantId: TENANT_A,
+                flag: false,
+                qty: 42,
+                bigAmount: hugeBigInt,
+                meta: { ok: true, n: 7 },
+                createdAt: insertedAt,
+              })
+              .returning();
+            const execRes = await db.execute(
+              drizzleSql`SELECT false AS b, 99::int4 AS n, '{"k":true}'::jsonb AS j`,
+            );
+            return { inserted, execRow: execRes.rows[0] };
+          },
+        );
+        expect(res.status).toBe("applied");
+        if (res.status === "applied") {
+          expect(typeof res.value.inserted?.seq).toBe("number");
+          expect(res.value.inserted?.flag).toBe(false);
+          expect(res.value.inserted?.qty).toBe(42);
+          expect(res.value.inserted?.bigAmount).toBe(hugeBigInt);
+          expect(res.value.inserted?.meta).toEqual({ ok: true, n: 7 });
+          expect(res.value.inserted?.createdAt).toBeInstanceOf(Date);
+          expect(res.value.execRow).toEqual({ b: false, n: 99, j: { k: true } });
+        }
+      }
+      // Closing the borrowed wrapper must leave the caller's pool open.
+      await borrowedDriver.close();
+      const alive = await borrowedPool.query("SELECT 1 AS ok");
+      expect(alive.rows[0]).toEqual({ ok: 1 });
+    } finally {
+      await borrowedPool.end();
+    }
   });
 });

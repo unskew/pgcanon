@@ -1,7 +1,11 @@
 /**
  * Core invariant: All database I/O flows through the thin `PgDriver` port.
- * The default `pg` adapter uses per-pool raw-text `types` overrides (forbidding
- * global `pg.types.setTypeParser`) and fails closed on `undefined` parameters.
+ * Managed `pgcanon` queries (`conn.query`, `conn.pipeline`, `driver.query`)
+ * apply per-query raw-text `types` overrides (never mutating global
+ * `pg.types.setTypeParser` and never overriding pool-wide parsing for caller
+ * `queryRaw` / `tx.pgClient` queries), omit `values` when `params === undefined`
+ * to preserve PostgreSQL Simple Query protocol, and fail closed on `undefined`
+ * bind parameters.
  */
 
 import pg from "pg";
@@ -85,6 +89,16 @@ export function asPgClient(conn: PgConnection): PgClientLike {
         );
       }
       if (typeof sqlOrConfig === "string") {
+        if (conn.queryRaw !== undefined) {
+          const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
+          return {
+            rows: [...res.rows],
+            rowCount: res.rowCount,
+            command: res.command ?? "",
+            oid: 0,
+            fields: (res.fields ?? []) as pg.FieldDef[],
+          };
+        }
         const res = await conn.query<Record<string, unknown>>(sqlOrConfig, params);
         return {
           rows: [...res.rows],
@@ -184,18 +198,25 @@ export interface PgDriver {
   close(): Promise<void>;
 }
 
-export interface PgDriverConfig {
-  readonly connectionString: string;
-  readonly max?: number;
-  readonly applicationName?: string;
-  readonly idleTimeoutMillis?: number;
-  readonly connectionTimeoutMillis?: number;
+export type PgDriverConfig = Omit<pg.PoolConfig, "types"> & {
+  /** CamelCase alias for `application_name`. */
+  readonly applicationName?: string | undefined;
+};
+
+export interface FromPgPoolOptions {
+  /**
+   * Whether `driver.close()` should call `pool.end()` on the borrowed pool.
+   * Defaults to `false` so callers retain ownership of their application pool.
+   */
+  readonly closePool?: boolean | undefined;
 }
 
 /**
- * Per-pool raw-text parser config: preserves lossless wire text for every OID
- * (avoiding JS Date microsecond truncation and int8 precision loss) without ever
- * mutating `pg.types.setTypeParser`.
+ * Per-query raw-text parser config used strictly on `pgcanon`-managed queries:
+ * preserves lossless wire text for every OID (avoiding JS Date microsecond
+ * truncation and int8 precision loss) without ever mutating
+ * `pg.types.setTypeParser` or overriding caller `queryRaw` / `tx.pgClient`
+ * type parsing.
  */
 const RAW_TEXT_PG_TYPES: pg.CustomTypesConfig = {
   getTypeParser: (_oid, format) => {
@@ -205,6 +226,17 @@ const RAW_TEXT_PG_TYPES: pg.CustomTypesConfig = {
     return (val: string) => val;
   },
 };
+
+/**
+ * Builds a per-query `pg.QueryConfig` with `RAW_TEXT_PG_TYPES`. Omits `values`
+ * whenever `params === undefined` so `node-postgres` preserves PostgreSQL's
+ * Simple Query protocol (required for multi-statement SQL migrations).
+ */
+function buildRawTextQueryConfig(sql: string, params?: readonly unknown[]): pg.QueryConfig {
+  return params === undefined
+    ? { text: sql, types: RAW_TEXT_PG_TYPES }
+    : { text: sql, values: [...params], types: RAW_TEXT_PG_TYPES };
+}
 
 function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: string): void {
   if (params === undefined) {
@@ -224,28 +256,7 @@ function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: st
   }
 }
 
-export function createPgDriver(config: PgDriverConfig): PgDriver {
-  const poolConfig: pg.PoolConfig = {
-    connectionString: config.connectionString,
-    types: RAW_TEXT_PG_TYPES,
-  };
-  if (config.max !== undefined) {
-    poolConfig.max = config.max;
-  }
-  if (config.applicationName !== undefined) {
-    poolConfig.application_name = config.applicationName;
-  }
-  if (config.idleTimeoutMillis !== undefined) {
-    poolConfig.idleTimeoutMillis = config.idleTimeoutMillis;
-  }
-  if (config.connectionTimeoutMillis !== undefined) {
-    poolConfig.connectionTimeoutMillis = config.connectionTimeoutMillis;
-  }
-
-  const pool = new pg.Pool(poolConfig);
-  // Prevent unhandled EventEmitter errors on idle client disconnects / FATAL timeouts.
-  pool.on("error", () => {});
-
+function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   return {
     async connect(): Promise<PgLeasedConnection> {
       const client = await pool.connect();
@@ -277,7 +288,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
           }
           assertNoUndefinedParams(params, sql);
           try {
-            const result = await client.query(sql, params === undefined ? undefined : [...params]);
+            const result = await client.query(buildRawTextQueryConfig(sql, params));
             return {
               rows: result.rows as readonly TRow[],
               rowCount: result.rowCount,
@@ -312,10 +323,10 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
             ...(config.types !== undefined ? { types: config.types } : {}),
           };
           try {
-            const result = await client.query(
-              queryConfig,
-              effectiveParams === undefined ? undefined : [...effectiveParams],
-            );
+            const result =
+              effectiveParams === undefined
+                ? await client.query(queryConfig)
+                : await client.query(queryConfig, [...effectiveParams]);
             return {
               rows: result.rows as readonly TRow[],
               rowCount: result.rowCount,
@@ -349,7 +360,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
           // before awaiting any reply; drain all replies via Promise.allSettled so an
           // early error never leaves unhandled rejections or unread socket frames behind.
           const pending = queries.map((stmt) =>
-            client.query(stmt.sql, stmt.params === undefined ? undefined : [...stmt.params]),
+            client.query(buildRawTextQueryConfig(stmt.sql, stmt.params)),
           );
           const settled = await Promise.allSettled(pending);
           if (asyncFatalError !== undefined) {
@@ -384,7 +395,7 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
       params?: readonly unknown[],
     ): Promise<PgQueryResult<TRow>> {
       assertNoUndefinedParams(params, sql);
-      const result = await pool.query(sql, params === undefined ? undefined : [...params]);
+      const result = await pool.query(buildRawTextQueryConfig(sql, params));
       return {
         rows: result.rows as readonly TRow[],
         rowCount: result.rowCount,
@@ -393,7 +404,37 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
     },
 
     async close(): Promise<void> {
-      await pool.end();
+      if (closePoolOnClose) {
+        await pool.end();
+      }
     },
   };
+}
+
+/**
+ * Wraps an existing application-managed `pg.Pool` (TLS/SSL, custom CAs, IAM
+ * dynamic password callbacks, OpenTelemetry instrumentation, etc.) in a
+ * `PgDriver`. Managed `pgcanon` queries still apply per-query raw-text decoding
+ * while `tx.pgClient` / `queryRaw` preserve the pool's standard `pg` parsers.
+ *
+ * Security: pools used with `withScope` MUST connect as a least-privilege
+ * runtime role (`app_web` or `app_worker` — never a `SUPERUSER` or `BYPASSRLS`
+ * role). Defaults `closePool` to `false` and never mutates `pool` listeners.
+ */
+export function fromPgPool(pool: pg.Pool, options?: FromPgPoolOptions): PgDriver {
+  return wrapPgPool(pool, options?.closePool === true);
+}
+
+export function createPgDriver(config: PgDriverConfig): PgDriver {
+  const { applicationName, ...rest } = config;
+  const poolConfig: pg.PoolConfig = { ...rest };
+  if (applicationName !== undefined && poolConfig.application_name === undefined) {
+    poolConfig.application_name = applicationName;
+  }
+
+  const pool = new pg.Pool(poolConfig);
+  // Prevent unhandled EventEmitter errors on owned idle-client disconnects / FATAL timeouts.
+  pool.on("error", () => {});
+
+  return wrapPgPool(pool, true);
 }

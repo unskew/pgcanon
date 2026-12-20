@@ -188,12 +188,13 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     });
     expect(unclaimedComplete.updated).toBe(false);
 
-    // 2. Coalescing dirty-set queue (`dirty_rev` CAS without worker ever touching `dirty_rev`!)
+    // 2. Coalescing dirty-set queue (`dirty_rev` CAS + monotonic `lease_epoch` fence without worker touching `dirty_rev`!)
     await db.migrator.query(`
       CREATE TABLE public.tile_dirty_outbox (
         chunk_x integer NOT NULL,
         chunk_y integer NOT NULL,
         dirty_rev bigint NOT NULL DEFAULT 1,
+        lease_epoch bigint NOT NULL DEFAULT 0,
         status text NOT NULL DEFAULT 'pending',
         available_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
         updated_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
@@ -206,7 +207,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
       CREATE POLICY tile_dirty_restrictive ON public.tile_dirty_outbox
         AS RESTRICTIVE FOR ALL TO app_worker
         USING ((SELECT app.scope_kind()) IN ('worker', 'system'));
-      GRANT SELECT, UPDATE (status, available_at, updated_at) ON public.tile_dirty_outbox TO app_worker;
+      GRANT SELECT, UPDATE (status, available_at, updated_at, lease_epoch) ON public.tile_dirty_outbox TO app_worker;
       INSERT INTO public.tile_dirty_outbox (chunk_x, chunk_y, dirty_rev, status)
       VALUES (10, -4, 1, 'pending');
     `);
@@ -221,13 +222,14 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
           revColumn: "dirty_rev",
           retentionDays: 7,
           ageColumn: "updated_at",
-          mutableDeliveryColumns: ["status", "available_at", "updated_at"],
+          mutableDeliveryColumns: ["status", "available_at", "updated_at", "lease_epoch"],
           pruneFunction: "app.prune_tile_dirty",
         },
         columns: {
           chunk_x: col.integer(),
           chunk_y: col.integer(),
           dirty_rev: col.bigint().default(),
+          lease_epoch: col.bigint().default(),
           status: col.enum("pending", "processing", "done").default(),
           available_at: col.timestamptz().default(),
           updated_at: col.timestamptz().default(),
@@ -235,54 +237,70 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
         primaryKey: ["chunk_x", "chunk_y"],
         grants: {
           app_web: { select: true },
-          app_worker: { select: true, update: ["status", "available_at", "updated_at"] },
+          app_worker: {
+            select: true,
+            update: ["status", "available_at", "updated_at", "lease_epoch"],
+          },
         },
       }),
     });
 
-    // Claim tile (10, -4) at rev 1
+    // Claim tile (10, -4) at rev 1 (bumps lease_epoch to 1)
     const claimed1 = await claimQueueBatch(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
       scope: asSystem("tile-renderer"),
       limit: 5,
       leaseSeconds: 60,
-      selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "status"],
+      selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "lease_epoch", "status"],
     });
     expect(claimed1.items).toHaveLength(1);
     expect(claimed1.items[0]?.["dirty_rev"]).toBe(1n);
+    expect(claimed1.items[0]?.["lease_epoch"]).toBe(1n);
 
     // Concurrent write arrives while tile worker is rendering -> bumps dirty_rev to 2!
     await db.migrator.query(
       "UPDATE public.tile_dirty_outbox SET dirty_rev = dirty_rev + 1 WHERE chunk_x = 10 AND chunk_y = -4",
     );
 
-    // Worker finishes rendering rev 1 -> CAS detects dirty_rev (2) != claimedRev (1) and REQUEUES to 'pending'!
+    // Worker finishes rendering rev 1 -> CAS detects dirty_rev (2) != claimedRev (1) and REQUEUES to 'pending' (keeping lease_epoch = 1)!
     const casStale = await completeCoalescingItem(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
       scope: asSystem("tile-renderer"),
       key: { chunk_x: 10, chunk_y: -4 },
       claimedRev: 1n,
+      expectedLeaseEpoch: 1n,
     });
     expect(casStale.found).toBe(true);
     expect(casStale.requeued).toBe(true);
     expect(casStale.statusAfter).toBe("pending");
     expect(casStale.revAfter).toBe(2n);
 
-    // Re-claim at rev 2, no concurrent invalidation -> CAS marks 'done'!
+    // Re-claim at rev 2 (bumps lease_epoch to 2); stale worker with epoch 1 cannot clobber it!
     const claimed2 = await claimQueueBatch(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
       scope: asSystem("tile-renderer"),
       limit: 5,
       leaseSeconds: 60,
-      selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "status"],
+      selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "lease_epoch", "status"],
     });
     expect(claimed2.items[0]?.["dirty_rev"]).toBe(2n);
+    expect(claimed2.items[0]?.["lease_epoch"]).toBe(2n);
+
+    const staleEpochAttempt = await completeCoalescingItem(db.worker, worldQueueGraph, {
+      table: "tile_dirty_outbox",
+      scope: asSystem("tile-renderer"),
+      key: { chunk_x: 10, chunk_y: -4 },
+      claimedRev: 2n,
+      expectedLeaseEpoch: 1n,
+    });
+    expect(staleEpochAttempt.found).toBe(false);
 
     const casDone = await completeCoalescingItem(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
       scope: asSystem("tile-renderer"),
       key: { chunk_x: 10, chunk_y: -4 },
       claimedRev: 2n,
+      expectedLeaseEpoch: 2n,
     });
     expect(casDone.found).toBe(true);
     expect(casDone.requeued).toBe(false);

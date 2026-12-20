@@ -12,7 +12,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createPgDriver, type VerifyMode } from "@pgcanon/core";
-import { emitKernelBootstrapSql } from "./bootstrap-sql.js";
+import { emitKernelBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 import { defineOverlay, type SemanticOverlay } from "./overlay.js";
 import {
   loadSqlMigrationsFromDir,
@@ -59,13 +59,10 @@ Commands:
   diff        Diff a live PG 18+ DB against a reference DB or SQL migrations
   bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
 
-Graph-mode commands (\`verify\`, \`guards\`, \`scaffold\`) are provided by
-\`pgcanon-kernel\` (\`@pgcanon/kernel\`).
-
 Exit codes:
   0  Success (or diff passed)
   1  Verification failed (diff only)
-  2  Usage, config, module-load, connection, or legacy Graph-command error
+  2  Usage, config, module-load, or connection error
 
 Run \`pgcanon <command> --help\` for command-specific options.
 `;
@@ -76,9 +73,12 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
 Options:
   --schema <name>           Kernel helper/secret schema (must be "app"; default: app)
   --table-schema <name>     Schema for system_access_log & command_receipts (default: public)
-  --tenants-table <s.t>     Optional schema-qualified tenants table for FKs/checks
+  --tenants-table <s.t>     Optional schema-qualified tenants table for FKs/checks/policies
   --actors-table <s.t>      Optional schema-qualified actors table for enter_actor()
-  --rotate-passwords        Update passwords on existing LOGIN roles (requires env var(s) below)
+  --users-table <s.t>       Optional schema-qualified users table to emit app.enter_user(uuid)
+  --members-table <s.t>     Optional schema-qualified tenant members table to emit app.enter_tenant_user(...)
+  --emit-passwords          Explicitly embed password env vars in CREATE ROLE (off by default to keep migration files secret-free)
+  --rotate-passwords        Update passwords on existing LOGIN roles (requires password env var(s) and role creation enabled)
   --no-system-tables        Omit system_access_log and command_receipts
   --no-manage-public        Do not alter/revoke/grant on schema public
   --no-create-roles         Omit CREATE ROLE / ALTER ROLE WITH blocks
@@ -87,20 +87,28 @@ Options:
   --out <file>              Write SQL to file instead of stdout
   -h, --help                Show this help
 
-Optional password env vars (never hardcoded; omitted roles have no PASSWORD clause):
+Optional password env vars (only embedded with --emit-passwords or --rotate-passwords):
   PGCANON_MIGRATOR_PASSWORD, PGCANON_APP_WEB_PASSWORD, PGCANON_APP_WORKER_PASSWORD
 `,
   diff: `Usage: pgcanon diff --url <LIVE_URL> (--ref-url <REF_URL> | --migrations <dir> --admin-url <ADMIN_URL>) [options]
 
 Options:
   --url <DATABASE_URL>      Live database URL (or DATABASE_URL env var)
-  --ref-url <REF_URL>       Already-migrated reference database URL
-  --migrations <dir>        Directory of ordered .sql migrations to build an ephemeral PG 18 reference DB
+  --ref-url <REF_URL>       Already-migrated reference database URL (recommended for Prisma/Flyway/golang-migrate/dbmate)
+  --migrations <dir>        Directory of flat ordered .sql migrations to build an ephemeral PG 18 reference DB
   --admin-url <ADMIN_URL>   Admin connection URL used with --migrations (or PGCANON_ADMIN_URL env var)
-  --migrator-password <pw>  Optional migrator password (or PGCANON_MIGRATOR_PASSWORD env var)
-  --overlay <path>          Optional compiled JS/TS module exporting a SemanticOverlay
+  --overlay <path>          Optional compiled JS module exporting a SemanticOverlay
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
-  --allow-same-cluster      Allow --migrations on the same PG cluster (dev/CI only; emits warning)
+  --ignore-schema <s1,s2>   Comma-separated schemas to exclude from catalog diff and overlay checks
+  --ignore-table <t1,t2>    Comma-separated tables to exclude (e.g. public._prisma_migrations)
+  --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
+  --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
+  --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)
+  --no-runtime-contract     Skip automatic verifyKernelRuntimeContract when app._scope_secret exists
+  --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
+  --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
+  --no-migrator-bypass-rls  Expect migrator as NOBYPASSRLS in runtime contract checks
+  --allow-same-cluster      Allow --migrations on the same/unverified PG cluster (dev/CI only; emits warning)
   --mode <exact|compatible> Verification mode (default: exact)
   --json                    Emit structured JSON report
   -h, --help                Show this help
@@ -320,6 +328,15 @@ function rejectPositionals(command: string, positionals: readonly string[]): voi
   }
 }
 
+function parseCsvList(raw: string | undefined): readonly string[] | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts : undefined;
+}
+
 async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...args],
@@ -331,6 +348,9 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
       "table-schema": { type: "string" },
       "tenants-table": { type: "string" },
       "actors-table": { type: "string" },
+      "users-table": { type: "string" },
+      "members-table": { type: "string" },
+      "emit-passwords": { type: "boolean", default: false },
       "rotate-passwords": { type: "boolean", default: false },
       "system-tables": { type: "boolean", default: true },
       "manage-public": { type: "boolean", default: true },
@@ -353,6 +373,12 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     );
   }
 
+  if (!values["create-roles"] && (values["rotate-passwords"] || values["emit-passwords"])) {
+    throw new Error(
+      "Cannot combine --no-create-roles with --rotate-passwords or --emit-passwords (role DDL is disabled, so no password statements would be emitted).",
+    );
+  }
+
   const passwords = readBootstrapPasswords(io.env);
   const hasAnyPassword =
     passwords.migrator !== undefined ||
@@ -363,13 +389,21 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
       "Refusing --rotate-passwords without credentials. Set at least one of PGCANON_MIGRATOR_PASSWORD, PGCANON_APP_WEB_PASSWORD, or PGCANON_APP_WORKER_PASSWORD.",
     );
   }
+  if (values["emit-passwords"] && !hasAnyPassword) {
+    throw new Error(
+      "Refusing --emit-passwords without credentials. Set at least one of PGCANON_MIGRATOR_PASSWORD, PGCANON_APP_WEB_PASSWORD, or PGCANON_APP_WORKER_PASSWORD.",
+    );
+  }
+  // Never silently embed ambient password env vars into migration SQL files unless explicitly opted in.
+  const shouldEmbedPasswords =
+    hasAnyPassword && (values["rotate-passwords"] || values["emit-passwords"]);
 
-  const sql = emitKernelBootstrapSql({
+  let sql = emitKernelBootstrapSql({
     ...(values.schema !== undefined ? { schema: values.schema } : {}),
     ...(values["table-schema"] !== undefined ? { tableSchema: values["table-schema"] } : {}),
     ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
     ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
-    ...(hasAnyPassword ? { passwords } : {}),
+    ...(shouldEmbedPasswords ? { passwords } : {}),
     rotatePasswords: values["rotate-passwords"],
     includeSystemTables: values["system-tables"],
     managePublicSchema: values["manage-public"],
@@ -377,6 +411,14 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     pinRoleSettings: values["pin-role-settings"],
     allowSearchOwnerBypassRls: values["search-bypass-rls"],
   });
+  if (values["users-table"] !== undefined || values["members-table"] !== undefined) {
+    sql = `${sql}\n${emitTenantEntrySql({
+      ...(values.schema !== undefined ? { schema: values.schema } : {}),
+      ...(values["users-table"] !== undefined ? { usersTable: values["users-table"] } : {}),
+      ...(values["members-table"] !== undefined ? { membersTable: values["members-table"] } : {}),
+      ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
+    })}`;
+  }
   await emitOutput(io, sql, values.out);
   return EXIT_OK;
 }
@@ -385,15 +427,24 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   const { values, positionals } = parseArgs({
     args: [...args],
     strict: true,
+    allowNegative: true,
     allowPositionals: true,
     options: {
       url: { type: "string" },
       "ref-url": { type: "string" },
       migrations: { type: "string" },
       "admin-url": { type: "string" },
-      "migrator-password": { type: "string" },
       overlay: { type: "string" },
       "overlay-export": { type: "string" },
+      "ignore-schema": { type: "string" },
+      "ignore-table": { type: "string" },
+      "tracked-roles": { type: "string" },
+      "runtime-roles": { type: "string" },
+      "ignore-owners": { type: "boolean", default: false },
+      "runtime-contract": { type: "boolean", default: true },
+      "pin-role-settings": { type: "boolean", default: true },
+      "search-bypass-rls": { type: "boolean", default: true },
+      "migrator-bypass-rls": { type: "boolean", default: true },
       "allow-same-cluster": { type: "boolean", default: false },
       mode: { type: "string", default: "exact" },
       json: { type: "boolean", default: false },
@@ -437,7 +488,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "Missing admin URL for --migrations. Pass --admin-url <ADMIN_URL> or set PGCANON_ADMIN_URL.",
     );
   }
-  const migratorPassword = values["migrator-password"] ?? io.env["PGCANON_MIGRATOR_PASSWORD"];
+  const migratorPassword = io.env["PGCANON_MIGRATOR_PASSWORD"];
 
   const overlay =
     values.overlay !== undefined && values.overlay.trim() !== ""
@@ -448,6 +499,11 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     normalizedMigrationsDir !== undefined
       ? await loadSqlMigrationsFromDir(resolve(io.cwd, normalizedMigrationsDir))
       : undefined;
+
+  const ignoreSchemas = parseCsvList(values["ignore-schema"]);
+  const ignoreTables = parseCsvList(values["ignore-table"]);
+  const trackedRoles = parseCsvList(values["tracked-roles"]);
+  const runtimeRoles = parseCsvList(values["runtime-roles"]);
 
   const liveDriver = createPgDriver({
     connectionString: liveUrl,
@@ -480,7 +536,23 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
+      ignoreOwners: values["ignore-owners"],
+      checkRuntimeContract: values["runtime-contract"]
+        ? !values["pin-role-settings"] ||
+          !values["search-bypass-rls"] ||
+          !values["migrator-bypass-rls"]
+          ? {
+              pinRoleSettings: values["pin-role-settings"],
+              allowSearchOwnerBypassRls: values["search-bypass-rls"],
+              allowMigratorBypassRls: values["migrator-bypass-rls"],
+            }
+          : "auto"
+        : false,
       ...(overlay !== undefined ? { overlay } : {}),
+      ...(ignoreSchemas !== undefined ? { ignoreSchemas } : {}),
+      ...(ignoreTables !== undefined ? { ignoreTables } : {}),
+      ...(trackedRoles !== undefined ? { trackedRoles } : {}),
+      ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
     });
 
     if (values.json) {
@@ -523,7 +595,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ...extractAllFlagValues(args, "--ref-url"),
       ...extractAllFlagValues(args, "--admin-url"),
     ];
-    const allSecrets = [migratorPassword, ...extractAllFlagValues(args, "--migrator-password")];
+    const allSecrets = [migratorPassword];
     io.stderr(`pgcanon diff error: ${errorText(err, liveUrl, io.env, allUrls, allSecrets)}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
@@ -546,8 +618,8 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
 
   if (LEGACY_GRAPH_COMMANDS.has(first)) {
     resolved.stderr(
-      `\`pgcanon ${first}\` is a Graph-mode command provided by \`pgcanon-kernel\` (\`@pgcanon/kernel\`). ` +
-        "This `@pgcanon/verify` `pgcanon` binary exposes the primary Graph-free commands: `pgcanon diff` and `pgcanon bootstrap`.\n",
+      `\`pgcanon ${first}\` is a legacy Graph-mode command (available only in the workspace-only \`pgcanon-kernel\` binary, not published in 0.1.0). ` +
+        "This `@pgcanon/verify` `pgcanon` CLI exposes the Graph-free commands: `pgcanon diff` and `pgcanon bootstrap`.\n",
     );
     return EXIT_USAGE_ERROR;
   }

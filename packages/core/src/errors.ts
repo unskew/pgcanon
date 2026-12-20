@@ -158,7 +158,7 @@ export function toPrivilegeMisconfigError(error: PgDatabaseError): PgCanonInvari
     {
       cause: error,
       remediation:
-        "Inspect schema/table/column/function GRANTs and run verifySchema(driver, graph, { mode: 'exact' }). Authorization denials should surface as RLS policy violations or SQLSTATE P0403.",
+        "Inspect schema/table/column/function GRANTs and run `pgcanon diff --mode exact` (or `verifyAgainstReference`). Authorization denials should surface as RLS policy violations or SQLSTATE P0403.",
     },
   );
 }

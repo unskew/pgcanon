@@ -112,9 +112,33 @@ export interface AggregateFootprintInvariant {
 export type GraphInvariant =
   StateMachineInvariant | CounterAnchorInvariant | SetInvariant | AggregateFootprintInvariant;
 
+export type OverlayTableLifecycle =
+  | { readonly kind: "mutable" }
+  | { readonly kind: "softArchivable"; readonly archivedAtColumn?: string | undefined }
+  | { readonly kind: "appendOnly" }
+  | {
+      readonly kind: "appendOnlyWithRetention";
+      readonly minAgeDays?: number | undefined;
+      readonly actor?: string | undefined;
+      readonly ageColumn?: string | undefined;
+      readonly pruneFunction?: string | undefined;
+    }
+  | {
+      readonly kind: "queue";
+      readonly claimable?: true | undefined;
+      /** Queue delivery mode: `"standard"` (default; `"appendOnly"` accepted as legacy alias) or `"coalescing"`. */
+      readonly mode?: "standard" | "appendOnly" | "coalescing" | undefined;
+      readonly revColumn?: string | undefined;
+      readonly leaseEpochColumn?: string | undefined;
+      readonly retentionDays?: number | undefined;
+      readonly ageColumn?: string | undefined;
+      readonly mutableDeliveryColumns?: readonly string[] | undefined;
+      readonly pruneFunction?: string | undefined;
+    };
+
 export interface OverlayTableSpec {
   readonly scope: TableScope;
-  readonly lifecycle?: TableLifecycle | undefined;
+  readonly lifecycle?: OverlayTableLifecycle | undefined;
   readonly visibleTo?: Readonly<Record<string, readonly ScopeKind[]>> | undefined;
   readonly sensitive?: readonly string[] | undefined;
   readonly companionOf?: string | undefined;
@@ -128,13 +152,24 @@ export interface SemanticOverlaySpec {
   readonly receipts?: ReceiptStoreSpec | undefined;
   readonly trackedRoles?: readonly string[] | undefined;
   readonly runtimeRoles?: readonly string[] | undefined;
+  /**
+   * Tables excluded from overlay `UNCLASSIFIED_TABLE` checks ONLY — they remain
+   * structurally and privilege-diffed by `diffCatalogSnapshots` (safe for
+   * bootstrap secret tables such as `app._scope_secret`).
+   */
+  readonly ignoreOverlayTables?: readonly string[] | undefined;
+  /** Tables excluded from overlay classification (bootstrap secret tables remain catalog-diffed). */
   readonly ignoreTables?: readonly string[] | undefined;
+  /** Schemas excluded from both catalog diffing and overlay classification (e.g. `drizzle`, `auth`). */
+  readonly ignoreSchemas?: readonly string[] | undefined;
 }
 
 export interface SemanticOverlay {
   readonly spec: SemanticOverlaySpec;
   readonly tables: ReadonlyMap<string, OverlayTableSpec>;
   readonly ignoreTables: ReadonlySet<string>;
+  readonly ignoreOverlayTables?: ReadonlySet<string> | undefined;
+  readonly ignoreSchemas?: ReadonlySet<string> | undefined;
 }
 
 export type VerifySeverity = "error" | "warning";

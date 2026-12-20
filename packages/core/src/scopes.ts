@@ -7,8 +7,23 @@
 
 import { PgCanonInvariantError } from "./errors.js";
 
-/** Module-private brand registry — unforgeable outside this kernel module instance. */
+/** Module-private brand registry — unforgeable outside this `@pgcanon/core` module instance. */
 const VALID_SCOPES = new WeakSet<object>();
+
+// Diagnostic-only duplicate-instance detection (never used as a brand; branding remains strictly WeakSet).
+const CORE_INSTANCE_COUNT_SYMBOL = Symbol.for("pgcanon/core-scopes-instance-count");
+const globalRecord = globalThis as Record<symbol, unknown>;
+const prevInstances =
+  typeof globalRecord[CORE_INSTANCE_COUNT_SYMBOL] === "number"
+    ? (globalRecord[CORE_INSTANCE_COUNT_SYMBOL] as number)
+    : 0;
+globalRecord[CORE_INSTANCE_COUNT_SYMBOL] = prevInstances + 1;
+if (prevInstances === 1) {
+  console.warn(
+    "[pgcanon] Multiple physical copies of @pgcanon/core were loaded in this runtime. " +
+      "Scope and codec WeakSet brands are per-instance; deduplicate @pgcanon/core versions in your lockfile.",
+  );
+}
 
 export interface UserScope {
   readonly kind: "user";
@@ -193,10 +208,10 @@ export function assertValidScope(value: unknown): AnyScope {
   if (!isValidScope(value)) {
     throw new PgCanonInvariantError(
       "PGCANON_FORGED_SCOPE",
-      "Invalid or forged scope descriptor: construct scopes exclusively via asUser/asTenant/asSystem/asShareToken from the active @pgcanon/kernel instance.",
+      "Invalid or forged scope descriptor: construct scopes exclusively via asUser/asTenant/asSystem/asShareToken/asGuest/asActor from the active @pgcanon/core (or @pgcanon/tx) instance.",
       {
         remediation:
-          "Never pass plain object literals as scopes, and ensure no duplicate @pgcanon/kernel bundles are loaded.",
+          "Never pass plain object literals as scopes, and ensure no duplicate @pgcanon/core bundles are loaded.",
       },
     );
   }

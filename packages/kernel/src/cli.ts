@@ -506,9 +506,8 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
       ...extractAllFlagValues(rest, "--admin-url"),
       resolved.env["PGCANON_ADMIN_URL"],
     ];
-    const migratorPasswords = extractAllFlagValues(rest, "--migrator-password");
     resolved.stderr(
-      `pgcanon ${first} error: ${errorText(err, rawUrls[0], resolved.env, [...rawUrls, ...refUrls, ...adminUrls], migratorPasswords)}\n`,
+      `pgcanon ${first} error: ${errorText(err, rawUrls[0], resolved.env, [...rawUrls, ...refUrls, ...adminUrls])}\n`,
     );
     return EXIT_USAGE_ERROR;
   }

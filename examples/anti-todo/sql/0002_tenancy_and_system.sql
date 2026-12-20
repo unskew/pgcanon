@@ -688,6 +688,7 @@ BEGIN
   PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);
   PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);
+  PERFORM pg_catalog.set_config('app.actor_id', '', true);
   PERFORM pg_catalog.set_config('app.actor_role', v_role, true);
   PERFORM pg_catalog.set_config('app.invite_id', '', true);
   PERFORM pg_catalog.set_config('app.share_proposal_id', '', true);

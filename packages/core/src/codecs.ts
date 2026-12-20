@@ -77,7 +77,7 @@ export function assertValidCodec(value: unknown, context: string): AnyPgCodec {
   if (!isPgCodec(value)) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_CODEC",
-      `Expected a registered @pgcanon/kernel PgCodec for ${context}`,
+      `Expected a registered @pgcanon/core PgCodec for ${context}`,
     );
   }
   return value;

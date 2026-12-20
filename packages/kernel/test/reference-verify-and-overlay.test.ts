@@ -673,6 +673,16 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
           comment: null,
           isPartitioned: false,
         },
+        {
+          schema: "public",
+          name: "locked_staging_tbl",
+          owner: "migrator",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+        },
       ],
       policies: [
         // Restrictive-only on items
@@ -826,8 +836,23 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
     ).toBe(false);
 
     const compat = verifyOverlay(snap, overlay, { mode: "compatible" });
-    expect(compat.warnings.some((d) => d.code === "UNCLASSIFIED_TABLE")).toBe(true);
-    expect(compat.errors.some((d) => d.code === "UNCLASSIFIED_TABLE")).toBe(false);
+    // Unprotected unclassified tables (no FORCE RLS) fail closed as errors even in compatible mode,
+    // while locked-down staging tables (FORCE RLS + zero runtime/PUBLIC grants) warn.
+    expect(
+      compat.errors.some(
+        (d) => d.code === "UNCLASSIFIED_TABLE" && d.object === "table:public.unclassified_tbl",
+      ),
+    ).toBe(true);
+    expect(
+      compat.warnings.some(
+        (d) => d.code === "UNCLASSIFIED_TABLE" && d.object === "table:public.locked_staging_tbl",
+      ),
+    ).toBe(true);
+    expect(
+      compat.errors.some(
+        (d) => d.code === "UNCLASSIFIED_TABLE" && d.object === "table:public.locked_staging_tbl",
+      ),
+    ).toBe(false);
   });
 
   it("compatible mode fails closed on security-bearing extra objects, and diff detects DB/schema/ACL/routine/view/column drift", () => {
@@ -1203,17 +1228,28 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         "postgres://u:LivePwRepeat@127.0.0.1:1/live",
         "--ref-url",
         "postgres://u:RefPw888@127.0.0.1:1/ref",
-        "--migrator-password",
-        "MigPw777",
       ],
-      { env: { PGPASSWORD: "EnvPgPassword55" } },
+      { env: { PGPASSWORD: "EnvPgPassword55", PGCANON_MIGRATOR_PASSWORD: "MigEnvPw777" } },
     );
     expect(connErr.code).toBe(2);
     expect(connErr.stderr).not.toContain("LivePw999");
     expect(connErr.stderr).not.toContain("LivePwRepeat");
     expect(connErr.stderr).not.toContain("RefPw888");
-    expect(connErr.stderr).not.toContain("MigPw777");
+    expect(connErr.stderr).not.toContain("MigEnvPw777");
     expect(connErr.stderr).not.toContain("EnvPgPassword55");
+
+    // Passing passwords on the CLI via --migrator-password is rejected (env-only).
+    const cliPwRejected = await execCli([
+      "diff",
+      "--url",
+      "postgres://u:p@127.0.0.1:1/live",
+      "--ref-url",
+      "postgres://u:p@127.0.0.1:1/ref",
+      "--migrator-password",
+      "CliSecretPw999",
+    ]);
+    expect(cliPwRejected.code).toBe(2);
+    expect(cliPwRejected.stderr).not.toContain("CliSecretPw999");
 
     const badOverlayDir = await mkdtemp(join(tmpdir(), "pgcanon-bad-overlay-"));
     try {
@@ -1310,7 +1346,8 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     expect(report.warnings.map((w) => w.code)).toEqual(["SAME_CLUSTER_REFERENCE"]);
 
     const leftovers = await adminBase.query<{ readonly datname: string }>(
-      `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'pgc_ref_%'`,
+      `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1::text ESCAPE '\\'`,
+      [`pgc\\_ref\\_${process.pid}\\_%`],
     );
     expect(leftovers.rows).toEqual([]);
   });
@@ -1592,6 +1629,9 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       "utf8",
     );
 
+    // Anti-Todo's hand-written Iteration 0 SQL predates emitKernelBootstrapSql (no enter_guest /
+    // enter_actor / rotate_scope_secrets), so pass --no-runtime-contract here; auto runtime-contract
+    // verification on emitKernelBootstrapSql databases is tested in p0-publish-hardening.test.ts.
     const cleanRes = await execCli([
       "diff",
       "--url",
@@ -1601,6 +1641,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       "--admin-url",
       adminUrl,
       "--allow-same-cluster",
+      "--no-runtime-contract",
       "--overlay",
       overlayFile,
     ]);
@@ -1619,6 +1660,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       "--admin-url",
       adminUrl,
       "--allow-same-cluster",
+      "--no-runtime-contract",
       "--overlay",
       overlayFile,
       "--json",
@@ -1635,7 +1677,8 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     expect(parsed.diagnostics.some((d) => d.code === "MISSING_FORCE_RLS")).toBe(true);
 
     const leftovers = await adminBase.query<{ readonly datname: string }>(
-      `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'pgc_ref_%'`,
+      `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1::text ESCAPE '\\'`,
+      [`pgc\\_ref\\_${process.pid}\\_%`],
     );
     expect(leftovers.rows).toEqual([]);
   });

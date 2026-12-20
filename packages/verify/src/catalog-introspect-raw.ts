@@ -8,7 +8,13 @@
  * returned poisoned to the pool.
  */
 
-import type { PgConnection, PgDriver, PgLeasedConnection, RoleName } from "@pgcanon/core";
+import {
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type PgLeasedConnection,
+  type RoleName,
+} from "@pgcanon/core";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
 import {
   type CatalogSnapshot,
@@ -79,11 +85,44 @@ export function parseRoleSettings(raw: string | null): Record<string, string> {
   return out;
 }
 
+const MIN_PG_VERSION_NUM = 180_000;
+
+/**
+ * Verifies the active PostgreSQL connection targets PostgreSQL 18+ (`>= 180000`)
+ * before running PG 18-specific catalog queries (`pg_get_acl`, `pg_constraint.conenforced`).
+ */
+export async function assertPg18Connection(conn: PgConnection): Promise<number> {
+  const res = await conn.query<{
+    readonly server_version: string;
+    readonly server_version_num: string;
+  }>(
+    "SELECT pg_catalog.current_setting('server_version') AS server_version, pg_catalog.current_setting('server_version_num') AS server_version_num",
+  );
+  const row = res.rows[0];
+  const verNum = Number.parseInt(row?.server_version_num ?? "0", 10);
+  if (!Number.isFinite(verNum) || verNum < MIN_PG_VERSION_NUM) {
+    throw new PgCanonInvariantError(
+      "PGCANON_PG_VERSION",
+      `pgcanon requires PostgreSQL 18+ (>= ${MIN_PG_VERSION_NUM}), found ${row?.server_version ?? "unknown"} (${row?.server_version_num ?? "unknown"})`,
+      {
+        remediation: "Connect to a PostgreSQL 18+ cluster (ADR-006).",
+      },
+    );
+  }
+  return verNum;
+}
+
+/** Verifies a `PgDriver` or `PgConnection` targets PostgreSQL 18+ (`>= 180000`). */
+export async function assertPg18Server(clientOrPool: PgDriver | PgConnection): Promise<number> {
+  return withCatalogSession(clientOrPool, (conn) => assertPg18Connection(conn));
+}
+
 export async function runIntrospectionOnConn(
   conn: PgConnection,
   tracked: readonly string[],
   runtime: readonly string[],
 ): Promise<CatalogSnapshot> {
+  await assertPg18Connection(conn);
   const userNs = userSchemaPredicate("n");
 
   // 1. Roles (role-wide settings overridden by per-database settings), flags & memberships
@@ -416,7 +455,7 @@ export async function runIntrospectionOnConn(
 // ---------------------------------------------------------------------------
 const SESSION_SAVEPOINT = "pgcanon_catalog_session";
 
-async function withCatalogSession<T>(
+export async function withCatalogSession<T>(
   clientOrPool: PgDriver | PgConnection,
   fn: (conn: PgConnection) => Promise<T>,
 ): Promise<T> {

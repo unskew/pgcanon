@@ -30,6 +30,17 @@ export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pg
 const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_QUALIFIED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const WHEN_FALSE_RE = /\bWHEN\s*\(\s*false\s*\)/i;
+const DEFAULT_RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";
+const EXPECTED_RECEIPT_UNIQUE_COLS = [
+  "tenant_id",
+  "scope_kind",
+  "principal_key",
+  "transition_name",
+  "idempotency_key",
+] as const;
+const BOOTSTRAP_SECRET_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
+const WEB_SCOPE_KINDS = new Set<string>(["user", "tenant", "invite", "share", "guest", "actor"]);
+const WORKER_SCOPE_KINDS = new Set<string>(["worker", "system"]);
 const VALID_SCOPE_KINDS = new Set<string>([
   "tenant",
   "principal",
@@ -81,10 +92,16 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   }
 
   const rawEntries = Object.entries(spec.tables);
-  if (rawEntries.length === 0) {
+  const hasConfigOnlyOptions =
+    (spec.trackedRoles !== undefined && spec.trackedRoles.length > 0) ||
+    (spec.runtimeRoles !== undefined && spec.runtimeRoles.length > 0) ||
+    (spec.ignoreSchemas !== undefined && spec.ignoreSchemas.length > 0) ||
+    (spec.ignoreTables !== undefined && spec.ignoreTables.length > 0) ||
+    (spec.ignoreOverlayTables !== undefined && spec.ignoreOverlayTables.length > 0);
+  if (rawEntries.length === 0 && !hasConfigOnlyOptions) {
     throw new PgCanonInvariantError(
       "PGCANON_OVERLAY_EMPTY",
-      "SemanticOverlay must declare at least one table",
+      "SemanticOverlay must declare at least one table (or diff config such as trackedRoles/ignoreSchemas)",
     );
   }
 
@@ -165,11 +182,27 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   for (const rawIgnore of spec.ignoreTables ?? []) {
     ignoreTables.add(qualifyTableKey(rawIgnore, defaultSchema, "ignoreTables"));
   }
+  const ignoreOverlayTables = new Set<string>();
+  for (const rawIgnore of spec.ignoreOverlayTables ?? []) {
+    ignoreOverlayTables.add(qualifyTableKey(rawIgnore, defaultSchema, "ignoreOverlayTables"));
+  }
+  const ignoreSchemas = new Set<string>();
+  for (const rawSchema of spec.ignoreSchemas ?? []) {
+    if (!PG_IDENT_RE.test(rawSchema)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_OVERLAY_INVALID_IDENT",
+        `Invalid schema identifier for ignoreSchemas: ${JSON.stringify(rawSchema)}`,
+      );
+    }
+    ignoreSchemas.add(rawSchema);
+  }
 
   return Object.freeze({
     spec: Object.freeze({ ...spec }),
     tables,
     ignoreTables,
+    ignoreOverlayTables,
+    ignoreSchemas,
   });
 }
 
@@ -348,16 +381,22 @@ function checkInvariantConstraint(
     return;
   }
 
-  // State-machine and set invariants may declare SQL error CONSTRAINT labels raised by their trigger function.
+  // State-machine and set invariants may declare SQL error CONSTRAINT labels raised by their
+  // trigger function. Per ADR-002 we never regex/substring-scan PL/pgSQL `prosrc`; verify that
+  // the linked trigger exists, is enabled, and is not neutered (`diffCatalogSnapshots` verifies
+  // the function's exact `pg_get_functiondef` digest against the reference database).
   if (raisedBy !== undefined && raisedBy.triggerName.length > 0) {
     const linked = (triggersByTable.get(primaryTableKey) ?? []).find(
-      (t) => t.name === raisedBy.triggerName,
+      (t) =>
+        t.name === raisedBy.triggerName &&
+        (t.enabled === "O" || t.enabled === "A") &&
+        !(t.definition !== undefined && WHEN_FALSE_RE.test(t.definition)),
     );
-    if (linked !== undefined) {
-      const fns = raisedBy.functionsByName.get(linked.functionName) ?? [];
-      if (fns.some((fn) => fn.source.includes(`'${constraintName}'`))) {
-        return;
-      }
+    if (
+      linked !== undefined &&
+      (raisedBy.functionsByName.get(linked.functionName)?.length ?? 0) > 0
+    ) {
+      return;
     }
   }
 
@@ -375,11 +414,32 @@ function checkInvariantConstraint(
 export function verifyOverlay(
   snapshot: CatalogSnapshot,
   overlay: SemanticOverlay,
-  options?: { readonly mode?: VerifyMode | undefined },
+  options?: {
+    readonly mode?: VerifyMode | undefined;
+    readonly ignoreSchemas?: readonly string[] | undefined;
+    readonly ignoreTables?: readonly string[] | undefined;
+  },
 ): CatalogDiffReport {
   const mode: VerifyMode = options?.mode ?? "exact";
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const diagnostics: VerifyDiagnostic[] = [];
+
+  const ignoredSchemas = new Set<string>([
+    ...(overlay.ignoreSchemas ?? []),
+    ...(options?.ignoreSchemas ?? []),
+  ]);
+  const extraIgnoredTables = new Set<string>();
+  for (const raw of options?.ignoreTables ?? []) {
+    extraIgnoredTables.add(raw.includes(".") ? raw : qualifiedName(defaultSchema, raw));
+  }
+  const isOverlayClassificationIgnored = (schema: string, key: string): boolean =>
+    ignoredSchemas.has(schema) ||
+    extraIgnoredTables.has(key) ||
+    overlay.ignoreTables.has(key) ||
+    (overlay.ignoreOverlayTables?.has(key) ?? false) ||
+    BOOTSTRAP_SECRET_TABLES.has(key);
+  const isCatalogIgnored = (schema: string, key: string): boolean =>
+    ignoredSchemas.has(schema) || extraIgnoredTables.has(key);
 
   const liveTables = new Map(snapshot.tables.map((t) => [qualifiedName(t.schema, t.name), t]));
   const policiesByTable = new Map<string, CatalogPolicyInfo[]>();
@@ -413,6 +473,7 @@ export function verifyOverlay(
 
   for (const live of snapshot.tables) {
     const key = qualifiedName(live.schema, live.name);
+    if (isCatalogIgnored(live.schema, key)) continue;
     const qt = `${quoteIdent(live.schema)}.${quoteIdent(live.name)}`;
     if (live.hasPublicGrants) {
       diagnostics.push({
@@ -434,20 +495,64 @@ export function verifyOverlay(
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
-    if (!overlay.ignoreTables.has(key) && !overlay.tables.has(key)) {
+    // Protect bootstrap secret tables directly even when runtime contract checks are skipped.
+    if (BOOTSTRAP_SECRET_TABLES.has(key)) {
+      const expectedOwner = key === "app._scope_secret" ? "invariant_owner" : "audit_writer";
+      if (live.owner !== expectedOwner) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "SECRET_TABLE_OWNER",
+          object: `table:${key}`,
+          message: `Bootstrap secret table ${key} must be owned by ${expectedOwner} (found ${live.owner})`,
+          remediationSql: `ALTER TABLE ${qt} OWNER TO ${quoteIdent(expectedOwner)};`,
+        });
+      }
+      for (const role of snapshot.runtimeRoles) {
+        if (roleHoldsAnyPrivilege(snapshot, key, role)) {
+          diagnostics.push({
+            severity: "error",
+            category: "security",
+            code: "SECRET_TABLE_RUNTIME_GRANT",
+            object: `table:${key}:${role}`,
+            message: `Runtime role ${role} must not hold any privilege on bootstrap secret table ${key}`,
+            remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+          });
+        }
+      }
+    }
+    // Config-only overlays (`tables.size === 0`) do not require classifying every table.
+    if (
+      overlay.tables.size > 0 &&
+      !isOverlayClassificationIgnored(live.schema, key) &&
+      !overlay.tables.has(key)
+    ) {
+      const runtimeReachable = snapshot.runtimeRoles.some((role) =>
+        roleHoldsAnyPrivilege(snapshot, key, role),
+      );
+      const unprotected =
+        !live.rlsEnabled ||
+        !live.rlsForced ||
+        live.hasPublicGrants ||
+        live.hasPublicColumnGrants === true ||
+        runtimeReachable;
       diagnostics.push({
-        severity: mode === "exact" ? "error" : "warning",
+        severity: mode === "exact" || unprotected ? "error" : "warning",
         category: "security",
         code: "UNCLASSIFIED_TABLE",
         object: `table:${key}`,
-        message: `Table ${key} is not classified in SemanticOverlay (and not listed in ignoreTables)`,
-        remediationSql: `-- Classify ${qt} in overlay.tables or add it to overlay.ignoreTables`,
+        message:
+          mode === "compatible" && unprotected
+            ? `Unclassified table ${key} lacks FORCE RLS or is reachable by a runtime role`
+            : `Table ${key} is not classified in SemanticOverlay (and not listed in ignoreTables/ignoreOverlayTables)`,
+        remediationSql: `-- Classify ${qt} in overlay.tables or lock down grants + add it to ignoreOverlayTables`,
       });
     }
   }
 
   for (const part of snapshot.partitions) {
     const key = qualifiedName(part.schema, part.name);
+    if (isCatalogIgnored(part.schema, key)) continue;
     const qt = `${quoteIdent(part.schema)}.${quoteIdent(part.name)}`;
     if (part.hasPublicGrants === true) {
       diagnostics.push({
@@ -572,21 +677,38 @@ export function verifyOverlay(
         const refKey = qualifiedName(fk.refSchema, fk.refTable);
         const refSpec = overlay.tables.get(refKey);
         if (refSpec?.scope.kind !== "tenant") continue;
-        if (!fk.columns.includes(tenantKey)) {
+        const refTenantKey = refSpec.scope.tenantKey ?? "tenant_id";
+        const localPos = fk.columns.indexOf(tenantKey);
+        const refColAtPos = localPos >= 0 ? fk.refColumns[localPos] : undefined;
+        if (localPos === -1 || (fk.refColumns.length > 0 && refColAtPos !== refTenantKey)) {
           diagnostics.push({
             severity: "error",
             category: "security",
             code: "NON_TENANT_COMPOSITE_FK",
             object: `constraint:${key}.${fk.name}`,
-            message: `Foreign key ${fk.name} from tenant table ${key} to tenant table ${refKey} must include "${tenantKey}" (got [${fk.columns.join(", ")}])`,
-            remediationSql: `-- Make FK ${quoteIdent(fk.name)} on ${qt} tenant-composite including ${quoteIdent(tenantKey)}`,
+            message: `Foreign key ${fk.name} from tenant table ${key} to tenant table ${refKey} must map "${tenantKey}" -> "${refTenantKey}" (got [${fk.columns.join(", ")}] -> [${fk.refColumns.join(", ")}])`,
+            remediationSql: `-- Make FK ${quoteIdent(fk.name)} on ${qt} tenant-composite mapping ${quoteIdent(tenantKey)} to ${quoteIdent(refTenantKey)}`,
+          });
+        }
+      }
+      for (const idx of snapshot.indexes) {
+        if (!idx.unique || qualifiedName(idx.schema, idx.table) !== key) continue;
+        if (idx.columns.length > 0 && !idx.columns.includes(tenantKey)) {
+          diagnostics.push({
+            severity: "error",
+            category: "security",
+            code: "CROSS_TENANT_UNIQUE_INDEX",
+            object: `index:${key}.${idx.name}`,
+            message: `Unique index ${idx.name} on tenant table ${key} does not include "${tenantKey}" (got [${idx.columns.join(", ")}])`,
+            remediationSql: `-- Prefix unique index ${quoteIdent(idx.name)} on ${qt} with ${quoteIdent(tenantKey)}`,
           });
         }
       }
     } else if (
       tblSpec.scope.kind === "principal" ||
       tblSpec.scope.kind === "system" ||
-      tblSpec.scope.kind === "sink"
+      tblSpec.scope.kind === "sink" ||
+      (tblSpec.scope.kind === "global" && !tblSpec.scope.public)
     ) {
       checkedForceRls = true;
       checkedPermissive = true;
@@ -625,6 +747,20 @@ export function verifyOverlay(
           const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
           const anyCol = snapshot.privileges.anyColumnPrivs[key]?.[role];
           const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+          const canSelect =
+            tblPriv?.["SELECT"] === true ||
+            anyCol?.["SELECT"] === true ||
+            (colPriv?.SELECT.length ?? 0) > 0;
+          if (canSelect) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "SINK_SELECT_GRANT",
+              object: `table:${key}:${role}`,
+              message: `Sink table ${key} must not grant SELECT to non-worker role "${role}"`,
+              remediationSql: `REVOKE SELECT ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+            });
+          }
           const mutates =
             tblPriv?.["UPDATE"] === true ||
             tblPriv?.["DELETE"] === true ||
@@ -727,7 +863,7 @@ export function verifyOverlay(
       tblSpec.lifecycle?.kind === "appendOnly"
         ? (["UPDATE", "DELETE", "TRUNCATE"] as const)
         : tblSpec.lifecycle?.kind === "appendOnlyWithRetention"
-          ? (["UPDATE", "TRUNCATE"] as const)
+          ? (["UPDATE", "DELETE", "TRUNCATE"] as const)
           : [];
     for (const event of requiredAppendOnlyEvents) {
       const matching = trigs.filter(
@@ -757,15 +893,136 @@ export function verifyOverlay(
           category: "security",
           code: "MISSING_APPEND_ONLY_TRIGGER",
           object: `table:${key}`,
-          message: `Append-only table ${key} has no enabled BEFORE ${event} mutation-blocking trigger`,
+          message:
+            tblSpec.lifecycle?.kind === "appendOnlyWithRetention" && event === "DELETE"
+              ? `Retention table ${key} has no enabled BEFORE DELETE retention-guard trigger`
+              : `Append-only table ${key} has no enabled BEFORE ${event} mutation-blocking trigger`,
           remediationSql: `-- Add an enabled BEFORE ${event} trigger on ${qt}`,
         });
+      }
+    }
+
+    if (
+      tblSpec.lifecycle?.kind === "appendOnly" ||
+      tblSpec.lifecycle?.kind === "appendOnlyWithRetention"
+    ) {
+      for (const fk of cons) {
+        if (fk.type === "f" && (fk.deleteAction === "c" || fk.deleteAction === "n")) {
+          diagnostics.push({
+            severity: "error",
+            category: "security",
+            code: "APPEND_ONLY_CASCADE_FK",
+            object: `constraint:${key}.${fk.name}`,
+            message: `Append-only table ${key} FK ${fk.name} uses ON DELETE ${fk.deleteAction === "c" ? "CASCADE" : "SET NULL"}, which mutates/deletes immutable rows`,
+            remediationSql: `-- Change FK ${quoteIdent(fk.name)} on ${qt} to ON DELETE RESTRICT`,
+          });
+        }
+      }
+    }
+
+    if (tblSpec.lifecycle?.kind === "queue") {
+      if (tblSpec.lifecycle.mode === "coalescing" && tblSpec.lifecycle.revColumn !== undefined) {
+        const revCol = tblSpec.lifecycle.revColumn;
+        for (const role of snapshot.runtimeRoles) {
+          const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+          const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+          if (tblPriv?.["UPDATE"] === true || (colPriv?.UPDATE ?? []).includes(revCol)) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "COALESCING_REV_COLUMN_GRANT",
+              object: `column:${key}.${revCol}:${role}`,
+              message: `Coalescing queue ${key} grants UPDATE on revColumn "${revCol}" to runtime role "${role}"`,
+              remediationSql: `REVOKE UPDATE ON TABLE ${qt} FROM ${quoteIdent(role)}; -- grant UPDATE only on mutable delivery columns`,
+            });
+          }
+        }
+      }
+      if (
+        tblSpec.lifecycle.mutableDeliveryColumns !== undefined &&
+        tblSpec.lifecycle.mutableDeliveryColumns.length > 0
+      ) {
+        const allowedUpdateCols = new Set(tblSpec.lifecycle.mutableDeliveryColumns);
+        for (const role of snapshot.runtimeRoles) {
+          const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+          const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+          if (tblPriv?.["UPDATE"] === true) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "QUEUE_NON_DELIVERY_UPDATE_GRANT",
+              object: `table:${key}:${role}`,
+              message: `Queue table ${key} grants table-wide UPDATE to "${role}" instead of restricting UPDATE to [${tblSpec.lifecycle.mutableDeliveryColumns.join(", ")}]`,
+              remediationSql: `REVOKE UPDATE ON TABLE ${qt} FROM ${quoteIdent(role)}; GRANT UPDATE (${tblSpec.lifecycle.mutableDeliveryColumns.map(quoteIdent).join(", ")}) ON TABLE ${qt} TO ${quoteIdent(role)};`,
+            });
+          } else if (colPriv !== undefined) {
+            const extraCols = colPriv.UPDATE.filter((c) => !allowedUpdateCols.has(c));
+            if (extraCols.length > 0) {
+              diagnostics.push({
+                severity: "error",
+                category: "security",
+                code: "QUEUE_NON_DELIVERY_UPDATE_GRANT",
+                object: `column:${key}.${extraCols.join(",")}:${role}`,
+                message: `Queue table ${key} grants UPDATE on non-delivery column(s) [${extraCols.join(", ")}] to "${role}"`,
+                remediationSql: `REVOKE UPDATE (${extraCols.map(quoteIdent).join(", ")}) ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (tblSpec.visibleTo !== undefined) {
+      for (const [colName, allowedScopes] of Object.entries(tblSpec.visibleTo)) {
+        const allowsAnyWeb = allowedScopes.some((sc) => WEB_SCOPE_KINDS.has(sc));
+        const allowsAnyWorker = allowedScopes.some((sc) => WORKER_SCOPE_KINDS.has(sc));
+        if (!allowsAnyWeb && snapshot.runtimeRoles.includes("app_web")) {
+          const tblPriv = snapshot.privileges.tablePrivs[key]?.["app_web"];
+          const colPriv = snapshot.privileges.columnPrivs[key]?.["app_web"];
+          if (tblPriv?.["SELECT"] === true || (colPriv?.SELECT ?? []).includes(colName)) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "VISIBLE_TO_ROLE_EXPOSURE",
+              object: `column:${key}.${colName}:app_web`,
+              message: `Column ${key}.${colName} declares visibleTo=[${allowedScopes.join(", ")}] (no web scope) yet app_web holds SELECT privilege`,
+              remediationSql: `REVOKE SELECT ON TABLE ${qt} FROM app_web; -- grant column-level SELECT excluding ${quoteIdent(colName)} or move to a companionOf table`,
+            });
+          }
+        }
+        if (!allowsAnyWorker && snapshot.runtimeRoles.includes("app_worker")) {
+          const tblPriv = snapshot.privileges.tablePrivs[key]?.["app_worker"];
+          const colPriv = snapshot.privileges.columnPrivs[key]?.["app_worker"];
+          if (tblPriv?.["SELECT"] === true || (colPriv?.SELECT ?? []).includes(colName)) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "VISIBLE_TO_ROLE_EXPOSURE",
+              object: `column:${key}.${colName}:app_worker`,
+              message: `Column ${key}.${colName} declares visibleTo=[${allowedScopes.join(", ")}] (no worker/system scope) yet app_worker holds SELECT privilege`,
+              remediationSql: `REVOKE SELECT ON TABLE ${qt} FROM app_worker; -- grant column-level SELECT excluding ${quoteIdent(colName)}`,
+            });
+          }
+        }
+        const webSubset = allowedScopes.filter((sc) => WEB_SCOPE_KINDS.has(sc));
+        if (webSubset.length > 0 && webSubset.length < WEB_SCOPE_KINDS.size) {
+          diagnostics.push({
+            severity: "warning",
+            category: "security",
+            code: "OVERLAY_FIELD_UNVERIFIED",
+            object: `column:${key}.${colName}`,
+            message: `Intra-app_web visibleTo restriction [${webSubset.join(", ")}] on ${key}.${colName} cannot be enforced by PostgreSQL role grants alone; use a companionOf table or security_invoker view (ADR-001)`,
+            remediationSql: `-- Enforce intra-web column visibility for ${qt}.${quoteIdent(colName)} via companionOf table with FORCE RLS or a security_invoker view`,
+          });
+        }
       }
     }
   }
 
   if (overlay.spec.receipts !== undefined) {
-    const { table, uniqueConstraint } = overlay.spec.receipts;
+    const table = overlay.spec.receipts.table;
+    const uniqueConstraint =
+      overlay.spec.receipts.uniqueConstraint ?? DEFAULT_RECEIPT_UNIQUE_CONSTRAINT;
     if (table !== undefined) {
       if (!liveTables.has(table)) {
         diagnostics.push({
@@ -776,15 +1033,15 @@ export function verifyOverlay(
           message: `Declared receipt store table ${table} is missing from database`,
           remediationSql: `-- Apply migration creating receipt table ${qTableKey(table)}`,
         });
-      } else if (uniqueConstraint !== undefined) {
-        const hasConstraint = (constraintsByTable.get(table) ?? []).some(
+      } else {
+        const matchedCon = (constraintsByTable.get(table) ?? []).find(
           (c) =>
             (c.type === "u" || c.type === "p") &&
             c.name === uniqueConstraint &&
             c.validated &&
             c.enforced,
         );
-        const hasUniqueIndex = snapshot.indexes.some(
+        const matchedIdx = snapshot.indexes.find(
           (i) =>
             qualifiedName(i.schema, i.table) === table &&
             i.name === uniqueConstraint &&
@@ -792,7 +1049,7 @@ export function verifyOverlay(
             i.valid &&
             i.ready,
         );
-        if (!hasConstraint && !hasUniqueIndex) {
+        if (matchedCon === undefined && matchedIdx === undefined) {
           diagnostics.push({
             severity: "error",
             category: "integrity",
@@ -801,6 +1058,26 @@ export function verifyOverlay(
             message: `Declared receipt unique constraint/index "${uniqueConstraint}" is missing, unvalidated, or unenforced on ${table}`,
             remediationSql: `-- Restore validated, enforced unique constraint ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)}`,
           });
+        } else {
+          const cols = matchedCon?.columns ?? matchedIdx?.columns ?? [];
+          const def = matchedCon?.definition ?? matchedIdx?.definition ?? "";
+          const hasPredicate =
+            matchedIdx?.predicate !== null && matchedIdx?.predicate !== undefined;
+          const missingCols = EXPECTED_RECEIPT_UNIQUE_COLS.filter((c) => !cols.includes(c));
+          const wrongCols =
+            cols.length > 0 &&
+            (cols.length !== EXPECTED_RECEIPT_UNIQUE_COLS.length || missingCols.length > 0);
+          const missingNullsNotDistinct = def.length > 0 && !/NULLS\s+NOT\s+DISTINCT/i.test(def);
+          if (wrongCols || missingNullsNotDistinct || hasPredicate) {
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "INVALID_RECEIPT_CONSTRAINT",
+              object: `constraint:${table}.${uniqueConstraint}`,
+              message: `Receipt unique constraint "${uniqueConstraint}" on ${table} must be a non-partial UNIQUE NULLS NOT DISTINCT over (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
+              remediationSql: `-- Recreate ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)} as UNIQUE NULLS NOT DISTINCT (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")})`,
+            });
+          }
         }
       }
     }

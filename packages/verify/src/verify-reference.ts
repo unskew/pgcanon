@@ -18,12 +18,13 @@ import {
   type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
+import { type VerifyKernelContractOptions, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
 import {
   type CatalogDiffOptions,
   type CatalogDiffReport,
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
-import { introspectCatalogRaw } from "./catalog-introspect-raw.js";
+import { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 
 export interface ReferenceMigrationStep {
@@ -46,8 +47,14 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   readonly overlay?: SemanticOverlay | undefined;
   readonly trackedRoles?: readonly string[] | undefined;
   readonly runtimeRoles?: readonly string[] | undefined;
-  /** Allows replaying migrations onto the same PG cluster as `live` (emits a security warning). */
+  /** Allows replaying migrations onto the same (or unverified) PG cluster as `live` (emits a security warning). */
   readonly allowSameCluster?: boolean | undefined;
+  /**
+   * When `true` (or an options object), also verifies the live kernel bootstrap
+   * runtime contract (`verifyKernelRuntimeContract`). When `"auto"`, runs
+   * automatically if `app._scope_secret` exists in the live snapshot.
+   */
+  readonly checkRuntimeContract?: boolean | "auto" | VerifyKernelContractOptions | undefined;
 }
 
 export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
@@ -56,6 +63,9 @@ export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
 }
 
 const VALID_PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+const BOOTSTRAP_SECRET_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
+const FLYWAY_PREFIX_RE = /^V\d+(?:[._]\d+)*__/i;
+const DBMATE_DOWN_RE = /^\s*--\s*migrate:down\b/im;
 
 function assertPgIdent(ident: string, label: string): string {
   if (!VALID_PG_IDENT_RE.test(ident)) {
@@ -78,11 +88,33 @@ function buildDbUrl(
   return parsed.toString();
 }
 
-/** Loads all `*.sql` files directly inside `dirPath`, ordered lexicographically. */
+/**
+ * Loads all top-level `*.sql` files inside `dirPath`, ordered lexicographically.
+ * Fails closed on migration-tool layouts that cannot be replayed safely by flat
+ * lexicographic order (`*.down.sql`, Flyway `V<n>__`, Prisma nested `migration.sql`,
+ * or dbmate `-- migrate:down` markers) — use `--ref-url` with your native migrator.
+ */
 export async function loadSqlMigrationsFromDir(
   dirPath: string,
 ): Promise<readonly ReferenceMigrationStep[]> {
   const entries = await readdir(dirPath, { withFileTypes: true });
+
+  // Detect Prisma-style nested `<migration>/migration.sql` directories before filtering.
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const subEntries = await readdir(resolve(dirPath, entry.name)).catch((): string[] => []);
+    if (subEntries.includes("migration.sql")) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+        `Detected nested migration directory "${entry.name}/migration.sql" in ${dirPath}. Flat SQL loading does not replay nested tool layouts.`,
+        {
+          remediation:
+            "Run your migration tool (e.g. Prisma) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+        },
+      );
+    }
+  }
+
   const sqlFiles = entries
     .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
     .map((entry) => entry.name)
@@ -95,12 +127,48 @@ export async function loadSqlMigrationsFromDir(
     );
   }
 
+  for (const name of sqlFiles) {
+    if (name.endsWith(".down.sql")) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+        `Detected rollback migration "${name}" in ${dirPath}. Flat SQL loading would execute .down.sql alongside .up.sql.`,
+        {
+          remediation:
+            "Run your migration tool (e.g. golang-migrate) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+        },
+      );
+    }
+    if (FLYWAY_PREFIX_RE.test(name)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+        `Detected Flyway version-prefixed migration "${name}" in ${dirPath}. Lexicographic ordering sorts V10__ before V2__.`,
+        {
+          remediation:
+            "Run Flyway against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+        },
+      );
+    }
+  }
+
   return Promise.all(
-    sqlFiles.map(async (name) => ({
-      name,
-      sql: await readFile(resolve(dirPath, name), "utf8"),
-      runAs: "admin" as const,
-    })),
+    sqlFiles.map(async (name) => {
+      const sql = await readFile(resolve(dirPath, name), "utf8");
+      if (DBMATE_DOWN_RE.test(sql)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+          `Detected "-- migrate:down" section in "${name}". Flat SQL execution would run both up and down statements.`,
+          {
+            remediation:
+              "Run dbmate against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+          },
+        );
+      }
+      return {
+        name,
+        sql,
+        runAs: "admin" as const,
+      };
+    }),
   );
 }
 
@@ -191,22 +259,25 @@ async function readClusterIdentity(
   };
 }
 
-function isSameCluster(live: ClusterIdentity, admin: ClusterIdentity): boolean {
+type ClusterComparison = "same" | "distinct" | "unknown";
+
+function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): ClusterComparison {
   if (live.systemIdentifier !== undefined && admin.systemIdentifier !== undefined) {
-    return live.systemIdentifier === admin.systemIdentifier;
+    return live.systemIdentifier === admin.systemIdentifier ? "same" : "distinct";
   }
   if (
     live.serverPort !== undefined &&
     live.serverPort !== null &&
     admin.serverPort !== undefined &&
-    admin.serverPort !== null &&
-    live.serverPort === admin.serverPort
+    admin.serverPort !== null
   ) {
     const liveAddr = normalizeServerAddr(live.serverAddr);
     const adminAddr = normalizeServerAddr(admin.serverAddr);
-    return liveAddr !== undefined && adminAddr !== undefined && liveAddr === adminAddr;
+    if (liveAddr !== undefined && adminAddr !== undefined) {
+      return live.serverPort === admin.serverPort && liveAddr === adminAddr ? "same" : "distinct";
+    }
   }
-  return false;
+  return "unknown";
 }
 
 function sortDiagnostics(diags: VerifyDiagnostic[]): VerifyDiagnostic[] {
@@ -224,7 +295,7 @@ async function withEphemeralReferenceDb<T>(
   liveCluster: ClusterIdentity,
   allowSameCluster: boolean,
   fn: (refDriver: PgDriver) => Promise<T>,
-): Promise<{ readonly value: T; readonly sameClusterWarning: boolean }> {
+): Promise<{ readonly value: T; readonly clusterWarning?: "same" | "unknown" | undefined }> {
   const dbName = assertPgIdent(
     `pgc_ref_${process.pid}_${randomUUID().slice(0, 8)}`,
     "referenceDbName",
@@ -236,21 +307,36 @@ async function withEphemeralReferenceDb<T>(
     applicationName: "pgcanon-ref-admin",
   });
   let created = false;
-  let sameClusterWarning = false;
+  let clusterWarning: "same" | "unknown" | undefined;
   let hasPrimaryError = false;
   let hasCleanupError = false;
   let cleanupError: unknown;
   let result!: T;
   try {
+    await assertPg18Server(adminDriver);
+
     const adminCluster = await readClusterIdentity(adminDriver);
-    if (isSameCluster(liveCluster, adminCluster)) {
+    const relation = compareClusters(liveCluster, adminCluster);
+    if (relation === "same") {
       if (!allowSameCluster) {
         throw new PgCanonInvariantError(
           "PGCANON_SAME_CLUSTER_REFERENCE",
           "Refusing to replay migrations onto the same PostgreSQL cluster as the live database: cluster-wide roles, passwords, GUCs, and ACLs can be mutated and cluster-wide drift is masked. Run against a separate ephemeral PostgreSQL 18 cluster, or pass allowSameCluster: true / --allow-same-cluster only for disposable dev/CI clusters.",
         );
       }
-      sameClusterWarning = true;
+      clusterWarning = "same";
+    } else if (relation === "unknown") {
+      if (!allowSameCluster) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNVERIFIED_CLUSTER_ISOLATION",
+          "Unable to verify that live and reference admin connections target distinct PostgreSQL clusters (pg_control_system / server endpoint probes were unavailable). Refusing automatic migration replay to prevent mutating cluster-wide roles or ACLs.",
+          {
+            remediation:
+              "Use a pre-migrated --ref-url, grant cluster identity visibility, or pass allowSameCluster: true / --allow-same-cluster ONLY on disposable dev/CI clusters.",
+          },
+        );
+      }
+      clusterWarning = "unknown";
     }
 
     await adminDriver.query(`CREATE DATABASE "${dbName}"`);
@@ -338,7 +424,7 @@ async function withEphemeralReferenceDb<T>(
       { cause: cleanupError },
     );
   }
-  return { value: result, sameClusterWarning };
+  return { value: result, clusterWarning };
 }
 
 /**
@@ -353,6 +439,7 @@ export async function verifyAgainstReference(
 ): Promise<VerifyAgainstReferenceReport> {
   const mode: VerifyMode = options?.mode ?? "exact";
   const allowSameCluster = options?.allowSameCluster ?? false;
+  const defaultSchema = options?.defaultSchema ?? options?.overlay?.spec.defaultSchema ?? "public";
   const trackedRoles = options?.trackedRoles ?? options?.overlay?.spec.trackedRoles;
   const runtimeRoles = options?.runtimeRoles ?? options?.overlay?.spec.runtimeRoles;
   const introspectOpts = {
@@ -360,10 +447,16 @@ export async function verifyAgainstReference(
     ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
   };
 
-  let sameClusterWarning = false;
+  // Upfront PG 18+ preflight on live before creating any ephemeral reference DB or replaying migrations.
+  await assertPg18Server(liveDriverOrConn);
+
+  let clusterWarning: "same" | "unknown" | undefined;
   const refSnap =
     reference.kind === "driver"
-      ? await introspectCatalogRaw(reference.driver, introspectOpts)
+      ? await (async () => {
+          await assertPg18Server(reference.driver);
+          return introspectCatalogRaw(reference.driver, introspectOpts);
+        })()
       : await (async () => {
           const liveCluster = await readClusterIdentity(liveDriverOrConn);
           const result = await withEphemeralReferenceDb(
@@ -372,39 +465,95 @@ export async function verifyAgainstReference(
             allowSameCluster,
             (refDriver) => introspectCatalogRaw(refDriver, introspectOpts),
           );
-          sameClusterWarning = result.sameClusterWarning;
+          clusterWarning = result.clusterWarning;
           return result.value;
         })();
 
   const liveSnap = await introspectCatalogRaw(liveDriverOrConn, introspectOpts);
 
-  const mergedIgnoreTables =
-    options?.overlay !== undefined || options?.ignoreTables !== undefined
-      ? [...(options?.ignoreTables ?? []), ...(options?.overlay?.ignoreTables ?? [])]
-      : undefined;
+  // Merge ignoreSchemas across CLI options and overlay.
+  const mergedIgnoreSchemas = [
+    ...new Set([...(options?.ignoreSchemas ?? []), ...(options?.overlay?.ignoreSchemas ?? [])]),
+  ];
+
+  // Never allow overlay ignoreTables / ignoreOverlayTables to silence catalog diffing on bootstrap secret tables!
+  const overlayCatalogIgnores = [...(options?.overlay?.ignoreTables ?? [])].filter(
+    (t) => !BOOTSTRAP_SECRET_TABLES.has(t),
+  );
+  const mergedCatalogIgnoreTables = [
+    ...new Set([...(options?.ignoreTables ?? []), ...overlayCatalogIgnores]),
+  ];
+
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...options,
-    ...(mergedIgnoreTables !== undefined ? { ignoreTables: mergedIgnoreTables } : {}),
+    defaultSchema,
+    ...(mergedIgnoreSchemas.length > 0 ? { ignoreSchemas: mergedIgnoreSchemas } : {}),
+    ...(mergedCatalogIgnoreTables.length > 0 ? { ignoreTables: mergedCatalogIgnoreTables } : {}),
   });
   const overlayReport =
-    options?.overlay !== undefined ? verifyOverlay(liveSnap, options.overlay, { mode }) : undefined;
+    options?.overlay !== undefined
+      ? verifyOverlay(liveSnap, options.overlay, {
+          mode,
+          ...(mergedIgnoreSchemas.length > 0 ? { ignoreSchemas: mergedIgnoreSchemas } : {}),
+          ...(options?.ignoreTables !== undefined ? { ignoreTables: options.ignoreTables } : {}),
+        })
+      : undefined;
 
-  const extraWarnings: VerifyDiagnostic[] = sameClusterWarning
-    ? [
-        {
-          severity: "warning",
-          category: "security",
-          code: "SAME_CLUSTER_REFERENCE",
-          object: "cluster:system_identifier",
-          message:
-            "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
-          remediationSql:
-            "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster in CI/production verification",
-        },
-      ]
-    : [];
+  const extraDiagnostics: VerifyDiagnostic[] = [];
+  if (clusterWarning === "same") {
+    extraDiagnostics.push({
+      severity: "warning",
+      category: "security",
+      code: "SAME_CLUSTER_REFERENCE",
+      object: "cluster:system_identifier",
+      message:
+        "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
+      remediationSql:
+        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster in CI/production verification",
+    });
+  } else if (clusterWarning === "unknown") {
+    extraDiagnostics.push({
+      severity: "warning",
+      category: "security",
+      code: "UNVERIFIED_CLUSTER_ISOLATION",
+      object: "cluster:system_identifier",
+      message:
+        "Reference migrations ran with allowSameCluster=true while cluster identity probes were unavailable; isolation between live and reference clusters was not verified",
+      remediationSql:
+        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster or use --ref-url",
+    });
+  }
 
-  const catalogDiagnostics = sortDiagnostics([...catalogReport.diagnostics, ...extraWarnings]);
+  if (liveSnap.roles.length === 0) {
+    extraDiagnostics.push({
+      severity: "warning",
+      category: "security",
+      code: "UNMATCHED_TRACKED_ROLES",
+      object: "roles:tracked",
+      message:
+        "None of the tracked PostgreSQL roles exist on the live database, so role privilege matrices were not compared. Pass --tracked-roles / --runtime-roles (or configure overlay.trackedRoles) for custom role names.",
+      remediationSql:
+        "-- Pass --tracked-roles <role1,role2> --runtime-roles <role1> matching your application roles",
+    });
+  }
+
+  const hasBootstrapSecrets = liveSnap.tables.some(
+    (t) => t.schema === "app" && t.name === "_scope_secret",
+  );
+  const contractOpt = options?.checkRuntimeContract;
+  const shouldRunContract =
+    contractOpt === true ||
+    (typeof contractOpt === "object" && contractOpt !== null) ||
+    (contractOpt === "auto" && hasBootstrapSecrets);
+  if (shouldRunContract) {
+    const contractReport = await verifyKernelRuntimeContract(
+      liveDriverOrConn,
+      typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined,
+    );
+    extraDiagnostics.push(...contractReport.diagnostics);
+  }
+
+  const catalogDiagnostics = sortDiagnostics([...catalogReport.diagnostics, ...extraDiagnostics]);
   const overlayDiagnostics = overlayReport?.diagnostics ?? [];
   const diagnostics = sortDiagnostics([...catalogDiagnostics, ...overlayDiagnostics]);
   const errors = diagnostics.filter((d) => d.severity === "error");

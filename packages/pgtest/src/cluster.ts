@@ -94,7 +94,7 @@ async function reserveEphemeralPort(): Promise<number> {
   });
 }
 
-async function verifyPg18Server(
+export async function verifyPg18Server(
   adminUrl: string,
 ): Promise<{ readonly serverVersion: string; readonly serverVersionNum: number }> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });

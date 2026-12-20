@@ -245,8 +245,8 @@ export function quoteIdent(ident: string): string {
   return `"${ident.replaceAll('"', '""')}"`;
 }
 
-export function parsePgBool(raw: string): boolean {
-  return raw === "t" || raw === "true";
+export function parsePgBool(raw: string | boolean): boolean {
+  return raw === true || raw === "t" || raw === "true";
 }
 
 export function parsePgTextArray(raw: string | null): readonly string[] {

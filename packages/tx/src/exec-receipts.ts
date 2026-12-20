@@ -87,9 +87,12 @@ export async function lockAndLookupReceipt<TValue>(
     readonly preview: boolean;
     readonly onEnvelopeQuery: () => void;
     readonly onBodyQuery: () => void;
+    /** Optional precomputed fingerprint locked on attempt 0 to stay immutable across retries. */
+    readonly precomputedFingerprint?: string | undefined;
   },
 ): Promise<KernelReceiptLookup<TValue>> {
-  const fingerprint = computeCommandFingerprint(desc.canonicalInput);
+  const fingerprint =
+    options.precomputedFingerprint ?? computeCommandFingerprint(desc.canonicalInput);
   const lockKey = receiptAdvisoryKey(desc);
 
   options.onEnvelopeQuery();

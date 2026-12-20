@@ -26,6 +26,7 @@ export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
 export type {
+  FromPgPoolOptions,
   PgClientLike,
   PgConnection,
   PgDriver,
@@ -36,7 +37,7 @@ export type {
   PgRawQueryResult,
   PgStatement,
 } from "./driver.js";
-export { asPgClient, createPgDriver } from "./driver.js";
+export { asPgClient, createPgDriver, fromPgPool } from "./driver.js";
 export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   assertNever,
@@ -77,6 +78,7 @@ export type {
   GraphInvariant,
   IdempotencyDescriptor,
   LockStrength,
+  OverlayTableLifecycle,
   OverlayTableSpec,
   PolicyCommand,
   ReceiptStoreSpec,

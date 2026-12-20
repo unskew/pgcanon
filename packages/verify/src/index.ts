@@ -6,8 +6,10 @@
 
 export type {
   AnyPgCodec,
+  FromPgPoolOptions,
   GraphInvariant,
   InsufficientPrivilegeKind,
+  OverlayTableLifecycle,
   PgClientLike,
   PgCodec,
   PgCodecName,
@@ -41,6 +43,7 @@ export {
   codecs,
   createPgDriver,
   defineCodec,
+  fromPgPool,
   functionBodySha256,
   isPgCanonInvariantError,
   isPgCodec,
@@ -52,19 +55,27 @@ export {
 export type {
   KernelBootstrapOptions,
   KernelBootstrapPasswords,
+  TenantEntrySqlOptions,
   VerifyKernelContractOptions,
   VerifyKernelContractReport,
 } from "./bootstrap-sql.js";
-export { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
+export {
+  emitKernelBootstrapSql,
+  emitTenantEntrySql,
+  verifyKernelRuntimeContract,
+} from "./bootstrap-sql.js";
 export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
 export { diffCatalogSnapshots } from "./catalog-diff.js";
 export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
 export {
+  assertPg18Connection,
+  assertPg18Server,
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
   introspectCatalogRaw,
   parseRoleSettings,
   runIntrospectionOnConn,
+  withCatalogSession,
 } from "./catalog-introspect-raw.js";
 export type { CatalogObjectsPart } from "./catalog-queries-objects.js";
 export { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
