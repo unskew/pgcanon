@@ -1,0 +1,26 @@
+{
+  "name": "@pgcanon/example-kysely-sqlc",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Live PostgreSQL 18+ integration recipes & tests for Kysely and sqlc-gen-ts over @pgcanon/tx (withScope, createTxRunner, typed acquireLocks/queues) and @pgcanon/verify (emitOverlayPolicyStubs, pgcanon stubs).",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@pgcanon/pgtest": "workspace:*",
+    "@pgcanon/tx": "workspace:*",
+    "@pgcanon/verify": "workspace:*",
+    "pg": "^8.15.0"
+  },
+  "devDependencies": {
+    "kysely": "^0.28.0"
+  }
+}

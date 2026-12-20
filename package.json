@@ -22,7 +22,8 @@
     "test:watch": "vitest",
     "rosetta:metrics": "vitest run --config rosetta/suite/vitest.metrics.config.ts",
     "lint": "biome check .",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "release:check": "node scripts/release.mjs --check"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",

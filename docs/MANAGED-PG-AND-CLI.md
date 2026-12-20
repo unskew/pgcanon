@@ -2,8 +2,8 @@
 
 `pgcanon` ships two zero-dependency CLIs (implemented with Node >=22.12.0's built-in `node:util` `parseArgs({ allowNegative: true })`) with **zero bin name collision**:
 
-- **`pgcanon` (`@pgcanon/verify` bin, `packages/verify/dist/bin.js`, published in `0.1.0`)** — Primary CLI covering plain-SQL workflows: **Reference-DB catalog diffing (`diff`)** and **bootstrap DDL (`bootstrap`)**. Invoking `verify`, `guards`, or `scaffold` on `pgcanon` prints a clear explanation that full-`Graph` commands live in workspace-only `pgcanon-kernel` and exits with code `2`.
-- **`pgcanon-kernel` (`@pgcanon/kernel` bin, `packages/kernel/dist/bin.js`, workspace-only / private in `0.1.0`)** — Full-kernel CLI exposing **all 5 commands**: `diff`, `bootstrap`, `scaffold` (one-off `Graph` scaffolding), `verify` (full-`Graph` live catalog verification), and `guards` (catalog-diffed guard emission).
+- **`pgcanon` (`@pgcanon/verify` bin, `packages/verify/dist/bin.js`, published in `0.1.0`)** — Primary CLI covering plain-SQL workflows: **Reference-DB catalog diffing (`diff`)**, **bootstrap DDL (`bootstrap`)**, and **opt-in starter RLS/trigger stubs (`stubs`)**. Invoking `verify`, `guards`, or `scaffold` on `pgcanon` prints a clear explanation that full-`Graph` commands live in workspace-only `pgcanon-kernel` and exits with code `2`.
+- **`pgcanon-kernel` (`@pgcanon/kernel` bin, `packages/kernel/dist/bin.js`, workspace-only / private)** — Full-kernel CLI exposing **all 6 commands**: `diff`, `bootstrap`, `stubs`, `scaffold` (one-off `Graph` scaffolding), `verify` (full-`Graph` live catalog verification), and `guards` (catalog-diffed guard emission).
 
 `pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLIs handle bootstrap, Reference-DB diffing with a compact `SemanticOverlay`, optional full-Graph verification, and guard diffs (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-002 & ADR-005).
 
@@ -17,6 +17,7 @@ Invoke `pgcanon` (`@pgcanon/verify`: `pnpm exec pgcanon`, `node packages/verify/
 |---|---|---|
 | `diff` | Supported | Supported |
 | `bootstrap` | Supported | Supported |
+| `stubs` | Supported | Supported |
 | `scaffold` | Exits `2` (points to `pgcanon-kernel`) | Supported |
 | `verify` | Exits `2` (points to `pgcanon-kernel`) | Supported |
 | `guards` | Exits `2` (points to `pgcanon-kernel`) | Supported |
@@ -93,6 +94,19 @@ pgcanon bootstrap \
 Flags: `--schema` (must be `app`; the runtime kernel currently targets helper schema `app`, while `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--users-table <schema.table>` (emits `invariant_owner`-owned `app.enter_user(uuid)`), `--members-table <schema.table>` (emits `invariant_owner`-owned `app.enter_tenant_user(uuid, uuid, text[])` plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner`/`audit_writer`), `--emit-passwords` (explicitly opt in to embedding password env vars in `CREATE ROLE`; off by default so checked-in migration files stay secret-free even if password env vars exist in the shell), `--rotate-passwords` (default off; fails closed with exit code `2` unless at least one password env var below is set, and rotates only roles whose env var is provided; both `--emit-passwords` and `--rotate-passwords` fail with exit code `2` if combined with `--no-create-roles`), `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
 
 Passwords: `pgcanon bootstrap` never embeds hardcoded default passwords and never silently embeds ambient password env vars into output SQL. When `--emit-passwords` and `--rotate-passwords` are omitted, `CREATE ROLE` emits no `PASSWORD` clause (safe for checked-in migrations, IAM, peer, certificate, or externally provisioned credentials). When `--emit-passwords` or `--rotate-passwords` is passed, supply passwords exclusively via environment variables (never CLI flags): `PGCANON_MIGRATOR_PASSWORD`, `PGCANON_APP_WEB_PASSWORD`, and `PGCANON_APP_WORKER_PASSWORD`.
+
+### `pgcanon stubs`
+
+Emits deterministic, idempotent, opt-in starter SQL (`ENABLE`/`FORCE ROW LEVEL SECURITY`, `REVOKE ALL FROM PUBLIC`, baseline role grants, permissive + `AS RESTRICTIVE` scope ceiling policies, and `appendOnly` / `appendOnlyWithRetention` triggers) directly from a `SemanticOverlay` (`emitOverlayPolicyStubs`). Starter scaffolding only — review and customize permissive policies and column grants for your app (not a migration generator; ADR-006).
+
+```bash
+pgcanon stubs \
+  --overlay ./src/overlay.ts \
+  --lock-timeout 2s \
+  --out sql/0003_rls_stubs.sql
+```
+
+Flags: `--overlay <path>` (required; JS or native Node `>=22.12.0` `.ts`), `--overlay-export <name>`, `--schema <name>` (default `app`), `--set-role <role>` (default `migrator`), `--no-set-role`, `--lock-timeout <duration>`, `--out <file>`.
 
 ### `pgcanon-kernel scaffold`
 
@@ -196,9 +210,9 @@ export const appGraph = defineGraph(tables)
 
 ### 3A. Recommended Incremental Path — No Full `Graph` Required (`@pgcanon/verify` + `@pgcanon/tx`)
 
-Existing Drizzle or raw-`pg` teams (with Kysely and `sqlc` planned for `0.1.x`) can adopt `pgcanon` without rewriting schemas into a full `Graph`:
+Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` without rewriting schemas into a full `Graph`:
 
-1. **Keep your plain SQL migrations and query builder.** Zero changes to Drizzle or raw-`pg` queries are required.
+1. **Keep your plain SQL migrations and query builder.** Zero changes to Drizzle, Kysely, `sqlc`, or raw-`pg` queries are required.
 2. **Optional: Bootstrap kernel roles & scope helpers** (once ready for distinct runtime/definer roles and unforgeable RLS scope entry):
    ```bash
    pgcanon bootstrap --table-schema app --no-manage-public --out sql/0001_bootstrap.sql

@@ -2,10 +2,10 @@
 
 Lean, Graph-free PostgreSQL 18+ custody and transaction execution envelope. Depends only on `@pgcanon/core` (plus peer `pg` `>=8.11.0 <9`) — zero imports of `Graph`, `Projection`, or `expr` AST. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`**.
 
-- **`withScope`** — operation-owned `BEGIN ... COMMIT` with `WeakSet`-branded scopes, pre-committed system audit custody, blocked manual tx/role control, leak/unawaited-query guards, optional keyed idempotency receipts (with identity locked across retries), typed `tx.reject`, and `CommitUnknown` preservation.
-- **`fromPgPool` / `createPgDriver` / `tx.pgClient`** — wrap an existing `pg.Pool` (TLS/IAM/OTel; must connect as `app_web` or `app_worker`, never `SUPERUSER`/`BYPASSRLS`) or create a pool. `tx.pgClient` is a promise-based `pg.PoolClient` query facade using standard `pg` type parsing (live-tested with **Drizzle ORM** and **raw `pg`**); `tx.query(...)` returns lossless raw PostgreSQL text for pgcanon codecs.
-- **`acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs, coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys.
-- **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`** — `FOR NO KEY UPDATE SKIP LOCKED` lease claiming with monotonic `lease_epoch` / `attempts` fencing and coalescing `revColumn` CAS completion.
+- **`withScope` & `createTxRunner`** — operation-owned `BEGIN ... COMMIT` with `WeakSet`-branded scopes, pre-committed system audit custody, blocked manual tx/role control, leak/unawaited-query guards, optional keyed idempotency receipts (with identity locked across retries), typed `tx.reject`, `CommitUnknown` preservation, and `createTxRunner(driver, defaults)` to pre-bind `overlay`, `receipts`, `applicationName`, and `onTrace`.
+- **`fromPgPool` / `createPgDriver` / `tx.pgClient`** — wrap an existing `pg.Pool` (TLS/IAM/OTel; must connect as `app_web` or `app_worker`, never `SUPERUSER`/`BYPASSRLS`) or create a pool. `tx.pgClient` is a promise-based `pg.PoolClient` query facade using standard `pg` type parsing (live-tested with **Drizzle ORM**, **Kysely**, **`sqlc-gen-ts`**, and **raw `pg`**); `tx.query(...)` returns lossless raw PostgreSQL text for pgcanon codecs.
+- **`acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs, coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys and tuple/nullability-aware decoded row inference (`nullableField` for SQL `NULL`).
+- **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`** — `FOR NO KEY UPDATE SKIP LOCKED` lease claiming with monotonic `lease_epoch` / `attempts` fencing, coalescing `revColumn` CAS completion, and projection/nullability-aware typed rows & primary keys.
 
 > **Important semantics:**
 > - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`), so keep non-idempotent external side effects outside the callback.
@@ -71,9 +71,9 @@ const { items } = await claimQueueBatch(driver, outbox, {
 for (const item of items) {
   await completeQueueItem(driver, overlayOutbox, {
     scope: workerScope,
-    key: { tenant_id: item["tenant_id"], id: item["id"] },
+    key: { tenant_id: item.tenant_id, id: item.id },
     outcome: "delivered",
-    expectedAttempts: Number(item["attempts"] ?? 0),
+    expectedAttempts: item.attempts,
   });
 }
 ```
@@ -90,5 +90,5 @@ for (const item of items) {
 | `asSystem(actor, { tenantId?, reason? })` | `app.enter_worker(text)` or `app.issue_system_audit(uuid, text, text)` + `app.attach_system_audit(...)` | `emitKernelBootstrapSql()` / `pgcanon bootstrap`                                                           |
 | `asUser(userId)`                          | `app.enter_user(uuid)`                                                                                  | `emitTenantEntrySql({ usersTable })` / `pgcanon bootstrap --users-table`                                   |
 | `asTenant(tenantId, userId)`              | `app.enter_tenant_user(uuid, uuid, text[])`                                                             | `emitTenantEntrySql({ tenantsTable, membersTable })` / `pgcanon bootstrap --tenants-table --members-table` |
-| `asInvite(token, email)`                  | `app.enter_invitation(text, text)`                                                                      | Application SQL (`invariant_owner` `SECURITY DEFINER`)                                                     |
-| `asShareToken(token)`                     | `app.enter_share_token(text)`                                                                           | Application SQL (`invariant_owner` `SECURITY DEFINER`)                                                     |
+| `asUser(userId).withInviteToken(token)`   | `app.enter_invitation(uuid, text)`                                                                      | Application SQL (`invariant_owner` `SECURITY DEFINER`)                                                     |
+| `asShareToken(token)`                     | `app.enter_share_token(text)` returning `(now_utc, tenant_id, resource_id)`                             | Application SQL (`invariant_owner` `SECURITY DEFINER`, sets `app.share_resource_id`)                       |

@@ -8,6 +8,7 @@
     { "path": "./packages/kernel" },
     { "path": "./examples/anti-todo" },
     { "path": "./examples/drizzle-starter" },
+    { "path": "./examples/kysely-sqlc" },
     { "path": "./rosetta/pgcanon" },
     { "path": "./rosetta/raw-pg" },
     { "path": "./rosetta/drizzle-triggers" },

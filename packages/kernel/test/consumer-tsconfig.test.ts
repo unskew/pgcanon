@@ -551,13 +551,16 @@ import {
   claimQueueBatch,
   codecs,
   completeQueueItem,
+  createTxRunner,
   defineQueue,
   fromPgPool,
+  nullableField,
   queueFromOverlay,
   withScope,
 } from "@pgcanon/tx";
 import {
   defineOverlay,
+  emitOverlayPolicyStubs,
   emitTenantEntrySql,
   verifyAgainstReference,
 } from "@pgcanon/verify";
@@ -584,17 +587,27 @@ const overlay = defineOverlay({
 const q1 = defineQueue({
   table: "webhook_outbox",
   primaryKey: ["tenant_id", "id"],
-  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+  columns: {
+    tenant_id: codecs.uuid,
+    id: codecs.uuid,
+    attempts: codecs.integer,
+    delivered_at: nullableField(codecs.timestamptz),
+  },
 });
 const q2 = queueFromOverlay(overlay, "webhook_outbox", {
   primaryKey: ["tenant_id", "id"],
-  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+  columns: {
+    tenant_id: codecs.uuid,
+    id: codecs.uuid,
+    attempts: codecs.integer,
+    delivered_at: nullableField(codecs.timestamptz),
+  },
 });
 
 async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromId: string, toId: string) {
   const driver = fromPgPool(pool);
-  const res = await withScope<number, "NotAllowed" | "InsufficientFunds">(
-    driver,
+  const runner = createTxRunner(driver, { overlay, applicationName: true });
+  const res = await runner.withScope<number, "NotAllowed" | "InsufficientFunds">(
     asTenant(tenantId, userId),
     { operation: "unpacked.transfer" },
     async (tx) => {
@@ -603,33 +616,62 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       }
       // @ts-expect-error — misspelled guard must fail compile-time check!
       if (fromId === "bad") return tx.reject("MisspelledGuard");
-      await acquireLocks(
-        tx,
-        [{ kind: "rows", table: "wallets", keys: [{ id: fromId }, { id: toId }], keyCodecs: { id: codecs.uuid } }],
-        overlay,
-      );
+      const [walletLock] = await runner.acquireLocks(tx, [
+        {
+          kind: "rows",
+          table: "wallets",
+          keys: [{ id: fromId }, { id: toId }],
+          keyCodecs: { id: codecs.uuid },
+          returning: { id: codecs.uuid, balance: codecs.bigint, memo: nullableField(codecs.text) },
+        },
+      ]);
+      const _bal: bigint | undefined = walletLock.rows[0]?.balance;
+      const _memo: string | null | undefined = walletLock.rows[0]?.memo;
+      void [_bal, _memo];
       const client: pg.PoolClient = tx.pgClient;
       const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
       return rows.rows.length;
     },
   );
   const workerScope = asSystem("outbox-worker");
-  const batch = await claimQueueBatch(driver, q1, { scope: workerScope, limit: 10, leaseSeconds: 30 });
+  const batch = await runner.claimQueueBatch(q1, {
+    scope: workerScope,
+    limit: 10,
+    leaseSeconds: 30,
+    selectColumns: ["tenant_id", "id", "attempts", "delivered_at"],
+  });
   for (const item of batch.items) {
-    await completeQueueItem(driver, q2, {
+    const _delivered: string | null = item.delivered_at;
+    void _delivered;
+    await runner.completeQueueItem(q2, {
       scope: workerScope,
-      key: { tenant_id: item["tenant_id"], id: item["id"] },
+      key: { tenant_id: item.tenant_id, id: item.id },
       outcome: "delivered",
-      expectedAttempts: Number(item["attempts"] ?? 0),
+      expectedAttempts: item.attempts,
     });
+    if (false) {
+      await runner.completeQueueItem(q2, {
+        scope: workerScope,
+        // @ts-expect-error — wrong primary key field must fail compile-time check!
+        key: { wrong_key: item.id },
+        outcome: "delivered",
+        expectedAttempts: item.attempts,
+      });
+    }
   }
   return res;
 }
 
 const entrySql = emitTenantEntrySql({ tenantsTable: "public.tenants", membersTable: "public.tenant_members" });
+const stubSql = emitOverlayPolicyStubs(overlay);
 void [
   runExample,
   entrySql,
+  stubSql,
+  withScope,
+  acquireLocks,
+  claimQueueBatch,
+  completeQueueItem,
   verifyAgainstReference,
   ensurePg18Cluster,
   prepareTemplateDatabase,
@@ -735,6 +777,8 @@ void runDrizzle;
       expect(binOut.stdout).not.toContain("@pgcanon/kernel");
       const versionOut = await execFile(unpackedBin, ["--version"]);
       expect(versionOut.stdout.trim()).toBe("@pgcanon/verify 0.1.0");
+      const stubsHelpOut = await execFile(unpackedBin, ["stubs", "--help"]);
+      expect(stubsHelpOut.stdout).toContain("Usage: pgcanon stubs --overlay <path>");
 
       const esmOut = await execFile(
         process.execPath,

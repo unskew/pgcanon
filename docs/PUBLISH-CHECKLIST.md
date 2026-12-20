@@ -21,7 +21,7 @@ These three user-facing packages are **independent entry points**, not a single 
 
 ### Packages Intentionally Held Private for `0.1.0`
 
-- **`@pgcanon/kernel`** (~59% of package implementation lines: 21,011 / 35,801 src LOC) stays `"private": true` for `0.1.0`. It hosts `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, and frozen `@pgcanon/kernel/projection` / `sql-fragment-check.ts`. Published packages, CLI help, and npm READMEs must never direct external users to an unpublished `@pgcanon/kernel` / `pgcanon-kernel` package; keep evaluation possible from repository builds and revisit publication once the four standalone packages settle on `0.1.x`.
+- **`@pgcanon/kernel`** (~59% of package implementation lines: 21,011 / 35,801 src LOC) stays permanently `"private": true` as an internal reference/verification suite (revisiting only if external demand emerges for full-`Graph` `Transition`s). It hosts `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, and frozen `@pgcanon/kernel/projection` / `sql-fragment-check.ts`. Published packages, CLI help, and npm READMEs never direct external users to an unpublished `@pgcanon/kernel` / `pgcanon-kernel` package.
 
 ---
 
@@ -108,25 +108,25 @@ These three user-facing packages are **independent entry points**, not a single 
 ## P1 — High-Leverage Adoption Work (`0.1.x`)
 
 - [x] **Non-transactional migration splitting & tool recipes:** Split top-level statements via `lexSqlSegments` (`splitTopLevelSqlStatements` / `requiresNonTransactionalExecution`) in `verify-reference.ts` and `pgtest/template-db.ts` when non-transactional DDL (`CREATE/DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, `VACUUM`, etc.) is present, verified Drizzle Kit output (`--> statement-breakpoint`), and verified/documented native Node `>=22.12.0` `.ts` overlay loading (`--overlay ./overlay.ts`).
-- [ ] **Live-tested Kysely & `sqlc` integration:** Add a ~20–40 LOC Kysely `Driver` adapter/recipe and a `sqlc-gen-ts` integration test over `tx.pgClient` before re-adding them to top-level interop claims.
+- [x] **Live-tested Kysely & `sqlc` integration:** Added ~35-LOC Kysely `Driver` copy-paste recipe (`examples/kysely-sqlc/src/kysely-adapter.ts`, `kysely` test-only `devDependency`) and zero-cast `sqlc-gen-ts` (`rowMode: "array"`) live PostgreSQL 18.7 integration tests (`examples/kysely-sqlc/test/kysely-and-sqlc.test.ts`), keeping `@pgcanon/tx` zero-ORM-dependency.
 - [x] **Managed-host profile verification matrix:** Verified Self-hosted/Docker, AWS RDS/Aurora (`--table-schema app --no-manage-public`), Cloud SQL/Neon/Supabase IaC (`--no-create-roles --no-pin-role-settings --no-search-bypass-rls`), and restricted `migrator NOBYPASSRLS` (`--no-migrator-bypass-rls`) flag combinations end-to-end against both `verifyKernelRuntimeContract` and `pgcanon diff` on an isolated PG 18.7 cluster (including auto-detection of `tableSchema: "app"` and `--table-schema` override).
-- [ ] **Share/invite entry generalization:** Decide and implement generic `shareResourceId` (replacing Anti-Todo's `shareProposalId` / `app.share_proposal_id()`) and optional `enter_invitation`/`enter_share_token` emitters.
-- [ ] **PG 15–17 compatibility evaluation for `@pgcanon/pgtest` (ADR-006 amendment candidate):** `@pgcanon/pgtest` is gated on PG 18 solely by `file_copy_method = 'clone'` (which already falls back to `'copy'`); opening PG 15–17 on `@pgcanon/pgtest` unlocks testing-first adoption for teams still on PG 16/17 in production.
+- [x] **Share/invite entry generalization:** Renamed `shareProposalId` / `app.share_proposal_id()` / `proposal_id` → generic `shareResourceId` / `app.share_resource_id()` / `resource_id` across `@pgcanon/{core,tx,verify}`, bootstrap SQL, runtime contract verification, and examples, and fixed `asUser(userId).withInviteToken(token)` matrix documentation (deferring speculative share/invite SQL emitters).
+- [ ] **PG 15–17 compatibility evaluation for `@pgcanon/pgtest` (deferred post-`0.1.0`, ADR-006 unchanged):** Keep strict PG 18+ across all 4 packages for `0.1.0`; revisit PG 15–17 on `@pgcanon/pgtest` only once tested against live PG 16/17.
 
 ---
 
 ## P2 — Ergonomics, Polish & Release Automation
 
-- [ ] **Projection- & nullability-aware `@pgcanon/tx` row inference:** Infer decoded row types in `defineQueue`/`queueFromOverlay` → `claimQueueBatch` (respecting `selectColumns` and `nullableField` SQL `NULL` soundness, plus typed `completeQueueItem`/`completeCoalescingItem` keys) and `acquireLocks` (respecting `returning`, auto-injected `tenantKey`, and SQL `NULL`).
-- [ ] **Lightweight bound runner (`createTxRunner(driver, defaults)`):** Pre-bind `driver`, `overlay`, `receipts`, `applicationName`, and `onTrace` per service.
+- [x] **Projection- & nullability-aware `@pgcanon/tx` row inference:** Inferred decoded row types in `defineQueue`/`queueFromOverlay` → `claimQueueBatch` (respecting `selectColumns`, `nullableField` SQL `NULL` soundness with `PGCANON_QUEUE_NULL_COLUMN`, plus typed `completeQueueItem`/`completeCoalescingItem` keys) and tuple-preserving `acquireLocks` (respecting `returning`, `nullableField` with `PGCANON_LOCK_NULL_COLUMN`, and key codecs).
+- [x] **Lightweight bound runner (`createTxRunner(driver, defaults)`):** Pre-binds `driver`, `overlay`, `receipts` (defaulting to `overlay.spec.receipts`), `applicationName`, `maxRetries`, `isolation`, `lockTimeoutMs`, and `onTrace` per service.
 - [x] **CLI `--version` flag & libpq key=value admin URL handling** in `packages/verify/src/cli.ts`, `packages/core/src/conn-url.ts`, `verify-reference.ts`, and `pgtest/src/cluster.ts`.
-- [ ] **External-first `README.md` & per-package npm READMEs** + release automation (lockstep Changesets `fixed` group or scripted release workflow; optional OIDC CI provenance only when CI is explicitly added).
+- [x] **External-first `README.md` & per-package npm READMEs + local lockstep release script (`scripts/release.mjs`):** Zero-dependency `pnpm run release:check` / lockstep bumper + `publish --dry-run` gate (no GitHub Actions).
+- [x] **Overlay-driven RLS/trigger starter stubs (`emitOverlayPolicyStubs` + `pgcanon stubs`):** Pure, zero-I/O opt-in starter SQL emitter in `@pgcanon/verify` emitting `ENABLE`/`FORCE RLS`, `REVOKE ALL FROM PUBLIC`, role grants, permissive + `AS RESTRICTIVE` ceilings, and `appendOnly*` triggers from `SemanticOverlay`, verified with `verifyOverlay` (0 errors) on live PG 18.7.
 
 ---
 
 ## Post-`0.1.0` / Deferred Architectural Avenues
 
-- **PG 16/17 tier for `@pgcanon/verify` (`pgcanon diff`):** Revisit via ADR-006 capability gating (`pg_get_acl` → `aclexplode`, `conenforced` → `attnotnull`) if managed PG 16/17 demand warrants it.
-- **Overlay-driven RLS/trigger starter templates (`emitOverlayPolicyStubs`):** Opt-in starter helper (not a migration generator) to reduce the ~250-line manual RLS policy/trigger authoring cliff while `emitCatalogGuards` stays in private `@pgcanon/kernel`.
+- **PG 15–17 tier for `@pgcanon/pgtest` / PG 16–17 tier for `@pgcanon/verify`:** Revisit via ADR-006 amendment once live PG 16/17 testing is in place.
 - **Configurable tenant/user/actor ID types (`uuid | bigint | text`):** Lift the `0.1.0` `uuid`-only principal/tenant ID ceiling.
-- **Publishing `@pgcanon/kernel`** and optional **`libpg_query` (`PgQueryParserPort`) adapter** (ADR-001).
+- **Optional `libpg_query` (`PgQueryParserPort`) adapter** (ADR-001).

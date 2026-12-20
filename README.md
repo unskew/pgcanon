@@ -1,6 +1,6 @@
 # pgcanon
 
-**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, unforgeable role/RLS/audit scopes, operation-owned transactions, lossless codecs, idempotency receipts, lock ordering, and lease-fenced queues.
+**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, unforgeable role/RLS/audit scopes, operation-owned transactions, lossless codecs, idempotency receipts, lock ordering, and lease-fenced queues.
 
 Requires **PostgreSQL 18+** (`server_version_num >= 180000`) and **Node.js `>=22.12.0`**.
 
@@ -11,11 +11,11 @@ Adopt any of the three user-facing entry points independently—no all-or-nothin
 | Entry Point | Package | What It Owns |
 |---|---|---|
 | **Testing-first** | `@pgcanon/pgtest` | Standalone `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` concurrency harness + optional PgBouncer helper. Zero custody setup required. |
-| **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`), and the `pgcanon` CLI (`diff`, `bootstrap`). |
-| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), deadlock-free `acquireLocks`, lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch`, `completeQueueItem`, `completeCoalescingItem`), and keyed idempotency receipts. |
+| **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). |
+| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions, `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), typed deadlock-free `acquireLocks`, typed lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch`, `completeQueueItem`, `completeCoalescingItem`), and keyed idempotency receipts. |
 | **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, single module-private `WeakSet` scope/codec brands, lossless codecs, canonical JSON, error classifiers, and shared types. |
 
-> **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) remains private/unpublished in `0.1.0` so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
+> **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) stays permanently private as an internal reference/verification suite so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
 
 ## Quickstarts
 
@@ -96,42 +96,51 @@ const report = await verifyAgainstReference(
 );
 ```
 
-Or run the CLI directly in CI (prefer `--ref-url` with Prisma, Flyway, golang-migrate, or dbmate):
+Or run the CLI directly in CI (prefer `--ref-url` with Prisma, Flyway, golang-migrate, or dbmate; `--overlay` accepts compiled `.js` or native Node `>=22.12.0` `.ts`):
 
 ```bash
+# Emit starter FORCE RLS, scope ceiling policy, and appendOnly trigger SQL from your overlay
+pnpm exec pgcanon stubs --overlay ./src/overlay.ts --out sql/0003_rls_stubs.sql
+
+# Diff live DB against reference DB in CI
 pnpm exec pgcanon diff \
   --url "$LIVE_MIGRATOR_URL" \
   --ref-url "$REF_MIGRATOR_URL" \
-  --overlay ./dist/overlay.js \
+  --overlay ./src/overlay.ts \
   --mode exact
 ```
 
-### 3. `@pgcanon/tx` — `withScope` Wrapping Drizzle ORM or Raw `pg`
+### 3. `@pgcanon/tx` — `withScope` / `createTxRunner` Wrapping Drizzle, Kysely, `sqlc`, or Raw `pg`
 
-`withScope` owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and `CommitUnknown` socket-drop preservation while handing Drizzle or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call Drizzle `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
+`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and `CommitUnknown` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call ORM `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
 
 ```ts
 import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { acquireLocks, asTenant, codecs, fromPgPool, withScope } from "@pgcanon/tx";
+import { asTenant, codecs, createTxRunner, fromPgPool } from "@pgcanon/tx";
 import { billingOverlay } from "./overlay.js";
 import * as schema from "./schema.js";
 
 // Pool must connect as least-privilege runtime role (`app_web` / `app_worker`, never SUPERUSER/BYPASSRLS).
 const driver = fromPgPool(new pg.Pool({ connectionString: process.env["APP_WEB_URL"] }));
+const txRunner = createTxRunner(driver, { overlay: billingOverlay, applicationName: true });
 
-const result = await withScope(
-  driver,
+const result = await txRunner.withScope(
   asTenant(tenantId, userId),
   { operation: "billing.transfer", allowedScopes: ["tenant"], requiredRoles: ["owner", "admin"] },
   async (tx) => {
-    await acquireLocks(
-      tx,
-      [{ kind: "rows", table: "wallets", keys: [{ id: fromId }, { id: toId }], keyCodecs: { id: codecs.uuid } }],
-      billingOverlay,
-    );
+    const [walletLock] = await txRunner.acquireLocks(tx, [
+      {
+        kind: "rows",
+        table: "wallets",
+        keys: [{ id: fromId }, { id: toId }],
+        keyCodecs: { id: codecs.uuid },
+        returning: { id: codecs.uuid, balance_minor: codecs.bigint },
+      },
+    ]);
+    // `walletLock.rows` is typed `{ readonly id: string; readonly balance_minor: bigint }[]`!
     const db = drizzle(tx.pgClient, { schema }); // zero-cast pg.PoolClient query facade
-    return await db.select().from(schema.wallets);
+    return { locked: walletLock.rows.length, rows: await db.select().from(schema.wallets) };
   },
 );
 ```
@@ -139,9 +148,10 @@ const result = await withScope(
 ## Documentation & Examples
 
 - **[Drizzle Custody Starter](examples/drizzle-starter/README.md)** — Standalone `Graph`-free Drizzle ORM + plain SQL migrations billing example using `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`.
+- **[Kysely & `sqlc-gen-ts` Recipes](examples/kysely-sqlc/README.md)** — Live-tested copy-paste Kysely `Driver` adapter, zero-cast `sqlc-gen-ts` passthrough, `emitOverlayPolicyStubs` / `pgcanon stubs`, `createTxRunner`, typed locks/queues, and `shareResourceId`.
 - **[Publishability Checklist](docs/PUBLISH-CHECKLIST.md)** — Tracked `0.1.0` readiness gates and post-`0.1.0` roadmap.
 - **[Changelog](CHANGELOG.md)** — Release notes and known `0.1.0` limitations.
-- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap`, managed-host profiles (RDS, Cloud SQL, Neon, Supabase), and incremental adoption.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Cloud SQL, Neon, Supabase), and incremental adoption.
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-006.
 - **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PG 18 testing discipline.
 - **[North Star](docs/NORTH-STAR.md)**, **[Ontology](docs/ONTOLOGY.md)**, **[Rosetta Report](docs/ROSETTA-REPORT.md)**, **[Iteration Plan](docs/ITERATION-PLAN.md)**, **[Anti-Todo Domain](docs/ITERATION-0-DOMAIN.md)** — Architectural background and historical benchmark records.
