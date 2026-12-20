@@ -12,6 +12,7 @@ import {
   createPgDriver,
   isPgCanonInvariantError,
   isPgDatabaseError,
+  nullableField,
   type PgDriver,
 } from "@pgcanon/core";
 import {
@@ -185,9 +186,9 @@ const emailQueueColumns = {
   status: codecs.text,
   attempts: codecs.integer,
   available_at: codecs.timestamptz,
-  delivered_at: codecs.timestamptz,
+  delivered_at: nullableField(codecs.timestamptz),
   updated_at: codecs.timestamptz,
-  last_error: codecs.text,
+  last_error: nullableField(codecs.text),
 };
 
 const tileQueueColumns = {

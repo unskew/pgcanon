@@ -6,7 +6,7 @@
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { codecs, queueFromOverlay } from "@pgcanon/tx";
+import { codecs, nullableField, queueFromOverlay } from "@pgcanon/tx";
 import {
   defineOverlay,
   emitKernelBootstrapSql,
@@ -110,7 +110,7 @@ export const webhookOutboxQueue = queueFromOverlay(billingOverlay, "webhook_outb
     status: codecs.text,
     attempts: codecs.integer,
     available_at: codecs.timestamptz,
-    delivered_at: codecs.timestamptz,
+    delivered_at: nullableField(codecs.timestamptz),
     updated_at: codecs.timestamptz,
   },
 });

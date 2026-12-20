@@ -18,6 +18,9 @@ import {
   assertValidScope,
   isConnectionLossError,
   isPgDatabaseError,
+  type OutputShapeField,
+  type OutputShapeSpec,
+  type OutputValueOf,
   opComment,
   ParamCollector,
   PgCanonInvariantError,
@@ -38,15 +41,28 @@ import {
   securityBreachToThrow,
 } from "./exec-scope.js";
 
-export interface QueueTableSpec {
+export interface QueueColumnDef {
+  readonly codec: AnyPgCodec;
+  readonly isNullable?: boolean | undefined;
+  readonly isSensitive: boolean;
+}
+
+export interface QueueTableSpec<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> {
   /** Table name (`"outbox_messages"` or `"schema.outbox_messages"`). */
   readonly table: string;
   /** Optional explicit schema (default `"public"` unless `table` is schema-qualified). */
   readonly schema?: string | undefined;
   /** Primary key columns in canonical order (e.g. `["tenant_id", "id"]` or `["id"]`). */
-  readonly primaryKey: readonly string[];
-  /** Column codecs (must include every `primaryKey` column and any `selectColumns` / lifecycle columns). */
-  readonly columns: Readonly<Record<string, AnyPgCodec>>;
+  readonly primaryKey: TPk;
+  /**
+   * Column codecs or `nullableField(codec)` specs (must include every `primaryKey`
+   * column and any `selectColumns` / lifecycle columns). Nullable SQL columns
+   * MUST use `nullableField(codec)` so SQL `NULL` decoding stays type-sound.
+   */
+  readonly columns: TCols;
   /** Optional columns marked sensitive for trace redaction. */
   readonly sensitive?: readonly string[] | undefined;
   /** Queue mode (`"standard"` default, or `"coalescing"` requiring `revColumn`). */
@@ -62,27 +78,46 @@ export interface QueueTableSpec {
   readonly leaseEpochColumn?: string | undefined;
 }
 
-export interface QueueTableDescriptor {
+export interface QueueTableDescriptor<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> {
   readonly kind: "pgcanon.queue";
   readonly schema: string;
   readonly name: string;
-  readonly primaryKey: readonly string[];
-  readonly columns: Readonly<
-    Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }>
-  >;
+  readonly primaryKey: TPk;
+  readonly columns: Readonly<Record<string, QueueColumnDef>>;
   readonly leaseEpochColumn?: string | undefined;
   readonly lifecycle:
     | { readonly kind: "queue"; readonly mode?: "standard" | undefined }
     | { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string };
+  /** Phantom type carrier preserving column codec & nullability types (absent at runtime). */
+  readonly _columnTypes?: TCols | undefined;
 }
+
+/** Decoded row type returned by `claimQueueBatch` for a `QueueTableDescriptor`. */
+export type ClaimedQueueRowOf<
+  TCols extends OutputShapeSpec,
+  TSelect extends readonly string[] | undefined = undefined,
+> = TSelect extends readonly (infer K extends keyof TCols & string)[]
+  ? string extends K
+    ? Partial<OutputValueOf<TCols>> & Readonly<Record<string, unknown>>
+    : Pick<OutputValueOf<TCols>, K>
+  : OutputValueOf<TCols>;
+
+/** Typed primary-key map expected by `completeQueueItem` / `completeCoalescingItem`. */
+export type QueueKeyOf<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+> = string extends TPk[number]
+  ? Readonly<Record<string, unknown>>
+  : Pick<OutputValueOf<TCols>, TPk[number] & keyof OutputValueOf<TCols>>;
 
 export interface QueueTableLike {
   readonly schema: string;
   readonly name: string;
   readonly primaryKey: readonly string[];
-  readonly columns: Readonly<
-    Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }>
-  >;
+  readonly columns: Readonly<Record<string, QueueColumnDef>>;
   readonly leaseEpochColumn?: string | undefined;
   readonly lifecycle: TableLifecycle | QueueTableDescriptor["lifecycle"];
 }
@@ -97,8 +132,26 @@ function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescri
   return "kind" in target && target.kind === "pgcanon.queue";
 }
 
+function unwrapQueueColumnField(
+  field: OutputShapeField,
+  label: string,
+): { readonly codec: AnyPgCodec; readonly nullable: boolean } {
+  if (
+    typeof field === "object" &&
+    field !== null &&
+    "kind" in field &&
+    field.kind === "outputField"
+  ) {
+    return { codec: assertValidCodec(field.codec, label), nullable: field.nullable };
+  }
+  return { codec: assertValidCodec(field, label), nullable: false };
+}
+
 /** Validates and freezes a graph-free queue table descriptor for `@pgcanon/tx`. */
-export function defineQueue(spec: QueueTableSpec): QueueTableDescriptor {
+export function defineQueue<
+  const TCols extends OutputShapeSpec,
+  const TPk extends readonly string[],
+>(spec: QueueTableSpec<TCols, TPk>): QueueTableDescriptor<TCols, TPk> {
   const dot = spec.table.indexOf(".");
   let rawSchema: string;
   let rawName: string;
@@ -145,12 +198,13 @@ export function defineQueue(spec: QueueTableSpec): QueueTableDescriptor {
     sensitiveSet.add(colName);
   }
 
-  const columns: Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }> = {};
-  for (const [colName, codec] of columnEntries) {
+  const columns: Record<string, QueueColumnDef> = {};
+  for (const [colName, field] of columnEntries) {
     assertSqlIdentifier(colName, "queue.column");
-    const validatedCodec = assertValidCodec(codec, `queue.${schema}.${name}.${colName}`);
+    const { codec, nullable } = unwrapQueueColumnField(field, `queue.${schema}.${name}.${colName}`);
     columns[colName] = Object.freeze({
-      codec: validatedCodec,
+      codec,
+      isNullable: nullable,
       isSensitive: sensitiveSet.has(colName),
     });
   }
@@ -222,11 +276,11 @@ export function defineQueue(spec: QueueTableSpec): QueueTableDescriptor {
     kind: "pgcanon.queue",
     schema,
     name,
-    primaryKey: Object.freeze([...spec.primaryKey]),
+    primaryKey: Object.freeze([...spec.primaryKey]) as unknown as TPk,
     columns: Object.freeze(columns),
     ...(leaseEpochColumn !== undefined ? { leaseEpochColumn } : {}),
     lifecycle,
-  });
+  }) as QueueTableDescriptor<TCols, TPk>;
 }
 
 /**
@@ -234,14 +288,17 @@ export function defineQueue(spec: QueueTableSpec): QueueTableDescriptor {
  * reading schema, table name, queue mode, `revColumn`, and sensitive columns
  * directly from the overlay.
  */
-export function queueFromOverlay(
+export function queueFromOverlay<
+  const TCols extends OutputShapeSpec,
+  const TPk extends readonly string[],
+>(
   overlay: SemanticOverlay,
   tableName: string,
   spec: {
-    readonly primaryKey: readonly string[];
-    readonly columns: Readonly<Record<string, AnyPgCodec>>;
+    readonly primaryKey: TPk;
+    readonly columns: TCols;
   },
-): QueueTableDescriptor {
+): QueueTableDescriptor<TCols, TPk> {
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const qualifiedKey = tableName.includes(".") ? tableName : `${defaultSchema}.${tableName}`;
   const entry = overlay.tables.get(qualifiedKey);
@@ -440,8 +497,14 @@ export interface ClaimQueueOptions {
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
-export type ClaimDescriptorQueueOptions = Omit<ClaimQueueOptions, "table"> & {
+export type ClaimDescriptorQueueOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TSelect extends readonly (keyof TCols & string)[] | undefined =
+    | readonly (keyof TCols & string)[]
+    | undefined,
+> = Omit<ClaimQueueOptions, "table" | "selectColumns"> & {
   readonly table?: string | undefined;
+  readonly selectColumns?: TSelect;
 };
 
 export interface ClaimedQueueRow {
@@ -456,18 +519,22 @@ export interface ClaimedQueueRow {
  * `leaseSeconds`, increments `attempts` (the completion fence), and **commits**
  * the lease before returning so external I/O never holds open transactions.
  */
-export async function claimQueueBatch(
+export async function claimQueueBatch<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+  const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
+>(
   driver: PgDriver,
-  graph: QueueGraphLike,
-  options: ClaimQueueOptions,
+  queue: QueueTableDescriptor<TCols, TPk>,
+  options: ClaimDescriptorQueueOptions<TCols, TSelect>,
 ): Promise<{
-  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
   readonly metrics: RoundTripMetrics;
 }>;
 export async function claimQueueBatch(
   driver: PgDriver,
-  queue: QueueTableDescriptor,
-  options: ClaimDescriptorQueueOptions,
+  graph: QueueGraphLike,
+  options: ClaimQueueOptions,
 ): Promise<{
   readonly items: readonly Readonly<Record<string, unknown>>[];
   readonly metrics: RoundTripMetrics;
@@ -593,13 +660,26 @@ export async function claimQueueBatch(
     params.redactedParams,
     options.onTrace,
   );
+  const enforceDescriptorNullability = isQueueTableDescriptor(target);
   const items = res.rows.map((raw) => {
     const decoded: Record<string, unknown> = {};
     for (const c of selectCols) {
       const colDef = tbl.columns[c];
       const v = raw[c];
-      decoded[c] =
-        v === null || v === undefined || colDef === undefined ? null : colDef.codec.decode(v);
+      if (v === null || v === undefined || colDef === undefined) {
+        if (enforceDescriptorNullability && colDef !== undefined && colDef.isNullable !== true) {
+          throw new PgCanonInvariantError(
+            "PGCANON_QUEUE_NULL_COLUMN",
+            `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
+            {
+              remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
+            },
+          );
+        }
+        decoded[c] = null;
+      } else {
+        decoded[c] = colDef.codec.decode(v);
+      }
     }
     return decoded;
   });
@@ -636,8 +716,12 @@ export interface CompleteCoalescingOptions {
   readonly onTrace?: (event: ReadTraceEvent) => void;
 }
 
-export type CompleteDescriptorCoalescingOptions = Omit<CompleteCoalescingOptions, "table"> & {
+export type CompleteDescriptorCoalescingOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> = Omit<CompleteCoalescingOptions, "table" | "key"> & {
   readonly table?: string | undefined;
+  readonly key: QueueKeyOf<TCols, TPk>;
 };
 
 export interface CompleteCoalescingResult {
@@ -655,15 +739,18 @@ export interface CompleteCoalescingResult {
  * otherwise atomically returns status to `'pending'` so concurrent invalidations
  * during CDN/tile rendering are never lost.
  */
+export async function completeCoalescingItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk>,
+  options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
+): Promise<CompleteCoalescingResult>;
 export async function completeCoalescingItem(
   driver: PgDriver,
   graph: QueueGraphLike,
   options: CompleteCoalescingOptions,
-): Promise<CompleteCoalescingResult>;
-export async function completeCoalescingItem(
-  driver: PgDriver,
-  queue: QueueTableDescriptor,
-  options: CompleteDescriptorCoalescingOptions,
 ): Promise<CompleteCoalescingResult>;
 export async function completeCoalescingItem(
   driver: PgDriver,
@@ -886,8 +973,12 @@ export interface CompleteQueueOptions {
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
 }
 
-export type CompleteDescriptorQueueOptions = Omit<CompleteQueueOptions, "table"> & {
+export type CompleteDescriptorQueueOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> = Omit<CompleteQueueOptions, "table" | "key"> & {
   readonly table?: string | undefined;
+  readonly key: QueueKeyOf<TCols, TPk>;
 };
 
 export interface CompleteQueueResult {
@@ -903,15 +994,18 @@ export interface CompleteQueueResult {
  * Matches only rows still in `processing` (and, with `expectedAttempts`, still
  * holding the caller's lease); returns `updated: false` for stale workers.
  */
+export async function completeQueueItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk>,
+  options: CompleteDescriptorQueueOptions<TCols, TPk>,
+): Promise<CompleteQueueResult>;
 export async function completeQueueItem(
   driver: PgDriver,
   graph: QueueGraphLike,
   options: CompleteQueueOptions,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem(
-  driver: PgDriver,
-  queue: QueueTableDescriptor,
-  options: CompleteDescriptorQueueOptions,
 ): Promise<CompleteQueueResult>;
 export async function completeQueueItem(
   driver: PgDriver,

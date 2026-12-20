@@ -121,9 +121,9 @@ export async function transferBetweenWallets(
         await options.afterLocks(tx);
       }
 
-      const lockedRows = walletLock?.kind === "rows" ? walletLock.rows : [];
-      const fromRow = lockedRows.find((r) => r["id"] === input.fromWalletId);
-      const toRow = lockedRows.find((r) => r["id"] === input.toWalletId);
+      const lockedRows = walletLock.rows;
+      const fromRow = lockedRows.find((r) => r.id === input.fromWalletId);
+      const toRow = lockedRows.find((r) => r.id === input.toWalletId);
       if (fromRow === undefined || toRow === undefined) {
         return tx.reject("WalletNotFound");
       }
@@ -296,27 +296,23 @@ export async function processOutboxBatch(
 
   const processed: ProcessedOutboxItem[] = [];
   for (const row of items) {
-    const tenantId = String(row["tenant_id"] ?? "");
-    const id = String(row["id"] ?? "");
-    const topic = String(row["topic"] ?? "");
-    const attempts = Number(row["attempts"] ?? 0);
     const outcome = await deliverFn({
-      tenantId,
-      id,
-      topic,
-      payloadJson: row["payload_json"],
-      attempts,
+      tenantId: row.tenant_id,
+      id: row.id,
+      topic: row.topic,
+      payloadJson: row.payload_json,
+      attempts: row.attempts,
     });
     const completed = await completeQueueItem(workerDriver, webhookOutboxQueue, {
       scope: workerScope,
-      key: { tenant_id: tenantId, id },
+      key: { tenant_id: row.tenant_id, id: row.id },
       outcome,
-      expectedAttempts: attempts,
+      expectedAttempts: row.attempts,
     });
     processed.push({
-      tenantId,
-      id,
-      topic,
+      tenantId: row.tenant_id,
+      id: row.id,
+      topic: row.topic,
       outcome,
       updated: completed.updated,
       ...(completed.deliveredAt !== undefined ? { deliveredAt: completed.deliveredAt } : {}),

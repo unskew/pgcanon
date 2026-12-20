@@ -103,6 +103,7 @@ export {
 export type {
   ClaimDescriptorQueueOptions,
   ClaimedQueueRow,
+  ClaimedQueueRowOf,
   ClaimQueueOptions,
   CompleteCoalescingOptions,
   CompleteCoalescingResult,
@@ -110,7 +111,9 @@ export type {
   CompleteDescriptorQueueOptions,
   CompleteQueueOptions,
   CompleteQueueResult,
+  QueueColumnDef,
   QueueGraphLike,
+  QueueKeyOf,
   QueueTableDescriptor,
   QueueTableLike,
   QueueTableSpec,
@@ -161,6 +164,8 @@ export type {
 export { withScope } from "./exec-with-scope.js";
 export type {
   AcquiredLockResult,
+  AcquiredLockResultFor,
+  AcquiredLockResults,
   CompiledOverlayLock,
   CompileOverlayLockOptions,
   OverlayAdvisoryLockRequest,
@@ -170,3 +175,5 @@ export type {
   PlannedOverlayLock,
 } from "./overlay-locks.js";
 export { acquireLocks, compileOverlayLock, planOverlayLockOrder } from "./overlay-locks.js";
+export type { TxRunner, TxRunnerDefaults } from "./tx-runner.js";
+export { createTxRunner } from "./tx-runner.js";

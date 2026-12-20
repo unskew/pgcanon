@@ -16,6 +16,9 @@ import {
   canonicalJsonStringify,
   codecs,
   type LockStrength,
+  type OutputShapeField,
+  type OutputShapeSpec,
+  type OutputValueOf,
   opComment,
   PgCanonInvariantError,
   quoteDoubleIdent,
@@ -40,7 +43,10 @@ export interface OverlayAdvisoryLockRequest {
   readonly label?: string | undefined;
 }
 
-export interface OverlayRowLockRequest {
+export interface OverlayRowLockRequest<
+  TKeyCodecs extends Readonly<Record<string, AnyPgCodec>> = Readonly<Record<string, AnyPgCodec>>,
+  TReturning extends OutputShapeSpec | undefined = OutputShapeSpec | undefined,
+> {
   readonly kind: "rows";
   /** Table name (`"wallets"` or `"schema.wallets"`). */
   readonly table: string;
@@ -49,13 +55,17 @@ export interface OverlayRowLockRequest {
   /** One or more row key objects to lock (e.g. `[{ id: walletA }, { id: walletB }]`). */
   readonly keys: readonly Readonly<Record<string, unknown>>[];
   /** Codecs for every key column present in `keys` (plus `tenantKey` when tenant-scoped, defaulting to `codecs.uuid` if auto-injected!). */
-  readonly keyCodecs: Readonly<Record<string, AnyPgCodec>>;
+  readonly keyCodecs: TKeyCodecs;
   /** Optional explicit ORDER BY key columns (defaults to canonical sorted key column names). */
   readonly orderBy?: readonly string[] | undefined;
   /** Row lock strength (default `"FOR NO KEY UPDATE"`). */
   readonly strength?: OverlayLockStrength | undefined;
-  /** Optional columns to return & decode (defaults to the locked key columns). */
-  readonly returning?: Readonly<Record<string, AnyPgCodec>> | undefined;
+  /**
+   * Optional columns to return & decode (defaults to the locked key columns).
+   * Supports bare `PgCodec` (non-null; SQL `NULL` throws `PGCANON_LOCK_NULL_COLUMN`)
+   * and `nullableField(codec)` (`T | null`).
+   */
+  readonly returning?: TReturning;
   /** Allow `keys: []` as a no-op instead of throwing `PGCANON_EMPTY_LOCK_KEYS` (default `false`). */
   readonly allowEmpty?: boolean | undefined;
 }
@@ -71,6 +81,7 @@ export interface CompiledOverlayLock {
   readonly sql: string;
   readonly params: readonly unknown[];
   readonly returnCodecs: Readonly<Record<string, AnyPgCodec>>;
+  readonly returnNullable?: Readonly<Record<string, boolean>> | undefined;
   readonly isNoop: boolean;
 }
 
@@ -88,6 +99,31 @@ export type AcquiredLockResult =
       readonly table: string;
       readonly rows: readonly Readonly<Record<string, unknown>>[];
     };
+
+/** Infers the precise decoded lock result element for a single `OverlayLockRequest`. */
+export type AcquiredLockResultFor<TLock> = TLock extends OverlayAdvisoryLockRequest
+  ? { readonly kind: "advisory"; readonly key: string }
+  : TLock extends { readonly kind: "rows"; readonly returning: infer TRet extends OutputShapeSpec }
+    ? {
+        readonly kind: "rows";
+        readonly table: string;
+        readonly rows: readonly OutputValueOf<TRet>[];
+      }
+    : TLock extends {
+          readonly kind: "rows";
+          readonly keyCodecs: infer TKeys extends Readonly<Record<string, AnyPgCodec>>;
+        }
+      ? {
+          readonly kind: "rows";
+          readonly table: string;
+          readonly rows: readonly (OutputValueOf<TKeys> & Readonly<Record<string, unknown>>)[];
+        }
+      : AcquiredLockResult;
+
+/** Tuple-preserving decoded results array returned by `acquireLocks`. */
+export type AcquiredLockResults<TLocks extends readonly OverlayLockRequest[]> = {
+  readonly [K in keyof TLocks]: AcquiredLockResultFor<TLocks[K]>;
+};
 
 const ALLOWED_LOCK_STRENGTHS = new Set<string>([
   "FOR NO KEY UPDATE",
@@ -489,7 +525,23 @@ export function compileOverlayLock(
     }
   }
 
+  function unwrapReturningField(
+    field: OutputShapeField,
+    label: string,
+  ): { readonly codec: AnyPgCodec; readonly nullable: boolean } {
+    if (
+      typeof field === "object" &&
+      field !== null &&
+      "kind" in field &&
+      field.kind === "outputField"
+    ) {
+      return { codec: assertValidCodec(field.codec, label), nullable: field.nullable };
+    }
+    return { codec: assertValidCodec(field, label), nullable: false };
+  }
+
   const returnCodecsObj: Record<string, AnyPgCodec> = {};
+  const returnNullableObj: Record<string, boolean> = {};
   if (lock.returning !== undefined) {
     const entries = Object.entries(lock.returning);
     if (entries.length === 0) {
@@ -498,17 +550,23 @@ export function compileOverlayLock(
         `Row lock returning map on "${qualified}" must be non-empty when provided`,
       );
     }
-    for (const [col, codec] of entries) {
+    for (const [col, field] of entries) {
       assertSqlIdentifier(col, `returning:${col}`);
-      returnCodecsObj[col] = assertValidCodec(codec, `returning.${col}`);
+      const unwrapped = unwrapReturningField(field, `returning.${col}`);
+      returnCodecsObj[col] = unwrapped.codec;
+      returnNullableObj[col] = unwrapped.nullable;
     }
   } else {
     for (const col of keyCols) {
       const codec = resolvedKeyCodecs.get(col);
-      if (codec !== undefined) returnCodecsObj[col] = codec;
+      if (codec !== undefined) {
+        returnCodecsObj[col] = codec;
+        returnNullableObj[col] = false;
+      }
     }
   }
   const returnCodecs = Object.freeze(returnCodecsObj);
+  const returnNullable = Object.freeze(returnNullableObj);
 
   // Encode, deduplicate, and deterministically sort key tuples before emitting SQL.
   const seen = new Set<string>();
@@ -614,6 +672,7 @@ export function compileOverlayLock(
     sql: sqlLines.join("\n"),
     params,
     returnCodecs,
+    returnNullable,
     isNoop: false,
   };
 }
@@ -626,11 +685,11 @@ export function compileOverlayLock(
  * `PGCANON_SPLIT_TABLE_LOCK` on incompatible same-table splits), and returning
  * decoded results aligned 1:1 with the caller's declared `locks` array order.
  */
-export async function acquireLocks(
+export async function acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
   tx: ScopedTxContext,
-  locks: readonly OverlayLockRequest[],
+  locks: TLocks,
   overlay?: SemanticOverlay,
-): Promise<readonly AcquiredLockResult[]> {
+): Promise<AcquiredLockResults<TLocks>> {
   const planned = planOverlayLockOrder(locks, overlay);
   const compileOpts: CompileOverlayLockOptions = {
     overlay,
@@ -759,13 +818,18 @@ export async function acquireLocks(
     if (first === undefined) continue;
     const mergedKeys = members.flatMap((m) => m.item.lock.keys);
     const mergedKeyCodecs: Record<string, AnyPgCodec> = {};
-    const mergedReturning: Record<string, AnyPgCodec> = {};
+    const mergedReturning: Record<string, OutputShapeField> = {};
     for (const m of members) {
       for (const [col, codec] of Object.entries(m.item.lock.keyCodecs)) {
         mergedKeyCodecs[col] = codec;
       }
       for (const [col, codec] of Object.entries(m.compiled.returnCodecs)) {
-        mergedReturning[col] = codec;
+        const isNullable = m.compiled.returnNullable?.[col] === true;
+        const prev = mergedReturning[col];
+        const prevNullable =
+          prev !== undefined && "kind" in prev && prev.kind === "outputField" && prev.nullable;
+        mergedReturning[col] =
+          isNullable || prevNullable ? { kind: "outputField", codec, nullable: true } : codec;
       }
       // Ensure every key column is selected so rows can be fanned back out cleanly.
       for (const col of m.keyCols) {
@@ -810,6 +874,7 @@ export async function acquireLocks(
       group.mergedCompiled.params,
     );
     const returnEntries = Object.entries(group.mergedCompiled.returnCodecs);
+    const returnNullable = group.mergedCompiled.returnNullable ?? {};
     const decodedAll = res.rows.map((rawRow) => {
       const decoded: Record<string, unknown> = {};
       for (const [col, codec] of returnEntries) {
@@ -820,10 +885,20 @@ export async function acquireLocks(
             `Lock query on "${group.qualified}" did not return expected column "${col}"`,
           );
         }
-        decoded[col] =
-          rawVal === null
-            ? null
-            : codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
+        if (rawVal === null) {
+          if (returnNullable[col] !== true) {
+            throw new PgCanonInvariantError(
+              "PGCANON_LOCK_NULL_COLUMN",
+              `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
+              {
+                remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
+              },
+            );
+          }
+          decoded[col] = null;
+        } else {
+          decoded[col] = codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
+        }
       }
       return decoded;
     });
@@ -842,6 +917,7 @@ export async function acquireLocks(
 
     for (const member of group.members) {
       const memberReturnCols = Object.keys(member.compiled.returnCodecs);
+      const memberNullable = member.compiled.returnNullable ?? {};
       const memberRows: Record<string, unknown>[] = [];
       for (const row of decodedAll) {
         const tuple = member.keyCols.map((col) => {
@@ -853,7 +929,17 @@ export async function acquireLocks(
         if (!member.keySigs.has(canonicalJsonStringify(tuple))) continue;
         const projected: Record<string, unknown> = {};
         for (const col of memberReturnCols) {
-          projected[col] = row[col];
+          const val = row[col];
+          if (val === null && memberNullable[col] !== true) {
+            throw new PgCanonInvariantError(
+              "PGCANON_LOCK_NULL_COLUMN",
+              `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
+              {
+                remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
+              },
+            );
+          }
+          projected[col] = val;
         }
         memberRows.push(projected);
       }
@@ -865,5 +951,5 @@ export async function acquireLocks(
     }
   }
 
-  return results;
+  return results as unknown as AcquiredLockResults<TLocks>;
 }

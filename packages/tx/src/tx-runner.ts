@@ -1,0 +1,174 @@
+/**
+ * Core invariant: Lightweight, zero-magic bound service runner (`createTxRunner`)
+ * pre-binding `driver`, optional `SemanticOverlay`, default `receipts` (falling
+ * back to `overlay.spec.receipts`), `applicationName`, `maxRetries`, `isolation`,
+ * `lockTimeoutMs`, and `onTrace` while preserving full type inference across
+ * `withScope`, `acquireLocks`, and queue operations.
+ */
+
+import type {
+  AnyScope,
+  OutputShapeSpec,
+  PgDriver,
+  ReceiptStoreSpec,
+  RoundTripMetrics,
+  SemanticOverlay,
+  TransitionIsolation,
+} from "@pgcanon/core";
+import {
+  type ClaimDescriptorQueueOptions,
+  type ClaimedQueueRowOf,
+  type CompleteCoalescingResult,
+  type CompleteDescriptorCoalescingOptions,
+  type CompleteDescriptorQueueOptions,
+  type CompleteQueueResult,
+  claimQueueBatch,
+  completeCoalescingItem,
+  completeQueueItem,
+  type QueueTableDescriptor,
+} from "./exec-queues.js";
+import type { ReadTraceEvent } from "./exec-scope.js";
+import {
+  type ScopedTxContext,
+  type WithScopeOptions,
+  type WithScopeResult,
+  withScope,
+} from "./exec-with-scope.js";
+import {
+  type AcquiredLockResults,
+  acquireLocks,
+  type OverlayLockRequest,
+} from "./overlay-locks.js";
+
+export interface TxRunnerDefaults {
+  /** Default `SemanticOverlay` used by `acquireLocks` and fallback `receipts`. */
+  readonly overlay?: SemanticOverlay | undefined;
+  /** Default receipt store (falls back to `overlay.spec.receipts`, then `public.command_receipts`). */
+  readonly receipts?: ReceiptStoreSpec | undefined;
+  /** Default `SET LOCAL application_name` (`true` -> `pgcanon:<operation>`). */
+  readonly applicationName?: string | boolean | undefined;
+  /** Default bounded retry count on 40001/40P01/55P03/receipt-23505. */
+  readonly maxRetries?: number | undefined;
+  /** Default transaction isolation level. */
+  readonly isolation?: TransitionIsolation | undefined;
+  /** Default `SET LOCAL lock_timeout` in milliseconds. */
+  readonly lockTimeoutMs?: number | undefined;
+  /** Default SQL trace observer (sensitive tokens redacted). */
+  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+}
+
+export interface TxRunner {
+  readonly driver: PgDriver;
+  readonly overlay?: SemanticOverlay | undefined;
+  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
+    scope: AnyScope,
+    options: WithScopeOptions<TValue, TConstraint>,
+    body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
+  acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
+    tx: ScopedTxContext,
+    locks: TLocks,
+    overlay?: SemanticOverlay,
+  ): Promise<AcquiredLockResults<TLocks>>;
+  claimQueueBatch<
+    TCols extends OutputShapeSpec,
+    TPk extends readonly string[],
+    const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
+  >(
+    queue: QueueTableDescriptor<TCols, TPk>,
+    options: ClaimDescriptorQueueOptions<TCols, TSelect>,
+  ): Promise<{
+    readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
+    readonly metrics: RoundTripMetrics;
+  }>;
+  completeQueueItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
+    queue: QueueTableDescriptor<TCols, TPk>,
+    options: CompleteDescriptorQueueOptions<TCols, TPk>,
+  ): Promise<CompleteQueueResult>;
+  completeCoalescingItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
+    queue: QueueTableDescriptor<TCols, TPk>,
+    options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
+  ): Promise<CompleteCoalescingResult>;
+}
+
+/**
+ * Creates a frozen, lightweight service runner pre-binding `driver` and common
+ * defaults (`overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`,
+ * `lockTimeoutMs`, `onTrace`). Per-call options always override runner defaults.
+ */
+export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
+  const defaultOverlay = defaults?.overlay;
+  const defaultReceipts = defaults?.receipts ?? defaultOverlay?.spec.receipts;
+
+  return Object.freeze({
+    driver,
+    ...(defaultOverlay !== undefined ? { overlay: defaultOverlay } : {}),
+
+    withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
+      scope: AnyScope,
+      options: WithScopeOptions<TValue, TConstraint>,
+      body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+    ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
+      const merged: WithScopeOptions<TValue, TConstraint> = {
+        ...(defaults?.isolation !== undefined ? { isolation: defaults.isolation } : {}),
+        ...(defaults?.maxRetries !== undefined ? { maxRetries: defaults.maxRetries } : {}),
+        ...(defaults?.lockTimeoutMs !== undefined ? { lockTimeoutMs: defaults.lockTimeoutMs } : {}),
+        ...(defaults?.applicationName !== undefined
+          ? { applicationName: defaults.applicationName }
+          : {}),
+        ...(defaultReceipts !== undefined ? { receipts: defaultReceipts } : {}),
+        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...options,
+      };
+      return withScope<TValue, TGuard, TConstraint>(driver, scope, merged, body);
+    },
+
+    acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
+      tx: ScopedTxContext,
+      locks: TLocks,
+      overlay?: SemanticOverlay,
+    ): Promise<AcquiredLockResults<TLocks>> {
+      return acquireLocks(tx, locks, overlay ?? defaultOverlay);
+    },
+
+    claimQueueBatch<
+      TCols extends OutputShapeSpec,
+      TPk extends readonly string[],
+      const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
+    >(
+      queue: QueueTableDescriptor<TCols, TPk>,
+      options: ClaimDescriptorQueueOptions<TCols, TSelect>,
+    ): Promise<{
+      readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
+      readonly metrics: RoundTripMetrics;
+    }> {
+      const merged: ClaimDescriptorQueueOptions<TCols, TSelect> = {
+        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...options,
+      };
+      return claimQueueBatch(driver, queue, merged);
+    },
+
+    completeQueueItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
+      queue: QueueTableDescriptor<TCols, TPk>,
+      options: CompleteDescriptorQueueOptions<TCols, TPk>,
+    ): Promise<CompleteQueueResult> {
+      const merged: CompleteDescriptorQueueOptions<TCols, TPk> = {
+        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...options,
+      };
+      return completeQueueItem(driver, queue, merged);
+    },
+
+    completeCoalescingItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
+      queue: QueueTableDescriptor<TCols, TPk>,
+      options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
+    ): Promise<CompleteCoalescingResult> {
+      const merged: CompleteDescriptorCoalescingOptions<TCols, TPk> = {
+        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...options,
+      };
+      return completeCoalescingItem(driver, queue, merged);
+    },
+  });
+}
