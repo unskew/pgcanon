@@ -4,7 +4,7 @@
 
 > **Post-Rosetta Toolkit Mapping ([ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md)):** After the live 4-way Rosetta benchmark on PostgreSQL 18.7, `pgcanon` unbundled this ontology into composable packages that wrap Drizzle, Kysely, `sqlc`, or raw `pg`:
 > - **`@pgcanon/verify` (`@pgcanon/kernel/verify`):** Reference-DB Catalog Oracle (`verifyAgainstReference` / `pgcanon diff`) + compact **`SemanticOverlay`** (`defineOverlay`, §1.8) as the primary verification path, alongside `Graph` + `verifySchema` + `emitCatalogGuards`.
-> - **`@pgcanon/tx` (`@pgcanon/kernel/tx`):** **`withScope` + `asPgClient`** (§3.6) as the query-builder-agnostic execution envelope, alongside `Transition`, `atomic`, receipts, queues, locks, and canonical codecs.
+> - **`@pgcanon/tx` (`@pgcanon/kernel/tx`):** **`withScope` + `asPgClient`** (§3.6) as the query-builder-agnostic execution envelope (owning `asPgClient` via `@pgcanon/core`), alongside receipts, queues, and overlay lock planning (with `Transition`/`atomic` hosted in `@pgcanon/kernel`).
 > - **`@pgcanon/kernel/projection`:** **`Projection`** (§2) is **frozen as an optional companion** (ADR-003).
 > - **`@pgcanon/pgtest` (`@pgcanon/kernel/pgtest` / `./testing`):** Real-PG 18 template cloning + deterministic `pg_blocking_pids()` / `pg_locks` harness (§5).
 
@@ -259,8 +259,8 @@ export type TransitionFailure<TGuard extends string, TConstraint extends string 
 For applications keeping Drizzle, Kysely, `sqlc`, or raw `pg` instead of compiling `Transition` ASTs, `@pgcanon/tx` exposes the exact same operation-owned transaction and scope envelope directly:
 
 - **`withScope(driver, scope, opts, fn)`:** Validates `WeakSet`-branded scope descriptors (`asUser`, `asTenant`, `asSystem`, `asShareToken`, `asGuest`, `asActor`, etc.), executes `BEGIN ISOLATION LEVEL ...`, binds the scope via `app.enter_*()` (or pre-committed `app.issue_system_audit()` + `app.attach_system_audit()`), retries `40001`/`40P01` cleanly from `BEGIN` (when enabled), classifies `57014`/`25P03`/`25P04` timeouts, and preserves `CommitUnknown` when connections drop after `COMMIT` is sent.
-- **`asPgClient` (`tx.pgClient`):** Exposes a `pg`-compatible client adapter passable directly to `drizzle(tx.pgClient, { schema })`, Kysely, or raw parameterized queries. It tracks in-flight queries to fail loudly on post-callback leaks (concurrent or post-commit tx reuse) and blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control so operation-owned transaction invariants cannot be bypassed.
-- **Zero AST coupling:** Both `withScope` and `asPgClient` live in `@pgcanon/tx` (`@pgcanon/kernel/tx`) with zero runtime imports of `Projection`/`expr` AST modules.
+- **`asPgClient` (`tx.pgClient`):** Owned by `@pgcanon/core` and re-exported by `@pgcanon/tx`; exposes a promise-based `pg.PoolClient` query facade passable directly to `drizzle(tx.pgClient, { schema })` or raw `pg` queries (preserving standard `pg` type parsers). It tracks in-flight queries to fail loudly on post-callback leaks (concurrent or post-commit tx reuse) and blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control so operation-owned transaction invariants cannot be bypassed.
+- **Zero AST coupling:** `asPgClient` lives in `@pgcanon/core` and `withScope` lives in `@pgcanon/tx`, both with zero runtime imports of `Graph` or `Projection`/`expr` AST modules.
 
 ---
 

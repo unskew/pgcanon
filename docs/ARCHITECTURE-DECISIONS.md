@@ -147,7 +147,7 @@ Unbundle `pgcanon` into physically separated workspace packages that **wrap** Dr
 - `@pgcanon/verify` depends only on `@pgcanon/core` + `pg` and must not import `Graph`, `Projection`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, or `reconcileCounters`; `catalog-diff.ts` and `overlay.ts` perform zero I/O.
 - `@pgcanon/pgtest` depends only on `@pgcanon/core` + `pg`.
 - `withScope` hands callers `tx.pgClient` typed natively as `pg.PoolClient` via `asPgClient` (zero `as never` casts for `drizzle(tx.pgClient, { schema })`, Kysely, or raw `pg`), tracking in-flight queries to detect post-callback leaks and blocking manual `BEGIN`/`COMMIT`/`ROLLBACK` transaction control so operation-owned transaction invariants remain intact.
-- Keep zero runtime validation dependencies (Standard Schema remains type-only) and keep `PgDriver` thin with per-pool raw-text `types` overrides (never global `pg.types.setTypeParser`).
+- Keep zero runtime validation dependencies (Standard Schema remains type-only) and keep `PgDriver` thin with per-query raw-text `types` overrides on pgcanon-managed queries (never global `pg.types.setTypeParser` and never overriding pool-wide parsing for caller `tx.pgClient` / `queryRaw` queries).
 
 ---
 
