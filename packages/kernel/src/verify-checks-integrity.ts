@@ -26,7 +26,7 @@ import type {
   Graph,
   TriggerContractSpec,
 } from "./types/graph-types.js";
-import type { VerifyDiagnostic } from "./verify-checks-security.js";
+import { stripSqlCommentsAndStrings, type VerifyDiagnostic } from "./verify-checks-security.js";
 
 const DELETE_ACTION_CODES: Readonly<Record<ForeignKeyDeleteAction, string>> = {
   "NO ACTION": "a",
@@ -34,56 +34,6 @@ const DELETE_ACTION_CODES: Readonly<Record<ForeignKeyDeleteAction, string>> = {
   CASCADE: "c",
   "SET NULL": "n",
 };
-
-function stripSqlCommentsAndStrings(source: string): string {
-  let out = "";
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === "-" && source[i + 1] === "-") {
-      const nl = source.indexOf("\n", i + 2);
-      i = nl === -1 ? source.length : nl + 1;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      const close = source.indexOf("*/", i + 2);
-      i = close === -1 ? source.length : close + 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "'") {
-      let j = i + 1;
-      while (j < source.length) {
-        if (source[j] === "'" && source[j + 1] === "'") {
-          j += 2;
-          continue;
-        }
-        if (source[j] === "'") {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      out += "''";
-      i = j;
-      continue;
-    }
-    if (ch === "$") {
-      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i));
-      if (m !== null) {
-        const tag = m[0];
-        const close = source.indexOf(tag, i + tag.length);
-        i = close === -1 ? source.length : close + tag.length;
-        out += "''";
-        continue;
-      }
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
 
 function identRegex(ident: string): RegExp {
   const escaped = ident.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -428,13 +378,24 @@ function checkIndexes(
   deparsedIndexPredicates: ReadonlyMap<string, DeparsedIndexPredicateInfo>,
   out: VerifyDiagnostic[],
 ): void {
+  const declaredUniqueIndexKeys = new Set<string>();
+  for (const tbl of tables) {
+    for (const idxSpec of tbl.indexes) {
+      if (idxSpec.unique === true) {
+        declaredUniqueIndexKeys.add(`${qualifiedName(tbl.schema, tbl.name)}.${idxSpec.name}`);
+      }
+    }
+  }
   const liveIndexMap = new Map<string, CatalogIndexInfo>();
   for (const idx of snap.indexes) {
-    liveIndexMap.set(`${qualifiedName(idx.schema, idx.table)}.${idx.name}`, idx);
+    const idxKey = `${qualifiedName(idx.schema, idx.table)}.${idx.name}`;
+    liveIndexMap.set(idxKey, idx);
     if (!idx.valid || !idx.ready) {
+      const isDeclaredUnique = declaredUniqueIndexKeys.has(idxKey);
       out.push({
-        // In-progress / failed CREATE INDEX CONCURRENTLY is an expected expand-phase state.
-        severity: mode === "compatible" ? "warning" : "error",
+        // In-progress / failed extra or non-unique CREATE INDEX CONCURRENTLY is an expected
+        // expand-phase state; invalid/unready declared unique indexes fail even in compatible mode.
+        severity: mode === "compatible" && !isDeclaredUnique ? "warning" : "error",
         category: "integrity",
         code: "INVALID_INDEX",
         object: `index:${idx.table}.${idx.name}`,
@@ -618,9 +579,11 @@ export function checkConstraintsTriggersIndexes(
   const deparsedPredicatesByName = new Map(
     deparsedIndexPredicates.map((p) => [`${qualifiedName(p.schema, p.table)}.${p.name}`, p]),
   );
+  const liveTableKeys = new Set(snap.tables.map((t) => qualifiedName(t.schema, t.name)));
   for (const tbl of tables) {
-    const liveCons = liveConstraintsByTable.get(qualifiedName(tbl.schema, tbl.name));
-    if (liveCons === undefined) continue;
+    const key = qualifiedName(tbl.schema, tbl.name);
+    if (!liveTableKeys.has(key)) continue;
+    const liveCons = liveConstraintsByTable.get(key) ?? new Map<string, CatalogConstraintInfo>();
 
     const pk = [...liveCons.values()].find((c) => c.type === "p");
     if (pk === undefined || pk.columns.join(",") !== tbl.primaryKey.join(",")) {

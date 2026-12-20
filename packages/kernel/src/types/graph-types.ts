@@ -265,6 +265,8 @@ export interface FunctionSpec {
   readonly executeRoles: readonly RoleName[];
   /** Constraint names raised via `RAISE EXCEPTION ... USING ERRCODE = ..., CONSTRAINT = '...'`. */
   readonly raisedConstraints?: readonly string[] | undefined;
+  /** Optional lowercase hex SHA-256 of the whitespace-normalized function body (`prosrc`). */
+  readonly bodySha256?: string | undefined;
 }
 
 export interface ViewSpec {
@@ -273,6 +275,11 @@ export interface ViewSpec {
   readonly owner: RoleName;
   readonly securityInvoker: true;
   readonly selectRoles: readonly RoleName[];
+}
+
+export interface ReceiptStoreSpec {
+  readonly table?: string;
+  readonly uniqueConstraint?: string;
 }
 
 export interface GraphSpec<
@@ -286,6 +293,7 @@ export interface GraphSpec<
   readonly views: readonly ViewSpec[];
   /** Optional explicit lock-rank DAG across orthogonal root tables (checked by Transition compiler). */
   readonly lockOrder: readonly string[];
+  readonly receipts?: ReceiptStoreSpec | undefined;
   readonly triggerConstraints: readonly {
     readonly constraint: string;
     readonly table: string;

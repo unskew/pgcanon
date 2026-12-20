@@ -49,7 +49,7 @@ const PLAIN_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
  * defaulting to `public.command_receipts` / `command_receipts_idempotency_unique`.
  */
 export function resolveReceiptStore(graph: Graph): ReceiptStoreConfig {
-  const declared = (graph.spec as { readonly receipts?: unknown }).receipts;
+  const declared = graph.spec.receipts;
   if (declared === undefined) {
     return { table: DEFAULT_RECEIPT_TABLE, uniqueConstraint: RECEIPT_UNIQUE_CONSTRAINT };
   }
@@ -59,10 +59,7 @@ export function resolveReceiptStore(graph: Graph): ReceiptStoreConfig {
       "Graph receipts declaration must be an object { table?, uniqueConstraint? }",
     );
   }
-  const { table, uniqueConstraint } = declared as {
-    readonly table?: unknown;
-    readonly uniqueConstraint?: unknown;
-  };
+  const { table, uniqueConstraint } = declared;
   const resolvedTable = table === undefined ? DEFAULT_RECEIPT_TABLE : table;
   const resolvedConstraint =
     uniqueConstraint === undefined ? RECEIPT_UNIQUE_CONSTRAINT : uniqueConstraint;

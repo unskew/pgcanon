@@ -52,17 +52,21 @@ export type TableColumnRefs<TTable extends AnyTableDef> = {
     : never;
 };
 
-type ExprNullable<T> = [T] extends [string]
-  ? false
-  : T extends { readonly kind: "col"; readonly nullable: infer TN extends boolean }
-    ? TN
-    : T extends ParamExprNode<infer TVal, unknown>
-      ? null extends TVal
-        ? true
-        : false
-      : T extends { readonly nullable: infer TN extends boolean }
-        ? TN
-        : false;
+type ExprNullable<T> = [T] extends [null]
+  ? true
+  : [T] extends [string | number | bigint | boolean]
+    ? false
+    : T extends { readonly kind: "col"; readonly nullable: infer TN extends boolean }
+      ? TN
+      : T extends ParamExprNode<infer TVal, unknown>
+        ? null extends TVal
+          ? true
+          : false
+        : T extends { readonly nullable: infer TN extends boolean }
+          ? TN
+          : T extends null
+            ? true
+            : false;
 
 type OrBool<A extends boolean, B extends boolean> = [A] extends [true]
   ? true
@@ -71,6 +75,18 @@ type OrBool<A extends boolean, B extends boolean> = [A] extends [true]
     : [A | B] extends [false]
       ? false
       : boolean;
+
+type AnyLogicNullable<TOperands extends readonly (AnyExprNode | undefined | false | null)[]> =
+  number extends TOperands["length"]
+    ? boolean
+    : TOperands extends readonly [
+          infer Head,
+          ...infer Tail extends readonly (AnyExprNode | undefined | false | null)[],
+        ]
+      ? Head extends undefined | false | null
+        ? AnyLogicNullable<Tail>
+        : OrBool<ExprNullable<Head>, AnyLogicNullable<Tail>>
+      : false;
 
 /** Builds plain frozen column references for a table alias (zero Proxy). */
 export function makeTableRefs<TTable extends AnyTableDef>(
@@ -223,7 +239,7 @@ function binary(
   op: BinaryExprNode["op"],
   left: AnyExprNode,
   right: AnyExprNode | unknown,
-): BinaryExprNode {
+): BinaryExprNode<boolean> {
   const rightNode = asParamOrExpr(right, left.codec);
   const sensitive = exprIsSensitive(left) || exprIsSensitive(rightNode);
   return {
@@ -232,7 +248,7 @@ function binary(
     left: sensitive ? markSensitive(left) : left,
     right: sensitive ? markSensitive(rightNode) : rightNode,
     codec: codecs.boolean,
-    nullable: false,
+    nullable: left.nullable || rightNode.nullable,
   };
 }
 
@@ -581,6 +597,146 @@ function sumAgg(
   };
 }
 
+function litExpr<TValue extends string | number | boolean, TWire>(
+  value: null,
+  codec: PgCodec<TValue, TWire>,
+): LiteralExprNode<TValue | null, TWire | null, true>;
+function litExpr<TValue extends string | number | boolean, TWire>(
+  value: TValue,
+  codec: PgCodec<TValue, TWire>,
+): LiteralExprNode<TValue, TWire, false>;
+function litExpr<TValue extends string | number | boolean, TWire>(
+  value: TValue | null,
+  codec: PgCodec<TValue, TWire>,
+): LiteralExprNode<TValue | null, TWire | null, boolean>;
+function litExpr<TValue extends string | number | boolean, TWire>(
+  value: TValue | null,
+  codec: PgCodec<TValue, TWire>,
+): LiteralExprNode<TValue | null, TWire | null, boolean> {
+  assertValidCodec(codec, "expr.lit");
+  return {
+    kind: "literal",
+    value,
+    codec,
+    nullable: value === null,
+  };
+}
+
+function andExpr<
+  const TOperands extends readonly [
+    AnyExprNode,
+    ...(readonly (AnyExprNode | undefined | false | null)[]),
+  ],
+>(...operands: TOperands): LogicExprNode<AnyLogicNullable<TOperands>>;
+function andExpr<const TOperands extends readonly (AnyExprNode | undefined | false | null)[]>(
+  ...operands: TOperands
+): LogicExprNode<AnyLogicNullable<TOperands>> | undefined;
+function andExpr(
+  ...operands: readonly (AnyExprNode | undefined | false | null)[]
+): AnyExprNode | undefined {
+  const clean: AnyExprNode[] = [];
+  for (const op of operands) {
+    if (op === undefined || op === false || op === null) continue;
+    if (op.kind === "logic" && op.op === "AND") {
+      clean.push(...op.operands);
+    } else {
+      clean.push(op);
+    }
+  }
+  if (clean.length === 0) return undefined;
+  if (clean.length === 1 && clean[0] !== undefined) return clean[0];
+  return {
+    kind: "logic",
+    op: "AND",
+    operands: clean,
+    codec: codecs.boolean,
+    nullable: clean.some((o) => o.nullable),
+  } satisfies LogicExprNode<boolean>;
+}
+
+function orExpr<const TOperands extends readonly (AnyExprNode | undefined | false | null)[]>(
+  ...operands: TOperands
+): LogicExprNode<AnyLogicNullable<TOperands>>;
+function orExpr(...operands: readonly (AnyExprNode | undefined | false | null)[]): AnyExprNode {
+  const clean: AnyExprNode[] = [];
+  for (const op of operands) {
+    if (op === undefined || op === false || op === null) continue;
+    if (op.kind === "logic" && op.op === "OR") {
+      clean.push(...op.operands);
+    } else {
+      clean.push(op);
+    }
+  }
+  if (clean.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_OR",
+      "expr.or(...) requires at least one operand",
+    );
+  }
+  if (clean.length === 1 && clean[0] !== undefined) return clean[0];
+  return {
+    kind: "logic",
+    op: "OR",
+    operands: clean,
+    codec: codecs.boolean,
+    nullable: clean.some((o) => o.nullable),
+  } satisfies LogicExprNode<boolean>;
+}
+
+function scalarSubqueryExpr<TTable extends AnyTableDef, TValue, TWire>(spec: {
+  readonly table: TTable;
+  readonly alias: string;
+  readonly select: (cols: TableColumnRefs<TTable>) => AnyExprNode;
+  readonly where: (cols: TableColumnRefs<TTable>) => AnyExprNode | undefined;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: false;
+}): ScalarSubqueryExprNode<TValue, TWire, false>;
+function scalarSubqueryExpr<TTable extends AnyTableDef, TValue, TWire>(spec: {
+  readonly table: TTable;
+  readonly alias: string;
+  readonly select: (cols: TableColumnRefs<TTable>) => AnyExprNode;
+  readonly where: (cols: TableColumnRefs<TTable>) => AnyExprNode | undefined;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable: true;
+}): ScalarSubqueryExprNode<TValue | null, TWire | null, true>;
+function scalarSubqueryExpr<TTable extends AnyTableDef, TValue, TWire>(spec: {
+  readonly table: TTable;
+  readonly alias: string;
+  readonly select: (cols: TableColumnRefs<TTable>) => AnyExprNode;
+  readonly where: (cols: TableColumnRefs<TTable>) => AnyExprNode | undefined;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable?: boolean;
+}): ScalarSubqueryExprNode<TValue | null, TWire | null, boolean>;
+function scalarSubqueryExpr<TTable extends AnyTableDef, TValue, TWire>(spec: {
+  readonly table: TTable;
+  readonly alias: string;
+  readonly select: (cols: TableColumnRefs<TTable>) => AnyExprNode;
+  readonly where: (cols: TableColumnRefs<TTable>) => AnyExprNode | undefined;
+  readonly codec: PgCodec<TValue, TWire>;
+  readonly nullable?: boolean;
+}): ScalarSubqueryExprNode<TValue | null, TWire | null, boolean> {
+  assertValidCodec(spec.codec, "expr.scalarSubquery");
+  const refs = makeTableRefs(spec.table, spec.alias);
+  const selectExpr = spec.select(refs);
+  const where = spec.where(refs);
+  if (where === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_SUBQUERY_WHERE",
+      `expr.scalarSubquery on "${spec.table.name}" requires a WHERE predicate`,
+    );
+  }
+  return {
+    kind: "scalarSubquery",
+    tableName: spec.table.name,
+    tableAlias: spec.alias,
+    selectExpr,
+    where,
+    scopePredicate: null,
+    codec: spec.codec,
+    nullable: spec.nullable ?? true,
+  };
+}
+
 export const expr = {
   param<TValue, TWire>(
     value: TValue,
@@ -612,28 +768,38 @@ export const expr = {
     };
   },
 
-  lit<TValue extends string | number | boolean, TWire>(
-    value: TValue | null,
-    codec: PgCodec<TValue, TWire>,
-  ): LiteralExprNode<TValue, TWire> {
-    assertValidCodec(codec, "expr.lit");
-    return {
-      kind: "literal",
-      value,
-      codec,
-      nullable: value === null,
-    };
-  },
+  lit: litExpr,
 
-  eq: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode => binary("=", left, right),
-  neq: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode =>
-    binary("<>", left, right),
-  lt: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode => binary("<", left, right),
-  lte: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode =>
-    binary("<=", left, right),
-  gt: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode => binary(">", left, right),
-  gte: (left: AnyExprNode, right: AnyExprNode | unknown): BinaryExprNode =>
-    binary(">=", left, right),
+  eq: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary("=", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
+  neq: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary("<>", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
+  lt: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary("<", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
+  lte: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary("<=", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
+  gt: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary(">", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
+  gte: <TLeft extends AnyExprNode, TRight = unknown>(
+    left: TLeft,
+    right: TRight,
+  ): BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>> =>
+    binary(">=", left, right) as BinaryExprNode<OrBool<ExprNullable<TLeft>, ExprNullable<TRight>>>,
 
   like: <TLeft extends AnyExprNode, TPat extends AnyExprNode | string>(
     left: TLeft,
@@ -662,7 +828,7 @@ export const expr = {
   ): JsonContainsExprNode<ExprNullable<TTarget>> =>
     jsonContainsOp(target, value, options) as JsonContainsExprNode<ExprNullable<TTarget>>,
 
-  isNull: (operand: AnyExprNode): UnaryExprNode => ({
+  isNull: (operand: AnyExprNode): UnaryExprNode<false> => ({
     kind: "unary",
     op: "IS NULL",
     operand,
@@ -670,7 +836,7 @@ export const expr = {
     nullable: false,
   }),
 
-  isNotNull: (operand: AnyExprNode): UnaryExprNode => ({
+  isNotNull: (operand: AnyExprNode): UnaryExprNode<false> => ({
     kind: "unary",
     op: "IS NOT NULL",
     operand,
@@ -678,60 +844,19 @@ export const expr = {
     nullable: false,
   }),
 
-  not: (operand: AnyExprNode): UnaryExprNode => ({
+  not: <TOperand extends AnyExprNode>(
+    operand: TOperand,
+  ): UnaryExprNode<ExprNullable<TOperand>> => ({
     kind: "unary",
     op: "NOT",
     operand,
     codec: codecs.boolean,
-    nullable: false,
+    nullable: operand.nullable as ExprNullable<TOperand>,
   }),
 
-  and(...operands: readonly (AnyExprNode | undefined | false | null)[]): AnyExprNode | undefined {
-    const clean: AnyExprNode[] = [];
-    for (const op of operands) {
-      if (op === undefined || op === false || op === null) continue;
-      if (op.kind === "logic" && op.op === "AND") {
-        clean.push(...op.operands);
-      } else {
-        clean.push(op);
-      }
-    }
-    if (clean.length === 0) return undefined;
-    if (clean.length === 1 && clean[0] !== undefined) return clean[0];
-    return {
-      kind: "logic",
-      op: "AND",
-      operands: clean,
-      codec: codecs.boolean,
-      nullable: false,
-    } satisfies LogicExprNode;
-  },
+  and: andExpr,
 
-  or(...operands: readonly (AnyExprNode | undefined | false | null)[]): AnyExprNode {
-    const clean: AnyExprNode[] = [];
-    for (const op of operands) {
-      if (op === undefined || op === false || op === null) continue;
-      if (op.kind === "logic" && op.op === "OR") {
-        clean.push(...op.operands);
-      } else {
-        clean.push(op);
-      }
-    }
-    if (clean.length === 0) {
-      throw new PgCanonInvariantError(
-        "PGCANON_EMPTY_OR",
-        "expr.or(...) requires at least one operand",
-      );
-    }
-    if (clean.length === 1 && clean[0] !== undefined) return clean[0];
-    return {
-      kind: "logic",
-      op: "OR",
-      operands: clean,
-      codec: codecs.boolean,
-      nullable: false,
-    } satisfies LogicExprNode;
-  },
+  or: orExpr,
 
   anyArray<TVal>(
     left: AnyExprNode,
@@ -834,35 +959,7 @@ export const expr = {
     };
   },
 
-  scalarSubquery<TTable extends AnyTableDef, TValue, TWire>(spec: {
-    readonly table: TTable;
-    readonly alias: string;
-    readonly select: (cols: TableColumnRefs<TTable>) => AnyExprNode;
-    readonly where: (cols: TableColumnRefs<TTable>) => AnyExprNode | undefined;
-    readonly codec: PgCodec<TValue, TWire>;
-    readonly nullable?: boolean;
-  }): ScalarSubqueryExprNode<TValue, TWire> {
-    assertValidCodec(spec.codec, "expr.scalarSubquery");
-    const refs = makeTableRefs(spec.table, spec.alias);
-    const selectExpr = spec.select(refs);
-    const where = spec.where(refs);
-    if (where === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_EMPTY_SUBQUERY_WHERE",
-        `expr.scalarSubquery on "${spec.table.name}" requires a WHERE predicate`,
-      );
-    }
-    return {
-      kind: "scalarSubquery",
-      tableName: spec.table.name,
-      tableAlias: spec.alias,
-      selectExpr,
-      where,
-      scopePredicate: null,
-      codec: spec.codec,
-      nullable: spec.nullable ?? selectExpr.nullable,
-    };
-  },
+  scalarSubquery: scalarSubqueryExpr,
 
   /**
    * Typed SQL escape hatch: an explicit registered `PgCodec` is mandatory (never untyped `sql<T>`).

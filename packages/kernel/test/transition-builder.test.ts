@@ -666,6 +666,46 @@ describe("transition(graph, name) fluent builder — types & pure invariants", (
     );
   });
 
+  it("rejects non-fresh terminal objects carrying builder-owned keys and picks only allowed properties", () => {
+    const base = transition(builderGraph, "tb.no_terminal_override")
+      .scopes("tenant")
+      .touchesTables("proposals")
+      .output(outputShape({ ok: codecs.boolean }));
+
+    const sneakySqlSpec = {
+      execute: async () => ({ kind: "applied" as const, value: { ok: true } }),
+      output: outputShape({ forged: codecs.text }),
+      scopes: ["system"],
+    };
+    expectInvariantCode(() => base.sql(sneakySqlSpec), "PGCANON_UNEXPECTED_TERMINAL_KEY");
+
+    const sneakyLockedSpec = {
+      locks: () => [],
+      loadState: async () => ({}),
+      decide: () => ({ kind: "apply" as const, effects: [], buildValue: () => ({ ok: true }) }),
+      requiredRoles: ["admin"],
+    };
+    expectInvariantCode(() => base.locked(sneakyLockedSpec), "PGCANON_UNEXPECTED_TERMINAL_KEY");
+
+    const sneakyDefinerSpec = {
+      functionName: "app.create_tenant",
+      argTypes: ["text", "uuid"],
+      args: () => ["x", TENANT_ID],
+      selectColumns: [{ sqlExpr: "ok::text", alias: "ok" }],
+      tier: "sql",
+    };
+    expectInvariantCode(() => base.definer(sneakyDefinerSpec), "PGCANON_UNEXPECTED_TERMINAL_KEY");
+
+    // Unrelated extra keys on a non-fresh object are ignored rather than spread through.
+    const extraKeySpec = {
+      execute: async () => ({ kind: "applied" as const, value: { ok: true } }),
+      harmlessExtra: "ignored",
+    };
+    const built = base.sql(extraKeySpec);
+    expect("harmlessExtra" in (built as unknown as Record<string, unknown>)).toBe(false);
+    expect(built.scopes).toEqual(["tenant"]);
+  });
+
   it("runProjectionOnConn executes lateral & batched without BEGIN/COMMIT, counts bodyRoundTrips, validates scope/input, and preserves poison tracking", async () => {
     const issued: string[] = [];
     const traces: SqlTraceEvent[] = [];

@@ -260,25 +260,29 @@ type ExprOutput<F> =
                       : F extends NowExprNode
                         ? string
                         : F extends
-                              | BinaryExprNode
-                              | UnaryExprNode
-                              | LogicExprNode
-                              | AnyArrayExprNode
-                              | TupleCmpExprNode
-                              | ExistsExprNode
-                              | InSetFunctionExprNode
-                          ? F["nullable"] extends true
+                              | BinaryExprNode<infer TNull>
+                              | UnaryExprNode<infer TNull>
+                              | LogicExprNode<infer TNull>
+                          ? TNull extends true
                             ? boolean | null
                             : boolean
-                          : F extends PatternExprNode<infer TNull>
-                            ? TNull extends true
+                          : F extends
+                                | AnyArrayExprNode
+                                | TupleCmpExprNode
+                                | ExistsExprNode
+                                | InSetFunctionExprNode
+                            ? F["nullable"] extends true
                               ? boolean | null
                               : boolean
-                            : F extends JsonContainsExprNode<infer TNull>
+                            : F extends PatternExprNode<infer TNull>
                               ? TNull extends true
                                 ? boolean | null
                                 : boolean
-                              : never;
+                              : F extends JsonContainsExprNode<infer TNull>
+                                ? TNull extends true
+                                  ? boolean | null
+                                  : boolean
+                                : never;
 
 export type FieldOutput<F> =
   F extends GroupFieldNode<infer TFields, infer TNull>

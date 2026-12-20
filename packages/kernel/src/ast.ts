@@ -37,36 +37,40 @@ export interface ParamExprNode<TValue = unknown, TWire = unknown> {
   readonly nullable: boolean;
 }
 
-export interface LiteralExprNode<TValue = unknown, TWire = unknown> {
+export interface LiteralExprNode<
+  TValue = unknown,
+  TWire = unknown,
+  TNull extends boolean = boolean,
+> {
   readonly kind: "literal";
   readonly value: string | number | boolean | null;
   readonly codec: PgCodec<TValue, TWire>;
-  readonly nullable: boolean;
+  readonly nullable: TNull;
 }
 
-export interface BinaryExprNode {
+export interface BinaryExprNode<TNull extends boolean = false> {
   readonly kind: "binary";
   readonly op: "=" | "<>" | "<" | "<=" | ">" | ">=";
   readonly left: AnyExprNode;
   readonly right: AnyExprNode;
   readonly codec: PgCodec<boolean, boolean>;
-  readonly nullable: false;
+  readonly nullable: TNull;
 }
 
-export interface UnaryExprNode {
+export interface UnaryExprNode<TNull extends boolean = false> {
   readonly kind: "unary";
   readonly op: "IS NULL" | "IS NOT NULL" | "NOT";
   readonly operand: AnyExprNode;
   readonly codec: PgCodec<boolean, boolean>;
-  readonly nullable: false;
+  readonly nullable: TNull;
 }
 
-export interface LogicExprNode {
+export interface LogicExprNode<TNull extends boolean = false> {
   readonly kind: "logic";
   readonly op: "AND" | "OR";
   readonly operands: readonly AnyExprNode[];
   readonly codec: PgCodec<boolean, boolean>;
-  readonly nullable: false;
+  readonly nullable: TNull;
 }
 
 export interface AnyArrayExprNode {
@@ -180,7 +184,11 @@ export interface InSetFunctionExprNode {
   readonly nullable: false;
 }
 
-export interface ScalarSubqueryExprNode<TValue = unknown, TWire = unknown> {
+export interface ScalarSubqueryExprNode<
+  TValue = unknown,
+  TWire = unknown,
+  TNull extends boolean = boolean,
+> {
   readonly kind: "scalarSubquery";
   readonly tableName: string;
   readonly tableAlias: string;
@@ -188,7 +196,7 @@ export interface ScalarSubqueryExprNode<TValue = unknown, TWire = unknown> {
   readonly where: AnyExprNode;
   readonly scopePredicate: AnyExprNode | null;
   readonly codec: PgCodec<TValue, TWire>;
-  readonly nullable: boolean;
+  readonly nullable: TNull;
 }
 
 export interface RawSqlExprNode<TValue = unknown, TWire = unknown> {
@@ -203,9 +211,9 @@ export type ExprNode<TValue = unknown, TWire = unknown> =
   | ColumnExprNode<TValue, TWire>
   | ParamExprNode<TValue, TWire>
   | LiteralExprNode<TValue, TWire>
-  | BinaryExprNode
-  | UnaryExprNode
-  | LogicExprNode
+  | BinaryExprNode<boolean>
+  | UnaryExprNode<boolean>
+  | LogicExprNode<boolean>
   | AnyArrayExprNode
   | TupleCmpExprNode
   | CollateExprNode
@@ -240,9 +248,9 @@ export type AnyExprNode =
       // biome-ignore lint/suspicious/noExplicitAny: covariant AST node erasure
       any
     >
-  | BinaryExprNode
-  | UnaryExprNode
-  | LogicExprNode
+  | BinaryExprNode<boolean>
+  | UnaryExprNode<boolean>
+  | LogicExprNode<boolean>
   | AnyArrayExprNode
   | TupleCmpExprNode
   | CollateExprNode

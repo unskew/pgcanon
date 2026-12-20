@@ -11,6 +11,7 @@
 import type { PgDriver } from "./driver.js";
 import { isConnectionLossError, PgCanonInvariantError } from "./errors.js";
 import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "./exec-scope.js";
+import { assertOperationLabel, opComment } from "./format-sql.js";
 import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   CompiledSqlQuery,
@@ -124,6 +125,7 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
   options?: ExplainOptions,
 ): Promise<ExplainQueryReport> {
   const validScope = assertValidScope(scope);
+  const operation = assertOperationLabel(`${projection.name}.explain`);
   let validatedParams = params;
   if (projection.inputSchema !== undefined) {
     const check = await validateStandardSchema(projection.inputSchema, params);
@@ -149,7 +151,6 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
   let destroy = false;
 
   try {
-    const operation = `${projection.name}.explain`;
     // U3: system scope issues the audit ticket pre-BEGIN (committed), then attaches it
     // inside the READ ONLY diagnostic transaction; ROLLBACK can no longer erase it.
     const plan = await prepareScopedTransaction(conn, validScope, operation, {
@@ -157,7 +158,7 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
       onEnvelopeQuery: () => {},
     });
     await conn.query(
-      `/* pgcanon:op=${operation} */ BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
+      `${opComment(`explain.${projection.name}`)} BEGIN ISOLATION LEVEL READ COMMITTED ${plan.accessMode}`,
     );
     txOpen = true;
 

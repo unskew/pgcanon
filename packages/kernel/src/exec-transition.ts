@@ -5,7 +5,7 @@
  * `COMMIT`) and all 4 derived verbs (`apply`, `can`, `canApply`, `preview`).
  */
 
-import { planLockOrder } from "./compile-write.js";
+import { planLockOrderWithIndices } from "./compile-write.js";
 import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
 import {
   classifyInsufficientPrivilege,
@@ -314,7 +314,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
   let commitUncertain = false;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const conn: PgLeasedConnection = await driver.connect();
+    let conn: PgLeasedConnection | undefined;
     let destroyOnRelease = false;
     let txOpen = false;
     let commitSent = false;
@@ -328,6 +328,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     };
 
     try {
+      conn = await driver.connect();
       // Phase 1b (system scope): pre-committed audit ticket, issued once per operation.
       const plan = await prepareScopedTransaction(conn, effectiveScope, transition.name, {
         readOnly: false,
@@ -387,12 +388,13 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         txOpen = false;
         return {
           status: "rejected",
-          reason: { kind: "Forbidden" },
+          reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
 
-      const hookCtx = { getBackendPid: () => getBackendPidOnConn(conn) };
+      const activeConn = conn;
+      const hookCtx = { getBackendPid: () => getBackendPidOnConn(activeConn) };
       await options?.testHooks?.afterEntry?.(hookCtx);
 
       // Phases 4–5: Advisory idempotency lock + receipt lookup.
@@ -479,11 +481,12 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         effectiveScope.kind,
         entry.runtimeContext,
       );
-      const orderedLocks = planLockOrder(transition.graph, rawLocks, {
+      const orderedPlan = planLockOrderWithIndices(transition.graph, rawLocks, {
         strictDeclaredOrder: true,
       });
+      const orderedLocks = orderedPlan.map((item) => item.lock);
 
-      if (orderedLocks.length > 0) {
+      if (orderedPlan.length > 0) {
         const lockOutcome = await executeLocksOnConn(
           conn,
           transition as AnyTransition,
@@ -503,7 +506,16 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        lockedRows = lockOutcome.rows;
+        const rowsByDeclaredOrder: (readonly Readonly<Record<string, string | null>>[])[] =
+          new Array(rawLocks.length);
+        for (let i = 0; i < orderedPlan.length; i += 1) {
+          const item = orderedPlan[i];
+          const rows = lockOutcome.rows[i];
+          if (item !== undefined && rows !== undefined) {
+            rowsByDeclaredOrder[item.originalIndex] = rows;
+          }
+        }
+        lockedRows = rowsByDeclaredOrder;
       }
       await options?.testHooks?.afterAnchorLock?.(hookCtx);
 
@@ -598,6 +610,18 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         throw breach;
       }
 
+      if (conn === undefined) {
+        if (commitUncertain) {
+          if (attempt < maxRetries) continue;
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        throw error;
+      }
+
       if (isConnectionLossError(error)) {
         destroyOnRelease = true;
         txOpen = false;
@@ -654,7 +678,8 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             (mapped.kind === "Contended" ||
               mapped.kind === "TimedOut" ||
               mapped.kind === "ConnectionLost" ||
-              mapped.kind === "NotFound");
+              mapped.kind === "NotFound" ||
+              mapped.kind === "Forbidden");
           return {
             status: "rejected",
             reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
@@ -665,7 +690,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       throw error;
     } finally {
-      conn.release(destroyOnRelease);
+      conn?.release(destroyOnRelease);
     }
   }
 

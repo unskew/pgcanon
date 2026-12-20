@@ -26,7 +26,11 @@ export interface KernelBootstrapOptions {
   readonly schema?: string;
   /** Schema holding `system_access_log` and `command_receipts` (default `"public"`). */
   readonly tableSchema?: string;
-  /** Optional passwords for the three `LOGIN` roles (safe dev defaults when omitted). */
+  /**
+   * Optional passwords for the three `LOGIN` roles. When omitted (or empty),
+   * `CREATE ROLE` emits no `PASSWORD` clause (for IAM/peer/cert or external
+   * secret provisioning). Never falls back to hardcoded defaults.
+   */
   readonly passwords?: KernelBootstrapPasswords;
   /** Rotate passwords on existing `LOGIN` roles during re-run (default `false` preserves externally managed credentials). */
   readonly rotatePasswords?: boolean;
@@ -61,9 +65,6 @@ export interface VerifyKernelContractReport {
 }
 
 const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
-const DEFAULT_MIGRATOR_PASSWORD = "pgcanon_migrator";
-const DEFAULT_APP_WEB_PASSWORD = "pgcanon_app_web";
-const DEFAULT_APP_WORKER_PASSWORD = "pgcanon_app_worker";
 const SYSTEM_PIN_CLASS_ID = 1885823793; // 0x70676331 ('pgc1')
 
 function sqlLit(value: string): string {
@@ -103,6 +104,37 @@ function roleEnsureSql(
     "  ELSE",
     alterBranch,
     "  END IF;",
+  ].join("\n");
+}
+
+function roleSettingEnsureSql(
+  role: string,
+  param: string,
+  valueSql: string,
+  canonicalEntry: string,
+): string {
+  return [
+    "  FOR _attempt IN 1..5 LOOP",
+    "    EXIT WHEN EXISTS (",
+    "      SELECT 1",
+    "        FROM pg_catalog.pg_roles r",
+    "        JOIN pg_catalog.pg_db_role_setting dr",
+    "          ON dr.setrole = r.oid AND dr.setdatabase = 0",
+    "       CROSS JOIN LATERAL pg_catalog.unnest(dr.setconfig) AS cfg",
+    `       WHERE r.rolname = ${sqlLit(role)}`,
+    `         AND lower(cfg) = ${sqlLit(canonicalEntry.toLowerCase())}`,
+    "    );",
+    "    BEGIN",
+    `      ALTER ROLE ${role} SET ${param} = ${valueSql};`,
+    "      EXIT;",
+    "    EXCEPTION",
+    "      WHEN internal_error THEN",
+    "        IF SQLERRM <> 'tuple concurrently updated' OR _attempt = 5 THEN",
+    "          RAISE;",
+    "        END IF;",
+    "        PERFORM pg_catalog.pg_sleep(0.01 * _attempt);",
+    "    END;",
+    "  END LOOP;",
   ].join("\n");
 }
 
@@ -197,7 +229,7 @@ function seedSecretIfMissingSql(s: string, table: string, owner: string): string
 }
 
 function emitRolesAndSettingsSql(
-  passwords: Required<KernelBootstrapPasswords>,
+  passwords: KernelBootstrapPasswords,
   searchBypass: boolean,
   createRoles: boolean,
   pinRoleSettings: boolean,
@@ -246,33 +278,55 @@ function emitRolesAndSettingsSql(
     }
   }
   if (pinRoleSettings) {
+    const pinnedSettings: readonly (readonly [string, string, string, string])[] = [
+      ["app_web", "TimeZone", "'UTC'", "TimeZone=UTC"],
+      ["app_web", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
+      ["app_web", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
+      ["app_web", "bytea_output", "'hex'", "bytea_output=hex"],
+      ["app_web", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
+      ["app_web", "extra_float_digits", "1", "extra_float_digits=1"],
+      ["app_web", "lock_timeout", "'3s'", "lock_timeout=3s"],
+      ["app_web", "statement_timeout", "'10s'", "statement_timeout=10s"],
+      ["app_web", "transaction_timeout", "'30s'", "transaction_timeout=30s"],
+      [
+        "app_web",
+        "idle_in_transaction_session_timeout",
+        "'10s'",
+        "idle_in_transaction_session_timeout=10s",
+      ],
+      ["app_worker", "TimeZone", "'UTC'", "TimeZone=UTC"],
+      ["app_worker", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
+      ["app_worker", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
+      ["app_worker", "bytea_output", "'hex'", "bytea_output=hex"],
+      ["app_worker", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
+      ["app_worker", "extra_float_digits", "1", "extra_float_digits=1"],
+      ["app_worker", "lock_timeout", "'5s'", "lock_timeout=5s"],
+      ["app_worker", "statement_timeout", "'30s'", "statement_timeout=30s"],
+      ["app_worker", "transaction_timeout", "'60s'", "transaction_timeout=60s"],
+      [
+        "app_worker",
+        "idle_in_transaction_session_timeout",
+        "'15s'",
+        "idle_in_transaction_session_timeout=15s",
+      ],
+      ["migrator", "TimeZone", "'UTC'", "TimeZone=UTC"],
+      ["migrator", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
+      ["migrator", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
+      ["migrator", "bytea_output", "'hex'", "bytea_output=hex"],
+      ["migrator", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
+      ["migrator", "extra_float_digits", "1", "extra_float_digits=1"],
+    ];
     parts.push(
       "",
-      "ALTER ROLE app_web SET TimeZone = 'UTC';",
-      "ALTER ROLE app_web SET DateStyle = 'ISO, YMD';",
-      "ALTER ROLE app_web SET IntervalStyle = 'iso_8601';",
-      "ALTER ROLE app_web SET bytea_output = 'hex';",
-      "ALTER ROLE app_web SET extra_float_digits = 1;",
-      "ALTER ROLE app_web SET lock_timeout = '3s';",
-      "ALTER ROLE app_web SET statement_timeout = '10s';",
-      "ALTER ROLE app_web SET transaction_timeout = '30s';",
-      "ALTER ROLE app_web SET idle_in_transaction_session_timeout = '10s';",
-      "",
-      "ALTER ROLE app_worker SET TimeZone = 'UTC';",
-      "ALTER ROLE app_worker SET DateStyle = 'ISO, YMD';",
-      "ALTER ROLE app_worker SET IntervalStyle = 'iso_8601';",
-      "ALTER ROLE app_worker SET bytea_output = 'hex';",
-      "ALTER ROLE app_worker SET extra_float_digits = 1;",
-      "ALTER ROLE app_worker SET lock_timeout = '5s';",
-      "ALTER ROLE app_worker SET statement_timeout = '30s';",
-      "ALTER ROLE app_worker SET transaction_timeout = '60s';",
-      "ALTER ROLE app_worker SET idle_in_transaction_session_timeout = '15s';",
-      "",
-      "ALTER ROLE migrator SET TimeZone = 'UTC';",
-      "ALTER ROLE migrator SET DateStyle = 'ISO, YMD';",
-      "ALTER ROLE migrator SET IntervalStyle = 'iso_8601';",
-      "ALTER ROLE migrator SET bytea_output = 'hex';",
-      "ALTER ROLE migrator SET extra_float_digits = 1;",
+      "DO $$",
+      "DECLARE",
+      "  _attempt integer;",
+      "BEGIN",
+      ...pinnedSettings.map(([role, param, valueSql, canonical]) =>
+        roleSettingEnsureSql(role, param, valueSql, canonical),
+      ),
+      "END",
+      "$$;",
     );
   } else {
     parts.push("", "-- Skipped ALTER ROLE ... SET pinning (pinRoleSettings=false).");
@@ -1324,10 +1378,33 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
     options?.actorsTable !== undefined
       ? assertQualifiedTable(options.actorsTable, "bootstrap.actorsTable")
       : undefined;
-  const passwords: Required<KernelBootstrapPasswords> = {
-    migrator: options?.passwords?.migrator ?? DEFAULT_MIGRATOR_PASSWORD,
-    appWeb: options?.passwords?.appWeb ?? DEFAULT_APP_WEB_PASSWORD,
-    appWorker: options?.passwords?.appWorker ?? DEFAULT_APP_WORKER_PASSWORD,
+  const migratorPw =
+    options?.passwords?.migrator !== undefined && options.passwords.migrator !== ""
+      ? options.passwords.migrator
+      : undefined;
+  const appWebPw =
+    options?.passwords?.appWeb !== undefined && options.passwords.appWeb !== ""
+      ? options.passwords.appWeb
+      : undefined;
+  const appWorkerPw =
+    options?.passwords?.appWorker !== undefined && options.passwords.appWorker !== ""
+      ? options.passwords.appWorker
+      : undefined;
+  if (
+    rotatePasswords &&
+    migratorPw === undefined &&
+    appWebPw === undefined &&
+    appWorkerPw === undefined
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_ROTATE_REQUIRES_PASSWORDS",
+      "rotatePasswords: true requires explicit non-empty passwords; refusing to rotate without credentials.",
+    );
+  }
+  const passwords: KernelBootstrapPasswords = {
+    ...(migratorPw !== undefined ? { migrator: migratorPw } : {}),
+    ...(appWebPw !== undefined ? { appWeb: appWebPw } : {}),
+    ...(appWorkerPw !== undefined ? { appWorker: appWorkerPw } : {}),
   };
 
   const parts = [

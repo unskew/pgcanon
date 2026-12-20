@@ -15,7 +15,7 @@ Exit codes:
 - `1` — Verification failed (`verify` only).
 - `2` — Usage, config, module-load, file I/O, or database connection error.
 
-Credential hygiene: `--url` and `DATABASE_URL` userinfo (`://user:pass@`) and password strings (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
+Credential hygiene: `--url` and `DATABASE_URL` userinfo (`://user:pass@`), URL password strings (4+ chars), and supplied `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
 
 ### `pgcanon bootstrap`
 
@@ -41,7 +41,9 @@ pgcanon bootstrap \
   --out sql/0001_bootstrap.sql
 ```
 
-Flags: `--schema` (must be `app`; the runtime kernel currently targets helper schema `app`, while `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--rotate-passwords` (default off; preserves externally managed passwords on existing `LOGIN` roles during re-runs), `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
+Flags: `--schema` (must be `app`; the runtime kernel currently targets helper schema `app`, while `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--rotate-passwords` (default off; fails closed with exit code `2` unless at least one password env var below is set, and rotates only roles whose env var is provided), `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
+
+Passwords: `pgcanon bootstrap` never embeds hardcoded default passwords. When omitted, `CREATE ROLE` emits no `PASSWORD` clause (for IAM, peer, certificate, or externally provisioned credentials). Supply initial or rotated passwords exclusively via environment variables (never CLI flags): `PGCANON_MIGRATOR_PASSWORD`, `PGCANON_APP_WEB_PASSWORD`, and `PGCANON_APP_WORKER_PASSWORD`.
 
 ### `pgcanon scaffold`
 
@@ -112,7 +114,13 @@ All flags below map directly to `KernelBootstrapOptions` (`emitKernelBootstrapSq
 
 ### Single-schema `app`-only mode (verified)
 
-If you keep domain tables and kernel objects together in `app` (`--table-schema app --no-manage-public`), `public` is never altered, revoked, or granted `CREATE`.
+If you keep domain tables and kernel objects together in `app` (`--table-schema app --no-manage-public`), `public` is never altered, revoked, or granted `CREATE`. Declare the receipt table on your `Graph` so keyed transitions target `app.command_receipts`:
+
+```ts
+export const appGraph = defineGraph(tables)
+  .receipts({ table: "app.command_receipts" })
+  .policies(policies);
+```
 
 `packages/kernel/test/canary-findings.test.ts` proves exact `verifySchema(migrator, graph, { mode: "exact" })` on PostgreSQL 18.7 in a single-schema `app`-only database where both database `TEMP` and `public` `CREATE` are revoked from `migrator` (while `CREATE` is granted on `app`):
 - Scratch policy/CHECK replay cleans up completely (zero leftover `__pgcanon_dp_*` tables).
@@ -124,7 +132,7 @@ If you keep domain tables and kernel objects together in `app` (`--table-schema 
 - **Runtime roles never need `SUPERUSER` or `BYPASSRLS`.** `app_web` and `app_worker` are `LOGIN NOBYPASSRLS`; `invariant_owner`, `audit_writer`, `retention_owner`, and `purge_owner` are `NOLOGIN NOBYPASSRLS`.
 - **No `BYPASSRLS` for `search_owner` (`--no-search-bypass-rls`):** `search_owner` is created as `NOLOGIN NOBYPASSRLS`. Search functions still execute as `search_owner` with `search_path = pg_catalog, app, pg_temp`, but RLS policies remain enforced on search reads (so non-`LEAKPROOF` full-text/trigram filters cannot bypass RLS barriers via `search_owner`). Pass `allowSearchOwnerBypassRls: false` to `verifyKernelRuntimeContract` and declare `bypassRls: false` on `search_owner` in your `Graph`.
 - **No `BYPASSRLS` for `migrator`:** `bootstrap-sql.ts` emits `migrator` as `LOGIN BYPASSRLS` by default for backfill/inspection convenience. If your host forbids `BYPASSRLS` on migration roles, pre-provision `migrator` as `LOGIN NOBYPASSRLS` with `--no-create-roles` and declare `bypassRls: false` on `migrator` in your `Graph` (note `verifyKernelRuntimeContract` currently expects `migrator` with `bypassRls: true`).
-- **No `ALTER ROLE ... SET` permission (`--no-pin-role-settings`):** If role GUCs are owned by Terraform or cloud parameter groups, pass `--no-pin-role-settings` to `bootstrap` and `pinRoleSettings: false` to `verifyKernelRuntimeContract`. You must still enforce `TimeZone = 'UTC'`, `DateStyle = 'ISO, YMD'`, `IntervalStyle = 'iso_8601'`, `bytea_output = 'hex'`, `extra_float_digits = 1`, and statement/lock/transaction/idle-in-tx timeouts via your parameter group, IaC role config, or connection startup parameters.
+- **No `ALTER ROLE ... SET` permission (`--no-pin-role-settings`):** If role GUCs are owned by Terraform or cloud parameter groups, pass `--no-pin-role-settings` to `bootstrap` and `pinRoleSettings: false` to `verifyKernelRuntimeContract`. You must still enforce `TimeZone = 'UTC'`, `DateStyle = 'ISO, YMD'`, `IntervalStyle = 'iso_8601'`, `bytea_output = 'hex'`, `standard_conforming_strings = on`, `extra_float_digits = 1`, and statement/lock/transaction/idle-in-tx timeouts via your parameter group, IaC role config, or connection startup parameters.
 - **Role membership required by `bootstrap`:** Even with `--no-create-roles`, the role executing `bootstrap` SQL must be allowed to `SET ROLE` to `migrator`, `invariant_owner`, `audit_writer`, and `retention_owner` (and transfer object ownership to them) so owner-only secret tables (`_scope_secret`, `_system_audit_secret`) and `SECURITY DEFINER` helpers receive the right owners.
 
 ---

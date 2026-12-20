@@ -4,8 +4,9 @@
  * reclaiming expired `processing` leases), fenced completion (`status =
  * 'processing'` + optional claimed `attempts` fence, `delivered_at` stamped) and
  * coalescing dirty-set `dirty_rev` CAS completion (strictly updating delivery
- * status without ever writing `revColumn`, re-queueing automatically if a new
- * write incremented `dirty_rev` during render/delivery).
+ * status without ever writing `revColumn`, resetting `attempts` to `0` on
+ * `done`, and re-queueing automatically if a new write incremented `dirty_rev`
+ * during render/delivery).
  */
 
 import { assertCanonicalPgInstant, parsePgBigInt } from "./canonical-json.js";
@@ -407,6 +408,9 @@ export async function completeCoalescingItem(
 
   const setParts = [
     `${statusCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
+    ...(attemptsCol !== undefined
+      ? [`${attemptsCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN 0 ELSE ${attemptsCol} END`]
+      : []),
     ...(availCol !== undefined
       ? [
           `${availCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN ${availCol} ELSE pg_catalog.now() END`,
@@ -495,6 +499,12 @@ export async function completeQueueItem(
 ): Promise<CompleteQueueResult> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(graph, options.table, false);
+  if (tbl.lifecycle.kind === "queue" && tbl.lifecycle.mode === "coalescing") {
+    throw new PgCanonInvariantError(
+      "PGCANON_USE_COMPLETE_COALESCING",
+      `Queue table "${tbl.name}" uses mode: "coalescing"; call completeCoalescingItem(...) so revColumn CAS is enforced.`,
+    );
+  }
 
   const doneStatus = options.doneStatus ?? "delivered";
   const failedStatus = options.failedStatus ?? "failed";

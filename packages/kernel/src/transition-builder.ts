@@ -343,6 +343,44 @@ interface BuilderState {
   }) => Promise<CanEvaluationResult<string>>;
 }
 
+const BUILDER_OWNED_KEYS = [
+  "name",
+  "scopes",
+  "requiredRoles",
+  "isolation",
+  "touchesTables",
+  "inputSchema",
+  "output",
+  "onConstraint",
+  "idempotency",
+  "derivedCanAnchors",
+  "evaluateCan",
+  "tier",
+] as const;
+
+function assertNoBuilderOwnedKeys(
+  name: string,
+  tier: "sql" | "locked" | "definer",
+  spec: unknown,
+): Record<string, unknown> {
+  if (typeof spec !== "object" || spec === null || Array.isArray(spec)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_TERMINAL_SPEC",
+      `Transition "${name}".${tier}() expects a plain specification object`,
+    );
+  }
+  const rec = spec as Record<string, unknown>;
+  for (const key of BUILDER_OWNED_KEYS) {
+    if (key in rec) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNEXPECTED_TERMINAL_KEY",
+        `Transition "${name}".${tier}() does not accept builder-owned key "${key}"; configure it on the builder chain instead`,
+      );
+    }
+  }
+  return rec;
+}
+
 function buildBaseSpec(name: string, state: BuilderState) {
   if (state.scopes === undefined) {
     throw new PgCanonInvariantError(
@@ -507,25 +545,35 @@ function makeBuilder<
 
     sql(spec) {
       const base = buildBaseSpec(name, frozenState);
+      const raw = assertNoBuilderOwnedKeys(name, "sql", spec);
       return sqlTransition(graph, {
         ...base,
-        ...(spec as object),
+        ...(raw["locks"] !== undefined ? { locks: raw["locks"] } : {}),
+        execute: raw["execute"],
       } as never) as never;
     },
 
     locked(spec) {
       const base = buildBaseSpec(name, frozenState);
+      const raw = assertNoBuilderOwnedKeys(name, "locked", spec);
       return lockedTransition(graph, {
         ...base,
-        ...(spec as object),
+        locks: raw["locks"],
+        loadState: raw["loadState"],
+        decide: raw["decide"],
       } as never) as never;
     },
 
     definer(spec) {
       const base = buildBaseSpec(name, frozenState);
+      const raw = assertNoBuilderOwnedKeys(name, "definer", spec);
       return definerTransition(graph, {
         ...base,
-        ...(spec as object),
+        functionName: raw["functionName"],
+        argTypes: raw["argTypes"],
+        args: raw["args"],
+        selectColumns: raw["selectColumns"],
+        ...(raw["decodeRow"] !== undefined ? { decodeRow: raw["decodeRow"] } : {}),
       } as never) as never;
     },
   };

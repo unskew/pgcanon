@@ -7,6 +7,7 @@
  * must match the scope's tenant).
  */
 
+import { canonicalJsonStringify } from "./canonical-json.js";
 import { PgCanonInvariantError } from "./errors.js";
 import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
 import type { AnyScope } from "./scopes.js";
@@ -346,19 +347,34 @@ function buildTotalLockOrder(
   return rank;
 }
 
+export interface PlannedLockWithIndex {
+  readonly lock: LockSpec;
+  readonly originalIndex: number;
+}
+
+function canonicalLockTieKey(lock: Exclude<LockSpec, { readonly kind: "advisoryLock" }>): string {
+  if (lock.kind === "scopeLock") {
+    return canonicalJsonStringify(lock.where);
+  }
+  const encodedKeys = lock.keys.map((k) => canonicalJsonStringify(k)).sort(compareCodeUnits);
+  return canonicalJsonStringify(encodedKeys);
+}
+
 /**
- * Validates and orders locks:
+ * Validates and orders locks, returning each lock paired with its original index
+ * in `locks` so callers can map results back to declared order:
  * - Bans locking `appendOnly` / `appendOnlyWithRetention` tables (`PGCANON_APPEND_ONLY_LOCK`).
  * - Rejects declared `Graph.spec.lockOrder` inversions (`PGCANON_LOCK_ORDER_INVERSION`).
  * - Rejects counter `sourceTable` locked before its `anchorTable` (`PGCANON_ANCHOR_LOCK_ORDER`).
  * - Emits advisory locks first (sorted by key), then table locks by a single transitive
- *   graph-wide topological rank combining `lockOrder`, counter anchors, and FK edges.
+ *   graph-wide topological rank combining `lockOrder`, counter anchors, and FK edges,
+ *   breaking same-table ties deterministically by `kind` and canonical key JSON.
  */
-export function planLockOrder(
+export function planLockOrderWithIndices(
   graph: Graph,
   locks: readonly LockSpec[],
   options?: { readonly strictDeclaredOrder?: boolean },
-): readonly LockSpec[] {
+): readonly PlannedLockWithIndex[] {
   const lockOrderIndex = new Map<string, number>(
     graph.spec.lockOrder.map((name, idx) => [name, idx]),
   );
@@ -412,15 +428,53 @@ export function planLockOrder(
 
   const fkDepth = computeFkDepthMap(graph);
   const totalOrder = buildTotalLockOrder(graph, fkDepth);
-  const advisory = locks
-    .filter((l) => l.kind === "advisoryLock")
-    .sort((a, b) => compareCodeUnits(a.key, b.key));
+  const indexed: PlannedLockWithIndex[] = locks.map((lock, originalIndex) => ({
+    lock,
+    originalIndex,
+  }));
 
-  const tableLocks = locks
-    .filter((l) => l.kind !== "advisoryLock")
-    .sort((a, b) => (totalOrder.get(a.table) ?? 0) - (totalOrder.get(b.table) ?? 0));
+  const advisory = indexed
+    .filter(
+      (
+        item,
+      ): item is {
+        readonly lock: Extract<LockSpec, { readonly kind: "advisoryLock" }>;
+        readonly originalIndex: number;
+      } => item.lock.kind === "advisoryLock",
+    )
+    .sort((a, b) => compareCodeUnits(a.lock.key, b.lock.key) || a.originalIndex - b.originalIndex);
+
+  const tableLocks = indexed
+    .filter(
+      (
+        item,
+      ): item is {
+        readonly lock: Exclude<LockSpec, { readonly kind: "advisoryLock" }>;
+        readonly originalIndex: number;
+      } => item.lock.kind !== "advisoryLock",
+    )
+    .sort((a, b) => {
+      const rankDiff = (totalOrder.get(a.lock.table) ?? 0) - (totalOrder.get(b.lock.table) ?? 0);
+      if (rankDiff !== 0) return rankDiff;
+      const kindDiff = compareCodeUnits(a.lock.kind, b.lock.kind);
+      if (kindDiff !== 0) return kindDiff;
+      const keyDiff = compareCodeUnits(canonicalLockTieKey(a.lock), canonicalLockTieKey(b.lock));
+      if (keyDiff !== 0) return keyDiff;
+      return a.originalIndex - b.originalIndex;
+    });
 
   return [...advisory, ...tableLocks];
+}
+
+/**
+ * Validates and orders locks (delegating to `planLockOrderWithIndices`).
+ */
+export function planLockOrder(
+  graph: Graph,
+  locks: readonly LockSpec[],
+  options?: { readonly strictDeclaredOrder?: boolean },
+): readonly LockSpec[] {
+  return planLockOrderWithIndices(graph, locks, options).map((item) => item.lock);
 }
 
 export function compileLockStatement(

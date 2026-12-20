@@ -11,7 +11,11 @@ import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { assertValidCodec } from "./codecs.js";
 import { assertNever, PgCanonInvariantError } from "./errors.js";
 import type { AnyScope } from "./scopes.js";
-import { assertNoRawPlaceholders, assertSafeSqlFragment } from "./sql-fragment-check.js";
+import {
+  assertNoRawPlaceholders,
+  assertSafeSqlFragment,
+  stripSqlLiterals,
+} from "./sql-fragment-check.js";
 import type { Graph } from "./types/graph-types.js";
 
 const UTF8 = new TextEncoder();
@@ -100,6 +104,10 @@ export class AliasRegistry {
     }
     this.used.add(alias);
     return alias;
+  }
+
+  get names(): ReadonlySet<string> {
+    return this.used;
   }
 }
 
@@ -415,27 +423,108 @@ function formatRoleMask(valueSql: string, maskRoles: readonly string[]): string 
   return `CASE WHEN (SELECT app.actor_role()) = ANY(ARRAY[${rolesSql}]::text[]) THEN ${valueSql} ELSE NULL END`;
 }
 
-const gatedColumnCache = new WeakMap<
-  Graph,
-  readonly { readonly name: string; readonly allowedRoles: readonly string[] }[]
->();
+interface GatedColumnEntry {
+  readonly tableName: string;
+  readonly name: string;
+  readonly allowedRoles: readonly string[];
+}
 
-/** Column names whose `visibleTo` the current scope does NOT satisfy (checked against raw SQL text). */
-function unauthorizedGatedColumns(ctx: FormatContext): readonly string[] {
-  let gated = gatedColumnCache.get(ctx.graph);
+const gatedColumnCache = new WeakMap<Graph, readonly GatedColumnEntry[]>();
+
+function getGatedColumns(graph: Graph): readonly GatedColumnEntry[] {
+  let gated = gatedColumnCache.get(graph);
   if (gated === undefined) {
-    const list: { readonly name: string; readonly allowedRoles: readonly string[] }[] = [];
-    for (const tbl of Object.values(ctx.graph.tables)) {
+    const list: GatedColumnEntry[] = [];
+    for (const tbl of Object.values(graph.tables)) {
       for (const [name, def] of Object.entries(tbl.columns)) {
-        if (def.allowedRoles !== undefined) list.push({ name, allowedRoles: def.allowedRoles });
+        if (def.allowedRoles !== undefined) {
+          list.push({ tableName: tbl.name, name, allowedRoles: def.allowedRoles });
+        }
       }
     }
     gated = list;
-    gatedColumnCache.set(ctx.graph, gated);
+    gatedColumnCache.set(graph, gated);
   }
-  return gated
+  return gated;
+}
+
+/** Column names whose `visibleTo` the current scope does NOT satisfy (checked against raw SQL text). */
+function unauthorizedGatedColumns(ctx: FormatContext): readonly string[] {
+  return getGatedColumns(ctx.graph)
     .filter((g) => !isScopeAuthorizedForColumn(ctx.scope, g.allowedRoles))
     .map((g) => g.name);
+}
+
+/** Tables owning at least one `visibleTo` column unauthorized for the current scope. */
+function unauthorizedGatedTableNames(ctx: FormatContext): readonly string[] {
+  const tables = new Set<string>();
+  for (const g of getGatedColumns(ctx.graph)) {
+    if (!isScopeAuthorizedForColumn(ctx.scope, g.allowedRoles)) {
+      tables.add(g.tableName);
+    }
+  }
+  return [...tables];
+}
+
+function previousNonSpaceChar(text: string, idx: number): string | undefined {
+  for (let j = idx - 1; j >= 0; j -= 1) {
+    const ch = text[j];
+    if (ch !== undefined && !/\s/.test(ch)) return ch;
+  }
+  return undefined;
+}
+
+/**
+ * Rejects whole-row references (`to_jsonb(alias)`, `row_to_json(alias)`, `to_json(alias)`,
+ * `alias.*`, `(alias)::type`, `alias::type`, `CAST(alias AS type)`) inside `expr.sql(...)`
+ * whenever the current scope lacks authorization for any `visibleTo`-gated column in scope.
+ */
+function assertNoWholeRowGatedAlias(
+  sql: string,
+  ctx: FormatContext,
+  interpolations: readonly AnyExprNode[],
+): void {
+  const gatedTables = unauthorizedGatedTableNames(ctx);
+  if (gatedTables.length === 0) return;
+
+  const candidateSet = new Set<string>(gatedTables.map((t) => t.toLowerCase()));
+  for (const alias of ctx.aliases.names) {
+    if (SAFE_IDENT_RE.test(alias)) candidateSet.add(alias.toLowerCase());
+  }
+  for (const interp of interpolations) {
+    if (interp.kind === "col") {
+      candidateSet.add(interp.tableAlias.toLowerCase());
+      candidateSet.add(interp.tableName.toLowerCase());
+    }
+  }
+  if (candidateSet.size === 0) return;
+
+  const stripped = stripSqlLiterals(sql);
+  const reject = (detail: string): never => {
+    throw new PgCanonInvariantError(
+      "PGCANON_VISIBLE_TO_FORBIDDEN",
+      `Whole-row reference ${detail} in expr.sql(...) is forbidden under scope "${ctx.scope.kind}" because a table in scope has visibleTo-gated columns`,
+    );
+  };
+
+  for (const m of stripped.matchAll(/\b([a-z_][a-z0-9_]*)\s*\.\s*\*/gi)) {
+    if (candidateSet.has((m[1] ?? "").toLowerCase())) reject(`"${m[1]}.*"`);
+  }
+  for (const m of stripped.matchAll(
+    /\b(?:to_jsonb|to_json|row_to_json)\s*\(\s*\(*\s*([a-z_][a-z0-9_]*)\s*(?:\)|::)/gi,
+  )) {
+    if (candidateSet.has((m[1] ?? "").toLowerCase())) reject(`"${m[1]}"`);
+  }
+  for (const m of stripped.matchAll(/\(\s*([a-z_][a-z0-9_]*)\s*\)\s*::/gi)) {
+    if (candidateSet.has((m[1] ?? "").toLowerCase())) reject(`"(${m[1]})::..."`);
+  }
+  for (const m of stripped.matchAll(/\b([a-z_][a-z0-9_]*)\s*::/gi)) {
+    if (previousNonSpaceChar(stripped, m.index ?? 0) === ".") continue;
+    if (candidateSet.has((m[1] ?? "").toLowerCase())) reject(`"${m[1]}::..."`);
+  }
+  for (const m of stripped.matchAll(/\bcast\s*\(\s*\(*\s*([a-z_][a-z0-9_]*)\s+as\b/gi)) {
+    if (candidateSet.has((m[1] ?? "").toLowerCase())) reject(`"CAST(${m[1]} AS ...)"`);
+  }
 }
 
 export function formatExpr(node: AnyExprNode, ctx: FormatContext, position: ExprPosition): string {
@@ -693,6 +782,7 @@ function formatExprInner(node: AnyExprNode, ctx: FormatContext, position: ExprPo
           sql += formatExpr(interp, ctx, "predicate");
         }
       }
+      assertNoWholeRowGatedAlias(sql, ctx, node.interpolations);
       assertSafeSqlFragment(sql, {
         allowPlaceholders: true,
         gatedColumns: unauthorizedGatedColumns(ctx),

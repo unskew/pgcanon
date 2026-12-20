@@ -9,8 +9,8 @@
 
 import { canonicalJsonStringify } from "./canonical-json.js";
 import { assertValidCodec, type PgCodec } from "./codecs.js";
-import { planLockOrder } from "./compile-write.js";
-import type { PgDriver } from "./driver.js";
+import { planLockOrderWithIndices } from "./compile-write.js";
+import type { PgDriver, PgLeasedConnection } from "./driver.js";
 import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import { executeTransitionBody } from "./exec-effects.js";
 import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js";
@@ -202,6 +202,29 @@ export async function atomic(
   const isolation = resolveAtomicIsolation(transitions);
   const maxRetries = options?.maxRetries ?? 2;
   const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
+  const mixedIsolation =
+    isolation === "SERIALIZABLE" && transitions.some((t) => t.isolation !== "SERIALIZABLE");
+  if (isolation === "SERIALIZABLE" && primaryGraph !== undefined) {
+    for (const tr of transitions) {
+      for (const inv of primaryGraph.spec.invariants) {
+        if (inv.kind !== "footprint") continue;
+        const touched = inv.covers.filter((t) => tr.touchesTables.includes(t));
+        if (touched.length === 0) continue;
+        if (inv.anchor.startsWith("advisory:")) {
+          throw new PgCanonInvariantError(
+            "PGCANON_ATOMIC_ISOLATION_CONFLICT",
+            `${opName}: step "${tr.name}" touches advisory-anchored footprint "${inv.name}" (${touched.join(", ")}) under SERIALIZABLE (advisory lock wait retains a stale pre-wait snapshot)`,
+          );
+        }
+        if (mixedIsolation) {
+          throw new PgCanonInvariantError(
+            "PGCANON_ATOMIC_ISOLATION_CONFLICT",
+            `${opName}: cannot mix READ COMMITTED and SERIALIZABLE steps when step "${tr.name}" touches footprint "${inv.name}" (${touched.join(", ")})`,
+          );
+        }
+      }
+    }
+  }
   const sqlOpLabel =
     options?.operation !== undefined
       ? assertOperationLabel(options.operation)
@@ -248,7 +271,7 @@ export async function atomic(
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const conn = await driver.connect();
+    let conn: PgLeasedConnection | undefined;
     let txOpen = false;
     let commitSent = false;
     let destroyOnRelease = false;
@@ -260,19 +283,21 @@ export async function atomic(
       bodyRoundTrips += 1;
     };
     const rollbackWith = async (
+      activeConn: PgLeasedConnection,
       reason: Extract<
         TransitionRunResult<readonly unknown[], string, string>,
         { readonly status: "rejected" }
       >["reason"],
     ): Promise<TransitionRunResult<readonly unknown[], string, string>> => {
       onEnvelope();
-      await conn.query("ROLLBACK");
+      await activeConn.query("ROLLBACK");
       txOpen = false;
       return { status: "rejected", reason, metrics: { envelopeRoundTrips, bodyRoundTrips } };
     };
 
     let activeStepConstraintMap: Readonly<Record<string, string>> | undefined;
     try {
+      conn = await driver.connect();
       const plan = await prepareScopedTransaction(conn, effectiveScope, sqlOpLabel, {
         readOnly: false,
         ticket: systemTicket,
@@ -303,13 +328,17 @@ export async function atomic(
       );
       if (entry === null) {
         return await rollbackWith(
+          conn,
           commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
         );
       }
 
       for (const tr of transitions) {
         if (!actorRoleSatisfies(tr, effectiveScope.kind, entry.actorRole)) {
-          return await rollbackWith({ kind: "Forbidden" });
+          return await rollbackWith(
+            conn,
+            commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
+          );
         }
       }
 
@@ -333,12 +362,13 @@ export async function atomic(
         });
         if (lookup.kind === "contended") {
           return await rollbackWith(
+            conn,
             commitUncertain ? { kind: "CommitUnknown" } : { kind: "Contended", code: "55P03" },
           );
         }
         if (lookup.kind === "conflict") {
           commitUncertain = false;
-          return await rollbackWith({ kind: "IdempotencyConflict", key: idem.key });
+          return await rollbackWith(conn, { kind: "IdempotencyConflict", key: idem.key });
         }
         if (lookup.kind === "replay") {
           commitUncertain = false;
@@ -381,6 +411,12 @@ export async function atomic(
             : tr.spec.tier === "locked"
               ? tr.spec.locks(ctx)
               : [];
+        if (mixedIsolation && rawLocks.some((l) => l.kind === "advisoryLock")) {
+          throw new PgCanonInvariantError(
+            "PGCANON_ATOMIC_ISOLATION_CONFLICT",
+            `${opName}: cannot mix READ COMMITTED and SERIALIZABLE steps when step "${tr.name}" acquires an advisoryLock (stale pre-wait snapshot under SERIALIZABLE)`,
+          );
+        }
         // Footprint exemption only when the WHOLE composition actually runs SERIALIZABLE.
         assertCounterAnchorsLocked(
           tr as AnyTransition,
@@ -401,17 +437,16 @@ export async function atomic(
       );
       let orderedLocks: readonly LockSpec[] = [];
       if (primaryGraph !== undefined && hoistedLocks.length > 0) {
-        orderedLocks = planLockOrder(
+        const orderedPlan = planLockOrderWithIndices(
           primaryGraph,
           hoistedLocks.map((h) => h.lock),
         );
-        const orderedWithMeta = orderedLocks.map((lock) => {
-          const match = hoistedLocks.find((h) => h.lock === lock);
-          return { lock, stepIdx: match?.stepIdx ?? 0, lockIdx: match?.lockIdx ?? 0 };
-        });
+        orderedLocks = orderedPlan.map((item) => item.lock);
 
-        for (const item of orderedWithMeta) {
-          const tr = steps[item.stepIdx]?.[0];
+        for (const item of orderedPlan) {
+          const meta = hoistedLocks[item.originalIndex];
+          if (meta === undefined) continue;
+          const tr = steps[meta.stepIdx]?.[0];
           if (tr === undefined) continue;
           const res = await executeLocksOnConn(
             conn,
@@ -423,11 +458,11 @@ export async function atomic(
             options?.onTrace,
           );
           if (!res.ok) {
-            return await rollbackWith(res.reason);
+            return await rollbackWith(conn, res.reason);
           }
-          const targetArr = stepLockedRows[item.stepIdx];
+          const targetArr = stepLockedRows[meta.stepIdx];
           if (targetArr !== undefined && res.rows[0] !== undefined) {
-            targetArr[item.lockIdx] = res.rows[0];
+            targetArr[meta.lockIdx] = res.rows[0];
           }
         }
       }
@@ -454,13 +489,13 @@ export async function atomic(
             conn,
             tr as AnyTransition,
             rawLocks,
-            validScope,
+            effectiveScope,
             entry.runtimeContext,
             onBody,
             options?.onTrace,
           );
           if (!refreshed.ok) {
-            return await rollbackWith(refreshed.reason);
+            return await rollbackWith(conn, refreshed.reason);
           }
           currentLockedRows = [...refreshed.rows];
         }
@@ -478,7 +513,7 @@ export async function atomic(
         );
         activeStepConstraintMap = undefined;
         if (outcome.kind === "rejected") {
-          return await rollbackWith(outcome.reason);
+          return await rollbackWith(conn, outcome.reason);
         }
         values.push(outcome.value);
       }
@@ -507,6 +542,17 @@ export async function atomic(
         destroyOnRelease = true;
         txOpen = false;
         throw breach;
+      }
+      if (conn === undefined) {
+        if (commitUncertain) {
+          if (attempt < maxRetries) continue;
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        throw error;
       }
       if (isConnectionLossError(error)) {
         destroyOnRelease = true;
@@ -562,7 +608,8 @@ export async function atomic(
             (mapped.kind === "Contended" ||
               mapped.kind === "TimedOut" ||
               mapped.kind === "ConnectionLost" ||
-              mapped.kind === "NotFound");
+              mapped.kind === "NotFound" ||
+              mapped.kind === "Forbidden");
           return {
             status: "rejected",
             reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
@@ -572,7 +619,7 @@ export async function atomic(
       }
       throw error;
     } finally {
-      conn.release(destroyOnRelease);
+      conn?.release(destroyOnRelease);
     }
   }
 

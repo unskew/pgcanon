@@ -10,7 +10,9 @@
  */
 
 import { afterEach, describe, expect, inject, it } from "vitest";
-import { assertReadOnlySql } from "../src/compile-cte.js";
+import { assertReadOnlySql, compileCteStatement } from "../src/compile-cte.js";
+import { compileEffect, planLockOrderWithIndices } from "../src/compile-write.js";
+import { assertCounterAnchorsLocked } from "../src/exec-locks.js";
 import { mapWriteSqlState } from "../src/exec-transition-core.js";
 import {
   apply,
@@ -941,5 +943,666 @@ describe("Slice A live PG 18 regressions: H1, H3, H4", () => {
 
     const ok = await apply(db.web, strongUniqueKeyUpdate, scope, {});
     expect(ok.status).toBe("applied");
+  });
+});
+
+describe("Cycle 2 Slice 1 unit regressions", () => {
+  const scope = asTenant(TENANT_ID, USER_ID);
+
+  it("H1: rejects unawaited and escaped async effects (PGCANON_UNAWAITED_EFFECT / PGCANON_ESCAPED_TRANSACTION)", async () => {
+    let releaseQuery: (() => void) | undefined;
+    let queryStarted = false;
+    let queryCompleted = false;
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) {
+        return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
+      }
+      if (sql.includes("UPDATE public.proposals")) {
+        queryStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseQuery = resolve;
+        });
+        queryCompleted = true;
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const unawaited = sqlTransition(contractGraph, {
+      name: "c2.unawaited",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect }) => {
+        void runEffect({
+          kind: "update",
+          table: "proposals",
+          set: { title: "late" },
+          where: { id: ID_A },
+        });
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+
+    const runPromise = apply(fake.driver, unawaited, scope, {});
+    await new Promise((r) => setTimeout(r, 15));
+    expect(queryStarted).toBe(true);
+    expect(fake.queries.some((q) => q === "COMMIT" || q === "ROLLBACK")).toBe(false);
+    releaseQuery?.();
+
+    await expectAsyncInvariantCode(() => runPromise, "PGCANON_UNAWAITED_EFFECT");
+    expect(queryCompleted).toBe(true);
+    expect(fake.queries).not.toContain("COMMIT");
+    expect(fake.queries).toContain("ROLLBACK");
+
+    let escapedRunEffect:
+      | ((effect: Parameters<typeof compileEffect>[1]) => Promise<unknown>)
+      | undefined;
+    let escapedQueryCte:
+      | ((label: string, stages: [], finalSql: string) => Promise<unknown>)
+      | undefined;
+    const capture = sqlTransition(contractGraph, {
+      name: "c2.capture",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect, queryCte }) => {
+        escapedRunEffect = runEffect;
+        escapedQueryCte = queryCte;
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const okRes = await apply(fake.driver, capture, scope, {});
+    expect(okRes.status).toBe("applied");
+
+    const queriesBefore = fake.queries.length;
+    await expectAsyncInvariantCode(
+      async () =>
+        await escapedRunEffect?.({
+          kind: "update",
+          table: "proposals",
+          set: { title: "escaped" },
+          where: { id: ID_A },
+        }),
+      "PGCANON_ESCAPED_TRANSACTION",
+    );
+    await expectAsyncInvariantCode(
+      async () => await escapedQueryCte?.("escaped_cte", [], "SELECT 1"),
+      "PGCANON_ESCAPED_TRANSACTION",
+    );
+    expect(fake.queries.length).toBe(queriesBefore);
+
+    let escapedReadQuery: ((sql: string) => Promise<unknown>) | undefined;
+    const captureLocked = lockedTransition(contractGraph, {
+      name: "c2.capture_locked",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [],
+      loadState: async ({ read }) => {
+        escapedReadQuery = read.query;
+        return {};
+      },
+      decide: () => ({ kind: "notFound" }),
+    });
+    await apply(fake.driver, captureLocked, scope, {});
+    await expectAsyncInvariantCode(
+      async () => await escapedReadQuery?.("SELECT 1"),
+      "PGCANON_ESCAPED_TRANSACTION",
+    );
+  });
+
+  it("H3: preserves CommitUnknown across driver.connect() failure, 42501 Forbidden, and role mismatch after uncertain commit", async () => {
+    const keyed = sqlTransition(contractGraph, {
+      name: "c2.commit_unknown_recovery",
+      scopes: ["tenant"],
+      requiredRoles: ["owner"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      idempotency: () => ({ key: "c2-h3", canonicalInput: { id: ID_A } }),
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+
+    const makeReconnectFailDriver = () => {
+      let connIdx = 0;
+      const destroyed: boolean[] = [];
+      const driver: PgDriver = {
+        async query() {
+          return { rows: [], rowCount: 0 };
+        },
+        async connect(): Promise<PgLeasedConnection> {
+          const idx = connIdx;
+          connIdx += 1;
+          if (idx > 0) {
+            throw new Error("pool connect failed");
+          }
+          return {
+            async query<TRow>(sql: string) {
+              if (sql.includes("app.enter_tenant_user")) {
+                return {
+                  command: "SELECT",
+                  rows: [{ now_utc: NOW, actor_role: "owner" }] as unknown as readonly TRow[],
+                  rowCount: 1,
+                };
+              }
+              if (sql.includes("receipt.insert")) {
+                return {
+                  command: "INSERT",
+                  rows: [{ id: ID_B }] as unknown as readonly TRow[],
+                  rowCount: 1,
+                };
+              }
+              if (sql === "COMMIT") {
+                throw new Error("Connection terminated unexpectedly");
+              }
+              return { command: inferCommandTag(sql), rows: [], rowCount: 0 };
+            },
+            release(destroy?: boolean) {
+              destroyed.push(destroy === true);
+            },
+          };
+        },
+        async close() {},
+      };
+      return { driver, destroyed };
+    };
+
+    const singleConnFail = makeReconnectFailDriver();
+    const res1 = await apply(singleConnFail.driver, keyed, scope, {}, { maxRetries: 1 });
+    expect(res1.status === "rejected" && res1.reason).toEqual({ kind: "CommitUnknown" });
+    expect(singleConnFail.destroyed).toEqual([true]);
+
+    const atomicConnFail = makeReconnectFailDriver();
+    const res2 = await atomic(atomicConnFail.driver, scope, [[keyed as never, {}]], {
+      maxRetries: 1,
+    });
+    expect(res2.status === "rejected" && res2.reason).toEqual({ kind: "CommitUnknown" });
+    expect(atomicConnFail.destroyed).toEqual([true]);
+
+    const makeForbiddenAfterDropDriver = (mode: "42501" | "role_mismatch") =>
+      makeFakeDriver(async (sql, _params, attempt) => {
+        if (attempt === 0) {
+          if (sql.includes("app.enter_tenant_user")) {
+            return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
+          }
+          if (sql.includes("receipt.insert")) {
+            return { rows: [{ id: ID_B }], rowCount: 1 };
+          }
+          if (sql === "COMMIT") {
+            throw new Error("Connection terminated unexpectedly");
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("app.enter_tenant_user")) {
+          if (mode === "42501") {
+            throw Object.assign(
+              new Error("new row violates row-level security policy for table proposals"),
+              { code: "42501" },
+            );
+          }
+          return { rows: [{ now_utc: NOW, actor_role: "member" }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+    const single42501 = makeForbiddenAfterDropDriver("42501");
+    const r42501 = await apply(single42501.driver, keyed, scope, {}, { maxRetries: 1 });
+    expect(r42501.status === "rejected" && r42501.reason).toEqual({ kind: "CommitUnknown" });
+
+    const atomic42501 = makeForbiddenAfterDropDriver("42501");
+    const ar42501 = await atomic(atomic42501.driver, scope, [[keyed as never, {}]], {
+      maxRetries: 1,
+    });
+    expect(ar42501.status === "rejected" && ar42501.reason).toEqual({ kind: "CommitUnknown" });
+
+    const singleRole = makeForbiddenAfterDropDriver("role_mismatch");
+    const rRole = await apply(singleRole.driver, keyed, scope, {}, { maxRetries: 1 });
+    expect(rRole.status === "rejected" && rRole.reason).toEqual({ kind: "CommitUnknown" });
+
+    const atomicRole = makeForbiddenAfterDropDriver("role_mismatch");
+    const arRole = await atomic(atomicRole.driver, scope, [[keyed as never, {}]], {
+      maxRetries: 1,
+    });
+    expect(arRole.status === "rejected" && arRole.reason).toEqual({ kind: "CommitUnknown" });
+  });
+
+  it("H5/H6/M1/L2: sorts same-table scopeLocks canonically, maps lockedRows in declared order, handles reused lock refs, and refreshes step i>0 with effectiveScope", async () => {
+    const lockA = {
+      kind: "scopeLock" as const,
+      table: "proposals",
+      where: { id: ID_A },
+      selectColumns: ["id"],
+    };
+    const lockB = {
+      kind: "scopeLock" as const,
+      table: "proposals",
+      where: { id: ID_B },
+      selectColumns: ["id"],
+    };
+    const orderAB = planLockOrderWithIndices(contractGraph, [lockA, lockB]);
+    const orderBA = planLockOrderWithIndices(contractGraph, [lockB, lockA]);
+    expect(orderAB.map((x) => x.lock)).toEqual([lockA, lockB]);
+    expect(orderBA.map((x) => x.lock)).toEqual([lockA, lockB]);
+    expect(orderBA.map((x) => x.originalIndex)).toEqual([1, 0]);
+
+    // Standalone apply() returns lockedRows in declared order even when advisoryLock is hoisted first.
+    const seenApplyRows: (readonly Readonly<Record<string, string | null>>[])[] = [];
+    const orderedTr = sqlTransition(contractGraph, {
+      name: "c2.declared_lock_order",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [
+        {
+          kind: "scopeLock",
+          table: "proposals",
+          where: { id: ID_A },
+          selectColumns: ["id"],
+        },
+        { kind: "advisoryLock", key: "adv-key" },
+      ],
+      execute: async ({ lockedRows }) => {
+        seenApplyRows.push(...lockedRows);
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const fakeOrder = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) {
+        return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
+      }
+      if (sql.includes("pg_advisory_xact_lock")) {
+        return { rows: [{ pg_advisory_xact_lock: "" }], rowCount: 1 };
+      }
+      if (sql.includes("FROM public.proposals")) {
+        return { rows: [{ id: ID_A }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const applyRes = await apply(fakeOrder.driver, orderedTr, scope, {});
+    expect(applyRes.status).toBe("applied");
+    expect(seenApplyRows).toEqual([[{ id: ID_A }], [{ pg_advisory_xact_lock: "" }]]);
+
+    // Reused identical lock descriptor reference across two atomic steps + effectiveScope refresh check.
+    const sharedLock = {
+      kind: "scopeLock" as const,
+      table: "proposals",
+      where: { id: ID_A },
+      selectColumns: ["id"],
+    };
+    const capturedStepRows: unknown[] = [];
+    const entryRequiredRoles: (readonly string[] | undefined)[] = [];
+    const step0 = sqlTransition(contractGraph, {
+      name: "c2.shared_ref_0",
+      scopes: ["tenant"],
+      requiredRoles: ["owner"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [sharedLock],
+      execute: async ({ lockedRows }) => {
+        capturedStepRows.push(lockedRows);
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const step1 = sqlTransition(contractGraph, {
+      name: "c2.shared_ref_1",
+      scopes: ["tenant"],
+      requiredRoles: ["owner"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [sharedLock],
+      execute: async ({ lockedRows, scope: stepScope }) => {
+        capturedStepRows.push(lockedRows);
+        entryRequiredRoles.push(stepScope.kind === "tenant" ? stepScope.requiredRoles : undefined);
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const fakeAtomic = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user")) {
+        return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
+      }
+      if (sql.includes("FROM public.proposals")) {
+        return { rows: [{ id: ID_A }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const atomicRes = await atomic(fakeAtomic.driver, scope, [
+      [step0 as never, {}],
+      [step1 as never, {}],
+    ]);
+    expect(atomicRes.status).toBe("applied");
+    expect(capturedStepRows).toEqual([[[{ id: ID_A }]], [[{ id: ID_A }]]]);
+    expect(entryRequiredRoles).toEqual([["owner"]]);
+  });
+
+  it("H4 & L1: blocks incompatible SERIALIZABLE footprint/advisory mixing and enforces footprint under invite scope", async () => {
+    const tenants = contractGraph.tables["tenants"];
+    const exportBatches = contractGraph.tables["export_batches"];
+    const proposals = contractGraph.tables["proposals"];
+    if (tenants === undefined || exportBatches === undefined || proposals === undefined) {
+      throw new Error("Expected contractGraph tables");
+    }
+    const fpGraph = defineGraph({
+      tenants,
+      tenant_members: defineTable("tenant_members", {
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: { tenant_id: col.uuid(), user_id: col.uuid(), role: col.text() },
+        primaryKey: ["tenant_id", "user_id"],
+        grants: { app_web: { select: true, insert: true } },
+      }),
+      export_batches: exportBatches,
+      proposals,
+    }).invariants([
+      {
+        kind: "counterOnAnchor",
+        name: "owner_cnt",
+        anchorTable: "tenants",
+        counterColumn: "owner_count",
+        sourceTable: "tenant_members",
+        ownerRole: "invariant_owner",
+        triggerName: "trg_owner_cnt",
+        constraintName: "tenants_owner_pos",
+        readPredicateSql: "owner_count >= 1",
+        recomputeSql: "SELECT 1",
+      },
+      {
+        kind: "footprint",
+        name: "export_seal",
+        anchor: "advisory:pgcanon:seal:<tenant_id>",
+        covers: ["export_batches"],
+        errorCode: "busy",
+      },
+    ]);
+
+    const serFootprint = sqlTransition(fpGraph, {
+      name: "c2.ser_fp",
+      scopes: ["tenant"],
+      isolation: "SERIALIZABLE",
+      touchesTables: ["export_batches"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user")
+        ? { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    );
+    await expectAsyncInvariantCode(
+      () => atomic(fake.driver, scope, [[serFootprint as never, {}]]),
+      "PGCANON_ATOMIC_ISOLATION_CONFLICT",
+    );
+
+    const rcAdvisory = sqlTransition(fpGraph, {
+      name: "c2.rc_adv",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [{ kind: "advisoryLock", key: "some-lock" }],
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const serPlain = sqlTransition(fpGraph, {
+      name: "c2.ser_plain",
+      scopes: ["tenant"],
+      isolation: "SERIALIZABLE",
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    await expectAsyncInvariantCode(
+      () =>
+        atomic(fake.driver, scope, [
+          [rcAdvisory as never, {}],
+          [serPlain as never, {}],
+        ]),
+      "PGCANON_ATOMIC_ISOLATION_CONFLICT",
+    );
+
+    // Opus L1: invite scope exempts counterOnAnchor, NOT footprint!
+    const inviteCounter = sqlTransition(fpGraph, {
+      name: "c2.inv_counter",
+      scopes: ["invite"],
+      touchesTables: ["tenant_members"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    expect(() =>
+      assertCounterAnchorsLocked(inviteCounter as never, [], "invite", { tenantId: TENANT_ID }),
+    ).not.toThrow();
+
+    const inviteFootprint = sqlTransition(fpGraph, {
+      name: "c2.inv_fp",
+      scopes: ["invite"],
+      touchesTables: ["export_batches"],
+      output: okShape,
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    expectInvariantCode(
+      () =>
+        assertCounterAnchorsLocked(inviteFootprint as never, [], "invite", { tenantId: TENANT_ID }),
+      "PGCANON_MISSING_FOOTPRINT_ANCHOR",
+    );
+  });
+
+  it("Opus M2 & Astra M1: bans sibling CTE WAW, preserves multi-word/typmod/secondary casts, and keeps multiline literals intact", () => {
+    expectInvariantCode(
+      () =>
+        compileCteStatement(
+          contractGraph,
+          "c2.waw",
+          [
+            {
+              name: "w1",
+              writesTable: "proposals",
+              readsTables: [],
+              sql: "UPDATE public.proposals SET title = 'a' RETURNING id",
+            },
+            {
+              name: "w2",
+              writesTable: "proposals",
+              readsTables: [],
+              sql: "UPDATE public.proposals SET title = 'b' RETURNING id",
+            },
+          ],
+          "SELECT id FROM w2",
+        ),
+      "PGCANON_SIBLING_CTE_WRITE_CONFLICT",
+    );
+
+    const compiled = compileCteStatement(
+      contractGraph,
+      "c2.casts_and_literals",
+      [
+        {
+          name: "s1",
+          readsTables: [],
+          sql: "SELECT $1::double precision AS d, $2::numeric(10,2) AS n, $3::text AS u,\n'line1\nline2' AS txt,\n$$dl1\ndl2$$ AS dlr",
+          params: [
+            { value: 1.5, pgType: "double precision" },
+            { value: "12.34", pgType: "numeric(10,2)" },
+            { value: ID_A, pgType: "uuid" },
+          ],
+        },
+      ],
+      "SELECT d, n, u, txt, dlr FROM s1",
+    );
+    expect(compiled.sql).toContain("$1::double precision AS d");
+    expect(compiled.sql).toContain("$2::numeric(10,2) AS n");
+    expect(compiled.sql).toContain("($3::uuid)::text AS u");
+    expect(compiled.sql).toContain("'line1\nline2' AS txt");
+    expect(compiled.sql).toContain("$$dl1\ndl2$$ AS dlr");
+    expect(compiled.sql).toContain("  'line1\nline2' AS txt");
+  });
+
+  it("Astra M6 & Opus L3: skips StaleVersion on empty OCC update and rejects DELETE/reconcileChildren under FOR SHARE", async () => {
+    const emptyOcc = sqlTransition(contractGraph, {
+      name: "c2.empty_occ",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect }) => {
+        const rows = await runEffect({
+          kind: "update",
+          table: "proposals",
+          set: { title: undefined },
+          where: { id: ID_A },
+          expectedVersion: { column: "version", value: 1 },
+        });
+        expect(rows).toEqual([]);
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user")
+        ? { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    );
+    const res = await apply(fake.driver, emptyOcc, scope, {});
+    expect(res.status).toBe("applied");
+
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          contractGraph,
+          { kind: "delete", table: "proposal_lines", where: { id: ID_A } },
+          scope,
+          { tenantId: TENANT_ID, userId: USER_ID },
+          "c2.del_share",
+          [
+            {
+              kind: "scopeLock",
+              table: "proposal_lines",
+              where: { id: ID_A },
+              strength: "FOR SHARE",
+            },
+          ],
+        ),
+      "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+    );
+
+    expectInvariantCode(
+      () =>
+        compileEffect(
+          contractGraph,
+          {
+            kind: "reconcileChildren",
+            table: "proposal_lines",
+            parentKey: { proposal_id: ID_A },
+            idColumn: "id",
+            columns: [
+              "position",
+              "description",
+              "qty_fixed4",
+              "unit_price_minor",
+              "line_total_minor",
+            ],
+            rows: [],
+          },
+          scope,
+          { tenantId: TENANT_ID, userId: USER_ID },
+          "c2.rec_share",
+          [
+            {
+              kind: "scopeLock",
+              table: "proposal_lines",
+              where: { id: ID_A },
+              strength: "FOR SHARE",
+            },
+          ],
+        ),
+      "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+    );
+  });
+});
+
+describe("Cycle 2 Slice 1 live PG 18 regressions", () => {
+  let activeDb: Awaited<ReturnType<typeof openAntiTodoClone>> | undefined;
+
+  afterEach(async () => {
+    if (activeDb !== undefined) {
+      await activeDb.cleanup();
+      activeDb = undefined;
+    }
+  });
+
+  it("rolls back unawaited runEffect and returns declared lockedRows order in standalone apply()", async () => {
+    const db = await openAntiTodoClone("c2_s1");
+    activeDb = db;
+    const userRes = await db.migrator.query<{ readonly id: string }>(
+      "INSERT INTO public.users (email, name) VALUES ('c2s1@example.com', 'C2 S1') RETURNING id::text AS id",
+    );
+    const userId = userRes.rows[0]?.id ?? "";
+    const conn = await db.web.connect();
+    let tenantId = "";
+    try {
+      await conn.query("BEGIN");
+      await conn.query("SELECT now_utc FROM app.enter_user($1::uuid)", [userId]);
+      const tRes = await conn.query<{ readonly tenant_id: string }>(
+        "SELECT tenant_id::text AS tenant_id FROM app.create_tenant('C2 S1 Co', NULL)",
+      );
+      tenantId = tRes.rows[0]?.tenant_id ?? "";
+      await conn.query("COMMIT");
+    } catch (error) {
+      await conn.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      conn.release();
+    }
+    const pRes = await db.migrator.query<{ readonly id: string }>(
+      `INSERT INTO public.proposals (tenant_id, customer_code, title, status, version, total_minor, credited_minor, created_by)
+       VALUES ($1::uuid, 'C1', 'Original', 'draft', 1, 100, 0, $2::uuid) RETURNING id::text AS id`,
+      [tenantId, userId],
+    );
+    const proposalId = pRes.rows[0]?.id ?? "";
+    const scope = asTenant(tenantId, userId);
+
+    const unawaitedDb = sqlTransition(contractGraph, {
+      name: "c2.live_unawaited",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      execute: async ({ runEffect }) => {
+        void runEffect({
+          kind: "update",
+          table: "proposals",
+          set: { title: "ShouldRollback" },
+          where: { id: proposalId },
+        });
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    await expectAsyncInvariantCode(
+      () => apply(db.web, unawaitedDb, scope, {}),
+      "PGCANON_UNAWAITED_EFFECT",
+    );
+    const check = await db.migrator.query<{ readonly title: string }>(
+      "SELECT title FROM public.proposals WHERE id = $1::uuid",
+      [proposalId],
+    );
+    expect(check.rows[0]?.title).toBe("Original");
+
+    let observedRows: readonly (readonly Readonly<Record<string, string | null>>[])[] = [];
+    const orderedLive = sqlTransition(contractGraph, {
+      name: "c2.live_declared_locks",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      locks: () => [
+        {
+          kind: "scopeLock",
+          table: "proposals",
+          where: { id: proposalId },
+          selectColumns: ["title"],
+        },
+        { kind: "advisoryLock", key: "c2-live-adv" },
+      ],
+      execute: async ({ lockedRows }) => {
+        observedRows = lockedRows;
+        return { kind: "applied", value: { ok: true } };
+      },
+    });
+    const ok = await apply(db.web, orderedLive, scope, {});
+    expect(ok.status).toBe("applied");
+    expect(observedRows[0]?.[0]?.["title"]).toBe("Original");
+    expect(observedRows[1]?.[0]).toHaveProperty("pg_advisory_xact_lock");
   });
 });

@@ -6,6 +6,7 @@
  * codes (`0`/`1`/`2`), auto-detection fail-closed behavior, and URL redaction.
  */
 
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +15,21 @@ import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "../src/boot
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { emitCatalogGuards } from "../src/emit-guards.js";
 import { PgCanonInvariantError } from "../src/errors.js";
-import { createPgDriver, type Graph, type PgDriver } from "../src/index.js";
+import {
+  apply,
+  asSystem,
+  col,
+  createPgDriver,
+  defineGraph,
+  defineTable,
+  type Graph,
+  introspectCatalog,
+  outputShape,
+  type PgConnection,
+  type PgDriver,
+  transition,
+  verifySchema,
+} from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
 declare module "vitest" {
@@ -155,7 +170,16 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     const defaultRes = await execCli(["bootstrap"]);
     expect(defaultRes.code).toBe(0);
     expect(defaultRes.stdout).toContain("CREATE ROLE migrator");
+    expect(defaultRes.stdout).not.toContain("PASSWORD 'pgcanon_");
+    expect(defaultRes.stdout).not.toContain("PASSWORD '");
     expect(defaultRes.stdout).toContain("ALTER ROLE app_web SET TimeZone = 'UTC';");
+    expect(defaultRes.stdout).toContain("ALTER ROLE app_web SET standard_conforming_strings = on;");
+    expect(defaultRes.stdout).toContain(
+      "ALTER ROLE app_worker SET standard_conforming_strings = on;",
+    );
+    expect(defaultRes.stdout).toContain(
+      "ALTER ROLE migrator SET standard_conforming_strings = on;",
+    );
     expect(defaultRes.stdout).toContain("ALTER SCHEMA public OWNER TO migrator;");
     expect(defaultRes.stdout).toContain("REVOKE ALL ON SCHEMA public FROM PUBLIC;");
     expect(defaultRes.stdout).toContain("GRANT CREATE ON SCHEMA public TO migrator;");
@@ -307,17 +331,68 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     expect(badSchemaRes.stderr).toContain('"app"');
     expect(badSchemaRes.stderr).toContain("--table-schema");
 
-    // --schema app is accepted, and --rotate-passwords emits PASSWORD on existing roles.
-    const rotateRes = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"]);
-    expect(rotateRes.code).toBe(0);
-    expect(rotateRes.stdout).toMatch(/ELSE\s+ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD '/);
+    // --rotate-passwords without password env vars fails closed (exit code 2).
+    const rotateNoEnv = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"]);
+    expect(rotateNoEnv.code).toBe(2);
+    expect(rotateNoEnv.stderr).toContain("PGCANON_MIGRATOR_PASSWORD");
+    expect(rotateNoEnv.stderr).toContain("PGCANON_APP_WEB_PASSWORD");
+    expect(rotateNoEnv.stderr).toContain("PGCANON_APP_WORKER_PASSWORD");
 
-    // Default bootstrap omits PASSWORD on the existing-role ELSE branch (and skips no-op ALTER ROLE).
+    // emitKernelBootstrapSql({ rotatePasswords: true }) without passwords throws loudly.
+    let rotateErr: unknown;
+    try {
+      emitKernelBootstrapSql({ rotatePasswords: true });
+    } catch (err) {
+      rotateErr = err;
+    }
+    expect(rotateErr).toBeInstanceOf(PgCanonInvariantError);
+    expect((rotateErr as PgCanonInvariantError).code).toBe("PGCANON_ROTATE_REQUIRES_PASSWORDS");
+
+    // --schema app with only PGCANON_APP_WEB_PASSWORD rotates only app_web.
+    const rotateRes = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"], {
+      env: { PGCANON_APP_WEB_PASSWORD: "EnvOnlyRotatedPw!9" },
+    });
+    expect(rotateRes.code).toBe(0);
+    expect(rotateRes.stdout).toMatch(
+      /ELSE\s+ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD 'EnvOnlyRotatedPw!9';/,
+    );
+    expect(rotateRes.stdout).not.toMatch(/ALTER ROLE migrator WITH LOGIN BYPASSRLS PASSWORD '/);
+    expect(rotateRes.stdout).not.toMatch(/ALTER ROLE app_worker WITH LOGIN NOBYPASSRLS PASSWORD '/);
+
+    // Env password values are redacted from stderr errors.
+    const envLeakProbe = await execCli(["bootstrap", "--schema", "custom"], {
+      env: { PGCANON_APP_WEB_PASSWORD: "custom" },
+    });
+    expect(envLeakProbe.code).toBe(2);
+    expect(envLeakProbe.stderr).not.toContain('"custom"');
+    expect(envLeakProbe.stderr).toContain("***");
+
+    // Default bootstrap omits PASSWORD on both CREATE ROLE and the existing-role ELSE branch.
     const noRotateRes = await execCli(["bootstrap"]);
     expect(noRotateRes.code).toBe(0);
     expect(noRotateRes.stdout).toContain("ALTER ROLE app_web WITH LOGIN NOBYPASSRLS;");
-    expect(noRotateRes.stdout).not.toMatch(
-      /ELSE[\s\S]{0,200}ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD '/,
+    expect(noRotateRes.stdout).not.toContain("PASSWORD '");
+
+    // Graph.receipts() preserves configuration across builder chaining and validates identifiers.
+    const receiptGraph = defineGraph({
+      items: defineTable("items", {
+        schema: "app",
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_worker: { select: true, insert: true } },
+      }),
+    })
+      .receipts({ table: "app.command_receipts" })
+      .relations({})
+      .policies([]);
+    expect(receiptGraph.spec.receipts).toEqual({ table: "app.command_receipts" });
+    expect(() => defineGraph({}).receipts({ table: "bad table name" })).toThrow(
+      PgCanonInvariantError,
     );
 
     // emitCatalogGuards validates lockTimeout directly (not only in cli.ts).
@@ -453,13 +528,17 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       expect(roleRes.rows[0]?.rolbypassrls).toBe("false");
 
       // Password preservation: default rotatePasswords=false keeps externally managed password hash;
-      // rotatePasswords=true updates it. Rolled back so cluster-wide role password stays intact.
+      // rotatePasswords=true with only appWeb updates ONLY app_web (leaving app_worker & migrator untouched).
       await conn.query("ALTER ROLE app_web WITH PASSWORD 'external_managed_pw_1'");
-      const beforeHash = (
-        await conn.query<{ readonly rolpassword: string | null }>(
-          `SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'app_web'`,
-        )
-      ).rows[0]?.rolpassword;
+      await conn.query("ALTER ROLE app_worker WITH PASSWORD 'external_worker_pw_1'");
+      const beforeHashes = new Map(
+        (
+          await conn.query<{ readonly rolname: string; readonly rolpassword: string | null }>(
+            `SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE rolname IN ('app_web', 'app_worker', 'migrator')`,
+          )
+        ).rows.map((r) => [r.rolname, r.rolpassword]),
+      );
+      const beforeHash = beforeHashes.get("app_web");
       expect(beforeHash).toBeTruthy();
 
       const preserveSql = emitKernelBootstrapSql({
@@ -486,16 +565,355 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
         passwords: { appWeb: "rotated_pw_2" },
       });
       await conn.query(rotateSql);
-      const rotatedHash = (
-        await conn.query<{ readonly rolpassword: string | null }>(
-          `SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'app_web'`,
-        )
-      ).rows[0]?.rolpassword;
-      expect(rotatedHash).toBeTruthy();
-      expect(rotatedHash).not.toBe(beforeHash);
+      const rotatedHashes = new Map(
+        (
+          await conn.query<{ readonly rolname: string; readonly rolpassword: string | null }>(
+            `SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE rolname IN ('app_web', 'app_worker', 'migrator')`,
+          )
+        ).rows.map((r) => [r.rolname, r.rolpassword]),
+      );
+      expect(rotatedHashes.get("app_web")).toBeTruthy();
+      expect(rotatedHashes.get("app_web")).not.toBe(beforeHash);
+      expect(rotatedHashes.get("app_worker")).toBe(beforeHashes.get("app_worker"));
+      expect(rotatedHashes.get("migrator")).toBe(beforeHashes.get("migrator"));
     } finally {
       await conn.query("ROLLBACK").catch(() => {});
       conn.release();
+    }
+  });
+
+  it("runs a keyed transition and replays it via Graph.receipts({ table: 'app.command_receipts' }) in single-schema app mode", async () => {
+    await managedAdmin.query(`
+      SET ROLE migrator;
+      CREATE TABLE IF NOT EXISTS app.managed_notes (
+        tenant_id uuid NOT NULL,
+        id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+        body text NOT NULL,
+        PRIMARY KEY (tenant_id, id)
+      );
+      REVOKE ALL ON TABLE app.managed_notes FROM PUBLIC;
+      GRANT SELECT, INSERT ON TABLE app.managed_notes TO app_worker;
+      ALTER TABLE app.managed_notes ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE app.managed_notes FORCE ROW LEVEL SECURITY;
+      DROP POLICY IF EXISTS managed_notes_worker_select ON app.managed_notes;
+      DROP POLICY IF EXISTS managed_notes_worker_insert ON app.managed_notes;
+      DROP POLICY IF EXISTS managed_notes_worker_scope_ceiling ON app.managed_notes;
+      CREATE POLICY managed_notes_worker_select ON app.managed_notes
+        AS PERMISSIVE FOR SELECT TO app_worker
+        USING ((SELECT app.scope_kind()) = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven()));
+      CREATE POLICY managed_notes_worker_insert ON app.managed_notes
+        AS PERMISSIVE FOR INSERT TO app_worker
+        WITH CHECK ((SELECT app.scope_kind()) = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven()));
+      CREATE POLICY managed_notes_worker_scope_ceiling ON app.managed_notes
+        AS RESTRICTIVE FOR ALL TO app_worker
+        USING ((SELECT app.scope_kind()) = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven()))
+        WITH CHECK ((SELECT app.scope_kind()) = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven()));
+      RESET ROLE;
+    `);
+
+    const managedGraph = defineGraph({
+      managed_notes: defineTable("managed_notes", {
+        schema: "app",
+        scope: { kind: "tenant" },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          tenant_id: col.uuid(),
+          id: col.uuid().default(),
+          body: col.text(),
+        },
+        primaryKey: ["tenant_id", "id"],
+        grants: { app_worker: { select: true, insert: true } },
+      }),
+    }).receipts({ table: "app.command_receipts" });
+
+    const createNote = transition(managedGraph, "createManagedNote")
+      .input<{ readonly tenantId: string; readonly id: string; readonly body: string }>()
+      .scopes("system")
+      .touchesTables("managed_notes")
+      .output(outputShape({ noteId: col.uuid().codec }))
+      .idempotency(({ input }) => ({
+        key: `note:${input.id}`,
+        canonicalInput: input,
+      }))
+      .sql({
+        execute: async ({ input, runEffect, effects }) => {
+          await runEffect(
+            effects.insert("managed_notes", {
+              tenant_id: input.tenantId,
+              id: input.id,
+              body: input.body,
+            }),
+          );
+          return { kind: "applied" as const, value: { noteId: input.id } };
+        },
+      });
+
+    const cfg = inject("pgTestConfig");
+    const worker = createPgDriver({
+      connectionString: dbUrlFor(cfg.adminUrl, managedDbName, "app_worker", "pgcanon_app_worker"),
+      max: 2,
+    });
+    const tenantId = "01960000-0000-7000-8000-000000000901";
+    const noteId = "01960000-0000-7000-8000-000000000902";
+    try {
+      const scope = asSystem("managed-receipt-test").forTenant(
+        tenantId,
+        "verify app.command_receipts",
+      );
+      const first = await apply(worker, createNote, scope, {
+        tenantId,
+        id: noteId,
+        body: "hello app schema",
+      });
+      expect(first.status).toBe("applied");
+      if (first.status === "applied") {
+        expect(first.value).toEqual({ noteId });
+      }
+
+      const second = await apply(worker, createNote, scope, {
+        tenantId,
+        id: noteId,
+        body: "hello app schema",
+      });
+      expect(second.status).toBe("replayed");
+      if (second.status === "replayed") {
+        expect(second.value).toEqual({ noteId });
+      }
+
+      const receiptRows = await managedAdmin.query<{ readonly count: string }>(
+        `SELECT count(*)::text AS count FROM app.command_receipts WHERE tenant_id = $1::uuid`,
+        [tenantId],
+      );
+      expect(receiptRows.rows[0]?.count).toBe("1");
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it("generated emitCatalogGuards freezeAfter trigger allows legal sent -> approved while blocking payload edits in sent and terminal updates", async () => {
+    const smGraph = defineGraph({
+      sm_proposals: defineTable("sm_proposals", {
+        schema: "app",
+        scope: { kind: "global", public: true },
+        lifecycle: { kind: "mutable" },
+        columns: {
+          id: col.uuid(),
+          status: col.enum("draft", "sent", "approved"),
+          title: col.text(),
+        },
+        primaryKey: ["id"],
+        grants: { app_web: { select: true, insert: true, update: true } },
+      }),
+    }).invariants([
+      {
+        kind: "states",
+        table: "sm_proposals",
+        column: "status",
+        initial: ["draft"],
+        transitions: { draft: ["sent"], sent: ["approved"], approved: [] },
+        freezeAfter: ["sent", "approved"],
+        constraintName: "sm_proposals_state_machine",
+        triggerName: "sm_proposals_state_machine",
+      },
+    ]);
+
+    const guards = emitCatalogGuards(smGraph, { triggers: "all" });
+    const conn = await managedAdmin.connect();
+    try {
+      await conn.query("BEGIN");
+      await conn.query(`
+        CREATE TABLE app.sm_proposals (
+          id uuid PRIMARY KEY,
+          status text NOT NULL,
+          title text NOT NULL
+        );
+      `);
+      for (const batch of guards.batches) {
+        for (const stmt of batch.statements) {
+          await conn.query(stmt);
+        }
+      }
+
+      const id = "01960000-0000-7000-8000-000000000950";
+      await conn.query(
+        `INSERT INTO app.sm_proposals (id, status, title) VALUES ($1::uuid, 'draft', 'v1')`,
+        [id],
+      );
+      await conn.query(`UPDATE app.sm_proposals SET title = 'v2' WHERE id = $1::uuid`, [id]);
+      await conn.query(`UPDATE app.sm_proposals SET status = 'sent' WHERE id = $1::uuid`, [id]);
+
+      // Payload edit while in 'sent' (freezeAfter) must fail with 23514.
+      await conn.query("SAVEPOINT sp_payload_edit");
+      await expect(
+        conn.query(`UPDATE app.sm_proposals SET title = 'tampered' WHERE id = $1::uuid`, [id]),
+      ).rejects.toMatchObject({ code: "23514" });
+      await conn.query("ROLLBACK TO SAVEPOINT sp_payload_edit; RELEASE SAVEPOINT sp_payload_edit");
+
+      // Legal state-only transition sent -> approved must succeed.
+      await conn.query(`UPDATE app.sm_proposals SET status = 'approved' WHERE id = $1::uuid`, [id]);
+
+      // Illegal transition approved -> draft must fail with 23514.
+      await conn.query("SAVEPOINT sp_bad_transition");
+      await expect(
+        conn.query(`UPDATE app.sm_proposals SET status = 'draft' WHERE id = $1::uuid`, [id]),
+      ).rejects.toMatchObject({ code: "23514" });
+      await conn.query(
+        "ROLLBACK TO SAVEPOINT sp_bad_transition; RELEASE SAVEPOINT sp_bad_transition",
+      );
+
+      // Non-state update in terminal frozen state 'approved' must fail with 23514.
+      await conn.query("SAVEPOINT sp_terminal_noop");
+      await expect(
+        conn.query(`UPDATE app.sm_proposals SET status = 'approved' WHERE id = $1::uuid`, [id]),
+      ).rejects.toMatchObject({ code: "23514" });
+      await conn.query(
+        "ROLLBACK TO SAVEPOINT sp_terminal_noop; RELEASE SAVEPOINT sp_terminal_noop",
+      );
+
+      await conn.query("ROLLBACK");
+    } finally {
+      await conn.query("ROLLBACK").catch(() => {});
+      conn.release();
+    }
+  });
+
+  it("verifySchema source catches zero-constraint tables, dropped defaults, neutered RLS helpers, bodySha256 drift, and invalid declared unique indexes in compatible mode", async () => {
+    const enterWorkerSnap = await introspectCatalog(
+      managedAdmin,
+      defineGraph({}).roles([
+        { name: "migrator", login: true, bypassRls: true },
+        { name: "app_web", login: true, bypassRls: false },
+        { name: "app_worker", login: true, bypassRls: false },
+        { name: "invariant_owner", login: false, bypassRls: false },
+        { name: "audit_writer", login: false, bypassRls: false },
+        { name: "retention_owner", login: false, bypassRls: false },
+        { name: "purge_owner", login: false, bypassRls: false },
+        { name: "search_owner", login: false, bypassRls: true },
+      ]),
+    );
+    const enterWorkerFn = enterWorkerSnap.functions.find(
+      (f) => f.schema === "app" && f.name === "enter_worker",
+    );
+    expect(enterWorkerFn).toBeDefined();
+    const enterWorkerHash = createHash("sha256")
+      .update((enterWorkerFn?.source ?? "").trim().replaceAll(/\s+/g, " "), "utf8")
+      .digest("hex");
+
+    const buildProbeGraph = (hash: string) =>
+      defineGraph({
+        v_probe: defineTable("v_probe", {
+          schema: "app",
+          scope: { kind: "global", public: true },
+          lifecycle: { kind: "mutable" },
+          columns: {
+            id: col.uuid().default(),
+            code: col.text(),
+          },
+          primaryKey: ["id"],
+          grants: { app_web: { select: true } },
+          indexes: [{ name: "v_probe_code_uq", columns: ["code"], unique: true }],
+        }),
+      }).functions([
+        {
+          schema: "app",
+          name: "enter_worker",
+          argTypes: ["text"],
+          owner: "migrator",
+          securityDefiner: false,
+          searchPath: ["pg_catalog", "app", "pg_temp"],
+          executeRoles: ["app_worker"],
+          bodySha256: hash,
+        },
+      ]);
+
+    const probeGraph = buildProbeGraph(enterWorkerHash);
+    const conn = await managedAdmin.connect();
+    try {
+      await conn.query("BEGIN");
+      await conn.query(`
+        CREATE TABLE app.v_probe (
+          id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+          code text NOT NULL
+        );
+        CREATE UNIQUE INDEX v_probe_code_uq ON app.v_probe (code);
+      `);
+      // Drop ALL constraints (0 constraints left on table), drop DEFAULT, neuter web_scope_proven.
+      await conn.query(`
+        ALTER TABLE app.v_probe DROP CONSTRAINT v_probe_pkey;
+        ALTER TABLE app.v_probe ALTER COLUMN id DROP NOT NULL;
+        ALTER TABLE app.v_probe ALTER COLUMN code DROP NOT NULL;
+        ALTER TABLE app.v_probe ALTER COLUMN id DROP DEFAULT;
+        CREATE OR REPLACE FUNCTION app.web_scope_proven() RETURNS boolean
+          LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, app, pg_temp
+          AS $$ SELECT true; $$;
+      `);
+      const report = await verifySchema(conn as PgConnection, probeGraph, { mode: "exact" });
+      expect(report.ok).toBe(false);
+      expect(
+        report.errors.some((e) => e.code === "PRIMARY_KEY_DRIFT" && e.object === "table:v_probe"),
+      ).toBe(true);
+      expect(
+        report.errors.some(
+          (e) => e.code === "MISSING_NOT_NULL" && e.object === "column:v_probe.code",
+        ),
+      ).toBe(true);
+      expect(
+        report.errors.some(
+          (e) => e.code === "MISSING_COLUMN_DEFAULT" && e.object === "column:v_probe.id",
+        ),
+      ).toBe(true);
+      expect(
+        report.errors.some(
+          (e) =>
+            e.code === "RLS_HELPER_BODY_NEUTERED" &&
+            e.category === "security" &&
+            e.object === "function:app.web_scope_proven()",
+        ),
+      ).toBe(true);
+      expect(report.errors.filter((e) => e.code === "FUNCTION_BODY_DRIFT")).toHaveLength(0);
+
+      const badHashReport = await verifySchema(
+        conn as PgConnection,
+        buildProbeGraph("0".repeat(64)),
+        { mode: "exact" },
+      );
+      expect(
+        badHashReport.errors.some(
+          (e) =>
+            e.code === "FUNCTION_BODY_DRIFT" &&
+            e.category === "security" &&
+            e.object === "function:app.enter_worker(text)",
+        ),
+      ).toBe(true);
+      await conn.query("ROLLBACK");
+    } finally {
+      await conn.query("ROLLBACK").catch(() => {});
+      conn.release();
+    }
+
+    // Invalid/unready declared UNIQUE index fails with severity='error' even in compatible mode.
+    try {
+      await managedAdmin.query(`
+        CREATE TABLE app.v_probe (
+          id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+          code text NOT NULL
+        );
+        INSERT INTO app.v_probe (code) VALUES ('DUP'), ('DUP');
+      `);
+      await expect(
+        managedAdmin.query(
+          `CREATE UNIQUE INDEX CONCURRENTLY v_probe_code_uq ON app.v_probe (code)`,
+        ),
+      ).rejects.toThrow();
+      const compat = await verifySchema(managedAdmin, probeGraph, { mode: "compatible" });
+      expect(compat.ok).toBe(false);
+      expect(
+        compat.errors.some(
+          (e) => e.code === "INVALID_INDEX" && e.object === "index:v_probe.v_probe_code_uq",
+        ),
+      ).toBe(true);
+    } finally {
+      await managedAdmin.query(`DROP TABLE IF EXISTS app.v_probe`).catch(() => {});
     }
   });
 

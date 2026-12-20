@@ -21,6 +21,7 @@ import {
   codecs,
   col,
   completeCoalescingItem,
+  completeQueueItem,
   createPgDriver,
   defineGraph,
   defineProjection,
@@ -1486,6 +1487,65 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       expectedAttempts: 2,
     });
     expect(duplicateDone).toMatchObject({ found: false, requeued: false });
+  });
+
+  it("rejects completeQueueItem on coalescing queues and resets attempts on done so re-dirtying never dead-letters under maxAttempts", async () => {
+    const workerScope = asSystem("tile-worker");
+
+    await expect(
+      completeQueueItem(worker, worldGraph, {
+        table: "region_dirty_outbox",
+        scope: workerScope,
+        key: { rx: 0, ry: 0 },
+        outcome: "delivered",
+        expectedAttempts: 1,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isPgCanonInvariantError(err) && err.code === "PGCANON_USE_COMPLETE_COALESCING",
+    );
+
+    // Completing (0, 0) in the previous test reset attempts back to 0.
+    const afterPrevDone = await admin.query<{ readonly attempts: string }>(
+      `SELECT attempts::text AS attempts FROM public.region_dirty_outbox WHERE rx = 0 AND ry = 0`,
+    );
+    expect(afterPrevDone.rows[0]?.attempts).toBe("0");
+
+    // Re-dirty, claim with maxAttempts: 2, and complete 3 separate times.
+    for (let cycle = 1; cycle <= 3; cycle += 1) {
+      await admin.query(
+        `UPDATE public.region_dirty_outbox
+            SET status = 'pending',
+                dirty_rev = dirty_rev + 1,
+                available_at = pg_catalog.now() - interval '5 seconds'
+          WHERE rx = 0 AND ry = 0`,
+      );
+      const claimed = await claimQueueBatch(worker, worldGraph, {
+        table: "region_dirty_outbox",
+        scope: workerScope,
+        limit: 5,
+        leaseSeconds: 60,
+        maxAttempts: 2,
+      });
+      expect(claimed.items).toHaveLength(1);
+      const item = claimed.items[0];
+      expect(item?.["attempts"]).toBe(1);
+      const claimedRev = item?.["dirty_rev"] as bigint;
+
+      const done = await completeCoalescingItem(worker, worldGraph, {
+        table: "region_dirty_outbox",
+        scope: workerScope,
+        key: { rx: 0, ry: 0 },
+        claimedRev,
+        expectedAttempts: 1,
+      });
+      expect(done).toMatchObject({ found: true, statusAfter: "done", requeued: false });
+
+      const dbRow = await admin.query<{ readonly attempts: string; readonly status: string }>(
+        `SELECT status, attempts::text AS attempts FROM public.region_dirty_outbox WHERE rx = 0 AND ry = 0`,
+      );
+      expect(dbRow.rows[0]).toEqual({ status: "done", attempts: "0" });
+    }
   });
 
   it("rotates scope secrets via app.rotate_scope_secrets() and keeps enter_guest/enter_actor working", async () => {

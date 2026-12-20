@@ -858,7 +858,14 @@ export function compileCteStatementWithAnalysis(
           `CTE "${stage.name}" cannot use RETURNING on sink table "${writeTbl.name}"`,
         );
       }
-      if (!writtenByStageIdx.has(writeTbl.name)) {
+      const existingWriter = writtenByStageIdx.get(writeTbl.name);
+      if (existingWriter !== undefined && existingWriter.idx < i) {
+        throw new PgCanonInvariantError(
+          "PGCANON_SIBLING_CTE_WRITE_CONFLICT",
+          `Sibling CTE "${stage.name}" writes table "${writeTbl.name}" already written by earlier CTE "${existingWriter.stageName}" in the same statement`,
+        );
+      }
+      if (existingWriter === undefined) {
         writtenByStageIdx.set(writeTbl.name, { stageName: stage.name, idx: i });
       }
     }
@@ -941,6 +948,19 @@ export function compileCteStatementWithAnalysis(
   }
 
   const params = new ParamCollector();
+  const normalizePgTypeCast = (raw: string): string =>
+    raw
+      .toLowerCase()
+      .replaceAll(/\s+/g, " ")
+      .replaceAll(/\s*\(\s*/g, "(")
+      .replaceAll(/\s*,\s*/g, ",")
+      .replaceAll(/\s*\)\s*/g, ")")
+      .replaceAll(/\s*\[\s*\]/g, "[]")
+      .trim();
+
+  const PG_CAST_SUFFIX_RE =
+    /(?<![A-Za-z0-9_$])\$(\d+)(?:::((?:double\s+precision|character\s+varying|bit\s+varying|timestamp\s+with(?:out)?\s+time\s+zone|time\s+with(?:out)?\s+time\s+zone|[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\])*))?/gi;
+
   const renumberPlaceholders = (
     sql: string,
     stageLabel: string,
@@ -950,30 +970,32 @@ export function compileCteStatementWithAnalysis(
       readonly sensitive?: boolean;
     }[],
   ): string => {
-    const mapping = (stageParams ?? []).map((p) =>
-      params.add(p.value, p.pgType, p.sensitive === true),
-    );
+    const mapping = (stageParams ?? []).map((p) => ({
+      mapped: params.add(p.value, p.pgType, p.sensitive === true),
+      normalizedType: normalizePgTypeCast(p.pgType),
+    }));
     return mapSqlCodeSegments(sql, (code) =>
-      code.replaceAll(
-        /(?<![A-Za-z0-9_$])\$(\d+)(?:::[a-z0-9_.[\]]+)?/gi,
-        (_match, numStr: string) => {
-          const idx = Number.parseInt(numStr, 10) - 1;
-          const mapped = mapping[idx];
-          if (mapped === undefined) {
-            throw new PgCanonInvariantError(
-              "PGCANON_CTE_PLACEHOLDER_OUT_OF_RANGE",
-              `Placeholder $${numStr} in CTE "${stageLabel}" is out of range for ${mapping.length} declared parameter(s)`,
-            );
-          }
-          return mapped;
-        },
-      ),
+      code.replaceAll(PG_CAST_SUFFIX_RE, (_match, numStr: string, rawCast: string | undefined) => {
+        const idx = Number.parseInt(numStr, 10) - 1;
+        const entry = mapping[idx];
+        if (entry === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_CTE_PLACEHOLDER_OUT_OF_RANGE",
+            `Placeholder $${numStr} in CTE "${stageLabel}" is out of range for ${mapping.length} declared parameter(s)`,
+          );
+        }
+        if (rawCast === undefined || normalizePgTypeCast(rawCast) === entry.normalizedType) {
+          return entry.mapped;
+        }
+        return `(${entry.mapped})::${rawCast}`;
+      }),
     );
   };
 
   const renderedStages = stages.map((s) => {
-    const body = renumberPlaceholders(s.sql, `${label}.${s.name}`, s.params);
-    return `${s.name} AS (\n  ${body.trim().replaceAll("\n", "\n  ")}\n)`;
+    const body = renumberPlaceholders(s.sql, `${label}.${s.name}`, s.params).trim();
+    const indented = mapSqlCodeSegments(body, (code) => code.replaceAll("\n", "\n  "));
+    return `${s.name} AS (\n  ${indented}\n)`;
   });
   const renderedFinal = renumberPlaceholders(finalSelectSql, `${label}.final`, finalParams);
 

@@ -8,6 +8,7 @@
  * function hygiene (pinned trusted `search_path`, undeclared definers).
  */
 
+import { createHash } from "node:crypto";
 import { graphRoleSets } from "./catalog-introspect.js";
 import { type CatalogSnapshot, qualifiedName } from "./catalog-types.js";
 import type { AnyTableDef, Graph, RoleTableGrant } from "./types/graph-types.js";
@@ -349,6 +350,104 @@ export function checkRolesAndPrivileges(
   }
 }
 
+/** Strips SQL line/block comments, single-quoted literals, and dollar-quoted literals. */
+export function stripSqlCommentsAndStrings(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "-" && source[i + 1] === "-") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      i = close === -1 ? source.length : close + 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < source.length) {
+        if (source[j] === "'" && source[j + 1] === "'") {
+          j += 2;
+          continue;
+        }
+        if (source[j] === "'") {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += "''";
+      i = j;
+      continue;
+    }
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i));
+      if (m !== null) {
+        const tag = m[0];
+        const close = source.indexOf(tag, i + tag.length);
+        i = close === -1 ? source.length : close + tag.length;
+        out += "''";
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Computes lowercase hex SHA-256 over a whitespace-normalized SQL function body (`prosrc`). */
+export function functionBodySha256(source: string): string {
+  const normalized = source.trim().replaceAll(/\s+/g, " ");
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+const RLS_PROOF_HELPERS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["web_scope_proven", ["current_setting", "_web_scope_mac"]],
+  ["system_entry_proven", ["current_setting", "_system_audit_mac"]],
+]);
+const RLS_SETTING_ACCESSORS: ReadonlySet<string> = new Set([
+  "scope_kind",
+  "current_tenant_id",
+  "current_user_id",
+  "current_actor_id",
+  "actor_role",
+  "invite_id",
+  "share_proposal_id",
+  "system_actor",
+  "system_audit_id",
+]);
+const RLS_ENTRY_HELPERS: ReadonlySet<string> = new Set([
+  "enter_tenant_user",
+  "enter_user",
+  "enter_actor",
+  "enter_guest",
+  "enter_invitation",
+  "enter_share_token",
+  "enter_worker",
+]);
+
+function rlsHelperBodyProblem(fnName: string, source: string): string | null {
+  const stripped = stripSqlCommentsAndStrings(source);
+  const requiredProof = RLS_PROOF_HELPERS.get(fnName);
+  if (requiredProof !== undefined) {
+    const missing = requiredProof.filter((tok) => !new RegExp(`\\b${tok}\\b`, "i").test(stripped));
+    return missing.length > 0 ? `missing required reference(s): ${missing.join(", ")}` : null;
+  }
+  if (RLS_SETTING_ACCESSORS.has(fnName) && !/\bcurrent_setting\b/i.test(stripped)) {
+    return "missing required reference to current_setting";
+  }
+  if (RLS_ENTRY_HELPERS.has(fnName) && !/\bset_config\b/i.test(stripped)) {
+    return "missing required reference to set_config";
+  }
+  return null;
+}
+
 export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyDiagnostic[]): void {
   const definerOwners = allowedDefinerOwners(graph);
   const liveRoles = new Map(snap.roles.map((r) => [r.name, r]));
@@ -356,10 +455,24 @@ export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyD
     graph.spec.functions.map((f) => `${f.schema}.${f.name}(${f.argTypes.join(", ")})`),
   );
 
-  // Global sweep over every non-system schema: zero PUBLIC EXECUTE, trusted pinned search_path,
-  // allow-listed definer owners, and no undeclared definer reachable by a runtime role.
+  // Global sweep over every non-system schema: zero PUBLIC EXECUTE, RLS helper body integrity,
+  // trusted pinned search_path, allow-listed definer owners, and no undeclared definer reachable
+  // by a runtime role.
   for (const fn of snap.functions) {
     const sig = `${fn.schema}.${fn.name}(${fn.identityArgs})`;
+    if (fn.schema === "app") {
+      const helperProblem = rlsHelperBodyProblem(fn.name, fn.source);
+      if (helperProblem !== null) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "RLS_HELPER_BODY_NEUTERED",
+          object: `function:${sig}`,
+          message: `Critical RLS helper function ${sig} appears neutered (${helperProblem})`,
+          remediationSql: `-- Re-apply kernel bootstrap or migration defining ${sig}`,
+        });
+      }
+    }
     if (fn.publicExecute) {
       out.push({
         severity: "error",
@@ -460,6 +573,20 @@ export function checkFunctions(snap: CatalogSnapshot, graph: Graph, out: VerifyD
         message: `Function ${sig} SECURITY ${spec.securityDefiner ? "DEFINER" : "INVOKER"} expected, got SECURITY ${live.securityDefiner ? "DEFINER" : "INVOKER"}`,
         remediationSql: `ALTER FUNCTION ${sig} SECURITY ${spec.securityDefiner ? "DEFINER" : "INVOKER"};`,
       });
+    }
+    if (spec.bodySha256 !== undefined) {
+      const actualHash = functionBodySha256(live.source);
+      const expectedHash = spec.bodySha256.toLowerCase();
+      if (actualHash !== expectedHash) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "FUNCTION_BODY_DRIFT",
+          object: `function:${sig}`,
+          message: `Function ${sig} body SHA-256 drifted (expected ${expectedHash}, got ${actualHash})`,
+          remediationSql: `-- Re-apply migration defining ${sig} matching declared bodySha256`,
+        });
+      }
     }
     for (const runtimeRole of snap.runtimeRoles) {
       const shouldExec = spec.executeRoles.includes(runtimeRole);

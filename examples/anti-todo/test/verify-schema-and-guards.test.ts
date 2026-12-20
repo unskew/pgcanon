@@ -18,9 +18,11 @@
  *    while still failing security regressions.
  */
 
+import { createHash } from "node:crypto";
 import type { PgConnection, VerifySchemaReport } from "@pgcanon/kernel";
 import {
   codecs,
+  defineGraph,
   emitCatalogGuards,
   introspectCatalog,
   reconcileCounters,
@@ -453,7 +455,84 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       "security",
     );
 
-    // 35. Reference catalog CHECK comparison catches drifted expression even without inline Graph expression!
+    // 35. Zero-constraint live table still runs PK and NOT NULL verification (Opus H2).
+    const zeroConReport = await expectPlantedViolation(
+      db,
+      `ALTER TABLE public.webhook_events DROP CONSTRAINT webhook_events_pkey;
+       ALTER TABLE public.webhook_events DROP CONSTRAINT webhook_events_provider_event_unique;
+       ALTER TABLE public.webhook_events DROP CONSTRAINT webhook_events_provider_nonempty;
+       ALTER TABLE public.webhook_events DROP CONSTRAINT webhook_events_event_id_nonempty;
+       ALTER TABLE public.webhook_events ALTER COLUMN id DROP NOT NULL;
+       ALTER TABLE public.webhook_events ALTER COLUMN provider DROP NOT NULL;
+       ALTER TABLE public.webhook_events ALTER COLUMN event_id DROP NOT NULL;
+       ALTER TABLE public.webhook_events ALTER COLUMN payload_json DROP NOT NULL;
+       ALTER TABLE public.webhook_events ALTER COLUMN received_at DROP NOT NULL;`,
+      "PRIMARY_KEY_DRIFT",
+      "security",
+    );
+    expect(
+      zeroConReport.errors.some(
+        (e) => e.code === "MISSING_NOT_NULL" && e.object === "column:webhook_events.provider",
+      ),
+    ).toBe(true);
+
+    // 36. Dropped column DEFAULT on declared .default() column is caught (MISSING_COLUMN_DEFAULT).
+    await expectPlantedViolation(
+      db,
+      "ALTER TABLE public.proposals ALTER COLUMN status DROP DEFAULT;",
+      "MISSING_COLUMN_DEFAULT",
+      "integrity",
+    );
+
+    // 37. Neutered app.web_scope_proven() replaced with SELECT true is caught (RLS_HELPER_BODY_NEUTERED).
+    await expectPlantedViolation(
+      db,
+      `CREATE OR REPLACE FUNCTION app.web_scope_proven() RETURNS boolean
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, app, pg_temp
+         AS $$ SELECT true; $$;`,
+      "RLS_HELPER_BODY_NEUTERED",
+      "security",
+    );
+
+    // 38. FunctionSpec.bodySha256 passes on match and fails with FUNCTION_BODY_DRIFT on mismatch.
+    const baseSnap = await introspectCatalog(db.admin, antiTodoGraph);
+    const enterWorkerFn = baseSnap.functions.find(
+      (f) => f.schema === "app" && f.name === "enter_worker",
+    );
+    expect(enterWorkerFn).toBeDefined();
+    const matchingHash = createHash("sha256")
+      .update((enterWorkerFn?.source ?? "").trim().replaceAll(/\s+/g, " "), "utf8")
+      .digest("hex");
+    const makeHashGraph = (hash: string) =>
+      defineGraph(antiTodoGraph.tables)
+        .relations(antiTodoGraph.spec.relations)
+        .invariants(antiTodoGraph.spec.invariants)
+        .roles(antiTodoGraph.spec.roles)
+        .views(antiTodoGraph.spec.views)
+        .policies(antiTodoGraph.spec.policies)
+        .functions(
+          antiTodoGraph.spec.functions.map((f) =>
+            f.schema === "app" && f.name === "enter_worker" ? { ...f, bodySha256: hash } : f,
+          ),
+        );
+    const okHashReport = await verifySchema(db.admin, makeHashGraph(matchingHash), {
+      mode: "exact",
+    });
+    expect(okHashReport.errors.filter((e) => e.code === "FUNCTION_BODY_DRIFT")).toHaveLength(0);
+    const badHashReport = await verifySchema(db.admin, makeHashGraph("0".repeat(64)), {
+      mode: "exact",
+    });
+    expect(badHashReport.ok).toBe(false);
+    expect(
+      badHashReport.errors.some(
+        (e) =>
+          e.code === "FUNCTION_BODY_DRIFT" &&
+          e.category === "security" &&
+          e.object === "function:app.enter_worker(text)",
+      ),
+    ).toBe(true);
+
+    // 39. Reference catalog CHECK comparison catches drifted expression even without inline Graph expression!
     const refCatalog = await introspectCatalog(db.admin, antiTodoGraph);
     const refConn = await db.admin.connect();
     try {
@@ -522,6 +601,57 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     } finally {
       conn.release();
     }
+
+    // Invalid/unready DECLARED UNIQUE index must fail with severity='error' even in compatible mode!
+    const uId = "01960000-0000-7000-8000-000000000301";
+    const tId = "01960000-0000-7000-8000-000000000302";
+    const a1 = "01960000-0000-7000-8000-000000000303";
+    const a2 = "01960000-0000-7000-8000-000000000304";
+    const seedConn = await db.admin.connect();
+    try {
+      await seedConn.query("BEGIN");
+      await seedConn.query("SET CONSTRAINTS public.tenants_last_owner DEFERRED");
+      await seedConn.query(
+        `INSERT INTO public.users (id, email, name) VALUES ($1::uuid, 'uqidx@example.com', 'UqIdx');`,
+        [uId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.tenants (id, name, created_by) VALUES ($1::uuid, 'UqIdx Co', $2::uuid);`,
+        [tId, uId],
+      );
+      await seedConn.query(
+        `INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner');`,
+        [tId, uId],
+      );
+      await seedConn.query(`DROP INDEX public.ledger_accounts_active_code_unique;`);
+      await seedConn.query(
+        `INSERT INTO public.ledger_accounts (tenant_id, id, code, name, type, currency) VALUES
+           ($1::uuid, $2::uuid, 'CASH', 'Cash 1', 'asset', 'USD'),
+           ($1::uuid, $3::uuid, 'CASH', 'Cash 2', 'asset', 'USD');`,
+        [tId, a1, a2],
+      );
+      await seedConn.query("COMMIT");
+    } catch (err) {
+      await seedConn.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      seedConn.release();
+    }
+    await expect(
+      db.admin.query(
+        `CREATE UNIQUE INDEX CONCURRENTLY ledger_accounts_active_code_unique
+           ON public.ledger_accounts (tenant_id, code) WHERE archived_at IS NULL;`,
+      ),
+    ).rejects.toThrow();
+    const compatDeclaredUq = await verifySchema(db.admin, antiTodoGraph, { mode: "compatible" });
+    expect(compatDeclaredUq.ok).toBe(false);
+    expect(
+      compatDeclaredUq.errors.some(
+        (e) =>
+          e.code === "INVALID_INDEX" &&
+          e.object === "index:ledger_accounts.ledger_accounts_active_code_unique",
+      ),
+    ).toBe(true);
   });
 
   it("supports rolling-deploy mode='compatible' for safe expand migrations while still failing security regressions", async () => {

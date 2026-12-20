@@ -11,6 +11,7 @@ import {
   assertDiscriminatingWhere,
   assertLockStrengthCoversUpdate,
   buildTenantWhereForTable,
+  deriveLockStrength,
   encodeColValue,
   formatReturningSelectList,
   getTableOrThrow,
@@ -51,8 +52,30 @@ export {
   compareCodeUnits,
   compileLockStatement,
   deriveLockStrength,
+  type PlannedLockWithIndex,
   planLockOrder,
+  planLockOrderWithIndices,
 } from "./compile-locks.js";
+
+function assertHeldLockNotShare(
+  tbl: AnyTableDef,
+  heldLocks: readonly LockSpec[],
+  op: "DELETE" | "reconcileChildren",
+): void {
+  for (const lock of heldLocks) {
+    if (lock.kind === "advisoryLock" || lock.table !== tbl.name) continue;
+    const held =
+      lock.kind === "scopeLock"
+        ? (lock.strength ?? deriveLockStrength(tbl, "update"))
+        : lock.strength;
+    if (held === "FOR SHARE") {
+      throw new PgCanonInvariantError(
+        "PGCANON_LOCK_STRENGTH_TOO_WEAK",
+        `${op} on "${tbl.name}" requires stronger than FOR SHARE (share-to-exclusive upgrade deadlock risk)`,
+      );
+    }
+  }
+}
 
 function assertNotCounterColumns(
   graph: Graph,
@@ -313,9 +336,13 @@ function compileDelete(
   scope: AnyScope,
   runtimeCtx: ScopeRuntimeContext,
   operation: string,
+  heldLocks?: readonly LockSpec[],
 ): CompiledSqlQuery {
   const tbl = getTableOrThrow(graph, effect.table);
   assertMutationAllowed(graph, tbl, "delete", scope);
+  if (heldLocks !== undefined) {
+    assertHeldLockNotShare(tbl, heldLocks, "DELETE");
+  }
 
   const params = new ParamCollector();
   const fullWhere = buildTenantWhereForTable(tbl, effect.where, scope, runtimeCtx);
@@ -363,11 +390,14 @@ export function compileEffect(
     case "update":
       return compileUpdate(graph, effect, scope, runtimeCtx, operation, heldLocks);
     case "delete":
-      return [compileDelete(graph, effect, scope, runtimeCtx, operation)];
+      return [compileDelete(graph, effect, scope, runtimeCtx, operation, heldLocks)];
     case "reconcileChildren":
-      return compileReconcileChildren(graph, effect, scope, runtimeCtx, operation, (tbl) =>
-        assertMutationAllowed(graph, tbl, "reconcile", scope, effect.columns),
-      );
+      return compileReconcileChildren(graph, effect, scope, runtimeCtx, operation, (tbl) => {
+        assertMutationAllowed(graph, tbl, "reconcile", scope, effect.columns);
+        if (heldLocks !== undefined) {
+          assertHeldLockNotShare(tbl, heldLocks, "reconcileChildren");
+        }
+      });
     default:
       return assertNever(effect);
   }

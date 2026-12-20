@@ -21,6 +21,7 @@ import type {
   GraphTables,
   IndexContractSpec,
   PolicyDef,
+  ReceiptStoreSpec,
   RoleName,
   RoleSpec,
   TableDef,
@@ -428,6 +429,21 @@ export function validateGraph(graph: Graph): void {
     }
     seenLockOrder.add(tblName);
   }
+  if (graph.spec.receipts !== undefined) {
+    const { table, uniqueConstraint } = graph.spec.receipts;
+    if (table !== undefined && !/^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/.test(table)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_RECEIPT_STORE",
+        `Graph receipts.table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
+      );
+    }
+    if (uniqueConstraint !== undefined && !/^[a-z_][a-z0-9_]{0,62}$/.test(uniqueConstraint)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_RECEIPT_STORE",
+        `Graph receipts.uniqueConstraint must be a lower-case identifier, got ${JSON.stringify(uniqueConstraint)}`,
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +462,7 @@ export interface GraphBuilder<
   functions(functions: readonly FunctionSpec[]): GraphBuilder<TTables, TInvariants>;
   views(views: readonly ViewSpec[]): GraphBuilder<TTables, TInvariants>;
   lockOrder(tables: readonly string[]): GraphBuilder<TTables, TInvariants>;
+  receipts(spec: ReceiptStoreSpec): GraphBuilder<TTables, TInvariants>;
 }
 
 function collectTriggerConstraints(tables: GraphTables): readonly {
@@ -534,6 +551,14 @@ function makeGraphBuilder<
         spec: Object.freeze({
           ...state.spec,
           lockOrder: Object.freeze([...tables]),
+        }),
+      }),
+    receipts: (receipts: ReceiptStoreSpec) =>
+      makeGraphBuilder({
+        ...state,
+        spec: Object.freeze({
+          ...state.spec,
+          receipts: Object.freeze({ ...receipts }),
         }),
       }),
   });

@@ -66,7 +66,7 @@ export function assertCounterAnchorsLocked(
   runtime: ScopeRuntimeContext,
   effectiveIsolation: TransitionIsolation = transition.isolation,
 ): void {
-  if (transition.tier === "definer" || scopeKind === "invite") return;
+  if (transition.tier === "definer") return;
   const rowLocks = locks.filter(
     (l): l is Exclude<LockSpec, { readonly kind: "advisoryLock" }> => l.kind !== "advisoryLock",
   );
@@ -77,6 +77,7 @@ export function assertCounterAnchorsLocked(
 
   for (const inv of transition.graph.spec.invariants) {
     if (inv.kind === "counterOnAnchor") {
+      if (scopeKind === "invite") continue;
       if (!touches.has(inv.sourceTable)) continue;
       const anchorLocks = rowLocks.filter((l) => l.table === inv.anchorTable);
       if (anchorLocks.length === 0) {

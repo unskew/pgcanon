@@ -65,30 +65,76 @@ export async function executeTransitionBody<
   // Even if author code swallows it, the body can never report `applied`.
   let poison: { readonly error: unknown } | undefined;
   let staleRejection: TransitionFailure<TGuard, TConstraint> | undefined;
+  // In-flight tracking: prevents COMMIT/ROLLBACK from racing unawaited async ops
+  // and rejects executor calls captured and invoked after the body callback exits.
+  let inFlight = 0;
+  const pendingOps = new Set<Promise<unknown>>();
+  let bodyFinished = false;
+
+  const trackOp = <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    if (bodyFinished) {
+      return Promise.reject(
+        new PgCanonInvariantError(
+          "PGCANON_ESCAPED_TRANSACTION",
+          `Transition "${transition.name}" invoked ${label} after its callback already returned`,
+        ),
+      );
+    }
+    inFlight += 1;
+    let inner: Promise<T>;
+    try {
+      inner = fn();
+    } catch (syncError) {
+      inFlight -= 1;
+      return Promise.reject(syncError);
+    }
+    const op = inner.finally(() => {
+      inFlight -= 1;
+      pendingOps.delete(op);
+    });
+    pendingOps.add(op);
+    void op.catch(() => {});
+    return op;
+  };
+
   const tracked: PgConnection = {
-    async query<TRow = Record<string, unknown>>(
+    query<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
     ): Promise<PgQueryResult<TRow>> {
-      if (poison !== undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_POISONED_TRANSACTION",
-          `Transition "${transition.name}" issued SQL after a failed statement aborted the transaction`,
-          { cause: poison.error },
-        );
-      }
-      try {
-        return await conn.query<TRow>(sql, params);
-      } catch (error) {
-        poison = { error };
-        throw error;
-      }
+      return trackOp("tracked.query", async () => {
+        if (poison !== undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_POISONED_TRANSACTION",
+            `Transition "${transition.name}" issued SQL after a failed statement aborted the transaction`,
+            { cause: poison.error },
+          );
+        }
+        try {
+          return await conn.query<TRow>(sql, params);
+        } catch (error) {
+          poison = { error };
+          throw error;
+        }
+      });
     },
   };
 
-  const finish = (
+  const finish = async (
     outcome: BodyOutcome<TValue, TGuard, TConstraint>,
-  ): BodyOutcome<TValue, TGuard, TConstraint> => {
+  ): Promise<BodyOutcome<TValue, TGuard, TConstraint>> => {
+    bodyFinished = true;
+    if (inFlight > 0) {
+      const remaining = inFlight;
+      await Promise.allSettled([...pendingOps]);
+      const err = new PgCanonInvariantError(
+        "PGCANON_UNAWAITED_EFFECT",
+        `Transition "${transition.name}" returned while ${remaining} async effect(s) were still in flight`,
+        poison !== undefined ? { cause: poison.error } : undefined,
+      );
+      if (poison === undefined) poison = { error: err };
+      throw err;
+    }
     if (poison !== undefined) throw poison.error;
     if (staleRejection !== undefined) return { kind: "rejected", reason: staleRejection };
     return outcome;
@@ -128,92 +174,100 @@ export async function executeTransitionBody<
     return { kind: "StaleVersion", expected, current: Number.isFinite(current) ? current : -1 };
   };
 
-  const runEffect = async (
+  const runEffect = (
     effect: EffectNode,
-  ): Promise<readonly Readonly<Record<string, string | null>>[]> => {
-    assertTouchDeclared(anyTransition, effect.table, `runEffect(${effect.kind})`);
-    const queries = compileEffect(
-      transition.graph,
-      effect,
-      txCtx.scope,
-      txCtx.runtime,
-      transition.name,
-      heldLocks,
-    );
-    const expectedUpdateCount =
-      effect.kind === "reconcileChildren" ? effect.rows.filter((r) => r.id !== null).length : 0;
-    let lastRows: readonly Readonly<Record<string, string | null>>[] = [];
-    let lastRowCount: number | null = null;
-    for (const q of queries) {
-      onTrace?.({
-        operation: transition.name,
-        label: q.label,
-        sql: q.sql,
-        redactedParams: q.redactedParams,
-        phase: "body",
-      });
-      onBodyQuery();
-      const res = await tracked.query<Readonly<Record<string, string | null>>>(q.sql, q.params);
-      if (effect.kind === "reconcileChildren" && expectedUpdateCount > 0) {
-        const mode = effect.mode ?? "three-step";
-        if (mode === "merge" && q.label.includes(".reconcile_merge.")) {
-          const updatedCount = res.rows.filter((r) => r["merge_action"] === "UPDATE").length;
-          if (updatedCount !== expectedUpdateCount) {
-            const err = new PgCanonInvariantError(
-              "PGCANON_RECONCILE_UNKNOWN_ID",
-              `reconcileChildren (merge) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
-            );
-            poison = { error: err };
-            throw err;
-          }
-        } else if (mode === "three-step" && q.label.includes(".reconcile_3step.update.")) {
-          const updatedCount = res.rowCount ?? res.rows.length;
-          if (updatedCount !== expectedUpdateCount) {
-            const err = new PgCanonInvariantError(
-              "PGCANON_RECONCILE_UNKNOWN_ID",
-              `reconcileChildren (three-step) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
-            );
-            poison = { error: err };
-            throw err;
+  ): Promise<readonly Readonly<Record<string, string | null>>[]> =>
+    trackOp(`runEffect(${effect.kind})`, async () => {
+      assertTouchDeclared(anyTransition, effect.table, `runEffect(${effect.kind})`);
+      const queries = compileEffect(
+        transition.graph,
+        effect,
+        txCtx.scope,
+        txCtx.runtime,
+        transition.name,
+        heldLocks,
+      );
+      if (queries.length === 0) {
+        return [];
+      }
+      const expectedUpdateCount =
+        effect.kind === "reconcileChildren" ? effect.rows.filter((r) => r.id !== null).length : 0;
+      let lastRows: readonly Readonly<Record<string, string | null>>[] = [];
+      let lastRowCount: number | null = null;
+      for (const q of queries) {
+        onTrace?.({
+          operation: transition.name,
+          label: q.label,
+          sql: q.sql,
+          redactedParams: q.redactedParams,
+          phase: "body",
+        });
+        onBodyQuery();
+        const res = await tracked.query<Readonly<Record<string, string | null>>>(q.sql, q.params);
+        if (effect.kind === "reconcileChildren" && expectedUpdateCount > 0) {
+          const mode = effect.mode ?? "three-step";
+          if (mode === "merge" && q.label.includes(".reconcile_merge.")) {
+            const updatedCount = res.rows.filter((r) => r["merge_action"] === "UPDATE").length;
+            if (updatedCount !== expectedUpdateCount) {
+              const err = new PgCanonInvariantError(
+                "PGCANON_RECONCILE_UNKNOWN_ID",
+                `reconcileChildren (merge) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
+              );
+              poison = { error: err };
+              throw err;
+            }
+          } else if (mode === "three-step" && q.label.includes(".reconcile_3step.update.")) {
+            const updatedCount = res.rowCount ?? res.rows.length;
+            if (updatedCount !== expectedUpdateCount) {
+              const err = new PgCanonInvariantError(
+                "PGCANON_RECONCILE_UNKNOWN_ID",
+                `reconcileChildren (three-step) on "${effect.table}" expected ${expectedUpdateCount} matched UPDATE row(s), got ${updatedCount}`,
+              );
+              poison = { error: err };
+              throw err;
+            }
           }
         }
+        lastRows = res.rows;
+        lastRowCount = res.rowCount;
       }
-      lastRows = res.rows;
-      lastRowCount = res.rowCount;
-    }
-    if (
-      effect.kind === "update" &&
-      effect.expectedVersion !== undefined &&
-      (lastRowCount ?? lastRows.length) === 0
-    ) {
-      staleRejection = await lookupStale(effect, effect.expectedVersion.value);
-      throw new PgCanonInvariantError(
-        "PGCANON_STALE_VERSION",
-        `OCC update on "${effect.table}" matched zero rows at expected ${effect.expectedVersion.column} = ${effect.expectedVersion.value}`,
-      );
-    }
-    return lastRows;
-  };
+      if (
+        effect.kind === "update" &&
+        effect.expectedVersion !== undefined &&
+        (lastRowCount ?? lastRows.length) === 0
+      ) {
+        staleRejection = await lookupStale(effect, effect.expectedVersion.value);
+        throw new PgCanonInvariantError(
+          "PGCANON_STALE_VERSION",
+          `OCC update on "${effect.table}" matched zero rows at expected ${effect.expectedVersion.column} = ${effect.expectedVersion.value}`,
+        );
+      }
+      return lastRows;
+    });
 
   const effects = createEffectBuilders(transition.graph);
 
   const readExec: CanReadExecutor = {
-    async query<TRow = Readonly<Record<string, string | null>>>(
+    query<TRow = Readonly<Record<string, string | null>>>(
       sql: string,
       params?: readonly unknown[],
     ): Promise<readonly TRow[]> {
-      assertReadOnlySql(transition.graph, sql, `${transition.name}.read.query`);
-      onBodyQuery();
-      const res = await tracked.query<TRow>(sql, params);
-      return res.rows;
+      return trackOp("read.query", async () => {
+        assertReadOnlySql(transition.graph, sql, `${transition.name}.read.query`);
+        onBodyQuery();
+        const res = await tracked.query<TRow>(sql, params);
+        return res.rows;
+      });
     },
-    async readProjection(projection, params, opts) {
-      return await runProjectionOnConn(tracked, projection, txCtx.scope, params, {
-        strategy: opts?.strategy,
-        runtimeContext: txCtx.runtime,
-        snapshotIsolated: effectiveIsolation === "SERIALIZABLE",
-        onBodyQuery,
-        onTrace,
+    readProjection(projection, params, opts) {
+      return trackOp("read.readProjection", async () => {
+        return await runProjectionOnConn(tracked, projection, txCtx.scope, params, {
+          strategy: opts?.strategy,
+          runtimeContext: txCtx.runtime,
+          snapshotIsolated: effectiveIsolation === "SERIALIZABLE",
+          onBodyQuery,
+          onTrace,
+        });
       });
     },
   };
@@ -223,8 +277,20 @@ export async function executeTransitionBody<
     body: () => Promise<BodyOutcome<TValue, TGuard, TConstraint>>,
   ): Promise<BodyOutcome<TValue, TGuard, TConstraint>> => {
     try {
-      return finish(await body());
+      return await finish(await body());
     } catch (error) {
+      bodyFinished = true;
+      if (inFlight > 0) {
+        const remaining = inFlight;
+        await Promise.allSettled([...pendingOps]);
+        const err = new PgCanonInvariantError(
+          "PGCANON_UNAWAITED_EFFECT",
+          `Transition "${transition.name}" exited while ${remaining} async effect(s) were still in flight`,
+          { cause: error },
+        );
+        if (poison === undefined) poison = { error: err };
+        throw err;
+      }
       if (poison !== undefined) throw poison.error;
       // A zero-row OCC update (signalled as PGCANON_STALE_VERSION) is a typed rejection,
       // even if author code caught the signal and threw something else.
@@ -235,7 +301,7 @@ export async function executeTransitionBody<
 
   const spec = transition.spec;
   if (spec.tier === "sql") {
-    const queryCte = async (
+    const queryCte = (
       label: string,
       stages: readonly CteStageSpec[],
       finalSelectSql: string,
@@ -244,45 +310,46 @@ export async function executeTransitionBody<
         readonly pgType: string;
         readonly sensitive?: boolean;
       }[],
-    ): Promise<readonly Readonly<Record<string, string | null>>[]> => {
-      for (const stage of stages) {
-        if (stage.writesTable !== undefined) {
-          assertTouchDeclared(anyTransition, stage.writesTable, `queryCte stage "${stage.name}"`);
+    ): Promise<readonly Readonly<Record<string, string | null>>[]> =>
+      trackOp(`queryCte(${label})`, async () => {
+        for (const stage of stages) {
+          if (stage.writesTable !== undefined) {
+            assertTouchDeclared(anyTransition, stage.writesTable, `queryCte stage "${stage.name}"`);
+          }
         }
-      }
-      const compiled = compileCteStatementWithAnalysis(
-        transition.graph,
-        label,
-        stages,
-        finalSelectSql,
-        finalParams,
-      );
-      for (const writtenTable of compiled.writtenTables) {
-        assertTouchDeclared(anyTransition, writtenTable, `queryCte("${label}")`);
-      }
-      if (compiled.writtenTables.length > 0 && heldLocks !== undefined) {
-        assertCounterAnchorsLocked(
-          { ...anyTransition, touchesTables: compiled.writtenTables },
-          heldLocks,
-          txCtx.scope.kind,
-          txCtx.runtime,
-          effectiveIsolation,
+        const compiled = compileCteStatementWithAnalysis(
+          transition.graph,
+          label,
+          stages,
+          finalSelectSql,
+          finalParams,
         );
-      }
-      onTrace?.({
-        operation: transition.name,
-        label: compiled.label,
-        sql: compiled.sql,
-        redactedParams: compiled.redactedParams,
-        phase: "body",
+        for (const writtenTable of compiled.writtenTables) {
+          assertTouchDeclared(anyTransition, writtenTable, `queryCte("${label}")`);
+        }
+        if (compiled.writtenTables.length > 0 && heldLocks !== undefined) {
+          assertCounterAnchorsLocked(
+            { ...anyTransition, touchesTables: compiled.writtenTables },
+            heldLocks,
+            txCtx.scope.kind,
+            txCtx.runtime,
+            effectiveIsolation,
+          );
+        }
+        onTrace?.({
+          operation: transition.name,
+          label: compiled.label,
+          sql: compiled.sql,
+          redactedParams: compiled.redactedParams,
+          phase: "body",
+        });
+        onBodyQuery();
+        const res = await tracked.query<Readonly<Record<string, string | null>>>(
+          compiled.sql,
+          compiled.params,
+        );
+        return res.rows;
       });
-      onBodyQuery();
-      const res = await tracked.query<Readonly<Record<string, string | null>>>(
-        compiled.sql,
-        compiled.params,
-      );
-      return res.rows;
-    };
 
     return await guard(async () => {
       const result = await spec.execute({

@@ -16,7 +16,7 @@ import {
 } from "./compile-projection-lateral.js";
 import { PgCanonInvariantError } from "./errors.js";
 import { evaluateStructurally, expr, makeTableRefs } from "./expr.js";
-import { AliasRegistry } from "./format-sql.js";
+import { AliasRegistry, assertOperationLabel } from "./format-sql.js";
 import { decodeShapeFromWire, encodeShapeToWire } from "./projection-decode.js";
 import { planJoins, resolveOneJoins, resolveRelation } from "./projection-joins.js";
 import { resolveRuntimeContext } from "./projection-scope.js";
@@ -384,6 +384,7 @@ export function defineProjection<
   TCard,
   TScopes
 > {
+  assertOperationLabel(spec.name);
   const rootTable = graph.tables[spec.from];
   if (rootTable === undefined) {
     throw new PgCanonInvariantError(

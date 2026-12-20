@@ -248,15 +248,27 @@ function checkDeclaredTablesAndColumns(
           message: `Declared column ${tbl.name}.${colName} does not exist`,
           remediationSql: `-- Add missing column ${colName} to ${key}`,
         });
-      } else if (!pgTypeMatches(colDef.codec.pgType, liveCol.pgType)) {
-        out.push({
-          severity: "error",
-          category: "integrity",
-          code: "COLUMN_TYPE_MISMATCH",
-          object: `column:${tbl.name}.${colName}`,
-          message: `Column ${tbl.name}.${colName} type expected "${colDef.codec.pgType}", got "${liveCol.pgType}"`,
-          remediationSql: `ALTER TABLE ${key} ALTER COLUMN ${colName} TYPE ${colDef.codec.pgType};`,
-        });
+      } else {
+        if (!pgTypeMatches(colDef.codec.pgType, liveCol.pgType)) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "COLUMN_TYPE_MISMATCH",
+            object: `column:${tbl.name}.${colName}`,
+            message: `Column ${tbl.name}.${colName} type expected "${colDef.codec.pgType}", got "${liveCol.pgType}"`,
+            remediationSql: `ALTER TABLE ${key} ALTER COLUMN ${colName} TYPE ${colDef.codec.pgType};`,
+          });
+        }
+        if (colDef.hasDefault && !colDef.isGenerated && !liveCol.hasDefault && !liveCol.generated) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "MISSING_COLUMN_DEFAULT",
+            object: `column:${tbl.name}.${colName}`,
+            message: `Column ${tbl.name}.${colName} declares .default() in Graph but has no DEFAULT in database`,
+            remediationSql: `ALTER TABLE ${key} ALTER COLUMN ${colName} SET DEFAULT <expr>;`,
+          });
+        }
       }
     }
 

@@ -15,6 +15,7 @@ import { emitCatalogGuards } from "../src/emit-guards.js";
 import { isPgCanonInvariantError } from "../src/errors.js";
 import { claimQueueBatch, completeQueueItem } from "../src/exec-queues.js";
 import { run } from "../src/exec-read.js";
+import { explain } from "../src/explain.js";
 import { expr } from "../src/expr.js";
 import { col, defineGraph, defineTable } from "../src/graph.js";
 import { defineProjection } from "../src/projection.js";
@@ -81,6 +82,7 @@ const extTables = {
       proposal_id: col.uuid(),
       label: col.text(),
       position: col.integer(),
+      margin_notes: col.text().nullable().visibleTo(["tenant:owner", "tenant:member"]),
     },
     primaryKey: ["tenant_id", "id"],
     grants: { app_web: { select: true } },
@@ -93,6 +95,32 @@ const extTables = {
         onDelete: "CASCADE",
       },
     ],
+  }),
+  key_parents: defineTable("key_parents", {
+    schema: "app",
+    scope: { kind: "tenant" },
+    lifecycle: { kind: "mutable" },
+    columns: {
+      tenant_id: col.uuid(),
+      id: col.uuid().default(),
+      name: col.text(),
+      join_key: col.text().nullable(),
+    },
+    primaryKey: ["tenant_id", "id"],
+    grants: { app_web: { select: true } },
+  }),
+  key_children: defineTable("key_children", {
+    schema: "app",
+    scope: { kind: "tenant" },
+    lifecycle: { kind: "mutable" },
+    columns: {
+      tenant_id: col.uuid(),
+      id: col.uuid().default(),
+      join_key: col.text().nullable(),
+      label: col.text(),
+    },
+    primaryKey: ["tenant_id", "id"],
+    grants: { app_web: { select: true } },
   }),
   delivery_queue: defineTable("delivery_queue", {
     schema: "app",
@@ -210,6 +238,15 @@ const extGraph = defineGraph(extTables)
         toColumns: ["tenant_id", "proposal_id"],
       },
     },
+    key_parents: {
+      children: {
+        kind: "many",
+        fromTable: "key_parents",
+        fromColumns: ["tenant_id", "join_key"],
+        toTable: "key_children",
+        toColumns: ["tenant_id", "join_key"],
+      },
+    },
   })
   .roles(extRoles)
   .functions([
@@ -304,6 +341,40 @@ const extGraph = defineGraph(extTables)
       using: "(tenant_id = (pg_catalog.current_setting('app.tenant_id', true))::uuid)",
     },
     {
+      table: "key_parents",
+      name: "key_parents_web_scope_ceiling",
+      permissive: false,
+      command: "SELECT",
+      roles: ["app_web"],
+      using:
+        "(app.web_scope_proven() AND (pg_catalog.current_setting('app.scope_kind', true) = 'tenant'))",
+    },
+    {
+      table: "key_parents",
+      name: "key_parents_web_select",
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_web"],
+      using: "(tenant_id = (pg_catalog.current_setting('app.tenant_id', true))::uuid)",
+    },
+    {
+      table: "key_children",
+      name: "key_children_web_scope_ceiling",
+      permissive: false,
+      command: "SELECT",
+      roles: ["app_web"],
+      using:
+        "(app.web_scope_proven() AND (pg_catalog.current_setting('app.scope_kind', true) = 'tenant'))",
+    },
+    {
+      table: "key_children",
+      name: "key_children_web_select",
+      permissive: true,
+      command: "SELECT",
+      roles: ["app_web"],
+      using: "(tenant_id = (pg_catalog.current_setting('app.tenant_id', true))::uuid)",
+    },
+    {
       table: "delivery_queue",
       name: "delivery_queue_worker_scope_ceiling",
       permissive: false,
@@ -381,11 +452,30 @@ CREATE TABLE app.proposal_lines (
   proposal_id uuid NOT NULL,
   label text NOT NULL,
   position integer NOT NULL,
+  margin_notes text,
   PRIMARY KEY (tenant_id, id),
   CONSTRAINT proposal_lines_proposal_fk
     FOREIGN KEY (tenant_id, proposal_id) REFERENCES app.proposals (tenant_id, id) ON DELETE CASCADE
 );
 ALTER TABLE app.proposal_lines OWNER TO migrator;
+
+CREATE TABLE app.key_parents (
+  tenant_id uuid NOT NULL,
+  id uuid NOT NULL DEFAULT uuidv7(),
+  name text NOT NULL,
+  join_key text,
+  PRIMARY KEY (tenant_id, id)
+);
+ALTER TABLE app.key_parents OWNER TO migrator;
+
+CREATE TABLE app.key_children (
+  tenant_id uuid NOT NULL,
+  id uuid NOT NULL DEFAULT uuidv7(),
+  join_key text,
+  label text NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+ALTER TABLE app.key_children OWNER TO migrator;
 
 CREATE TABLE app.delivery_queue (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -1122,6 +1212,343 @@ describe("Slice 2 — Pure golden SQL, codecs, sensitivity, and fail-closed AST"
     );
     expect(matches?.length).toBeGreaterThanOrEqual(5);
   });
+
+  it("propagates SQL nullability through Binary, Unary, Logic, lit(null), and scalarSubquery", () => {
+    const nullabilityProj = defineProjection(extGraph, {
+      name: "ext.nullability_propagation",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 5,
+      select: ({ cols }) => ({
+        eqNonNull: expr.eq(cols.title, "x"),
+        eqNullCol: expr.eq(cols.secret_note, "x"),
+        eqNullLit: expr.eq(cols.title, null),
+        eqExprLitNonNull: expr.eq(cols.title, expr.lit("x", codecs.text)),
+        eqExprLitNull: expr.eq(cols.title, expr.lit(null, codecs.text)),
+        neqNullCol: expr.neq(cols.secret_note, "x"),
+        ltNullCol: expr.lt(cols.secret_note, "z"),
+        lteNullCol: expr.lte(cols.secret_note, "z"),
+        gtNullCol: expr.gt(cols.secret_note, "a"),
+        gteNullCol: expr.gte(cols.secret_note, "a"),
+        isNullFlag: expr.isNull(cols.secret_note),
+        isNotNullFlag: expr.isNotNull(cols.secret_note),
+        notNonNull: expr.not(expr.isNull(cols.secret_note)),
+        notNullable: expr.not(expr.eq(cols.secret_note, "x")),
+        andNonNull: expr.and(expr.eq(cols.title, "a"), expr.gt(cols.amount_minor, 0n)),
+        andNullable: expr.and(expr.eq(cols.title, "a"), expr.eq(cols.secret_note, "x")),
+        orNonNull: expr.or(expr.eq(cols.title, "a"), expr.gt(cols.amount_minor, 0n)),
+        orNullable: expr.or(expr.eq(cols.title, "a"), expr.eq(cols.secret_note, "x")),
+        litNonNull: expr.lit("abc", codecs.text),
+        litNull: expr.lit(null, codecs.text),
+        subDefaultNullable: expr.scalarSubquery({
+          table: extGraph.tables.proposal_lines,
+          alias: "pl_sub1",
+          codec: codecs.integer,
+          select: (sc) => sc.position,
+          where: (sc) => expr.eq(sc.proposal_id, cols.id),
+        }),
+        subExplicitNonNull: expr.scalarSubquery({
+          table: extGraph.tables.proposal_lines,
+          alias: "pl_sub2",
+          codec: codecs.countNumber,
+          nullable: false,
+          select: () => expr.count({ as: "number" }),
+          where: (sc) => expr.eq(sc.proposal_id, cols.id),
+        }),
+      }),
+    });
+
+    type NullRow = ReturnType<typeof nullabilityProj.fromWire>[number];
+    expectTypeOf<NullRow["eqNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["eqNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["eqNullLit"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["eqExprLitNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["eqExprLitNull"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["neqNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["ltNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["lteNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["gtNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["gteNullCol"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["isNullFlag"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["isNotNullFlag"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["notNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["notNullable"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["andNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["andNullable"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["orNonNull"]>().toEqualTypeOf<boolean>();
+    expectTypeOf<NullRow["orNullable"]>().toEqualTypeOf<boolean | null>();
+    expectTypeOf<NullRow["litNonNull"]>().toEqualTypeOf<string>();
+    expectTypeOf<NullRow["litNull"]>().toEqualTypeOf<string | null>();
+    expectTypeOf<NullRow["subDefaultNullable"]>().toEqualTypeOf<number | null>();
+    expectTypeOf<NullRow["subExplicitNonNull"]>().toEqualTypeOf<number>();
+
+    const titleCol = {
+      kind: "col" as const,
+      tableAlias: "p",
+      tableName: "proposals",
+      columnName: "title",
+      codec: codecs.text,
+      nullable: false,
+    };
+    const noteCol = {
+      kind: "col" as const,
+      tableAlias: "p",
+      tableName: "proposals",
+      columnName: "secret_note",
+      codec: codecs.text,
+      nullable: true,
+    };
+    expect(expr.eq(titleCol, "x").nullable).toBe(false);
+    expect(expr.eq(noteCol, "x").nullable).toBe(true);
+    expect(expr.eq(titleCol, null).nullable).toBe(true);
+    expect(expr.lit("x", codecs.text).nullable).toBe(false);
+    expect(expr.lit(null, codecs.text).nullable).toBe(true);
+    expect(expr.isNull(noteCol).nullable).toBe(false);
+    expect(expr.isNotNull(noteCol).nullable).toBe(false);
+    expect(expr.not(expr.isNull(noteCol)).nullable).toBe(false);
+    expect(expr.not(expr.eq(noteCol, "x")).nullable).toBe(true);
+    expect(expr.and(expr.eq(titleCol, "a"), expr.eq(noteCol, "x")).nullable).toBe(true);
+    expect(expr.or(expr.eq(titleCol, "a"), expr.eq(noteCol, "x")).nullable).toBe(true);
+    expect(
+      expr.scalarSubquery({
+        table: extGraph.tables.proposal_lines,
+        alias: "pl_rt1",
+        codec: codecs.integer,
+        select: (sc) => sc.position,
+        where: (sc) => expr.eq(sc.proposal_id, titleCol),
+      }).nullable,
+    ).toBe(true);
+    expect(
+      expr.scalarSubquery({
+        table: extGraph.tables.proposal_lines,
+        alias: "pl_rt2",
+        codec: codecs.countNumber,
+        nullable: false,
+        select: () => expr.count({ as: "number" }),
+        where: (sc) => expr.eq(sc.proposal_id, titleCol),
+      }).nullable,
+    ).toBe(false);
+  });
+
+  it("distinguishes null vs empty-string join keys and rejects reserved __pgcanon_pk_ aliases in batched stitching", () => {
+    const keyProj = defineProjection(extGraph, {
+      name: "ext.batched_null_vs_empty_key",
+      from: "key_parents",
+      alias: "kp",
+      cardinality: "many",
+      strategy: "batched",
+      scopes: ["tenant"],
+      limit: 10,
+      orderBy: ({ cols }) => [expr.asc(cols.name)],
+      select: ({ cols, many }) => ({
+        name: cols.name,
+        joinKey: cols.join_key,
+        children: many("children", {
+          table: extGraph.tables.key_children,
+          alias: "kc",
+          orderBy: ({ cols: cc }) => [expr.asc(cc.label)],
+          select: ({ cols: cc }) => ({ label: cc.label }),
+        }),
+      }),
+    });
+
+    const plan = keyProj.compile(tenantScope, {}, { strategy: "batched" });
+    expect(plan.strategy).toBe("batched");
+    if (plan.strategy === "batched") {
+      // Null join key must not match empty-string children (and null FK children never attach).
+      const stitched = plan.stitch(
+        [
+          { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: null, name: "null-parent", joinKey: null },
+          { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: "", name: "empty-parent", joinKey: "" },
+          {
+            __pgcanon_pk_0: TENANT_ID,
+            __pgcanon_pk_1: "alpha",
+            name: "alpha-parent",
+            joinKey: "alpha",
+          },
+        ],
+        {
+          children: [
+            { __pgcanon_fk_0: TENANT_ID, __pgcanon_fk_1: null, label: "null-child" },
+            { __pgcanon_fk_0: TENANT_ID, __pgcanon_fk_1: "", label: "empty-child" },
+            { __pgcanon_fk_0: TENANT_ID, __pgcanon_fk_1: "alpha", label: "alpha-child" },
+          ],
+        },
+      );
+      expect(stitched).toEqual([
+        { name: "null-parent", joinKey: null, children: [] },
+        { name: "empty-parent", joinKey: "", children: [{ label: "empty-child" }] },
+        { name: "alpha-parent", joinKey: "alpha", children: [{ label: "alpha-child" }] },
+      ]);
+
+      // Child query binds "" and "alpha" while skipping null.
+      const childQ = plan.branches[0]?.buildChildQuery([
+        { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: null },
+        { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: "" },
+        { __pgcanon_pk_0: TENANT_ID, __pgcanon_pk_1: "alpha" },
+      ]);
+      expect(childQ?.params).toEqual([TENANT_ID, ["", "alpha"]]);
+    }
+
+    const reservedRoot = defineProjection(extGraph, {
+      name: "ext.reserved_pk_root",
+      from: "key_parents",
+      alias: "kp",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 5,
+      select: ({ cols }) => ({ __pgcanon_pk_0: cols.id }),
+    });
+    expectInvariantCode(
+      () => reservedRoot.compile(tenantScope, {}, { strategy: "batched" }),
+      "PGCANON_RESERVED_ALIAS",
+    );
+
+    const reservedChild = defineProjection(extGraph, {
+      name: "ext.reserved_pk_child",
+      from: "key_parents",
+      alias: "kp",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 5,
+      select: ({ cols, many }) => ({
+        id: cols.id,
+        children: many("children", {
+          table: extGraph.tables.key_children,
+          alias: "kc",
+          select: ({ cols: cc }) => ({ __pgcanon_pk_1: cc.label }),
+        }),
+      }),
+    });
+    expectInvariantCode(
+      () => reservedChild.compile(tenantScope, {}, { strategy: "batched" }),
+      "PGCANON_RESERVED_ALIAS",
+    );
+  });
+
+  it("validates projection names and explain() labels, and blocks whole-row expr.sql visibleTo leaks", async () => {
+    // 1. Invalid projection names rejected in defineProjection.
+    expectInvariantCode(
+      () =>
+        defineProjection(extGraph, {
+          name: "bad name */ DROP TABLE proposals; --",
+          from: "proposals",
+          alias: "p",
+          cardinality: "one",
+          scopes: ["tenant"],
+          select: ({ cols }) => ({ id: cols.id }),
+        }),
+      "PGCANON_INVALID_OPERATION_NAME",
+    );
+
+    // 2. Forged projection name rejected by explain() before touching driver.
+    let connected = false;
+    const guardDriver: PgDriver = {
+      async connect() {
+        connected = true;
+        throw new Error("should not connect");
+      },
+      async query() {
+        throw new Error("should not query");
+      },
+      async close() {},
+    };
+    const validProj = defineProjection(extGraph, {
+      name: "ext.explain_ok",
+      from: "proposals",
+      alias: "p",
+      cardinality: "one",
+      scopes: ["tenant"],
+      select: ({ cols }) => ({ id: cols.id }),
+    });
+    const forgedProj = { ...validProj, name: "bad */ SELECT 1 /*" };
+    await expect(explain(guardDriver, forgedProj, tenantScope, {})).rejects.toMatchObject({
+      code: "PGCANON_INVALID_OPERATION_NAME",
+    });
+    expect(connected).toBe(false);
+
+    // Valid explain() emits validated /* pgcanon:op=explain.<name> */ on BEGIN.
+    const beginSqls: string[] = [];
+    const explainDriver: PgDriver = {
+      async connect() {
+        return {
+          async query(sql: string) {
+            if (sql.includes("BEGIN")) beginSqls.push(sql);
+            if (sql.includes("enter_tenant_user")) {
+              return {
+                rows: [{ now_utc: "2026-12-01T00:00:00.000000Z", actor_role: "owner" }],
+                rowCount: 1,
+                command: "SELECT",
+              } as never;
+            }
+            if (sql.startsWith("EXPLAIN")) {
+              return {
+                rows: [{ "QUERY PLAN": JSON.stringify([{ Plan: { "Node Type": "Result" } }]) }],
+                rowCount: 1,
+                command: "SELECT",
+              } as never;
+            }
+            return { rows: [], rowCount: 0, command: "SELECT" } as never;
+          },
+          release() {},
+        };
+      },
+      async query() {
+        throw new Error("unused");
+      },
+      async close() {},
+    };
+    await explain(explainDriver, validProj, tenantScope, {});
+    expect(beginSqls[0]).toBe(
+      "/* pgcanon:op=explain.ext.explain_ok */ BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
+    );
+
+    // 3. Whole-row expr.sql references under unauthorized share scope fail with PGCANON_VISIBLE_TO_FORBIDDEN.
+    const shareScope = asShareToken("tok-share");
+    const wholeRowFragments = [
+      expr.sql(codecs.text)`to_jsonb(pl)->>'margin_notes'`,
+      expr.sql(codecs.text)`row_to_json(pl)->>'label'`,
+      expr.sql(codecs.text)`to_json(pl)::text`,
+      expr.sql(codecs.text)`pg_catalog.to_jsonb(pl)->>'margin_notes'`,
+      expr.sql(codecs.text)`pl.*`,
+      expr.sql(codecs.text)`(pl)::text`,
+    ];
+    for (const frag of wholeRowFragments) {
+      const leakProj = defineProjection(extGraph, {
+        name: "sec.whole_row_leak",
+        from: "proposals",
+        alias: "p",
+        cardinality: "many",
+        scopes: ["share"],
+        limit: 5,
+        select: ({ cols, many }) => ({
+          id: cols.id,
+          lines: many("lines", {
+            table: extGraph.tables.proposal_lines,
+            alias: "pl",
+            select: () => ({ leaked: frag }),
+          }),
+        }),
+      });
+      expectInvariantCode(() => leakProj.compile(shareScope, {}), "PGCANON_VISIBLE_TO_FORBIDDEN");
+    }
+
+    // Column-level jsonb access remains permitted under share scope.
+    const safeColJson = defineProjection(extGraph, {
+      name: "sec.safe_col_json",
+      from: "proposals",
+      alias: "p",
+      cardinality: "many",
+      scopes: ["share"],
+      limit: 5,
+      select: ({ cols }) => ({
+        region: expr.sql(codecs.text)`to_jsonb(${cols.meta})->>'region'`,
+      }),
+    });
+    expect(safeColJson.compile(shareScope, {}).strategy).toBe("lateral");
+  });
 });
 
 describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", () => {
@@ -1193,6 +1620,22 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
          ($1::uuid, $3::uuid, $6::uuid, 'alpha-new-line-1', 1),
          ($1::uuid, $4::uuid, $6::uuid, 'alpha-new-line-2', 2)`,
       [TENANT_ID, LINE_1, LINE_2, LINE_3, PROP_1, PROP_2],
+    );
+    await admin.query(
+      `INSERT INTO app.key_parents (tenant_id, id, name, join_key)
+       VALUES
+         ($1::uuid, '01970000-0000-7000-8000-000000000501'::uuid, 'p-null', NULL),
+         ($1::uuid, '01970000-0000-7000-8000-000000000502'::uuid, 'p-empty', ''),
+         ($1::uuid, '01970000-0000-7000-8000-000000000503'::uuid, 'p-alpha', 'alpha')`,
+      [TENANT_ID],
+    );
+    await admin.query(
+      `INSERT INTO app.key_children (tenant_id, id, join_key, label)
+       VALUES
+         ($1::uuid, '01970000-0000-7000-8000-000000000601'::uuid, NULL, 'c-null'),
+         ($1::uuid, '01970000-0000-7000-8000-000000000602'::uuid, '', 'c-empty'),
+         ($1::uuid, '01970000-0000-7000-8000-000000000603'::uuid, 'alpha', 'c-alpha')`,
+      [TENANT_ID],
     );
     await admin.query(
       `INSERT INTO app.delivery_queue (id, status, attempts, available_at, delivered_at, updated_at)
@@ -1575,5 +2018,41 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
     });
     expect(unfenced.updated).toBe(true);
     expect(unfenced.statusAfter).toBe("failed");
+  });
+
+  it("matches null vs empty-string join keys identically across lateral and batched on PG 18.7", async () => {
+    const scope = asTenant(TENANT_ID, USER_ID).requireRole("owner");
+    const proj = defineProjection(extGraph, {
+      name: "live.null_vs_empty_key",
+      from: "key_parents",
+      alias: "kp",
+      cardinality: "many",
+      scopes: ["tenant"],
+      limit: 10,
+      orderBy: ({ cols }) => [expr.asc(cols.name)],
+      select: ({ cols, many }) => ({
+        name: cols.name,
+        joinKey: cols.join_key,
+        children: many("children", {
+          table: extGraph.tables.key_children,
+          alias: "kc",
+          orderBy: ({ cols: cc }) => [expr.asc(cc.label)],
+          select: ({ cols: cc }) => ({ label: cc.label }),
+        }),
+      }),
+    });
+
+    const latRes = await run(web, proj, scope, {}, { strategy: "lateral" });
+    const batRes = await run(web, proj, scope, {}, { strategy: "batched" });
+    expect(latRes.status).toBe("ok");
+    expect(batRes.status).toBe("ok");
+    if (latRes.status === "ok" && batRes.status === "ok") {
+      expect(batRes.value).toEqual(latRes.value);
+      expect(batRes.value).toEqual([
+        { name: "p-alpha", joinKey: "alpha", children: [{ label: "c-alpha" }] },
+        { name: "p-empty", joinKey: "", children: [{ label: "c-empty" }] },
+        { name: "p-null", joinKey: null, children: [] },
+      ]);
+    }
   });
 });

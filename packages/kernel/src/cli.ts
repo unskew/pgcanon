@@ -40,6 +40,11 @@ const EXIT_USAGE_ERROR = 2;
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const LOCK_TIMEOUT_RE = /^[0-9]+(?:\.[0-9]+)?[ \t]*(?:us|ms|s|min|h|d)?$/i;
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
+const BOOTSTRAP_PASSWORD_ENV_VARS = [
+  "PGCANON_MIGRATOR_PASSWORD",
+  "PGCANON_APP_WEB_PASSWORD",
+  "PGCANON_APP_WORKER_PASSWORD",
+] as const;
 
 const TOP_HELP = `pgcanon — PostgreSQL 18+ kernel CLI
 
@@ -68,7 +73,7 @@ Options:
   --table-schema <name>     Schema for system_access_log & command_receipts (default: public)
   --tenants-table <s.t>     Optional schema-qualified tenants table for FKs/checks
   --actors-table <s.t>      Optional schema-qualified actors table for enter_actor()
-  --rotate-passwords        Update passwords on existing LOGIN roles during re-run
+  --rotate-passwords        Update passwords on existing LOGIN roles (requires env var(s) below)
   --no-system-tables        Omit system_access_log and command_receipts
   --no-manage-public        Do not alter/revoke/grant on schema public
   --no-create-roles         Omit CREATE ROLE / ALTER ROLE WITH blocks
@@ -76,6 +81,9 @@ Options:
   --no-search-bypass-rls    Provision search_owner as NOLOGIN NOBYPASSRLS
   --out <file>              Write SQL to file instead of stdout
   -h, --help                Show this help
+
+Optional password env vars (never hardcoded; omitted roles have no PASSWORD clause):
+  PGCANON_MIGRATOR_PASSWORD, PGCANON_APP_WEB_PASSWORD, PGCANON_APP_WORKER_PASSWORD
 `,
   scaffold: `Usage: pgcanon scaffold [options]
 
@@ -137,9 +145,43 @@ export function redactDatabaseUrls(text: string, rawUrl?: string): string {
   return out.replace(URL_USERINFO_RE, "$1***@");
 }
 
-function errorText(err: unknown, rawUrl?: string): string {
+function readBootstrapPasswords(env: Readonly<Record<string, string | undefined>>): {
+  readonly migrator?: string;
+  readonly appWeb?: string;
+  readonly appWorker?: string;
+} {
+  const migrator = env["PGCANON_MIGRATOR_PASSWORD"];
+  const appWeb = env["PGCANON_APP_WEB_PASSWORD"];
+  const appWorker = env["PGCANON_APP_WORKER_PASSWORD"];
+  return {
+    ...(migrator !== undefined && migrator.length > 0 ? { migrator } : {}),
+    ...(appWeb !== undefined && appWeb.length > 0 ? { appWeb } : {}),
+    ...(appWorker !== undefined && appWorker.length > 0 ? { appWorker } : {}),
+  };
+}
+
+function redactEnvPasswords(
+  text: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  let out = text;
+  for (const name of BOOTSTRAP_PASSWORD_ENV_VARS) {
+    const val = env[name];
+    if (val !== undefined && val.length >= 4) {
+      out = out.replaceAll(val, "***");
+    }
+  }
+  return out;
+}
+
+function errorText(
+  err: unknown,
+  rawUrl?: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): string {
   const msg = err instanceof Error ? err.message : String(err);
-  return redactDatabaseUrls(msg, rawUrl);
+  const redactedUrl = redactDatabaseUrls(msg, rawUrl);
+  return env !== undefined ? redactEnvPasswords(redactedUrl, env) : redactedUrl;
 }
 
 function resolveIo(io?: CliIo): ResolvedCliIo {
@@ -286,11 +328,23 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     );
   }
 
+  const passwords = readBootstrapPasswords(io.env);
+  const hasAnyPassword =
+    passwords.migrator !== undefined ||
+    passwords.appWeb !== undefined ||
+    passwords.appWorker !== undefined;
+  if (values["rotate-passwords"] && !hasAnyPassword) {
+    throw new Error(
+      "Refusing --rotate-passwords without credentials. Set at least one of PGCANON_MIGRATOR_PASSWORD, PGCANON_APP_WEB_PASSWORD, or PGCANON_APP_WORKER_PASSWORD.",
+    );
+  }
+
   const sql = emitKernelBootstrapSql({
     ...(values.schema !== undefined ? { schema: values.schema } : {}),
     ...(values["table-schema"] !== undefined ? { tableSchema: values["table-schema"] } : {}),
     ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
     ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
+    ...(hasAnyPassword ? { passwords } : {}),
     rotatePasswords: values["rotate-passwords"],
     includeSystemTables: values["system-tables"],
     managePublicSchema: values["manage-public"],
@@ -349,7 +403,7 @@ async function cmdScaffold(args: readonly string[], io: ResolvedCliIo): Promise<
     await emitOutput(io, result.source, values.out);
     return EXIT_OK;
   } catch (err) {
-    io.stderr(`pgcanon scaffold error: ${errorText(err, dbUrl)}\n`);
+    io.stderr(`pgcanon scaffold error: ${errorText(err, dbUrl, io.env)}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
     await driver.close();
@@ -425,7 +479,7 @@ async function cmdVerify(args: readonly string[], io: ResolvedCliIo): Promise<nu
     }
     return report.ok ? EXIT_OK : EXIT_VERIFY_FAILED;
   } catch (err) {
-    io.stderr(`pgcanon verify error: ${errorText(err, dbUrl)}\n`);
+    io.stderr(`pgcanon verify error: ${errorText(err, dbUrl, io.env)}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
     await driver.close();
@@ -515,7 +569,7 @@ async function cmdGuards(args: readonly string[], io: ResolvedCliIo): Promise<nu
     await emitOutput(io, out, values.out);
     return EXIT_OK;
   } catch (err) {
-    io.stderr(`pgcanon guards error: ${errorText(err, dbUrl)}\n`);
+    io.stderr(`pgcanon guards error: ${errorText(err, dbUrl, io.env)}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
     await driver.close();
@@ -552,7 +606,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
     }
   } catch (err) {
     const rawUrl = extractFlagUrl(rest) ?? resolved.env["DATABASE_URL"];
-    resolved.stderr(`pgcanon ${first} error: ${errorText(err, rawUrl)}\n`);
+    resolved.stderr(`pgcanon ${first} error: ${errorText(err, rawUrl, resolved.env)}\n`);
     return EXIT_USAGE_ERROR;
   }
 }

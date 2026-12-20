@@ -119,6 +119,7 @@ export {
   createEffectBuilders,
   deriveLockStrength,
   planLockOrder,
+  planLockOrderWithIndices,
 } from "./compile-write.js";
 export type {
   PgConnection,
@@ -266,6 +267,7 @@ export type {
   PolicyCommand,
   PolicyDef,
   PrivilegeAction,
+  ReceiptStoreSpec,
   RelationDef,
   RoleName,
   RoleSpec,
@@ -366,6 +368,7 @@ export type {
   VerifyDiagnostic,
   VerifySeverity,
 } from "./verify-checks-security.js";
+export { functionBodySha256 } from "./verify-checks-security.js";
 export type {
   VerifyMode,
   VerifySchemaOptions,

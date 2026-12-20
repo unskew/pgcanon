@@ -347,10 +347,37 @@ function stateMachineFnSql(
     "    RETURN NEW;",
     "  END IF;",
   ];
-  if (inv.freezeAfter !== undefined && inv.freezeAfter.length > 0) {
-    lines.push(`  IF OLD.${colIdent} IN (${inv.freezeAfter.map(sqlLit).join(", ")}) THEN`);
+  const terminalFrozen = (inv.freezeAfter ?? []).filter(
+    (s) => inv.transitions[s] !== undefined && inv.transitions[s].length === 0,
+  );
+  if (transitionArms.length > 0) {
+    lines.push(`  IF NEW.${colIdent} IS DISTINCT FROM OLD.${colIdent} THEN`);
+    lines.push("    CASE");
+    lines.push(...transitionArms);
+    lines.push("      ELSE");
     lines.push(
-      `    RAISE EXCEPTION 'row in frozen state % on %.% cannot be updated', OLD.${colIdent}, TG_TABLE_SCHEMA, TG_TABLE_NAME`,
+      `        RAISE EXCEPTION 'undeclared source state % on %.%', OLD.${colIdent}, TG_TABLE_SCHEMA, TG_TABLE_NAME`,
+    );
+    lines.push(`          USING ERRCODE = '23514', CONSTRAINT = ${sqlLit(inv.constraintName)};`);
+    lines.push("    END CASE;");
+    lines.push("  END IF;");
+  }
+  if (inv.freezeAfter !== undefined && inv.freezeAfter.length > 0) {
+    lines.push(
+      `  IF OLD.${colIdent} IN (${inv.freezeAfter.map(sqlLit).join(", ")}) AND (pg_catalog.to_jsonb(NEW) - ${sqlLit(inv.column)}) IS DISTINCT FROM (pg_catalog.to_jsonb(OLD) - ${sqlLit(inv.column)}) THEN`,
+    );
+    lines.push(
+      `    RAISE EXCEPTION 'payload columns in frozen state % on %.% cannot be updated', OLD.${colIdent}, TG_TABLE_SCHEMA, TG_TABLE_NAME`,
+    );
+    lines.push(`      USING ERRCODE = '23514', CONSTRAINT = ${sqlLit(inv.constraintName)};`);
+    lines.push("  END IF;");
+  }
+  if (terminalFrozen.length > 0) {
+    lines.push(
+      `  IF NEW.${colIdent} IS NOT DISTINCT FROM OLD.${colIdent} AND OLD.${colIdent} IN (${terminalFrozen.map(sqlLit).join(", ")}) THEN`,
+    );
+    lines.push(
+      `    RAISE EXCEPTION 'row in terminal frozen state % on %.% cannot be updated', OLD.${colIdent}, TG_TABLE_SCHEMA, TG_TABLE_NAME`,
     );
     lines.push(`      USING ERRCODE = '23514', CONSTRAINT = ${sqlLit(inv.constraintName)};`);
     lines.push("  END IF;");
@@ -363,18 +390,6 @@ function stateMachineFnSql(
       `    RAISE EXCEPTION 'payload columns on %.% are frozen', TG_TABLE_SCHEMA, TG_TABLE_NAME`,
     );
     lines.push(`      USING ERRCODE = '23514', CONSTRAINT = ${sqlLit(inv.constraintName)};`);
-    lines.push("  END IF;");
-  }
-  if (transitionArms.length > 0) {
-    lines.push(`  IF NEW.${colIdent} IS DISTINCT FROM OLD.${colIdent} THEN`);
-    lines.push("    CASE");
-    lines.push(...transitionArms);
-    lines.push("      ELSE");
-    lines.push(
-      `        RAISE EXCEPTION 'undeclared source state % on %.%', OLD.${colIdent}, TG_TABLE_SCHEMA, TG_TABLE_NAME`,
-    );
-    lines.push(`          USING ERRCODE = '23514', CONSTRAINT = ${sqlLit(inv.constraintName)};`);
-    lines.push("    END CASE;");
     lines.push("  END IF;");
   }
   lines.push("  RETURN NEW;", "END;", "$$;", `REVOKE ALL ON FUNCTION ${fnName}() FROM PUBLIC;`);

@@ -47,6 +47,32 @@ import type {
   SelectShape,
 } from "./types/projection-types.js";
 
+const RESERVED_PK_PREFIX = "__pgcanon_pk_";
+
+function assertNotReservedSelectKey(projectionName: string, key: string): void {
+  if (key.startsWith(RESERVED_PK_PREFIX)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_RESERVED_ALIAS",
+      `Projection "${projectionName}" select field "${key}" uses reserved prefix "${RESERVED_PK_PREFIX}"`,
+    );
+  }
+}
+
+function encodeJoinKeyTuple(
+  row: Readonly<Record<string, string | null>>,
+  keys: readonly string[],
+): string | null {
+  const parts: string[] = [];
+  for (const key of keys) {
+    const value = row[key];
+    if (value === null || value === undefined) {
+      return null;
+    }
+    parts.push(value);
+  }
+  return JSON.stringify(parts);
+}
+
 function buildJoinClauses(joins: readonly ResolvedJoin[], ctx: FormatContext): readonly string[] {
   return joins.map((j) => {
     const onParts = [formatJoinOnClause(j)];
@@ -135,6 +161,7 @@ function compileChildBranch(
   const childFkColumnAliases = rel.toColumns.map((_tc, i) => `__pgcanon_fk_${i}`);
   const colMapping: { readonly key: string; readonly field: SelectFieldNode }[] = [];
   for (const [k, f] of Object.entries(manyNode.fields)) {
+    assertNotReservedSelectKey(tree.name, k);
     if (f.kind === "many" || f.kind === "one") {
       throw new PgCanonInvariantError(
         "PGCANON_BATCHED_NESTED_UNSUPPORTED",
@@ -250,7 +277,7 @@ function compileChildBranch(
         for (const r of parentRows) {
           const vals = activeKeys.map((k) => r[`__pgcanon_pk_${k.parentKeyIdx}`]);
           if (vals.some((v) => v === null || v === undefined)) continue;
-          const tupleStr = vals.join("\u0000");
+          const tupleStr = JSON.stringify(vals);
           if (seenTuples.has(tupleStr)) continue;
           seenTuples.add(tupleStr);
           for (let kIdx = 0; kIdx < vals.length; kIdx += 1) {
@@ -407,6 +434,7 @@ export function compileBatchedProjection<TOutput>(
   const rootScalarFields: { readonly key: string; readonly field: SelectFieldNode }[] = [];
 
   for (const [key, field] of Object.entries(tree.shape)) {
+    assertNotReservedSelectKey(tree.name, key);
     if (field.kind === "many") {
       const rel = resolveRelation(tree.graph, tree.rootTable.name, field.relation, "many");
       for (const fc of rel.fromColumns) {
@@ -513,15 +541,20 @@ export function compileBatchedProjection<TOutput>(
     },
     branches,
     stitch(rootRows, branchRowsByField) {
-      // Index decoded child rows per branch by composite key string.
+      // Index decoded child rows per branch by collision-free composite key tuple.
+      // Any NULL/undefined join-key column yields null and never matches (matching SQL `=`).
       const groupedByBranch = new Map<string, Map<string, unknown[]>>();
+      const parentKeyAliasesByBranch = new Map<string, readonly string[]>();
       for (const branch of branches) {
+        parentKeyAliasesByBranch.set(
+          branch.fieldKey,
+          branch.parentJoinKeyIndices.map((idx) => `${RESERVED_PK_PREFIX}${idx}`),
+        );
         const rawChildren = branchRowsByField[branch.fieldKey] ?? [];
         const byKey = new Map<string, unknown[]>();
         for (const childRow of rawChildren) {
-          const compositeKey = branch.childFkColumnAliases
-            .map((a) => childRow[a] ?? "")
-            .join("\u0000");
+          const compositeKey = encodeJoinKeyTuple(childRow, branch.childFkColumnAliases);
+          if (compositeKey === null) continue;
           let list = byKey.get(compositeKey);
           if (list === undefined) {
             list = [];
@@ -546,10 +579,12 @@ export function compileBatchedProjection<TOutput>(
           }
         }
         for (const branch of branches) {
-          const compositeKey = branch.parentJoinKeyIndices
-            .map((idx) => row[`__pgcanon_pk_${idx}`] ?? "")
-            .join("\u0000");
-          out[branch.fieldKey] = groupedByBranch.get(branch.fieldKey)?.get(compositeKey) ?? [];
+          const parentAliases = parentKeyAliasesByBranch.get(branch.fieldKey) ?? [];
+          const compositeKey = encodeJoinKeyTuple(row, parentAliases);
+          out[branch.fieldKey] =
+            compositeKey === null
+              ? []
+              : (groupedByBranch.get(branch.fieldKey)?.get(compositeKey) ?? []);
         }
         return out;
       });
