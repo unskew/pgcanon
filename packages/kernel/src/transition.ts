@@ -6,9 +6,9 @@
  * bans mutations on `appendOnly` tables up front.
  */
 
-import type { OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
+import type { OutputShapeSpec, OutputValueOf } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import { createEffectBuilders, type EffectBuilders } from "./compile-write.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { assertOperationLabel } from "./format-sql.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {

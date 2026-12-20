@@ -10,16 +10,19 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createPgDriver, PgCanonInvariantError, type PgDriver } from "@pgcanon/core";
+import type { CatalogSnapshot } from "@pgcanon/verify";
+import {
+  defineOverlay,
+  diffCatalogSnapshots,
+  loadSqlMigrationsFromDir,
+  verifyAgainstReference,
+  verifyOverlay,
+} from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { diffCatalogSnapshots } from "../src/catalog-diff.js";
 import { introspectCatalogRaw } from "../src/catalog-introspect.js";
-import type { CatalogSnapshot } from "../src/catalog-types.js";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
-import { createPgDriver, type PgDriver } from "../src/driver.js";
-import { PgCanonInvariantError } from "../src/errors.js";
-import { defineOverlay, verifyOverlay } from "../src/overlay.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
-import { loadSqlMigrationsFromDir, verifyAgainstReference } from "../src/verify-reference.js";
 
 declare module "vitest" {
   export interface ProvidedContext {

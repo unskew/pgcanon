@@ -5,61 +5,34 @@
  * `delete` write surfaces on `appendOnly` and `appendOnlyWithRetention` tables.
  */
 
-import type { PgCodec } from "../codecs.js";
+import type {
+  AggregateFootprintInvariant,
+  CounterAnchorInvariant,
+  GraphInvariant,
+  PgCodec,
+  PolicyCommand,
+  ReceiptStoreSpec,
+  RoleName,
+  ScopeKind,
+  SetInvariant,
+  StateMachineInvariant,
+  TableLifecycle,
+  TableScope,
+} from "@pgcanon/core";
 
-export type RoleName =
-  | "migrator"
-  | "app_web"
-  | "app_worker"
-  | "invariant_owner"
-  | "audit_writer"
-  | "retention_owner"
-  | "purge_owner"
-  | "search_owner"
-  | (string & {});
-
-export type ScopeKind =
-  "user" | "tenant" | "invite" | "share" | "worker" | "system" | "guest" | "actor";
-
-export type TableScope =
-  | {
-      readonly kind: "tenant";
-      readonly tenantKey?: "tenant_id" | "id";
-      readonly memberUserBridge?: boolean;
-      readonly tokenPolicy?: "invite" | "share";
-      readonly polymorphicReceipts?: boolean;
-    }
-  | {
-      readonly kind: "principal";
-      readonly userKey: "id";
-      readonly coMemberHelper?: string;
-    }
-  | { readonly kind: "system" }
-  | { readonly kind: "sink" }
-  | { readonly kind: "global"; readonly public: boolean }
-  | { readonly kind: "world"; readonly readPolicy: "public" | "custom" };
-
-export type TableLifecycle =
-  | { readonly kind: "mutable" }
-  | { readonly kind: "softArchivable"; readonly archivedAtColumn: string }
-  | { readonly kind: "appendOnly" }
-  | {
-      readonly kind: "appendOnlyWithRetention";
-      readonly minAgeDays: number;
-      readonly actor: string;
-      readonly ageColumn: string;
-      readonly pruneFunction: string;
-    }
-  | {
-      readonly kind: "queue";
-      readonly claimable: true;
-      readonly mode?: "appendOnly" | "coalescing";
-      readonly revColumn?: string;
-      readonly retentionDays: number;
-      readonly ageColumn: string;
-      readonly mutableDeliveryColumns: readonly string[];
-      readonly pruneFunction: string;
-    };
+export type {
+  AggregateFootprintInvariant,
+  CounterAnchorInvariant,
+  GraphInvariant,
+  PolicyCommand,
+  ReceiptStoreSpec,
+  RoleName,
+  ScopeKind,
+  SetInvariant,
+  StateMachineInvariant,
+  TableLifecycle,
+  TableScope,
+};
 
 export type PrivilegeAction = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";
 
@@ -190,54 +163,6 @@ export interface RelationDef {
 
 export type GraphRelations = Readonly<Record<string, Readonly<Record<string, RelationDef>>>>;
 
-export interface StateMachineInvariant {
-  readonly kind: "states";
-  readonly table: string;
-  readonly column: string;
-  readonly initial: readonly string[];
-  readonly transitions: Readonly<Record<string, readonly string[]>>;
-  readonly freezeAfter?: readonly string[];
-  /** When true, forbids updating any non-state column from creation and forbids DELETE/TRUNCATE. */
-  readonly freezePayload?: boolean;
-  readonly constraintName: string;
-  readonly triggerName: string;
-}
-
-export interface CounterAnchorInvariant {
-  readonly kind: "counterOnAnchor";
-  readonly name: string;
-  readonly anchorTable: string;
-  readonly counterColumn: string;
-  readonly sourceTable: string;
-  readonly ownerRole: RoleName;
-  readonly triggerName: string;
-  readonly constraintName: string;
-  readonly readPredicateSql: string;
-  readonly recomputeSql: string;
-}
-
-export interface SetInvariant {
-  readonly kind: "setInvariant";
-  readonly name: string;
-  readonly table: string;
-  readonly triggerName: string;
-  readonly constraintNames: readonly string[];
-  readonly deferred: boolean;
-}
-
-export interface AggregateFootprintInvariant {
-  readonly kind: "footprint";
-  readonly name: string;
-  readonly anchor: string;
-  readonly covers: readonly string[];
-  readonly errorCode: string;
-}
-
-export type GraphInvariant =
-  StateMachineInvariant | CounterAnchorInvariant | SetInvariant | AggregateFootprintInvariant;
-
-export type PolicyCommand = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "ALL";
-
 export interface PolicyDef {
   readonly name: string;
   readonly table: string;
@@ -275,11 +200,6 @@ export interface ViewSpec {
   readonly owner: RoleName;
   readonly securityInvoker: true;
   readonly selectRoles: readonly RoleName[];
-}
-
-export interface ReceiptStoreSpec {
-  readonly table?: string;
-  readonly uniqueConstraint?: string;
 }
 
 export interface GraphSpec<

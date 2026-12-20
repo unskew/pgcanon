@@ -4,10 +4,9 @@
  * domain literals, strict `assertExactlyOne` defaults, and `pg_backend_pid()`.
  */
 
+import type { AnyScope, PgConnection } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import { compileLockStatement } from "./compile-write.js";
-import type { PgConnection } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
-import type { AnyScope } from "./scopes.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type {
   AnyTransition,

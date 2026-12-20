@@ -8,13 +8,20 @@
  * maps results back to the caller's declared index order.
  */
 
-import { canonicalJsonStringify } from "./canonical-json.js";
-import { type AnyPgCodec, assertValidCodec, codecs } from "./codecs.js";
-import { PgCanonInvariantError } from "./errors.js";
+import {
+  type AnyPgCodec,
+  assertPgTypeName,
+  assertSqlIdentifier,
+  assertValidCodec,
+  canonicalJsonStringify,
+  codecs,
+  type LockStrength,
+  opComment,
+  PgCanonInvariantError,
+  quoteDoubleIdent,
+  type SemanticOverlay,
+} from "@pgcanon/core";
 import type { ScopedTxContext } from "./exec-with-scope.js";
-import type { SemanticOverlay } from "./overlay.js";
-import { assertPgTypeName, assertSqlIdentifier, opComment } from "./sql-ident.js";
-import type { LockStrength } from "./types/transition-types.js";
 
 export type OverlayLockStrength =
   | LockStrength
@@ -97,10 +104,6 @@ const ALLOWED_LOCK_STRENGTHS = new Set<string>([
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function quoteDoubleIdent(ident: string): string {
-  return `"${ident.replaceAll('"', '""')}"`;
 }
 
 function needsCollateC(pgType: string): boolean {

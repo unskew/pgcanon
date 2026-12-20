@@ -6,15 +6,15 @@
  * `SET CONSTRAINTS ... DEFERRED / IMMEDIATE` for position swaps.
  */
 
+import type { AnyScope } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import {
   assertDiscriminatingWhere,
   buildTenantWhereForTable,
   encodeColValue,
   getTableOrThrow,
 } from "./compile-locks.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { assertSqlIdentifier, opComment, ParamCollector } from "./format-sql.js";
-import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { CompiledSqlQuery, ScopeRuntimeContext } from "./types/projection-types.js";
 import type { ReconcileChildrenEffectNode } from "./types/transition-types.js";

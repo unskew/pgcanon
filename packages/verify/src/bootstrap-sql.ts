@@ -9,11 +9,15 @@
  * `verifyKernelRuntimeContract` to verify live PG 18 catalogs match the contract.
  */
 
+import {
+  assertSqlIdentifier,
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type PgLeasedConnection,
+  type VerifyDiagnostic,
+} from "@pgcanon/core";
 import { parsePgBool, parsePgTextArray } from "./catalog-types.js";
-import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
-import { assertSqlIdentifier } from "./sql-ident.js";
-import type { VerifyDiagnostic } from "./verify-checks-security.js";
 
 export interface KernelBootstrapPasswords {
   readonly migrator?: string;

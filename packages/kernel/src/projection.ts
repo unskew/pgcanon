@@ -8,19 +8,19 @@
  * evaluation, so `select` may reference runtime params and scope).
  */
 
+import type { StandardSchemaV1 } from "@pgcanon/core";
+import { type AnyScope, assertValidScope, PgCanonInvariantError } from "@pgcanon/core";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { compileBatchedProjection } from "./compile-projection-batched.js";
 import {
   compileLateralProjection,
   type ResolvedProjectionTree,
 } from "./compile-projection-lateral.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { evaluateStructurally, expr, makeTableRefs } from "./expr.js";
 import { AliasRegistry, assertOperationLabel } from "./format-sql.js";
 import { decodeShapeFromWire, encodeShapeToWire } from "./projection-decode.js";
 import { planJoins, resolveOneJoins, resolveRelation } from "./projection-joins.js";
 import { resolveRuntimeContext } from "./projection-scope.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { AnyTableDef, Graph, GraphTables, ScopeKind } from "./types/graph-types.js";
 import type {
   CompiledProjectionPlan,
@@ -38,7 +38,6 @@ import type {
   ScopeRuntimeContext,
   SelectShape,
 } from "./types/projection-types.js";
-import type { StandardSchemaV1 } from "./types/standard-schema.js";
 
 export type JoinedColsMap<
   TJoins extends Readonly<Record<string, JoinSpec>> | undefined,

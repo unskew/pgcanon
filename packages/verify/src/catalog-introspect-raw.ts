@@ -1,0 +1,487 @@
+/**
+ * Core invariant: Graph-free PostgreSQL 18+ catalog introspector running
+ * strictly under `SET LOCAL search_path = pg_catalog` across every non-system
+ * schema, combining structural schema objects with roles, memberships, functions
+ * (incl. `prosrc`), `pg_default_acl`, `pg_parameter_acl`, and schema/table/column
+ * privilege matrices. Every session is transaction-scoped and always rolled
+ * back; a leased connection that errors mid-introspection is destroyed, never
+ * returned poisoned to the pool.
+ */
+
+import type { PgConnection, PgDriver, PgLeasedConnection, RoleName } from "@pgcanon/core";
+import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
+import {
+  type CatalogSnapshot,
+  type ColumnPrivilegeSets,
+  parsePgBool,
+  parsePgTextArray,
+  qualifiedName,
+  type TablePrivilegeFlags,
+} from "./catalog-types.js";
+
+export type {
+  CatalogColumnInfo,
+  CatalogConstraintInfo,
+  CatalogDefaultAclInfo,
+  CatalogFunctionInfo,
+  CatalogIndexInfo,
+  CatalogMatviewInfo,
+  CatalogPartitionInfo,
+  CatalogPolicyInfo,
+  CatalogPrivilegeMatrix,
+  CatalogRoleInfo,
+  CatalogRoleMembershipInfo,
+  CatalogSchemaInfo,
+  CatalogSnapshot,
+  CatalogTableInfo,
+  CatalogTriggerInfo,
+  CatalogViewInfo,
+} from "./catalog-types.js";
+
+export interface IntrospectCatalogRawOptions {
+  readonly trackedRoles?: readonly string[] | undefined;
+  readonly runtimeRoles?: readonly string[] | undefined;
+}
+
+export const FALLBACK_TRACKED_ROLES: readonly RoleName[] = [
+  "migrator",
+  "app_web",
+  "app_worker",
+  "invariant_owner",
+  "audit_writer",
+  "retention_owner",
+  "purge_owner",
+  "search_owner",
+];
+
+export const FALLBACK_RUNTIME_ROLES: readonly RoleName[] = ["app_web", "app_worker"];
+
+function isPgDriver(clientOrPool: PgDriver | PgConnection): clientOrPool is PgDriver {
+  return "connect" in clientOrPool && typeof clientOrPool.connect === "function";
+}
+
+function sqlState(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { readonly code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+export function parseRoleSettings(raw: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of parsePgTextArray(raw)) {
+    const idx = entry.indexOf("=");
+    if (idx > 0) {
+      out[entry.slice(0, idx)] = entry.slice(idx + 1);
+    }
+  }
+  return out;
+}
+
+export async function runIntrospectionOnConn(
+  conn: PgConnection,
+  tracked: readonly string[],
+  runtime: readonly string[],
+): Promise<CatalogSnapshot> {
+  const userNs = userSchemaPredicate("n");
+
+  // 1. Roles (role-wide settings overridden by per-database settings), flags & memberships
+  const rolesRes = await conn.query<{
+    readonly rolname: string;
+    readonly rolcanlogin: string;
+    readonly rolbypassrls: string;
+    readonly rolsuper: string;
+    readonly rolcreaterole: string;
+    readonly rolcreatedb: string;
+    readonly rolreplication: string;
+    readonly role_settings: string | null;
+    readonly db_settings: string | null;
+  }>(
+    `SELECT r.rolname,
+            r.rolcanlogin::text AS rolcanlogin,
+            r.rolbypassrls::text AS rolbypassrls,
+            r.rolsuper::text AS rolsuper,
+            r.rolcreaterole::text AS rolcreaterole,
+            r.rolcreatedb::text AS rolcreatedb,
+            r.rolreplication::text AS rolreplication,
+            s0.setconfig::text AS role_settings,
+            s1.setconfig::text AS db_settings
+       FROM pg_catalog.pg_roles r
+       LEFT JOIN pg_catalog.pg_db_role_setting s0
+         ON s0.setrole = r.oid AND s0.setdatabase = 0
+       LEFT JOIN pg_catalog.pg_db_role_setting s1
+         ON s1.setrole = r.oid
+        AND s1.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
+      WHERE r.rolname = ANY($1::text[])
+      ORDER BY r.rolname`,
+    [tracked],
+  );
+  const existingTracked = rolesRes.rows.map((r) => r.rolname);
+  const existingRuntime = runtime.filter((r) => existingTracked.includes(r));
+  const existingRuntimeSet = new Set(existingRuntime);
+
+  const objects = await introspectSchemaObjects(conn, existingRuntime);
+
+  const dbSettingsRes = await conn.query<{ readonly db_settings: string | null }>(
+    `SELECT s.setconfig::text AS db_settings
+       FROM pg_catalog.pg_db_role_setting s
+      WHERE s.setrole = 0
+        AND s.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())`,
+  );
+  const databaseSettings = parseRoleSettings(dbSettingsRes.rows[0]?.db_settings ?? null);
+
+  const membershipsRes = await conn.query<{
+    readonly member: string;
+    readonly granted: string;
+    readonly admin_option: string;
+    readonly inherit_option: string;
+    readonly set_option: string;
+  }>(
+    `SELECT m.rolname AS member,
+            r.rolname AS granted,
+            am.admin_option::text AS admin_option,
+            am.inherit_option::text AS inherit_option,
+            am.set_option::text AS set_option
+       FROM pg_catalog.pg_auth_members am
+       JOIN pg_catalog.pg_roles m ON m.oid = am.member
+       JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+      WHERE m.rolname = ANY($1::text[])
+      ORDER BY m.rolname, r.rolname`,
+    [existingTracked],
+  );
+  const trackedMemberships = membershipsRes.rows.map((m) => ({
+    member: m.member,
+    granted: m.granted,
+    adminOption: parsePgBool(m.admin_option),
+    inheritOption: parsePgBool(m.inherit_option),
+    setOption: parsePgBool(m.set_option),
+  }));
+  const runtimeMemberships = trackedMemberships.filter((m) => existingRuntimeSet.has(m.member));
+
+  // 2. Functions in every non-system schema (excluding extension members)
+  const functionsRes = await conn.query<{
+    readonly nspname: string;
+    readonly proname: string;
+    readonly identity_args: string;
+    readonly owner: string;
+    readonly prosecdef: string;
+    readonly prokind: string;
+    readonly proleakproof: string;
+    readonly lanname: string;
+    readonly prosrc: string | null;
+    readonly definition: string | null;
+    readonly proconfig: string | null;
+    readonly pub_exec: string;
+    readonly exec_roles: string | null;
+  }>(
+    `SELECT n.nspname,
+            p.proname,
+            pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
+            r.rolname AS owner,
+            p.prosecdef::text AS prosecdef,
+            p.prokind::text AS prokind,
+            p.proleakproof::text AS proleakproof,
+            l.lanname,
+            p.prosrc,
+            CASE
+              WHEN l.lanname NOT IN ('c', 'internal') THEN pg_catalog.pg_get_functiondef(p.oid)
+              ELSE NULL
+            END AS definition,
+            p.proconfig::text AS proconfig,
+            pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS pub_exec,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_function_privilege(rr, p.oid, 'EXECUTE')
+            ) AS exec_roles
+       FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
+       JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+      WHERE ${userNs}
+        AND p.prokind IN ('f', 'p')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend d
+           WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+             AND d.objid = p.oid
+             AND d.deptype = 'e'
+        )
+      ORDER BY n.nspname, p.proname, identity_args`,
+    [existingTracked],
+  );
+
+  // 3. pg_default_acl (global AND schema-scoped, via aclexplode) & pg_parameter_acl
+  const defaultAclRes = await conn.query<{
+    readonly rolname: string;
+    readonly schema_name: string | null;
+    readonly objtype: string;
+    readonly acl: string | null;
+    readonly grants_public_exec: string;
+  }>(
+    `SELECT r.rolname,
+            n.nspname AS schema_name,
+            d.defaclobjtype::text AS objtype,
+            d.defaclacl::text AS acl,
+            EXISTS (
+              SELECT 1
+                FROM pg_catalog.aclexplode(COALESCE(d.defaclacl, ARRAY[]::aclitem[])) a
+               WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+            )::text AS grants_public_exec
+       FROM pg_catalog.pg_default_acl d
+       JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
+       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace
+      ORDER BY r.rolname, n.nspname NULLS FIRST, d.defaclobjtype`,
+  );
+
+  const paramAclRes = await conn.query<{
+    readonly parname: string;
+    readonly acl: string | null;
+  }>(
+    `SELECT p.parname,
+            p.paracl::text AS acl
+       FROM pg_catalog.pg_parameter_acl p
+      ORDER BY p.parname`,
+  );
+
+  // 4. Schema CREATE for runtime roles across every non-system schema
+  const schemaPrivRes = await conn.query<{
+    readonly role_name: string;
+    readonly schema_name: string;
+    readonly has_create: string;
+  }>(
+    `SELECT rr AS role_name,
+            n.nspname AS schema_name,
+            pg_catalog.has_schema_privilege(rr, n.oid, 'CREATE')::text AS has_create
+       FROM pg_catalog.pg_namespace n
+       CROSS JOIN unnest($1::text[]) AS rr
+      WHERE ${userNs}`,
+    [existingRuntime],
+  );
+
+  const schemaCreate: Record<string, Record<string, boolean>> = {};
+  for (const row of schemaPrivRes.rows) {
+    let bySchema = schemaCreate[row.role_name];
+    if (bySchema === undefined) {
+      bySchema = {};
+      schemaCreate[row.role_name] = bySchema;
+    }
+    bySchema[row.schema_name] = parsePgBool(row.has_create);
+  }
+
+  // 5. Table / any-column / per-column privileges for every tracked role (owners included; callers skip owners)
+  const tablePrivRes = await conn.query<{
+    readonly nspname: string;
+    readonly tablename: string;
+    readonly role_name: string;
+    readonly can_select: string;
+    readonly can_insert: string;
+    readonly can_update: string;
+    readonly can_delete: string;
+    readonly can_truncate: string;
+    readonly can_references: string;
+    readonly can_trigger: string;
+    readonly any_col_select: string;
+    readonly any_col_insert: string;
+    readonly any_col_update: string;
+    readonly sel_cols: string | null;
+    readonly ins_cols: string | null;
+    readonly upd_cols: string | null;
+  }>(
+    `SELECT n.nspname,
+            c.relname AS tablename,
+            rr AS role_name,
+            pg_catalog.has_table_privilege(rr, c.oid, 'SELECT')::text AS can_select,
+            pg_catalog.has_table_privilege(rr, c.oid, 'INSERT')::text AS can_insert,
+            pg_catalog.has_table_privilege(rr, c.oid, 'UPDATE')::text AS can_update,
+            pg_catalog.has_table_privilege(rr, c.oid, 'DELETE')::text AS can_delete,
+            pg_catalog.has_table_privilege(rr, c.oid, 'TRUNCATE')::text AS can_truncate,
+            pg_catalog.has_table_privilege(rr, c.oid, 'REFERENCES')::text AS can_references,
+            pg_catalog.has_table_privilege(rr, c.oid, 'TRIGGER')::text AS can_trigger,
+            pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')::text AS any_col_select,
+            pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT')::text AS any_col_insert,
+            pg_catalog.has_any_column_privilege(rr, c.oid, 'UPDATE')::text AS any_col_update,
+            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
+               FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'SELECT')) AS sel_cols,
+            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
+               FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'INSERT')) AS ins_cols,
+            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
+               FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'UPDATE')) AS upd_cols
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       CROSS JOIN unnest($1::text[]) AS rr
+      WHERE ${userNs}
+        AND c.relkind IN ('r', 'p')
+        AND c.relpersistence <> 't'
+        AND NOT c.relispartition`,
+    [existingTracked],
+  );
+
+  const tablePrivs: Record<string, Record<string, TablePrivilegeFlags>> = {};
+  const anyColumnPrivs: Record<string, Record<string, TablePrivilegeFlags>> = {};
+  const columnPrivs: Record<string, Record<string, ColumnPrivilegeSets>> = {};
+  for (const row of tablePrivRes.rows) {
+    const key = qualifiedName(row.nspname, row.tablename);
+    const tMap = tablePrivs[key] ?? {};
+    tablePrivs[key] = tMap;
+    tMap[row.role_name] = {
+      SELECT: parsePgBool(row.can_select),
+      INSERT: parsePgBool(row.can_insert),
+      UPDATE: parsePgBool(row.can_update),
+      DELETE: parsePgBool(row.can_delete),
+      TRUNCATE: parsePgBool(row.can_truncate),
+      REFERENCES: parsePgBool(row.can_references),
+      TRIGGER: parsePgBool(row.can_trigger),
+    };
+    const aMap = anyColumnPrivs[key] ?? {};
+    anyColumnPrivs[key] = aMap;
+    aMap[row.role_name] = {
+      SELECT: parsePgBool(row.any_col_select),
+      INSERT: parsePgBool(row.any_col_insert),
+      UPDATE: parsePgBool(row.any_col_update),
+    };
+    const cMap = columnPrivs[key] ?? {};
+    columnPrivs[key] = cMap;
+    cMap[row.role_name] = {
+      SELECT: parsePgTextArray(row.sel_cols),
+      INSERT: parsePgTextArray(row.ins_cols),
+      UPDATE: parsePgTextArray(row.upd_cols),
+    };
+  }
+
+  return {
+    ...objects,
+    runtimeRoles: existingRuntime,
+    roles: rolesRes.rows.map((r) => ({
+      name: r.rolname,
+      login: parsePgBool(r.rolcanlogin),
+      bypassRls: parsePgBool(r.rolbypassrls),
+      superuser: parsePgBool(r.rolsuper),
+      createRole: parsePgBool(r.rolcreaterole),
+      createDb: parsePgBool(r.rolcreatedb),
+      replication: parsePgBool(r.rolreplication),
+      settings: { ...parseRoleSettings(r.role_settings), ...parseRoleSettings(r.db_settings) },
+    })),
+    runtimeMemberships,
+    trackedMemberships,
+    databaseSettings,
+    functions: functionsRes.rows.map((f) => {
+      const execRoles = new Set(parsePgTextArray(f.exec_roles));
+      const executeByRole: Record<string, boolean> = {};
+      for (const role of existingTracked) executeByRole[role] = execRoles.has(role);
+      return {
+        schema: f.nspname,
+        name: f.proname,
+        identityArgs: f.identity_args,
+        owner: f.owner,
+        securityDefiner: parsePgBool(f.prosecdef),
+        kind: f.prokind === "p" ? "p" : "f",
+        leakproof: parsePgBool(f.proleakproof),
+        language: f.lanname,
+        source: f.prosrc ?? "",
+        definition: f.definition,
+        proconfig: parsePgTextArray(f.proconfig),
+        publicExecute: parsePgBool(f.pub_exec),
+        executeByRole,
+      };
+    }),
+    defaultAcls: defaultAclRes.rows.map((d) => ({
+      role: d.rolname,
+      schema: d.schema_name,
+      objType: d.objtype,
+      acl: d.acl ?? "",
+      grantsPublicExecute: parsePgBool(d.grants_public_exec),
+    })),
+    parameterAcls: paramAclRes.rows.map((p) => ({
+      name: p.parname,
+      acl: p.acl ?? "",
+    })),
+    privileges: {
+      schemaCreate,
+      tablePrivs,
+      columnPrivs,
+      anyColumnPrivs,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transaction-scoped catalog sessions (always rolled back; never leak a poisoned lease)
+// ---------------------------------------------------------------------------
+const SESSION_SAVEPOINT = "pgcanon_catalog_session";
+
+async function withCatalogSession<T>(
+  clientOrPool: PgDriver | PgConnection,
+  fn: (conn: PgConnection) => Promise<T>,
+): Promise<T> {
+  const begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
+  if (isPgDriver(clientOrPool)) {
+    const conn: PgLeasedConnection = await clientOrPool.connect();
+    let destroy = true;
+    try {
+      await conn.query(begin);
+      await conn.query("SET LOCAL search_path = pg_catalog");
+      const result = await fn(conn);
+      await conn.query("ROLLBACK");
+      destroy = false;
+      return result;
+    } catch (err) {
+      await conn.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      conn.release(destroy);
+    }
+  }
+
+  const conn = clientOrPool;
+  let ownTransaction = false;
+  try {
+    await conn.query(`SAVEPOINT ${SESSION_SAVEPOINT}`);
+  } catch (err) {
+    if (sqlState(err) !== "25P01") throw err;
+    await conn.query(begin);
+    ownTransaction = true;
+  }
+  let result: T;
+  try {
+    await conn.query("SET LOCAL search_path = pg_catalog");
+    result = await fn(conn);
+  } catch (err) {
+    if (ownTransaction) {
+      await conn.query("ROLLBACK").catch(() => {});
+    } else {
+      await conn
+        .query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`)
+        .catch(() => {});
+    }
+    throw err;
+  }
+  if (ownTransaction) {
+    await conn.query("ROLLBACK");
+  } else {
+    await conn.query(
+      `ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`,
+    );
+  }
+  return result;
+}
+
+/**
+ * Reads a full PG 18 catalog snapshot under `SET LOCAL search_path = pg_catalog`
+ * without requiring a TypeScript `Graph` object. Defaults to the standard kernel
+ * tracked/runtime role sets when omitted.
+ */
+export async function introspectCatalogRaw(
+  clientOrPool: PgDriver | PgConnection,
+  options?: IntrospectCatalogRawOptions,
+): Promise<CatalogSnapshot> {
+  const runtime = options?.runtimeRoles ?? FALLBACK_RUNTIME_ROLES;
+  const tracked = [...new Set([...(options?.trackedRoles ?? FALLBACK_TRACKED_ROLES), ...runtime])];
+  return withCatalogSession(clientOrPool, (conn) => runIntrospectionOnConn(conn, tracked, runtime));
+}

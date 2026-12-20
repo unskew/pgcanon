@@ -7,8 +7,8 @@
  * sibling-CTE read-after-write, unconsumed lock CTEs, and out-of-range placeholders.
  */
 
+import { PgCanonInvariantError } from "@pgcanon/core";
 import { getTableOrThrow, isAppendOnlyTable } from "./compile-locks.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { AliasRegistry, opComment, ParamCollector } from "./format-sql.js";
 import {
   lexSqlSegments,

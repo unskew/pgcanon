@@ -1,19 +1,19 @@
 /**
- * Core invariant: Mechanically enforces ADR-001 through ADR-005 module and
- * package boundaries across `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`,
- * and pure compiler/diff modules — ensuring zero runtime leakage of the frozen
- * `Projection` / `expr` AST into `@pgcanon/tx` or `@pgcanon/verify`, and zero
+ * Core invariant: Mechanically enforces ADR-001 through ADR-005 physical
+ * package and module boundaries across `@pgcanon/core`, `@pgcanon/tx`,
+ * `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel` — verifying
+ * `package.json` dependency graphs, zero bin-name collision, single `WeakSet`
+ * scope brand identity, zero frozen-AST leakage into active packages, and zero
  * `pg` / filesystem I/O imports in pure modules.
  */
 
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const KERNEL_SRC_DIR = resolve(THIS_DIR, "../src");
 const PACKAGES_DIR = resolve(THIS_DIR, "../..");
 
 /**
@@ -91,20 +91,37 @@ function extractRuntimeImportSpecifiers(source: string, fileName: string): reado
   return specifiers;
 }
 
-function collectTransitiveRuntimeGraph(entryRelPath: string): {
+function listTsFilesRecursive(dir: string): readonly string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      out.push(...listTsFilesRecursive(full));
+    } else if (entry.endsWith(".ts")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function collectTransitiveRuntimeGraph(
+  pkgName: string,
+  entryRelPath: string,
+): {
   readonly localFiles: ReadonlySet<string>;
   readonly externalPackages: ReadonlySet<string>;
 } {
+  const srcRoot = resolve(PACKAGES_DIR, pkgName, "src");
   const localFiles = new Set<string>();
   const externalPackages = new Set<string>();
-  const queue = [resolve(KERNEL_SRC_DIR, entryRelPath)];
+  const queue = [resolve(srcRoot, entryRelPath)];
   const visited = new Set<string>();
 
   while (queue.length > 0) {
     const absPath = queue.pop();
     if (absPath === undefined || visited.has(absPath)) continue;
     visited.add(absPath);
-    const rel = relative(KERNEL_SRC_DIR, absPath).replaceAll("\\", "/");
+    const rel = relative(srcRoot, absPath).replaceAll("\\", "/");
     localFiles.add(rel);
 
     const src = readFileSync(absPath, "utf8");
@@ -120,98 +137,148 @@ function collectTransitiveRuntimeGraph(entryRelPath: string): {
   return { localFiles, externalPackages };
 }
 
-const PROJECTION_AST_MODULES = [
-  "ast.ts",
-  "expr.ts",
-  "projection.ts",
-  "projection-sources.ts",
-  "projection-joins.ts",
-  "projection-scope.ts",
-  "projection-decode.ts",
-  "compile-projection-lateral.ts",
-  "compile-projection-batched.ts",
-  "explain.ts",
-] as const;
+function readPkgJson(pkgDir: string): {
+  readonly name: string;
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly bin?: Readonly<Record<string, string>>;
+  readonly files?: readonly string[];
+} {
+  return JSON.parse(readFileSync(resolve(PACKAGES_DIR, pkgDir, "package.json"), "utf8")) as {
+    readonly name: string;
+    readonly dependencies?: Readonly<Record<string, string>>;
+    readonly bin?: Readonly<Record<string, string>>;
+    readonly files?: readonly string[];
+  };
+}
 
-describe("Architecture boundaries (ADR-001 through ADR-005)", () => {
-  it("@pgcanon/tx (entry-tx.ts) has zero runtime imports of Projection/expr AST or verifier modules", () => {
-    const { localFiles } = collectTransitiveRuntimeGraph("entry-tx.ts");
-    for (const forbidden of [
-      ...PROJECTION_AST_MODULES,
-      "verify-schema.ts",
-      "verify-reference.ts",
-      "verify-checks-integrity.ts",
-      "verify-checks-security.ts",
-      "catalog-diff.ts",
-      "catalog-introspect.ts",
-      "bootstrap-sql.ts",
-      "emit-guards.ts",
-      "cli.ts",
-      "testing/index.ts",
-    ]) {
-      expect(localFiles.has(forbidden), `entry-tx.ts must not pull ${forbidden} at runtime`).toBe(
+describe("Physical package architecture boundaries (ADR-001 through ADR-005)", () => {
+  it("enforces strict workspace package dependency graph and zero bin-name collision", () => {
+    const core = readPkgJson("core");
+    const tx = readPkgJson("tx");
+    const verify = readPkgJson("verify");
+    const pgtest = readPkgJson("pgtest");
+    const kernel = readPkgJson("kernel");
+
+    expect(Object.keys(core.dependencies ?? {}).sort()).toEqual(["pg"]);
+    expect(Object.keys(tx.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
+    expect(Object.keys(verify.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
+    expect(Object.keys(pgtest.dependencies ?? {}).sort()).toEqual(["@pgcanon/core", "pg"]);
+    expect(Object.keys(kernel.dependencies ?? {}).sort()).toEqual([
+      "@pgcanon/core",
+      "@pgcanon/pgtest",
+      "@pgcanon/tx",
+      "@pgcanon/verify",
+      "pg",
+    ]);
+
+    // Zero bin collision: @pgcanon/verify owns `pgcanon`; @pgcanon/kernel owns `pgcanon-kernel`.
+    expect(verify.bin).toEqual({ pgcanon: "./dist/bin.js" });
+    expect(kernel.bin).toEqual({ "pgcanon-kernel": "./dist/bin.js" });
+    expect(core.bin).toBeUndefined();
+    expect(tx.bin).toBeUndefined();
+    expect(pgtest.bin).toBeUndefined();
+
+    // Every publishable package explicitly declares `files` to exclude src/ and tests.
+    for (const pkg of [core, tx, verify, pgtest, kernel]) {
+      expect(pkg.files).toEqual(["dist", "README.md"]);
+    }
+  });
+
+  it("@pgcanon/tx has zero runtime imports of kernel, verify, pgtest, Graph, Projection/expr, format-sql, or sql-fragment-check", () => {
+    const txSrcDir = resolve(PACKAGES_DIR, "tx/src");
+    const files = listTsFilesRecursive(txSrcDir);
+    expect(files.length).toBeGreaterThanOrEqual(6);
+
+    for (const file of files) {
+      const specs = extractRuntimeImportSpecifiers(readFileSync(file, "utf8"), file);
+      for (const spec of specs) {
+        if (spec.startsWith(".")) continue;
+        expect(
+          spec === "@pgcanon/core" || spec === "node:crypto",
+          `packages/tx/src/${relative(txSrcDir, file)} has disallowed runtime import "${spec}"`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("@pgcanon/verify has zero runtime imports of kernel, tx, pgtest, Graph, Projection/expr, or executors", () => {
+    const verifySrcDir = resolve(PACKAGES_DIR, "verify/src");
+    const files = listTsFilesRecursive(verifySrcDir);
+    expect(files.length).toBeGreaterThanOrEqual(9);
+
+    const allowedExternals = new Set([
+      "@pgcanon/core",
+      "node:crypto",
+      "node:fs/promises",
+      "node:path",
+      "node:url",
+      "node:util",
+    ]);
+    for (const file of files) {
+      const specs = extractRuntimeImportSpecifiers(readFileSync(file, "utf8"), file);
+      for (const spec of specs) {
+        if (spec.startsWith(".")) continue;
+        expect(
+          allowedExternals.has(spec),
+          `packages/verify/src/${relative(verifySrcDir, file)} has disallowed runtime import "${spec}"`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("@pgcanon/pgtest has zero runtime imports of kernel, tx, verify, Graph, or Projection/expr", () => {
+    const pgtestSrcDir = resolve(PACKAGES_DIR, "pgtest/src");
+    const files = listTsFilesRecursive(pgtestSrcDir);
+    expect(files.length).toBeGreaterThanOrEqual(5);
+
+    const allowedExternals = new Set([
+      "@pgcanon/core",
+      "node:child_process",
+      "node:fs",
+      "node:fs/promises",
+      "node:net",
+      "node:os",
+      "node:path",
+      "node:util",
+    ]);
+    for (const file of files) {
+      const specs = extractRuntimeImportSpecifiers(readFileSync(file, "utf8"), file);
+      for (const spec of specs) {
+        if (spec.startsWith(".")) continue;
+        expect(
+          allowedExternals.has(spec),
+          `packages/pgtest/src/${relative(pgtestSrcDir, file)} has disallowed runtime import "${spec}"`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("kernel subpaths (@pgcanon/kernel/tx and @pgcanon/kernel/verify) keep zero runtime Projection/expr AST leakage", () => {
+    const PROJECTION_AST_MODULES = [
+      "ast.ts",
+      "expr.ts",
+      "projection.ts",
+      "projection-sources.ts",
+      "projection-joins.ts",
+      "projection-scope.ts",
+      "projection-decode.ts",
+      "compile-projection-lateral.ts",
+      "compile-projection-batched.ts",
+      "explain.ts",
+    ] as const;
+
+    const txGraph = collectTransitiveRuntimeGraph("kernel", "entry-tx.ts");
+    const verifyGraph = collectTransitiveRuntimeGraph("kernel", "entry-verify.ts");
+    for (const mod of PROJECTION_AST_MODULES) {
+      expect(txGraph.localFiles.has(mod), `kernel/entry-tx.ts must not pull ${mod}`).toBe(false);
+      expect(verifyGraph.localFiles.has(mod), `kernel/entry-verify.ts must not pull ${mod}`).toBe(
         false,
       );
     }
-  });
-
-  it("withScope (exec-with-scope.ts) stays decoupled from Graph, Projection/expr AST, and Transition compilers", () => {
-    const { localFiles } = collectTransitiveRuntimeGraph("exec-with-scope.ts");
-    for (const forbidden of [
-      ...PROJECTION_AST_MODULES,
-      "graph.ts",
-      "exec-read.ts",
-      "exec-transition.ts",
-      "exec-atomic.ts",
-      "exec-effects.ts",
-      "compile-write.ts",
-      "compile-cte.ts",
-      "verify-schema.ts",
-      "testing/index.ts",
-    ]) {
-      expect(
-        localFiles.has(forbidden),
-        `exec-with-scope.ts must not pull ${forbidden} at runtime`,
-      ).toBe(false);
-    }
-  });
-
-  it("@pgcanon/verify (entry-verify.ts) has zero runtime imports of Projection/expr AST, executors, or sql-fragment-check", () => {
-    const { localFiles } = collectTransitiveRuntimeGraph("entry-verify.ts");
-    for (const forbidden of [
-      ...PROJECTION_AST_MODULES,
-      "exec-read.ts",
-      "exec-transition.ts",
-      "exec-atomic.ts",
-      "exec-with-scope.ts",
-      "exec-queues.ts",
-      "transition.ts",
-      "transition-builder.ts",
-      "sql-fragment-check.ts",
-      "testing/index.ts",
-    ]) {
-      expect(
-        localFiles.has(forbidden),
-        `entry-verify.ts must not pull ${forbidden} at runtime`,
-      ).toBe(false);
-    }
-  });
-
-  it("@pgcanon/pgtest (testing/index.ts) stays decoupled from Graph, Projection/expr AST, and verifiers", () => {
-    const { localFiles } = collectTransitiveRuntimeGraph("testing/index.ts");
-    for (const forbidden of [
-      ...PROJECTION_AST_MODULES,
-      "graph.ts",
-      "verify-schema.ts",
-      "verify-reference.ts",
-      "exec-with-scope.ts",
-      "exec-transition.ts",
-    ]) {
-      expect(
-        localFiles.has(forbidden),
-        `testing/index.ts must not pull ${forbidden} at runtime`,
-      ).toBe(false);
-    }
+    expect(
+      verifyGraph.localFiles.has("sql-fragment-check.ts"),
+      "kernel/entry-verify.ts must not pull sql-fragment-check.ts",
+    ).toBe(false);
   });
 
   it("AST import extractor catches dynamic import()/require() and ignores comments/templates/type-only imports", () => {
@@ -237,25 +304,29 @@ describe("Architecture boundaries (ADR-001 through ADR-005)", () => {
     ]);
   });
 
-  it("pure compiler, diff, overlay, and codec modules never import pg, driver.ts, fs, child_process, or net", () => {
-    const pureModules = [
-      "catalog-diff.ts",
-      "overlay.ts",
-      "overlay-locks.ts",
-      "canonical-json.ts",
-      "codecs.ts",
-      "codec-shape.ts",
-      "compile-locks.ts",
-      "compile-reconcile.ts",
-      "compile-write.ts",
-      "compile-cte.ts",
-      "expr.ts",
-      "format-sql.ts",
-      "sql-ident.ts",
-      "sql-fragment-check.ts",
-      "types/standard-schema.ts",
-      "ast.ts",
-    ] as const;
+  it("pure compiler, diff, overlay, lock, and codec modules never import pg, driver.ts, fs, child_process, or net", () => {
+    const pureTargets: readonly (readonly [string, string])[] = [
+      ["core", "canonical-json.ts"],
+      ["core", "codecs.ts"],
+      ["core", "codec-shape.ts"],
+      ["core", "errors.ts"],
+      ["core", "hash.ts"],
+      ["core", "scopes.ts"],
+      ["core", "sql-ident.ts"],
+      ["core", "sql-lex.ts"],
+      ["core", "standard-schema.ts"],
+      ["tx", "overlay-locks.ts"],
+      ["verify", "catalog-diff.ts"],
+      ["verify", "overlay.ts"],
+      ["kernel", "compile-locks.ts"],
+      ["kernel", "compile-reconcile.ts"],
+      ["kernel", "compile-write.ts"],
+      ["kernel", "compile-cte.ts"],
+      ["kernel", "expr.ts"],
+      ["kernel", "format-sql.ts"],
+      ["kernel", "sql-fragment-check.ts"],
+      ["kernel", "ast.ts"],
+    ];
 
     const forbiddenExternals = [
       "pg",
@@ -269,78 +340,70 @@ describe("Architecture boundaries (ADR-001 through ADR-005)", () => {
       "net",
     ] as const;
 
-    for (const mod of pureModules) {
-      const { localFiles, externalPackages } = collectTransitiveRuntimeGraph(mod);
-      expect(localFiles.has("driver.ts"), `${mod} must not import driver.ts`).toBe(false);
+    for (const [pkg, mod] of pureTargets) {
+      const { localFiles, externalPackages } = collectTransitiveRuntimeGraph(pkg, mod);
+      expect(localFiles.has("driver.ts"), `${pkg}/${mod} must not import driver.ts`).toBe(false);
       for (const ext of forbiddenExternals) {
-        expect(externalPackages.has(ext), `${mod} must not import ${ext}`).toBe(false);
+        expect(externalPackages.has(ext), `${pkg}/${mod} must not import ${ext}`).toBe(false);
       }
     }
 
-    const diffGraph = collectTransitiveRuntimeGraph("catalog-diff.ts");
+    const diffGraph = collectTransitiveRuntimeGraph("verify", "catalog-diff.ts");
     expect(
-      diffGraph.localFiles.has("catalog-introspect.ts"),
-      "catalog-diff.ts must not transitively import catalog-introspect.ts",
-    ).toBe(false);
-    expect(
-      diffGraph.localFiles.has("verify-checks-security.ts"),
-      "catalog-diff.ts must not transitively import verify-checks-security.ts",
+      diffGraph.localFiles.has("catalog-introspect-raw.ts"),
+      "verify/catalog-diff.ts must not transitively import catalog-introspect-raw.ts",
     ).toBe(false);
   });
 
-  it("thin wrapper packages (@pgcanon/tx, @pgcanon/verify, @pgcanon/pgtest) only re-export their scoped entrypoints", () => {
-    const allowedByPkg: Readonly<Record<string, readonly string[]>> = {
-      tx: ["@pgcanon/kernel/tx"],
-      verify: ["@pgcanon/kernel/verify", "@pgcanon/kernel/cli", "./cli.js"],
-      pgtest: ["@pgcanon/kernel/pgtest"],
-    };
-
-    for (const [pkg, allowed] of Object.entries(allowedByPkg)) {
-      const srcDir = resolve(PACKAGES_DIR, pkg, "src");
-      const files = readdirSync(srcDir).filter((f) => f.endsWith(".ts"));
-      expect(files.length, `packages/${pkg}/src must contain source files`).toBeGreaterThan(0);
-      for (const file of files) {
-        const abs = resolve(srcDir, file);
-        const specs = extractRuntimeImportSpecifiers(readFileSync(abs, "utf8"), abs);
-        for (const spec of specs) {
-          expect(
-            allowed.includes(spec),
-            `packages/${pkg}/src/${file} has unexpected runtime import ${spec}`,
-          ).toBe(true);
-        }
-      }
-    }
-  });
-
-  it("modular entrypoints expose expected runtime APIs without cross-contamination", async () => {
-    const tx = await import("../src/entry-tx.js");
-    const verify = await import("../src/entry-verify.js");
-    const pgtest = await import("../src/testing/index.js");
+  it("shares ONE physical WeakSet scope brand across @pgcanon/core, @pgcanon/tx, and @pgcanon/kernel, with clean API separation", async () => {
+    const core = await import("@pgcanon/core");
+    const tx = await import("@pgcanon/tx");
+    const verify = await import("@pgcanon/verify");
+    const pgtest = await import("@pgcanon/pgtest");
+    const kernel = await import("../src/index.js");
     const projection = await import("../src/entry-projection.js");
 
+    const tenantId = "01960000-0000-7000-8000-000000000001";
+    const userId = "01960000-0000-7000-8000-000000000002";
+    const sCore = core.asTenant(tenantId, userId);
+    const sTx = tx.asTenant(tenantId, userId);
+    const sKernel = kernel.asTenant(tenantId, userId);
+    expect(core.isValidScope(sTx)).toBe(true);
+    expect(tx.isValidScope(sCore)).toBe(true);
+    expect(tx.isValidScope(sKernel)).toBe(true);
+    expect(kernel.isValidScope(sTx)).toBe(true);
+
+    // Lean @pgcanon/tx surface (no Graph/Projection/Transition/verifySchema)
     expect(typeof tx.withScope).toBe("function");
     expect(typeof tx.asPgClient).toBe("function");
-    expect(typeof tx.asTenant).toBe("function");
     expect(typeof tx.defineQueue).toBe("function");
     expect(typeof tx.queueFromOverlay).toBe("function");
     expect(typeof tx.planOverlayLockOrder).toBe("function");
     expect(typeof tx.compileOverlayLock).toBe("function");
     expect(typeof tx.acquireLocks).toBe("function");
     expect("defineProjection" in tx).toBe(false);
+    expect("defineGraph" in tx).toBe(false);
+    expect("transition" in tx).toBe(false);
     expect("verifyAgainstReference" in tx).toBe(false);
 
+    // Lean @pgcanon/verify surface (no Graph/Projection/verifySchema/withScope)
     expect(typeof verify.verifyAgainstReference).toBe("function");
     expect(typeof verify.diffCatalogSnapshots).toBe("function");
     expect(typeof verify.defineOverlay).toBe("function");
     expect(typeof verify.verifyOverlay).toBe("function");
     expect(typeof verify.introspectCatalogRaw).toBe("function");
+    expect(typeof verify.emitKernelBootstrapSql).toBe("function");
     expect("defineProjection" in verify).toBe(false);
+    expect("defineGraph" in verify).toBe(false);
+    expect("verifySchema" in verify).toBe(false);
     expect("withScope" in verify).toBe(false);
 
+    // Standalone @pgcanon/pgtest surface
     expect(typeof pgtest.prepareTemplateDatabase).toBe("function");
     expect(typeof pgtest.cloneTemplateDatabase).toBe("function");
     expect(typeof pgtest.waitUntilBlockedBy).toBe("function");
 
+    // Frozen projection companion
     expect(typeof projection.defineProjection).toBe("function");
     expect(typeof projection.run).toBe("function");
   });

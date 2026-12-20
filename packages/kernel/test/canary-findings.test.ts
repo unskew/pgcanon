@@ -13,8 +13,8 @@
  *    `run()`, `.toWire()`, and `.fromWire()`.
  */
 
+import { emitKernelBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { emitKernelBootstrapSql } from "../src/bootstrap-sql.js";
 import {
   apply,
   asActor,

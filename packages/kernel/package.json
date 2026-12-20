@@ -3,8 +3,12 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "bin": {
-    "pgcanon": "./dist/bin.js"
+    "pgcanon-kernel": "./dist/bin.js"
   },
   "exports": {
     ".": {
@@ -65,10 +69,14 @@
     }
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && chmod +x dist/bin.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@pgcanon/core": "workspace:*",
+    "@pgcanon/pgtest": "workspace:*",
+    "@pgcanon/tx": "workspace:*",
+    "@pgcanon/verify": "workspace:*",
     "pg": "^8.15.0"
   }
 }

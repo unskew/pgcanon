@@ -1,8 +1,108 @@
 /**
- * `@pgcanon/verify` — PostgreSQL 18+ Reference-DB Catalog Oracle, Semantic
- * Overlay, Bootstrap SQL, and Guard Verification.
- *
- * Zero runtime imports of `Projection` / `expr` AST (ADR-002, ADR-005).
+ * `@pgcanon/verify` — Standalone, Graph-free PostgreSQL 18+ Reference-DB
+ * Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL & Runtime Contract
+ * Verifier, and `pgcanon` CLI (`diff`, `bootstrap`).
  */
 
-export * from "@pgcanon/kernel/verify";
+export type {
+  AnyPgCodec,
+  GraphInvariant,
+  InsufficientPrivilegeKind,
+  PgClientLike,
+  PgCodec,
+  PgCodecName,
+  PgConnection,
+  PgDatabaseError,
+  PgDriver,
+  PgDriverConfig,
+  PgLeasedConnection,
+  PgNumeric,
+  PgQueryResult,
+  PgRawQueryConfig,
+  PgRawQueryResult,
+  PgStatement,
+  PolicyCommand,
+  ReceiptStoreSpec,
+  RoleName,
+  ScopeKind,
+  TableLifecycle,
+  TableScope,
+  VerifyCategory,
+  VerifyDiagnostic,
+  VerifyMode,
+  VerifySeverity,
+} from "@pgcanon/core";
+export {
+  asPgClient,
+  assertNever,
+  assertSqlIdentifier,
+  assertValidCodec,
+  classifyInsufficientPrivilege,
+  codecs,
+  createPgDriver,
+  defineCodec,
+  functionBodySha256,
+  isPgCanonInvariantError,
+  isPgCodec,
+  isPgDatabaseError,
+  PgCanonInvariantError,
+  sha256Hex,
+  toPrivilegeMisconfigError,
+} from "@pgcanon/core";
+export type {
+  KernelBootstrapOptions,
+  KernelBootstrapPasswords,
+  VerifyKernelContractOptions,
+  VerifyKernelContractReport,
+} from "./bootstrap-sql.js";
+export { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
+export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
+export { diffCatalogSnapshots } from "./catalog-diff.js";
+export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
+export {
+  FALLBACK_RUNTIME_ROLES,
+  FALLBACK_TRACKED_ROLES,
+  introspectCatalogRaw,
+  parseRoleSettings,
+  runIntrospectionOnConn,
+} from "./catalog-introspect-raw.js";
+export type { CatalogObjectsPart } from "./catalog-queries-objects.js";
+export { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
+export type {
+  CatalogColumnInfo,
+  CatalogConstraintInfo,
+  CatalogDefaultAclInfo,
+  CatalogFunctionInfo,
+  CatalogIndexInfo,
+  CatalogMatviewInfo,
+  CatalogPartitionInfo,
+  CatalogPolicyInfo,
+  CatalogPrivilegeMatrix,
+  CatalogRoleInfo,
+  CatalogRoleMembershipInfo,
+  CatalogSchemaInfo,
+  CatalogSnapshot,
+  CatalogTableInfo,
+  CatalogTriggerInfo,
+  CatalogViewInfo,
+  ColumnPrivilegeSets,
+  TablePrivilegeFlags,
+  TriggerEvent,
+} from "./catalog-types.js";
+export {
+  decodeTriggerType,
+  mapPgPolicyCmd,
+  parsePgBool,
+  parsePgTextArray,
+  qualifiedName,
+  quoteIdent,
+} from "./catalog-types.js";
+export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "./overlay.js";
+export { defineOverlay, verifyOverlay } from "./overlay.js";
+export type {
+  ReferenceMigrationStep,
+  ReferenceSource,
+  VerifyAgainstReferenceOptions,
+  VerifyAgainstReferenceReport,
+} from "./verify-reference.js";
+export { loadSqlMigrationsFromDir, verifyAgainstReference } from "./verify-reference.js";

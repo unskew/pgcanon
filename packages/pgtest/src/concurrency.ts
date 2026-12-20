@@ -5,8 +5,7 @@
  * settles early instead of blocking.
  */
 
-import type { PgConnection, PgDriver } from "../driver.js";
-import { PgCanonInvariantError } from "../errors.js";
+import { PgCanonInvariantError, type PgConnection, type PgDriver } from "@pgcanon/core";
 
 export interface ActiveLockRow {
   readonly pid: number;

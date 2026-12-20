@@ -11,8 +11,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createPgDriver } from "../driver.js";
-import { PgCanonInvariantError } from "../errors.js";
+import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
 
 const execFile = promisify(execFileCallback);
 

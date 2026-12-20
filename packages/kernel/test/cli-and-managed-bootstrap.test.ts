@@ -10,11 +10,11 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "../src/bootstrap-sql.js";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { emitCatalogGuards } from "../src/emit-guards.js";
-import { PgCanonInvariantError } from "../src/errors.js";
 import {
   apply,
   asSystem,

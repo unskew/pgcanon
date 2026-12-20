@@ -6,7 +6,7 @@
  * assertions, parameter redaction, and decoding fail closed.
  */
 
-import type { AnyPgCodec, PgCodec } from "./codecs.js";
+import type { AnyPgCodec, PgCodec } from "@pgcanon/core";
 
 export interface ColumnExprNode<
   TValue = unknown,

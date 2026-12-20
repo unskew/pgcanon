@@ -9,22 +9,34 @@
  * during render/delivery).
  */
 
-import { assertCanonicalPgInstant, parsePgBigInt } from "./canonical-json.js";
-import { type AnyPgCodec, assertValidCodec } from "./codecs.js";
-import type { PgDriver, PgLeasedConnection, PgQueryResult } from "./driver.js";
-import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import {
+  type AnyPgCodec,
+  type AnyScope,
+  assertCanonicalPgInstant,
+  assertSqlIdentifier,
+  assertValidCodec,
+  assertValidScope,
+  isConnectionLossError,
+  isPgDatabaseError,
+  opComment,
+  ParamCollector,
+  PgCanonInvariantError,
+  type PgDriver,
+  type PgInstant,
+  type PgLeasedConnection,
+  type PgQueryResult,
+  parsePgBigInt,
+  quoteDoubleIdent,
+  type RoundTripMetrics,
+  type SemanticOverlay,
+  type TableLifecycle,
+} from "@pgcanon/core";
 import {
   enterScopeOnConn,
   prepareScopedTransaction,
   type ReadTraceEvent,
   securityBreachToThrow,
 } from "./exec-scope.js";
-import { ParamCollector, quoteDoubleIdent } from "./format-sql.js";
-import type { SemanticOverlay } from "./overlay.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
-import { assertSqlIdentifier, opComment } from "./sql-ident.js";
-import type { AnyTableDef, Graph } from "./types/graph-types.js";
-import type { PgInstant, RoundTripMetrics } from "./types.js";
 
 export interface QueueTableSpec {
   /** Table name (`"outbox_messages"` or `"schema.outbox_messages"`). */
@@ -56,23 +68,21 @@ export interface QueueTableDescriptor {
     | { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string };
 }
 
-export type QueueTarget = Graph | QueueTableDescriptor;
-
-interface QueueTableLike {
+export interface QueueTableLike {
   readonly schema: string;
   readonly name: string;
   readonly primaryKey: readonly string[];
   readonly columns: Readonly<
     Record<string, { readonly codec: AnyPgCodec; readonly isSensitive: boolean }>
   >;
-  readonly lifecycle:
-    | {
-        readonly kind: "queue";
-        readonly mode?: "standard" | "appendOnly" | "coalescing" | undefined;
-        readonly revColumn?: string | undefined;
-      }
-    | { readonly kind: Exclude<AnyTableDef["lifecycle"]["kind"], "queue"> };
+  readonly lifecycle: TableLifecycle | QueueTableDescriptor["lifecycle"];
 }
+
+export interface QueueGraphLike {
+  readonly tables: Readonly<Record<string, QueueTableLike>>;
+}
+
+export type QueueTarget = QueueTableDescriptor | QueueGraphLike;
 
 function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescriptor {
   return "kind" in target && target.kind === "pgcanon.queue";
@@ -283,7 +293,8 @@ function assertQueueTable(
     );
   }
   if (requireCoalescing) {
-    if (tbl.lifecycle.mode !== "coalescing" || tbl.lifecycle.revColumn === undefined) {
+    const revColumn = "revColumn" in tbl.lifecycle ? tbl.lifecycle.revColumn : undefined;
+    if (tbl.lifecycle.mode !== "coalescing" || revColumn === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_NOT_COALESCING_QUEUE",
         `Table "${tbl.name}" is not declared as lifecycle: { kind: "queue", mode: "coalescing", revColumn }`,
@@ -411,7 +422,7 @@ export interface ClaimedQueueRow {
  */
 export async function claimQueueBatch(
   driver: PgDriver,
-  graph: Graph,
+  graph: QueueGraphLike,
   options: ClaimQueueOptions,
 ): Promise<{
   readonly items: readonly Readonly<Record<string, unknown>>[];
@@ -594,7 +605,7 @@ export interface CompleteCoalescingResult {
  */
 export async function completeCoalescingItem(
   driver: PgDriver,
-  graph: Graph,
+  graph: QueueGraphLike,
   options: CompleteCoalescingOptions,
 ): Promise<CompleteCoalescingResult>;
 export async function completeCoalescingItem(
@@ -609,7 +620,10 @@ export async function completeCoalescingItem(
 ): Promise<CompleteCoalescingResult> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(target, options.table, true);
-  const revColName = tbl.lifecycle.kind === "queue" ? tbl.lifecycle.revColumn : undefined;
+  const revColName =
+    tbl.lifecycle.kind === "queue" && "revColumn" in tbl.lifecycle
+      ? tbl.lifecycle.revColumn
+      : undefined;
   if (revColName === undefined) {
     throw new PgCanonInvariantError(
       "PGCANON_NOT_COALESCING_QUEUE",
@@ -777,7 +791,7 @@ export interface CompleteQueueResult {
  */
 export async function completeQueueItem(
   driver: PgDriver,
-  graph: Graph,
+  graph: QueueGraphLike,
   options: CompleteQueueOptions,
 ): Promise<CompleteQueueResult>;
 export async function completeQueueItem(

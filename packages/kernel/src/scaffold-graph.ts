@@ -5,8 +5,8 @@
  * (never runtime codegen or DDL migration generation).
  */
 
+import type { PgConnection, PgDriver } from "@pgcanon/core";
 import { type CatalogColumnInfo, introspectCatalog } from "./catalog-introspect.js";
-import type { PgConnection, PgDriver } from "./driver.js";
 import { defineGraph } from "./graph.js";
 import type { ForeignKeyDeleteAction } from "./types/graph-types.js";
 

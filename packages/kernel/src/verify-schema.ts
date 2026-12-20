@@ -10,6 +10,8 @@
  * (security error) whenever independent policy verification cannot run.
  */
 
+import type { PgConnection, PgDriver } from "@pgcanon/core";
+import { qualifiedName } from "@pgcanon/verify";
 import type {
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,
@@ -21,8 +23,6 @@ import {
   introspectCatalog,
   introspectCatalogWithDeparse,
 } from "./catalog-introspect.js";
-import { qualifiedName } from "./catalog-types.js";
-import type { PgConnection, PgDriver } from "./driver.js";
 import { expectedTableComment } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
 import type { AnyTableDef, Graph, PolicyDef } from "./types/graph-types.js";

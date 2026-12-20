@@ -7,6 +7,13 @@
  */
 
 import {
+  functionBodySha256,
+  sha256Hex,
+  type VerifyDiagnostic,
+  type VerifyMode,
+  type VerifySeverity,
+} from "@pgcanon/core";
+import {
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
   type CatalogIndexInfo,
@@ -24,9 +31,6 @@ import {
   qualifiedName,
   quoteIdent,
 } from "./catalog-types.js";
-import { functionBodySha256, sha256Hex } from "./hash.js";
-import type { VerifyDiagnostic, VerifySeverity } from "./verify-checks-security.js";
-import type { VerifyMode } from "./verify-schema.js";
 
 export interface CatalogDiffOptions {
   readonly mode?: VerifyMode | undefined;

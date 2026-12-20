@@ -1,23 +1,21 @@
 /**
  * Core invariant: Shared transaction-envelope and capability-scope entry helpers
- * used identically by read (`exec-read`, `explain`), write (`exec-transition`,
- * `exec-atomic`), and queue (`exec-queues`) executors — breaking the inverted
- * `exec-transition -> exec-read` dependency while enforcing pre-committed
- * `app.issue_system_audit` + `app.attach_system_audit` custody, redacted tracing,
- * and `PGCxx` security-breach wrapping.
+ * enforcing pre-committed `app.issue_system_audit` + `app.attach_system_audit`
+ * custody, redacted tracing, and `PGCxx` security-breach wrapping.
  */
 
-import { assertCanonicalPgInstant } from "./canonical-json.js";
-import type { PgConnection, PgStatement } from "./driver.js";
 import {
+  type AnyScope,
+  assertCanonicalPgInstant,
   assertNever,
   isSecurityBreachError,
   PgCanonInvariantError,
+  type PgConnection,
+  type PgInstant,
+  type PgStatement,
+  type ScopeRuntimeContext,
   toSecurityBreachError,
-} from "./errors.js";
-import type { AnyScope } from "./scopes.js";
-import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import type { PgInstant } from "./types.js";
+} from "@pgcanon/core";
 
 export const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
 

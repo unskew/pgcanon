@@ -1,0 +1,28 @@
+{
+  "name": "@pgcanon/core",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Shared PostgreSQL 18+ primitives for pgcanon: PgDriver port, zero-cast asPgClient, WeakSet capability scopes, lossless codecs, canonical JSON, SQL identifier/lexer utilities, and shared types.",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "pgcanon-source": {
+        "types": "./src/index.ts",
+        "default": "./src/index.ts"
+      },
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "pg": "^8.15.0"
+  }
+}

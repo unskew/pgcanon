@@ -8,10 +8,10 @@
  * and zero runtime imports from compiler/AST modules.
  */
 
+import { asPgClient, assertPgTypeName } from "@pgcanon/core";
+import { type ScopedTxContext, withScope } from "@pgcanon/tx";
 import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";
-import { asPgClient } from "../src/driver.js";
-import { type ScopedTxContext, withScope } from "../src/exec-with-scope.js";
 import {
   asGuest,
   asSystem,
@@ -26,7 +26,6 @@ import {
   type PgLeasedConnection,
   type ReadTraceEvent,
 } from "../src/index.js";
-import { assertPgTypeName } from "../src/sql-ident.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
 declare module "vitest" {
@@ -822,7 +821,21 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       asTenant(TENANT_A, USER_OWNER),
       { operation: "ws.raw_array", accessMode: "READ ONLY" },
       async (tx) => {
-        const res = await tx.pgClient.query<readonly unknown[]>(
+        let releaseErr: unknown;
+        try {
+          tx.pgClient.release();
+        } catch (err) {
+          releaseErr = err;
+        }
+        expect(isPgCanonInvariantError(releaseErr)).toBe(true);
+        if (isPgCanonInvariantError(releaseErr)) {
+          expect(releaseErr.code).toBe("PGCANON_CLIENT_LIFECYCLE_OWNED");
+        }
+        await expectAsyncInvariantCode(
+          () => tx.pgClient.connect(),
+          "PGCANON_CLIENT_LIFECYCLE_OWNED",
+        );
+        const res = await tx.pgClient.query<unknown[]>(
           {
             text: "SELECT id::text AS id, title, version, total_minor FROM public.proposals WHERE id = $1::uuid",
             rowMode: "array",

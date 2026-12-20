@@ -1,10 +1,11 @@
 {
   "files": [],
   "references": [
-    { "path": "./packages/kernel" },
+    { "path": "./packages/core" },
     { "path": "./packages/tx" },
     { "path": "./packages/verify" },
     { "path": "./packages/pgtest" },
+    { "path": "./packages/kernel" },
     { "path": "./examples/anti-todo" },
     { "path": "./examples/drizzle-starter" },
     { "path": "./rosetta/pgcanon" },

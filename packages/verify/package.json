@@ -3,7 +3,11 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL, and Guard Verification.",
+  "description": "Lean Graph-free PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL, and `pgcanon` CLI (`diff`, `bootstrap`).",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "bin": {
     "pgcanon": "./dist/bin.js"
   },
@@ -26,10 +30,11 @@
     }
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && chmod +x dist/bin.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/kernel": "workspace:*"
+    "@pgcanon/core": "workspace:*",
+    "pg": "^8.15.0"
   }
 }

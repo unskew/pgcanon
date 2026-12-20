@@ -4,9 +4,9 @@
  * shared by both `lateral` and `batched` projection compilers.
  */
 
+import type { AnyPgCodec } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import type { ExprNode } from "./ast.js";
-import type { AnyPgCodec } from "./codecs.js";
-import { PgCanonInvariantError } from "./errors.js";
 import type { SelectFieldNode, SelectShape } from "./types/projection-types.js";
 
 /** True only when the expression provably never yields SQL NULL (masks & outer joins excluded). */

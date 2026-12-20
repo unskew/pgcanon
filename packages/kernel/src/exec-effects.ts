@@ -5,13 +5,13 @@
  * swallowed SQL failure or a zero-row OCC update as `applied`.
  */
 
+import type { PgConnection, PgQueryResult, TransitionFailure } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { mintUuidV7 } from "@pgcanon/tx";
 import { assertReadOnlySql, compileCteStatementWithAnalysis } from "./compile-cte.js";
 import { compileEffect, compileLockStatement, createEffectBuilders } from "./compile-write.js";
-import type { PgConnection, PgQueryResult } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { assertCounterAnchorsLocked } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
-import { mintUuidV7 } from "./exec-receipts.js";
 import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
 import type {
   AnyTransition,
@@ -24,7 +24,6 @@ import type {
   TransitionContext,
   TransitionIsolation,
 } from "./types/transition-types.js";
-import type { TransitionFailure } from "./types.js";
 
 export type BodyOutcome<TValue, TGuard extends string, TConstraint extends string> =
   | { readonly kind: "applied"; readonly value: TValue }

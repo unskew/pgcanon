@@ -3,7 +3,11 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "PostgreSQL 18+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
+  "description": "Standalone PostgreSQL 18+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "pgcanon-source": {
@@ -19,6 +23,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/kernel": "workspace:*"
+    "@pgcanon/core": "workspace:*",
+    "pg": "^8.15.0"
   }
 }

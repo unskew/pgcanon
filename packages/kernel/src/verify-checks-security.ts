@@ -8,24 +8,17 @@
  * function hygiene (pinned trusted `search_path`, undeclared definers).
  */
 
+import {
+  functionBodySha256,
+  type VerifyCategory,
+  type VerifyDiagnostic,
+  type VerifySeverity,
+} from "@pgcanon/core";
+import { type CatalogSnapshot, qualifiedName } from "@pgcanon/verify";
 import { graphRoleSets } from "./catalog-introspect.js";
-import { type CatalogSnapshot, qualifiedName } from "./catalog-types.js";
-import { functionBodySha256 } from "./hash.js";
 import type { AnyTableDef, Graph, RoleTableGrant } from "./types/graph-types.js";
 
-export { functionBodySha256 };
-
-export type VerifySeverity = "error" | "warning";
-export type VerifyCategory = "security" | "integrity" | "drift";
-
-export interface VerifyDiagnostic {
-  readonly severity: VerifySeverity;
-  readonly category: VerifyCategory;
-  readonly code: string;
-  readonly object: string;
-  readonly message: string;
-  readonly remediationSql: string;
-}
+export { functionBodySha256, type VerifyCategory, type VerifyDiagnostic, type VerifySeverity };
 
 /** Expected effective column set for one privilege of a `RoleTableGrant`. */
 export function expectedColumns(

@@ -9,14 +9,26 @@
  * redaction, and split round-trip metrics.
  */
 
-import type { PgConnection, PgDriver, PgLeasedConnection, PgStatement } from "./driver.js";
+import type {
+  PgConnection,
+  PgDriver,
+  PgLeasedConnection,
+  PgStatement,
+  ReadFailure,
+  ReadResult,
+  RoundTripMetrics,
+  ValidationIssue,
+} from "@pgcanon/core";
 import {
+  type AnyScope,
+  assertValidScope,
   classifyInsufficientPrivilege,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgDatabaseError,
   toPrivilegeMisconfigError,
-} from "./errors.js";
+  validateStandardSchema,
+} from "@pgcanon/core";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
@@ -29,9 +41,8 @@ import {
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
-} from "./exec-scope.js";
+} from "@pgcanon/tx";
 import { assertOperationLabel, opComment } from "./format-sql.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   AnyProjection,
   CompiledProjectionPlan,
@@ -40,8 +51,6 @@ import type {
   ProjectionStrategy,
   ScopeRuntimeContext,
 } from "./types/projection-types.js";
-import { validateStandardSchema } from "./types/standard-schema.js";
-import type { ReadFailure, ReadResult, RoundTripMetrics, ValidationIssue } from "./types.js";
 
 // Import compatibility re-exports for `packages/kernel/src/index.ts` until Wave B.
 export {
@@ -56,7 +65,7 @@ export {
   type SystemAuditTicket,
   securityBreachToThrow,
   type TxAccessMode,
-} from "./exec-scope.js";
+} from "@pgcanon/tx";
 
 const PG_LSN_RE = /^[0-9A-Fa-f]+\/[0-9A-Fa-f]+$/;
 

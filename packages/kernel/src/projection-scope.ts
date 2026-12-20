@@ -6,12 +6,11 @@
  * example-domain table names.
  */
 
+import type { AnyScope } from "@pgcanon/core";
+import { assertNever, codecs, PgCanonInvariantError } from "@pgcanon/core";
 import type { AnyExprNode, ColumnExprNode } from "./ast.js";
-import { codecs } from "./codecs.js";
-import { assertNever, PgCanonInvariantError } from "./errors.js";
 import { expr, makeTableRefs } from "./expr.js";
 import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";
-import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 

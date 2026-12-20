@@ -7,14 +7,15 @@
  * semantics against an in-memory fake `PgDriver`.
  */
 
-import { describe, expect, it } from "vitest";
-import { compareCodePoints } from "../src/canonical-json.js";
 import {
   classifyInsufficientPrivilege,
+  compareCodePoints,
   isConnectionLossError,
   isSecurityBreachError,
-} from "../src/errors.js";
-import { computeCommandFingerprint } from "../src/exec-receipts.js";
+  validateStandardSchema,
+} from "@pgcanon/core";
+import { computeCommandFingerprint } from "@pgcanon/tx";
+import { describe, expect, it } from "vitest";
 import { assertCounterAnchorsLocked, resolveReceiptStore } from "../src/exec-transition-core.js";
 import {
   apply,
@@ -50,7 +51,6 @@ import {
   unsafeSql,
 } from "../src/index.js";
 import { defineProjection } from "../src/projection.js";
-import { validateStandardSchema } from "../src/types/standard-schema.js";
 
 function expectInvariantCode(fn: () => unknown, code: string): void {
   try {

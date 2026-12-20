@@ -3,7 +3,11 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "Composable PostgreSQL 18+ scoped transaction envelope, receipts, locks, queues, and canonical codecs (wraps Drizzle, Kysely, sqlc, or raw pg).",
+  "description": "Lean Graph-free PostgreSQL 18+ scoped transaction envelope (withScope, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "pgcanon-source": {
@@ -19,6 +23,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/kernel": "workspace:*"
+    "@pgcanon/core": "workspace:*",
+    "pg": "^8.15.0"
   }
 }

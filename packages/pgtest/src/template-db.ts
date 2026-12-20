@@ -4,8 +4,7 @@
  * `CREATE DATABASE ... STRATEGY FILE_COPY` with per-clone database ACL hygiene.
  */
 
-import { createPgDriver } from "../driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "../errors.js";
+import { createPgDriver, isPgDatabaseError, PgCanonInvariantError } from "@pgcanon/core";
 import { buildConnectionUrl } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;

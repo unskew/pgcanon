@@ -6,9 +6,14 @@
  * `SECURITY DEFINER` missing `pg_temp`-last `search_path`).
  */
 
-import { codecs, type PgCodec, type PgNumeric } from "./codecs.js";
-import { PgCanonInvariantError } from "./errors.js";
-import { assertSqlIdentifier } from "./sql-ident.js";
+import type { PgInstant } from "@pgcanon/core";
+import {
+  assertSqlIdentifier,
+  codecs,
+  PgCanonInvariantError,
+  type PgCodec,
+  type PgNumeric,
+} from "@pgcanon/core";
 import type {
   AnyColumnDef,
   CheckConstraintSpec,
@@ -32,7 +37,6 @@ import type {
   UniqueConstraintSpec,
   ViewSpec,
 } from "./types/graph-types.js";
-import type { PgInstant } from "./types.js";
 import { allowedDefinerOwners, definerSearchPathProblem } from "./verify-checks-security.js";
 
 // ---------------------------------------------------------------------------

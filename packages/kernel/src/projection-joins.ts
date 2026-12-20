@@ -5,8 +5,9 @@
  * `lateral` and `batched` projection compilers.
  */
 
+import type { AnyScope } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { expr, makeTableRefs } from "./expr.js";
 import { type AliasRegistry, assertSqlIdentifier } from "./format-sql.js";
 import {
@@ -17,7 +18,6 @@ import {
   tokenEntities,
   tokenKeyColumnFor,
 } from "./projection-scope.js";
-import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph, RelationDef } from "./types/graph-types.js";
 import type {
   JoinSpec,

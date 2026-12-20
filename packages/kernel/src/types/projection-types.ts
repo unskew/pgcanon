@@ -5,6 +5,7 @@
  * on unauthorized capability scopes (e.g., `share` tokens in R2).
  */
 
+import type { AnyScope, ScopeRuntimeContext, StandardSchemaV1 } from "@pgcanon/core";
 import type {
   AggregateExprNode,
   AnyArrayExprNode,
@@ -29,21 +30,12 @@ import type {
   TupleCmpExprNode,
   UnaryExprNode,
 } from "../ast.js";
-import type { AnyScope } from "../scopes.js";
 import type { AnyTableDef, ColumnDef, Graph, ScopeKind } from "./graph-types.js";
-import type { StandardSchemaV1 } from "./standard-schema.js";
+
+export type { ScopeRuntimeContext };
 
 export type ProjectionStrategy = "lateral" | "batched";
 export type ProjectionCardinality = "one" | "many";
-
-/** Runtime scope metadata populated by the DB entry function (e.g., enter_share_token). */
-export interface ScopeRuntimeContext {
-  readonly tenantId?: string | undefined;
-  readonly userId?: string | undefined;
-  readonly shareProposalId?: string | undefined;
-  readonly inviteId?: string | undefined;
-  readonly actor?: string | undefined;
-}
 
 /** Extracts tenant role names from `visibleTo` entries like `"tenant:owner"`. */
 type TenantRoleNames<TAllowedRoles extends readonly string[]> =

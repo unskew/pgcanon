@@ -5,6 +5,15 @@
  * guards, invariant contracts, lock ordering, and receipt-store identifiers.
  */
 
+import {
+  type OverlayTableSpec,
+  PgCanonInvariantError,
+  type PolicyCommand,
+  type SemanticOverlay,
+  type SemanticOverlaySpec,
+  type VerifyDiagnostic,
+  type VerifyMode,
+} from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
   type CatalogConstraintInfo,
@@ -15,42 +24,8 @@ import {
   qualifiedName,
   quoteIdent,
 } from "./catalog-types.js";
-import { PgCanonInvariantError } from "./errors.js";
-import type {
-  GraphInvariant,
-  PolicyCommand,
-  ReceiptStoreSpec,
-  ScopeKind,
-  TableLifecycle,
-  TableScope,
-} from "./types/graph-types.js";
-import type { VerifyDiagnostic } from "./verify-checks-security.js";
-import type { VerifyMode } from "./verify-schema.js";
 
-export interface OverlayTableSpec {
-  readonly scope: TableScope;
-  readonly lifecycle?: TableLifecycle | undefined;
-  readonly visibleTo?: Readonly<Record<string, readonly ScopeKind[]>> | undefined;
-  readonly sensitive?: readonly string[] | undefined;
-  readonly companionOf?: string | undefined;
-}
-
-export interface SemanticOverlaySpec {
-  readonly defaultSchema?: string | undefined;
-  readonly tables: Readonly<Record<string, OverlayTableSpec>>;
-  readonly invariants?: readonly GraphInvariant[] | undefined;
-  readonly lockOrder?: readonly (readonly [string, string])[] | undefined;
-  readonly receipts?: ReceiptStoreSpec | undefined;
-  readonly trackedRoles?: readonly string[] | undefined;
-  readonly runtimeRoles?: readonly string[] | undefined;
-  readonly ignoreTables?: readonly string[] | undefined;
-}
-
-export interface SemanticOverlay {
-  readonly spec: SemanticOverlaySpec;
-  readonly tables: ReadonlyMap<string, OverlayTableSpec>;
-  readonly ignoreTables: ReadonlySet<string>;
-}
+export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pgcanon/core";
 
 const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_QUALIFIED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;

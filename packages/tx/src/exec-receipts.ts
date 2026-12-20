@@ -6,9 +6,12 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { CANONICAL_FINGERPRINT_VERSION, canonicalJsonStringify } from "./canonical-json.js";
-import type { PgConnection } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
+import {
+  CANONICAL_FINGERPRINT_VERSION,
+  canonicalJsonStringify,
+  PgCanonInvariantError,
+  type PgConnection,
+} from "@pgcanon/core";
 
 /** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
 export function mintUuidV7(nowMs = Date.now()): string {

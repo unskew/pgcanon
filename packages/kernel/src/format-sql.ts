@@ -7,25 +7,28 @@
  * `to_json(subselect)` for JSON objects exceeding 50 fields.
  */
 
+import {
+  type AnyScope,
+  assertNever,
+  assertOperationLabel,
+  assertPgTypeName,
+  assertQualifiedFunctionName,
+  assertSqlIdentifier,
+  assertValidCodec,
+  MAX_PG_IDENT_BYTES,
+  opComment,
+  ParamCollector,
+  PgCanonInvariantError,
+  quoteDoubleIdent,
+  SAFE_IDENT_RE,
+  UTF8,
+} from "@pgcanon/core";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
-import { assertValidCodec } from "./codecs.js";
-import { assertNever, PgCanonInvariantError } from "./errors.js";
-import type { AnyScope } from "./scopes.js";
 import {
   assertNoRawPlaceholders,
   assertSafeSqlFragment,
   stripSqlLiterals,
 } from "./sql-fragment-check.js";
-import {
-  assertOperationLabel,
-  assertPgTypeName,
-  assertQualifiedFunctionName,
-  assertSqlIdentifier,
-  MAX_PG_IDENT_BYTES,
-  opComment,
-  SAFE_IDENT_RE,
-  UTF8,
-} from "./sql-ident.js";
 import type { Graph } from "./types/graph-types.js";
 
 export {
@@ -33,7 +36,12 @@ export {
   assertPgTypeName,
   assertQualifiedFunctionName,
   assertSqlIdentifier,
+  MAX_PG_IDENT_BYTES,
   opComment,
+  ParamCollector,
+  quoteDoubleIdent,
+  SAFE_IDENT_RE,
+  UTF8,
 };
 
 /** PostgreSQL functions accept at most 100 arguments -> 50 key/value pairs in json_build_object. */
@@ -56,32 +64,6 @@ export class AliasRegistry {
 
   get names(): ReadonlySet<string> {
     return this.used;
-  }
-}
-
-export class ParamCollector {
-  private readonly rawParams: unknown[] = [];
-  private readonly redacted: unknown[] = [];
-
-  add(value: unknown, pgType: string, sensitive: boolean): string {
-    if (value === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNDEFINED_PARAM",
-        `Undefined parameter cannot be bound to $${this.rawParams.length + 1}::${pgType}`,
-      );
-    }
-    const safeType = assertPgTypeName(pgType, `$${this.rawParams.length + 1}`);
-    this.rawParams.push(value);
-    this.redacted.push(sensitive ? "[REDACTED]" : value);
-    return `$${this.rawParams.length}::${safeType}`;
-  }
-
-  get params(): readonly unknown[] {
-    return this.rawParams;
-  }
-
-  get redactedParams(): readonly unknown[] {
-    return this.redacted;
   }
 }
 
@@ -354,16 +336,6 @@ export function formatSqlLiteral(value: string | number | boolean | null, pgType
     return String(value);
   }
   return `'${value.replaceAll("'", "''")}'`;
-}
-
-export function quoteDoubleIdent(name: string): string {
-  if (UTF8.encode(name).length > MAX_PG_IDENT_BYTES) {
-    throw new PgCanonInvariantError(
-      "PGCANON_ALIAS_TOO_LONG",
-      `JSON/column alias "${name}" exceeds 63-byte PostgreSQL identifier limit`,
-    );
-  }
-  return `"${name.replaceAll('"', '""')}"`;
 }
 
 function formatRoleMask(valueSql: string, maskRoles: readonly string[]): string {

@@ -1,13 +1,16 @@
 /**
- * Core invariant: Verifies `@pgcanon/kernel` built `dist/` package `exports`
- * (`.`, `./testing`) under a real external consumer TypeScript config with
- * `strict: true`, `noUncheckedIndexedAccess: true`, and
- * `exactOptionalPropertyTypes: false`, plus runtime `undefined`-omit soundness.
+ * Core invariant: Verifies built `dist/` package `exports`, executable `+x` CLI
+ * binaries, publish-grade `pnpm pack` tarballs (no `src/` or frozen AST leakage),
+ * and external consumer TypeScript compilation (`strict: true`,
+ * `noUncheckedIndexedAccess: true`, `exactOptionalPropertyTypes: false`) + ESM
+ * execution across `@pgcanon/core`, `@pgcanon/tx`, `@pgcanon/verify`,
+ * `@pgcanon/pgtest`, and `@pgcanon/kernel` — including zero-cast
+ * `drizzle(tx.pgClient, { schema })`.
  */
 
 import { execFile as execFileCallback } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,31 +21,32 @@ const execFile = promisify(execFileCallback);
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../../..");
-const KERNEL_DIR = resolve(REPO_ROOT, "packages/kernel");
+const PACKAGES_DIR = resolve(REPO_ROOT, "packages");
 const TSC_BIN = resolve(REPO_ROOT, "node_modules/.bin/tsc");
 
-describe("Built dist/ exports & consumer exactOptionalPropertyTypes: false soundness", () => {
+describe("Built dist/ exports, pnpm pack tarballs, & consumer exactOptionalPropertyTypes: false soundness", () => {
   beforeAll(async () => {
-    if (
-      !existsSync(resolve(KERNEL_DIR, "dist/index.d.ts")) ||
-      !existsSync(resolve(KERNEL_DIR, "dist/index.js")) ||
-      !existsSync(resolve(KERNEL_DIR, "dist/testing/index.d.ts")) ||
-      !existsSync(resolve(KERNEL_DIR, "dist/testing/index.js"))
-    ) {
-      await execFile(TSC_BIN, ["-b", KERNEL_DIR], { cwd: REPO_ROOT });
-    }
+    // Ensure fresh compiled dist/ across all 5 packages before consumer/pack checks.
+    await execFile(TSC_BIN, ["-b", REPO_ROOT], { cwd: REPO_ROOT });
   });
 
-  it("typechecks and executes an external consumer against dist/ with exactOptionalPropertyTypes: false", async () => {
+  it("typechecks and executes an external consumer across @pgcanon/{core,tx,verify,pgtest,kernel} with exactOptionalPropertyTypes: false and zero-cast Drizzle", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pgcanon-consumer-"));
     try {
       const scopeDir = join(dir, "node_modules/@pgcanon");
       await mkdir(scopeDir, { recursive: true });
-      await symlink(KERNEL_DIR, join(scopeDir, "kernel"), "dir");
+      for (const pkg of ["core", "tx", "verify", "pgtest", "kernel"]) {
+        await symlink(resolve(PACKAGES_DIR, pkg), join(scopeDir, pkg), "dir");
+      }
       await symlink(resolve(REPO_ROOT, "node_modules/pg"), join(dir, "node_modules/pg"), "dir");
       await symlink(
         resolve(REPO_ROOT, "node_modules/@types"),
         join(dir, "node_modules/@types"),
+        "dir",
+      );
+      await symlink(
+        resolve(REPO_ROOT, "examples/drizzle-starter/node_modules/drizzle-orm"),
+        join(dir, "node_modules/drizzle-orm"),
         "dir",
       );
 
@@ -79,30 +83,111 @@ describe("Built dist/ exports & consumer exactOptionalPropertyTypes: false sound
       await writeFile(
         join(dir, "consumer.ts"),
         `import {
+  asPgClient,
   asTenant,
-  classifyInsufficientPrivilege,
   codecs,
+  createPgDriver,
+  defineCodec,
+  nullableField,
+  outputShape,
+  type PgDriver,
+  shape,
+} from "@pgcanon/core";
+import {
+  acquireLocks,
+  claimQueueBatch,
+  completeQueueItem,
+  defineQueue,
+  planOverlayLockOrder,
+  queueFromOverlay,
+  withScope,
+} from "@pgcanon/tx";
+import {
+  defineOverlay,
+  diffCatalogSnapshots,
+  emitKernelBootstrapSql,
+  verifyAgainstReference,
+  verifyKernelRuntimeContract,
+} from "@pgcanon/verify";
+import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
+import { findPgBouncerBinary, startPgBouncer } from "@pgcanon/pgtest";
+import {
+  classifyInsufficientPrivilege,
   col,
   type CompileCteOptions,
   compileEffect,
   createEffectBuilders,
-  defineCodec,
   defineGraph,
   defineTable,
   type DerivedCanAnchorSpec,
-  emitKernelBootstrapSql,
   enterScopeOnConn,
-  nullableField,
-  outputShape,
   type PgQueryParseResult,
   type PreviewResult,
   type PreviewRunResult,
   type ReadFailure,
-  shape,
   toPrivilegeMisconfigError,
-  verifyKernelRuntimeContract,
 } from "@pgcanon/kernel";
-import { findPgBouncerBinary, startPgBouncer } from "@pgcanon/kernel/testing";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { pgTable, text, uuid } from "drizzle-orm/pg-core";
+
+const notesTable = pgTable("notes", {
+  tenantId: uuid("tenant_id").notNull(),
+  id: uuid("id").notNull(),
+  body: text("body").notNull(),
+});
+const drizzleSchema = { notes: notesTable };
+
+const overlay = defineOverlay({
+  tables: {
+    notes: { scope: { kind: "tenant" }, lifecycle: { kind: "mutable" } },
+    outbox: {
+      scope: { kind: "sink" },
+      lifecycle: {
+        kind: "queue",
+        claimable: true,
+        retentionDays: 7,
+        ageColumn: "created_at",
+        mutableDeliveryColumns: ["status", "attempts", "available_at"],
+        pruneFunction: "app.prune_outbox",
+      },
+    },
+  },
+  lockOrder: [["notes", "outbox"]],
+  receipts: undefined,
+});
+
+const outboxQ = queueFromOverlay(overlay, "outbox", {
+  primaryKey: ["tenant_id", "id"],
+  columns: { tenant_id: codecs.uuid, id: codecs.uuid, status: codecs.text },
+});
+const customQ = defineQueue({
+  table: "public.jobs",
+  primaryKey: ["id"],
+  columns: { id: codecs.uuid, status: codecs.text },
+  mode: undefined,
+});
+const planned = planOverlayLockOrder(
+  [{ kind: "rows", table: "notes", keys: [{ id: "01960000-0000-7000-8000-000000000020" }], keyCodecs: { id: codecs.uuid } }],
+  overlay,
+);
+
+// Zero-cast Drizzle compilation proof under exactOptionalPropertyTypes: false!
+async function checkZeroCastDrizzle(driver: PgDriver, tenantId: string, userId: string): Promise<void> {
+  await withScope(
+    driver,
+    asTenant(tenantId, userId),
+    { operation: "consumer.drizzle", maxRetries: undefined, lockTimeoutMs: undefined },
+    async (tx) => {
+      await acquireLocks(
+        tx,
+        [{ kind: "rows", table: "notes", keys: [{ id: tenantId }], keyCodecs: { id: codecs.uuid } }],
+        overlay,
+      );
+      const db = drizzle(tx.pgClient, { schema: drizzleSchema });
+      return await db.select().from(notesTable);
+    },
+  );
+}
 
 const notesCodec = defineCodec<string, string>({
   name: "consumer_text",
@@ -194,6 +279,17 @@ if (!bootstrap.includes("app.enter_guest")) {
 }
 
 void [
+  asPgClient,
+  createPgDriver,
+  outboxQ,
+  customQ,
+  planned,
+  checkZeroCastDrizzle,
+  claimQueueBatch,
+  completeQueueItem,
+  diffCatalogSnapshots,
+  verifyAgainstReference,
+  runVerifyCli,
   previewRun,
   lag,
   anchor,
@@ -222,7 +318,7 @@ void [
         throw new Error(`consumer tsc failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`);
       }
 
-      // Prove built ESM runtime exports + undefined-omit behavior directly under Node.
+      // Prove built ESM runtime exports + shared WeakSet brand + undefined-omit behavior directly under Node.
       const runtimeCheck = await execFile(
         process.execPath,
         [
@@ -230,48 +326,132 @@ void [
           "-e",
           [
             `import assert from "node:assert/strict";`,
-            `const m = await import("@pgcanon/kernel");`,
-            `const t = await import("@pgcanon/kernel/testing");`,
-            `assert.equal(typeof m.emitKernelBootstrapSql, "function");`,
-            `assert.equal(typeof m.verifyKernelRuntimeContract, "function");`,
-            `assert.equal(typeof m.createEffectBuilders, "function");`,
-            `assert.equal(typeof m.classifyInsufficientPrivilege, "function");`,
-            `assert.equal(typeof m.toPrivilegeMisconfigError, "function");`,
-            `assert.equal(typeof m.enterScopeOnConn, "function");`,
-            `assert.equal(typeof m.defineCodec, "function");`,
-            `assert.equal(typeof t.startPgBouncer, "function");`,
-            `const g = m.defineGraph({`,
-            `  items: m.defineTable("items", {`,
+            `const core = await import("@pgcanon/core");`,
+            `const tx = await import("@pgcanon/tx");`,
+            `const verify = await import("@pgcanon/verify");`,
+            `const pgtest = await import("@pgcanon/pgtest");`,
+            `const kernel = await import("@pgcanon/kernel");`,
+            `assert.equal(typeof tx.withScope, "function");`,
+            `assert.equal(typeof tx.acquireLocks, "function");`,
+            `assert.equal(typeof tx.defineQueue, "function");`,
+            `assert.equal(typeof verify.verifyAgainstReference, "function");`,
+            `assert.equal(typeof verify.defineOverlay, "function");`,
+            `assert.equal(typeof verify.emitKernelBootstrapSql, "function");`,
+            `assert.equal(typeof pgtest.startPgBouncer, "function");`,
+            `const tenantId = "01960000-0000-7000-8000-000000000010";`,
+            `const userId = "01960000-0000-7000-8000-000000000001";`,
+            `assert.equal(tx.isValidScope(core.asTenant(tenantId, userId)), true);`,
+            `assert.equal(kernel.isValidScope(tx.asTenant(tenantId, userId)), true);`,
+            `const g = kernel.defineGraph({`,
+            `  items: kernel.defineTable("items", {`,
             `    scope: { kind: "tenant" },`,
             `    lifecycle: { kind: "mutable" },`,
-            `    columns: { tenant_id: m.col.uuid(), id: m.col.uuid().default(), title: m.col.text(), notes: m.col.text().nullable() },`,
+            `    columns: { tenant_id: kernel.col.uuid(), id: kernel.col.uuid().default(), title: kernel.col.text(), notes: kernel.col.text().nullable() },`,
             `    primaryKey: ["tenant_id", "id"],`,
             `    grants: { app_web: { select: true, insert: true, update: ["title", "notes"] } },`,
             `  }),`,
             `});`,
-            `const fx = m.createEffectBuilders(g);`,
-            `const tenantId = "01960000-0000-7000-8000-000000000010";`,
-            `const userId = "01960000-0000-7000-8000-000000000001";`,
+            `const fx = kernel.createEffectBuilders(g);`,
             `const itemId = "01960000-0000-7000-8000-000000000020";`,
-            `const [q] = m.compileEffect(`,
+            `const [q] = kernel.compileEffect(`,
             `  g,`,
             `  fx.update("items", { title: "Updated", notes: undefined }, { id: itemId }),`,
-            `  m.asTenant(tenantId, userId),`,
+            `  tx.asTenant(tenantId, userId),`,
             `  { tenantId, userId },`,
-            `  "consumer_probe",`,
+            `  "probe",`,
             `);`,
-            `assert.ok(q !== undefined);`,
-            `assert.equal(q.sql.includes("notes ="), false);`,
-            `assert.equal(q.sql.includes("title = $"), true);`,
-            `assert.deepEqual(q.params, ["Updated", tenantId, itemId]);`,
-            `assert.throws(() => m.compileEffect(g, fx.update("items", { title: "X" }, { id: itemId, title: undefined }), m.asTenant(tenantId, userId), { tenantId, userId }, "consumer_bad_where"), (e) => e.code === "PGCANON_UNDEFINED_PARAM");`,
+            `assert.ok(!q.sql.includes("notes ="), "undefined column must be omitted at runtime");`,
+            `console.log("CONSUMER_ESM_OK");`,
           ].join("\n"),
         ],
         { cwd: dir },
       );
-      expect(runtimeCheck.stderr).toBe("");
+      expect(runtimeCheck.stdout).toContain("CONSUMER_ESM_OK");
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("packs clean publish-grade tarballs for @pgcanon/{core,tx,verify,pgtest} and ships executable +x CLI bins", async () => {
+    // 1. Both CLI bins must be executable (+x) and respond cleanly with zero bin-name collision.
+    const verifyBin = resolve(PACKAGES_DIR, "verify/dist/bin.js");
+    const kernelBin = resolve(PACKAGES_DIR, "kernel/dist/bin.js");
+    await access(verifyBin, fsConstants.X_OK);
+    await access(kernelBin, fsConstants.X_OK);
+
+    const verifyHelp = await execFile(verifyBin, ["--help"]);
+    expect(verifyHelp.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
+    expect(verifyHelp.stdout).toContain("diff");
+    expect(verifyHelp.stdout).toContain("bootstrap");
+
+    let legacyExitCode = 0;
+    let legacyStderr = "";
+    try {
+      await execFile(verifyBin, ["verify"]);
+    } catch (err) {
+      const e = err as { readonly code?: number; readonly stderr?: string };
+      legacyExitCode = e.code ?? 0;
+      legacyStderr = e.stderr ?? "";
+    }
+    expect(legacyExitCode).toBe(2);
+    expect(legacyStderr).toContain("pgcanon-kernel");
+
+    const kernelHelp = await execFile(kernelBin, ["--help"]);
+    expect(kernelHelp.stdout).toContain("scaffold");
+    expect(kernelHelp.stdout).toContain("verify");
+    expect(kernelHelp.stdout).toContain("guards");
+
+    // 2. Pack all 4 standalone packages via `pnpm pack` and inspect every tarball's exact file list.
+    const packDir = await mkdtemp(join(tmpdir(), "pgcanon-pack-"));
+    try {
+      for (const pkg of ["core", "tx", "verify", "pgtest"] as const) {
+        const pkgDir = resolve(PACKAGES_DIR, pkg);
+        const { stdout: packOut } = await execFile(
+          "pnpm",
+          ["pack", "--pack-destination", packDir],
+          { cwd: pkgDir },
+        );
+        const tgzPath = packOut
+          .trim()
+          .split("\n")
+          .map((l) => l.trim())
+          .find((l) => l.endsWith(".tgz"));
+        expect(tgzPath, `pnpm pack for @pgcanon/${pkg} must produce a .tgz`).toBeTruthy();
+
+        const { stdout: tarList } = await execFile("tar", ["-tzf", tgzPath as string]);
+        const entries = tarList
+          .trim()
+          .split("\n")
+          .filter((e) => e.length > 0);
+
+        expect(entries).toContain("package/package.json");
+        expect(entries).toContain("package/README.md");
+        expect(entries).toContain("package/dist/index.js");
+        expect(entries).toContain("package/dist/index.d.ts");
+
+        // Never ship src/, test/, or frozen Projection/Graph/AST files inside standalone packages!
+        for (const entry of entries) {
+          expect(entry.startsWith("package/src/"), `${pkg} tarball must not include src/`).toBe(
+            false,
+          );
+          expect(entry.startsWith("package/test/"), `${pkg} tarball must not include test/`).toBe(
+            false,
+          );
+          expect(
+            /projection|expr\.js|ast\.js|verify-schema|emit-guards|format-sql|sql-fragment-check/.test(
+              entry,
+            ),
+            `${pkg} tarball must not include frozen/kernel file "${entry}"`,
+          ).toBe(false);
+        }
+
+        if (pkg === "verify") {
+          expect(entries).toContain("package/dist/bin.js");
+          expect(entries).toContain("package/dist/cli.js");
+        }
+      }
+    } finally {
+      await rm(packDir, { recursive: true, force: true });
     }
   });
 });

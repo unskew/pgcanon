@@ -6,20 +6,25 @@
  * DB-stamped canonical `PgInstant` returns from `completeQueueItem`.
  */
 
+import {
+  asShareToken,
+  asSystem,
+  assertCanonicalPgInstant,
+  asTenant,
+  codecs,
+  createPgDriver,
+  isPgCanonInvariantError,
+  type PgDriver,
+} from "@pgcanon/core";
+import { claimQueueBatch, completeQueueItem } from "@pgcanon/tx";
+import { emitKernelBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, expectTypeOf, inject, it } from "vitest";
-import { emitKernelBootstrapSql } from "../src/bootstrap-sql.js";
-import { assertCanonicalPgInstant } from "../src/canonical-json.js";
-import { codecs } from "../src/codecs.js";
-import { createPgDriver, type PgDriver } from "../src/driver.js";
 import { emitCatalogGuards } from "../src/emit-guards.js";
-import { isPgCanonInvariantError } from "../src/errors.js";
-import { claimQueueBatch, completeQueueItem } from "../src/exec-queues.js";
 import { run } from "../src/exec-read.js";
 import { explain } from "../src/explain.js";
 import { expr } from "../src/expr.js";
 import { col, defineGraph, defineTable } from "../src/graph.js";
 import { defineProjection } from "../src/projection.js";
-import { asShareToken, asSystem, asTenant } from "../src/scopes.js";
 import {
   type ClonedDatabaseHandle,
   cloneTemplateDatabase,

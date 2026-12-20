@@ -5,15 +5,37 @@
  * `COMMIT`) and all 4 derived verbs (`apply`, `can`, `canApply`, `preview`).
  */
 
-import { planLockOrderWithIndices } from "./compile-write.js";
-import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
+import type {
+  PgConnection,
+  PgDriver,
+  PgLeasedConnection,
+  ReadFailure,
+  RoundTripMetrics,
+  TransitionFailure,
+} from "@pgcanon/core";
 import {
+  type AnyScope,
+  assertValidScope,
   classifyInsufficientPrivilege,
   isConnectionLossError,
   isPgDatabaseError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
-} from "./errors.js";
+  validateStandardSchema,
+} from "@pgcanon/core";
+import {
+  applyLocalApplicationName,
+  enterScopeOnConn,
+  FATAL_TIMEOUT_CODES,
+  insertCommandReceipt,
+  type KernelReceiptDescriptor,
+  lockAndLookupReceipt,
+  prepareScopedTransaction,
+  type ScopeEntryResult,
+  type SystemAuditTicket,
+  securityBreachToThrow,
+} from "@pgcanon/tx";
+import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
 import {
   assertCounterAnchorsLocked,
@@ -21,20 +43,6 @@ import {
   getBackendPidOnConn,
 } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
-import {
-  insertCommandReceipt,
-  type KernelReceiptDescriptor,
-  lockAndLookupReceipt,
-} from "./exec-receipts.js";
-import {
-  applyLocalApplicationName,
-  enterScopeOnConn,
-  FATAL_TIMEOUT_CODES,
-  prepareScopedTransaction,
-  type ScopeEntryResult,
-  type SystemAuditTicket,
-  securityBreachToThrow,
-} from "./exec-scope.js";
 import {
   actorRoleSatisfies,
   assertCommitTag,
@@ -49,9 +57,7 @@ import {
   opComment,
   ParamCollector,
 } from "./format-sql.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import { validateStandardSchema } from "./types/standard-schema.js";
 import type {
   AnyTransition,
   CanEvaluationResult,
@@ -61,7 +67,6 @@ import type {
   TransitionRunOptions,
   TransitionRunResult,
 } from "./types/transition-types.js";
-import type { ReadFailure, RoundTripMetrics, TransitionFailure } from "./types.js";
 
 export type { AtomicStep } from "./exec-atomic.js";
 export { atomic, unsafeSql } from "./exec-atomic.js";

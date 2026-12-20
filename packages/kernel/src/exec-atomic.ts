@@ -7,26 +7,32 @@
  * descriptors fail closed), and the traced `unsafeSql(...)` escape hatch.
  */
 
-import { canonicalJsonStringify } from "./canonical-json.js";
-import { assertValidCodec, type PgCodec } from "./codecs.js";
-import { planLockOrderWithIndices } from "./compile-write.js";
-import type { PgDriver, PgLeasedConnection } from "./driver.js";
-import { isConnectionLossError, isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { executeTransitionBody } from "./exec-effects.js";
-import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js";
+import type { PgDriver, PgLeasedConnection } from "@pgcanon/core";
 import {
-  insertCommandReceipt,
-  type KernelReceiptDescriptor,
-  lockAndLookupReceipt,
-} from "./exec-receipts.js";
+  type AnyScope,
+  assertValidCodec,
+  assertValidScope,
+  canonicalJsonStringify,
+  isConnectionLossError,
+  isPgDatabaseError,
+  PgCanonInvariantError,
+  type PgCodec,
+  validateStandardSchema,
+} from "@pgcanon/core";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
+  insertCommandReceipt,
+  type KernelReceiptDescriptor,
+  lockAndLookupReceipt,
   prepareScopedTransaction,
   type SystemAuditTicket,
   securityBreachToThrow,
-} from "./exec-scope.js";
+} from "@pgcanon/tx";
+import { planLockOrderWithIndices } from "./compile-write.js";
+import { executeTransitionBody } from "./exec-effects.js";
+import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js";
 import {
   actorRoleSatisfies,
   assertCommitTag,
@@ -36,9 +42,7 @@ import {
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import { assertOperationLabel, opComment } from "./format-sql.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import { validateStandardSchema } from "./types/standard-schema.js";
 import type {
   AnyTransition,
   IdempotencyDescriptor,

@@ -8,18 +8,22 @@
  * structured index / sequential-scan / buffer metrics.
  */
 
-import type { PgDriver } from "./driver.js";
-import { isConnectionLossError, PgCanonInvariantError } from "./errors.js";
-import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "./exec-scope.js";
+import type { PgDriver } from "@pgcanon/core";
+import {
+  type AnyScope,
+  assertValidScope,
+  isConnectionLossError,
+  PgCanonInvariantError,
+  validateStandardSchema,
+} from "@pgcanon/core";
+import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "@pgcanon/tx";
 import { assertOperationLabel, opComment } from "./format-sql.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import type {
   CompiledSqlQuery,
   Projection,
   ProjectionCardinality,
   ProjectionStrategy,
 } from "./types/projection-types.js";
-import { validateStandardSchema } from "./types/standard-schema.js";
 
 export type PlanCacheMode = "auto" | "force_custom_plan" | "force_generic_plan";
 

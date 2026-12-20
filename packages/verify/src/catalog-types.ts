@@ -1,13 +1,14 @@
 /**
  * Core invariant: Pure catalog snapshot data structures and deterministic
- * PostgreSQL wire-value parsers shared by `introspectCatalog`, `verifySchema`,
- * and `emitCatalogGuards`. Zero I/O or `pg` imports.
+ * PostgreSQL wire-value parsers shared by `introspectCatalogRaw`,
+ * `diffCatalogSnapshots`, `verifyOverlay`, and kernel verifiers. Zero I/O or
+ * `pg` imports.
  *
  * Relations are keyed by schema-qualified names (`qualifiedName(schema, name)`)
  * in every privilege matrix so multi-schema catalogs never collide.
  */
 
-import type { PolicyCommand } from "./types/graph-types.js";
+import type { PolicyCommand } from "@pgcanon/core";
 
 export interface CatalogSchemaInfo {
   readonly name: string;
@@ -213,7 +214,7 @@ export interface CatalogSnapshot {
   /** Non-system schemas present in the database (extension/temp/toast schemas excluded). */
   readonly schemas: readonly string[];
   readonly schemaDetails?: readonly CatalogSchemaInfo[] | undefined;
-  /** Graph-declared runtime roles (LOGIN + NOBYPASSRLS) the privilege matrices were computed for. */
+  /** Tracked runtime roles (LOGIN + NOBYPASSRLS) the privilege matrices were computed for. */
   readonly runtimeRoles: readonly string[];
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];

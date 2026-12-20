@@ -10,8 +10,8 @@
  * `app.rotate_scope_secrets()`.
  */
 
+import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "../src/bootstrap-sql.js";
 import {
   apply,
   asActor,

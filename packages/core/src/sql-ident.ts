@@ -83,3 +83,41 @@ export function assertPgTypeName(pgType: string, label: string): string {
     `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
   );
 }
+
+/** Double-quotes a PostgreSQL identifier after enforcing the 63-byte UTF-8 limit. */
+export function quoteDoubleIdent(name: string): string {
+  if (UTF8.encode(name).length > MAX_PG_IDENT_BYTES) {
+    throw new PgCanonInvariantError(
+      "PGCANON_ALIAS_TOO_LONG",
+      `JSON/column alias "${name}" exceeds 63-byte PostgreSQL identifier limit`,
+    );
+  }
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** Parameter collector emitting explicit `$n::<pgType>` casts and redacted trace mirrors. */
+export class ParamCollector {
+  private readonly rawParams: unknown[] = [];
+  private readonly redacted: unknown[] = [];
+
+  add(value: unknown, pgType: string, sensitive: boolean): string {
+    if (value === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNDEFINED_PARAM",
+        `Undefined parameter cannot be bound to $${this.rawParams.length + 1}::${pgType}`,
+      );
+    }
+    const safeType = assertPgTypeName(pgType, `$${this.rawParams.length + 1}`);
+    this.rawParams.push(value);
+    this.redacted.push(sensitive ? "[REDACTED]" : value);
+    return `$${this.rawParams.length}::${safeType}`;
+  }
+
+  get params(): readonly unknown[] {
+    return this.rawParams;
+  }
+
+  get redactedParams(): readonly unknown[] {
+    return this.redacted;
+  }
+}

@@ -11,9 +11,15 @@ import type {
   OutputShapeSpec,
   OutputValueOf,
   OutputWireOf,
-} from "./codec-shape.js";
-import { assertValidCodec, type PgCodec } from "./codecs.js";
-import { PgCanonInvariantError } from "./errors.js";
+  StandardSchemaV1,
+} from "@pgcanon/core";
+import {
+  type AnyScope,
+  assertValidCodec,
+  assertValidScope,
+  PgCanonInvariantError,
+  type PgCodec,
+} from "@pgcanon/core";
 import {
   assertPgTypeName,
   assertQualifiedFunctionName,
@@ -22,7 +28,6 @@ import {
   ParamCollector,
   quoteDoubleIdent,
 } from "./format-sql.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
 import { assertNoRawPlaceholders, assertSafeSqlFragment } from "./sql-fragment-check.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
@@ -31,7 +36,6 @@ import type {
   ProjectionCardinality,
   ScopeRuntimeContext,
 } from "./types/projection-types.js";
-import type { StandardSchemaV1 } from "./types/standard-schema.js";
 
 export interface DefineViewProjectionSpec<
   TParams,

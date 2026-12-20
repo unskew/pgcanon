@@ -7,14 +7,21 @@
  * definition-time validations remain intact.
  */
 
-import type { CodecObjectShape, OutputShapeSpec, OutputValueOf } from "./codec-shape.js";
+import type {
+  AnyScope,
+  CodecObjectShape,
+  InferStandardOutput,
+  OutputShapeSpec,
+  OutputValueOf,
+  PgInstant,
+  StandardSchemaV1,
+  TransitionFailure,
+} from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import type { EffectBuilders } from "./compile-write.js";
-import { PgCanonInvariantError } from "./errors.js";
-import type { AnyScope } from "./scopes.js";
 import { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 import type { Graph, GraphTables, ScopeKind } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import type { InferStandardOutput, StandardSchemaV1 } from "./types/standard-schema.js";
 import type {
   CanEvaluationResult,
   CanReadExecutor,
@@ -28,7 +35,6 @@ import type {
   TransitionContext,
   TransitionIsolation,
 } from "./types/transition-types.js";
-import type { PgInstant, TransitionFailure } from "./types.js";
 
 type GraphTablesOf<TGraph extends Graph> =
   TGraph extends Graph<infer TTables> ? TTables : GraphTables;

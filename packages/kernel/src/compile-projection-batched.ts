@@ -7,8 +7,8 @@
  * via `row_number() OVER (PARTITION BY <fk cols> ORDER BY <orderBy | pk>) <= $n`.
  */
 
+import { PgCanonInvariantError } from "@pgcanon/core";
 import type { ResolvedProjectionTree } from "./compile-projection-lateral.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { expr } from "./expr.js";
 import {
   AliasRegistry,

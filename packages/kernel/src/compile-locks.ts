@@ -7,10 +7,9 @@
  * must match the scope's tenant).
  */
 
-import { canonicalJsonStringify } from "./canonical-json.js";
-import { PgCanonInvariantError } from "./errors.js";
+import type { AnyScope } from "@pgcanon/core";
+import { canonicalJsonStringify, PgCanonInvariantError } from "@pgcanon/core";
 import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
-import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { CompiledSqlQuery, ScopeRuntimeContext } from "./types/projection-types.js";
 import type { LockSpec, LockStrength } from "./types/transition-types.js";

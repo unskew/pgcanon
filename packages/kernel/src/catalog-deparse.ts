@@ -7,7 +7,7 @@
  * `verifySchema` never trusts a self-snapshot.
  */
 
-import { userSchemaPredicate } from "./catalog-queries-objects.js";
+import type { PgConnection } from "@pgcanon/core";
 import {
   type CatalogPolicyInfo,
   type CatalogSnapshot,
@@ -16,8 +16,8 @@ import {
   parsePgTextArray,
   qualifiedName,
   quoteIdent,
-} from "./catalog-types.js";
-import type { PgConnection } from "./driver.js";
+  userSchemaPredicate,
+} from "@pgcanon/verify";
 import type { AnyTableDef, Graph, PolicyDef } from "./types/graph-types.js";
 
 export interface DeparsedCheckInfo {

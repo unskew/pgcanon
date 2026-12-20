@@ -82,3 +82,11 @@ export interface RoundTripMetrics {
   readonly envelopeRoundTrips: number;
   readonly bodyRoundTrips: number;
 }
+
+export interface ScopeRuntimeContext {
+  readonly tenantId?: string | undefined;
+  readonly userId?: string | undefined;
+  readonly shareProposalId?: string | undefined;
+  readonly inviteId?: string | undefined;
+  readonly actor?: string | undefined;
+}

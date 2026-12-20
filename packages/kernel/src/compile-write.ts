@@ -6,6 +6,8 @@
  * updates/deletes, `sink` `RETURNING`, and `counterOnAnchor` counter columns.
  */
 
+import type { AnyScope } from "@pgcanon/core";
+import { assertNever, PgCanonInvariantError } from "@pgcanon/core";
 import type { AnyExprNode } from "./ast.js";
 import {
   assertDiscriminatingWhere,
@@ -18,7 +20,6 @@ import {
   isAppendOnlyTable,
 } from "./compile-locks.js";
 import { compileReconcileChildren } from "./compile-reconcile.js";
-import { assertNever, PgCanonInvariantError } from "./errors.js";
 import {
   AliasRegistry,
   assertSqlIdentifier,
@@ -27,7 +28,6 @@ import {
   opComment,
   ParamCollector,
 } from "./format-sql.js";
-import type { AnyScope } from "./scopes.js";
 import type {
   AnyTableDef,
   Graph,

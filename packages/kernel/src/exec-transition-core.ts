@@ -6,20 +6,19 @@
  * `exec-locks.ts` and `exec-effects.ts` (re-exported here for compatibility).
  */
 
-import type { PgQueryResult } from "./driver.js";
+import type { AnyScope, PgQueryResult, TransitionFailure } from "@pgcanon/core";
 import {
   classifyInsufficientPrivilege,
   isPgDatabaseError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
-} from "./errors.js";
-import type { KernelReceiptDescriptor } from "./exec-receipts.js";
-import type { AnyScope } from "./scopes.js";
+} from "@pgcanon/core";
+import type { KernelReceiptDescriptor } from "@pgcanon/tx";
 import type { Graph } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { AnyTransition, IdempotencyDescriptor } from "./types/transition-types.js";
-import type { TransitionFailure } from "./types.js";
 
+export { FATAL_TIMEOUT_CODES } from "@pgcanon/tx";
 export { type BodyOutcome, executeTransitionBody } from "./exec-effects.js";
 export {
   assertCounterAnchorsLocked,
@@ -27,7 +26,6 @@ export {
   getBackendPidOnConn,
   resolveFootprintAnchorKey,
 } from "./exec-locks.js";
-export { FATAL_TIMEOUT_CODES } from "./exec-scope.js";
 
 /** Default receipt table + `UNIQUE NULLS NOT DISTINCT` idempotency constraint name. */
 export const DEFAULT_RECEIPT_TABLE = "public.command_receipts";

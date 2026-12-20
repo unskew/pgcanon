@@ -1,0 +1,129 @@
+/**
+ * `@pgcanon/core` — Shared leaf primitives for `@pgcanon/tx`, `@pgcanon/verify`,
+ * `@pgcanon/pgtest`, and `@pgcanon/kernel`.
+ */
+
+export {
+  assertCanonicalPgInstant,
+  CANONICAL_FINGERPRINT_VERSION,
+  canonicalJsonStringify,
+  compareCodePoints,
+  parsePgBigInt,
+} from "./canonical-json.js";
+export type {
+  AnyOutputFieldSpec,
+  CodecObjectShape,
+  CodecShape,
+  CodecShapeValue,
+  CodecShapeWire,
+  OutputFieldSpec,
+  OutputShapeField,
+  OutputShapeSpec,
+  OutputValueOf,
+  OutputWireOf,
+} from "./codec-shape.js";
+export { nullableField, outputShape, shape } from "./codec-shape.js";
+export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
+export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
+export type {
+  PgClientLike,
+  PgConnection,
+  PgDriver,
+  PgDriverConfig,
+  PgLeasedConnection,
+  PgQueryResult,
+  PgRawQueryConfig,
+  PgRawQueryResult,
+  PgStatement,
+} from "./driver.js";
+export { asPgClient, createPgDriver } from "./driver.js";
+export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
+export {
+  assertNever,
+  classifyInsufficientPrivilege,
+  isConnectionLossError,
+  isPgCanonInvariantError,
+  isPgDatabaseError,
+  isSecurityBreachError,
+  PgCanonInvariantError,
+  toPrivilegeMisconfigError,
+  toSecurityBreachError,
+} from "./errors.js";
+export { functionBodySha256, sha256Hex } from "./hash.js";
+export type {
+  ActorScope,
+  AnyScope,
+  GuestScope,
+  InviteScope,
+  ShareTokenScope,
+  SystemTenantScope,
+  TenantScope,
+  UserScope,
+  WorkerScope,
+} from "./scopes.js";
+export {
+  asActor,
+  asGuest,
+  asShareToken,
+  asSystem,
+  assertValidScope,
+  asTenant,
+  asUser,
+  isValidScope,
+} from "./scopes.js";
+export type {
+  AggregateFootprintInvariant,
+  CounterAnchorInvariant,
+  GraphInvariant,
+  IdempotencyDescriptor,
+  LockStrength,
+  OverlayTableSpec,
+  PolicyCommand,
+  ReceiptStoreSpec,
+  RoleName,
+  ScopeKind,
+  SemanticOverlay,
+  SemanticOverlaySpec,
+  SetInvariant,
+  StateMachineInvariant,
+  TableLifecycle,
+  TableScope,
+  TransitionIsolation,
+  VerifyCategory,
+  VerifyDiagnostic,
+  VerifyMode,
+  VerifySeverity,
+} from "./shared-types.js";
+export {
+  assertOperationLabel,
+  assertPgTypeName,
+  assertQualifiedFunctionName,
+  assertSqlIdentifier,
+  MAX_PG_IDENT_BYTES,
+  opComment,
+  ParamCollector,
+  quoteDoubleIdent,
+  SAFE_IDENT_RE,
+  UTF8,
+} from "./sql-ident.js";
+export type { SqlSegment, SqlSegmentKind } from "./sql-lex.js";
+export { lexSqlSegments } from "./sql-lex.js";
+export type {
+  InferStandardInput,
+  InferStandardOutput,
+  StandardSchemaIssue,
+  StandardSchemaResult,
+  StandardSchemaV1,
+} from "./standard-schema.js";
+export { validateStandardSchema } from "./standard-schema.js";
+export type {
+  PgInstant,
+  PreviewResult,
+  ReadFailure,
+  ReadResult,
+  RoundTripMetrics,
+  ScopeRuntimeContext,
+  TransitionFailure,
+  TransitionResult,
+  ValidationIssue,
+} from "./types.js";

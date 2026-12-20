@@ -10,24 +10,35 @@
  */
 
 import {
+  type AnyScope,
   asPgClient,
+  assertOperationLabel,
+  assertValidScope,
+  classifyInsufficientPrivilege,
+  type IdempotencyDescriptor,
+  isConnectionLossError,
+  isPgCanonInvariantError,
+  isPgDatabaseError,
+  lexSqlSegments,
+  opComment,
+  PgCanonInvariantError,
   type PgClientLike,
   type PgConnection,
   type PgDriver,
+  type PgInstant,
   type PgLeasedConnection,
   type PgQueryResult,
   type PgRawQueryConfig,
   type PgRawQueryResult,
   type PgStatement,
-} from "./driver.js";
-import {
-  classifyInsufficientPrivilege,
-  isConnectionLossError,
-  isPgCanonInvariantError,
-  isPgDatabaseError,
-  PgCanonInvariantError,
+  type ReceiptStoreSpec,
+  type RoundTripMetrics,
+  type ScopeKind,
+  type ScopeRuntimeContext,
+  type TransitionFailure,
+  type TransitionIsolation,
   toPrivilegeMisconfigError,
-} from "./errors.js";
+} from "@pgcanon/core";
 import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
@@ -44,13 +55,6 @@ import {
   securityBreachToThrow,
   type TxAccessMode,
 } from "./exec-scope.js";
-import { type AnyScope, assertValidScope } from "./scopes.js";
-import { lexSqlSegments } from "./sql-fragment-check.js";
-import { assertOperationLabel, opComment } from "./sql-ident.js";
-import type { ReceiptStoreSpec, ScopeKind } from "./types/graph-types.js";
-import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import type { IdempotencyDescriptor, TransitionIsolation } from "./types/transition-types.js";
-import type { PgInstant, RoundTripMetrics, TransitionFailure } from "./types.js";
 
 const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
 const RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";

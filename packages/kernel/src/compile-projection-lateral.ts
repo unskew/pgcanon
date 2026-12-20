@@ -6,8 +6,9 @@
  * and nested JSON values through the exact same `PgCodec`s.
  */
 
+import type { AnyScope } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
 import type { AnyExprNode, OrderBySpec } from "./ast.js";
-import { PgCanonInvariantError } from "./errors.js";
 import { expr } from "./expr.js";
 import {
   type AliasRegistry,
@@ -35,7 +36,6 @@ import {
   buildTableScopePredicate,
   weaveExprScopes,
 } from "./projection-scope.js";
-import type { AnyScope } from "./scopes.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type {
   CompiledLateralPlan,

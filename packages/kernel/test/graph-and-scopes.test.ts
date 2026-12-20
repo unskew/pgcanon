@@ -4,15 +4,18 @@
  * write-surface omission (`expectTypeOf`), and lock-safe `ALTER POLICY` guard diffing.
  */
 
-import { describe, expect, expectTypeOf, it } from "vitest";
 import {
+  assertValidCodec,
   type CodecShapeValue,
   type CodecShapeWire,
+  codecs,
+  defineCodec,
+  isPgCodec,
   nullableField,
   outputShape,
   shape,
-} from "../src/codec-shape.js";
-import { assertValidCodec, codecs, defineCodec, isPgCodec } from "../src/codecs.js";
+} from "@pgcanon/core";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import type {
   CatalogSnapshot,
   InsertRowOf,

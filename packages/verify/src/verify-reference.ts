@@ -2,23 +2,29 @@
  * Core invariant: Thin I/O wrapper verifying a live PostgreSQL 18+ database
  * against either an already-migrated reference connection/pool or an ephemeral
  * reference database freshly created from ordered SQL migrations and always
- * dropped with `WITH (FORCE)` in `finally`. Zero imports from `./testing/`.
+ * dropped with `WITH (FORCE)` in `finally`. Zero imports from `@pgcanon/pgtest`
+ * or `@pgcanon/kernel`.
  */
 
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
+  createPgDriver,
+  isPgDatabaseError,
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type VerifyDiagnostic,
+  type VerifyMode,
+} from "@pgcanon/core";
+import {
   type CatalogDiffOptions,
   type CatalogDiffReport,
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
-import { introspectCatalogRaw } from "./catalog-introspect.js";
-import { createPgDriver, type PgConnection, type PgDriver } from "./driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import { introspectCatalogRaw } from "./catalog-introspect-raw.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
-import type { VerifyDiagnostic } from "./verify-checks-security.js";
-import type { VerifyMode } from "./verify-schema.js";
 
 export interface ReferenceMigrationStep {
   readonly name: string;

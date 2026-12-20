@@ -5,14 +5,14 @@
  * `ALTER POLICY` over `DROP`/`CREATE` when diffing against a live catalog snapshot.
  */
 
+import { PgCanonInvariantError } from "@pgcanon/core";
 import {
   type CatalogPolicyInfo,
   type CatalogSnapshot,
   type CatalogTriggerInfo,
   qualifiedName,
   quoteIdent,
-} from "./catalog-types.js";
-import { PgCanonInvariantError } from "./errors.js";
+} from "@pgcanon/verify";
 import { validateGraph } from "./graph.js";
 import type {
   AnyTableDef,

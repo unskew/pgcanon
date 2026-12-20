@@ -5,5 +5,11 @@
     "rootDir": "src",
     "outDir": "dist"
   },
+  "references": [
+    { "path": "../core" },
+    { "path": "../tx" },
+    { "path": "../verify" },
+    { "path": "../pgtest" }
+  ],
   "include": ["src/**/*.ts"]
 }

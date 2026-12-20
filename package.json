@@ -7,7 +7,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && chmod +x packages/verify/dist/bin.js packages/kernel/dist/bin.js",
     "typecheck": "tsc -b --force && tsc -p packages/kernel/tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

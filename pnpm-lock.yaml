@@ -225,29 +225,56 @@ importers:
         specifier: ^8.15.0
         version: 8.23.1
 
+  packages/core:
+    dependencies:
+      pg:
+        specifier: ^8.15.0
+        version: 8.23.1
+
   packages/kernel:
     dependencies:
+      '@pgcanon/core':
+        specifier: workspace:*
+        version: link:../core
+      '@pgcanon/pgtest':
+        specifier: workspace:*
+        version: link:../pgtest
+      '@pgcanon/tx':
+        specifier: workspace:*
+        version: link:../tx
+      '@pgcanon/verify':
+        specifier: workspace:*
+        version: link:../verify
       pg:
         specifier: ^8.15.0
         version: 8.23.1
 
   packages/pgtest:
     dependencies:
-      '@pgcanon/kernel':
+      '@pgcanon/core':
         specifier: workspace:*
-        version: link:../kernel
+        version: link:../core
+      pg:
+        specifier: ^8.15.0
+        version: 8.23.1
 
   packages/tx:
     dependencies:
-      '@pgcanon/kernel':
+      '@pgcanon/core':
         specifier: workspace:*
-        version: link:../kernel
+        version: link:../core
+      pg:
+        specifier: ^8.15.0
+        version: 8.23.1
 
   packages/verify:
     dependencies:
-      '@pgcanon/kernel':
+      '@pgcanon/core':
         specifier: workspace:*
-        version: link:../kernel
+        version: link:../core
+      pg:
+        specifier: ^8.15.0
+        version: 8.23.1
 
   rosetta/classic-orm:
     dependencies:

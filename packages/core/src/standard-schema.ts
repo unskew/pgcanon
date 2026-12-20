@@ -5,7 +5,7 @@
  * coupling `@pgcanon/kernel` to any validation library.
  */
 
-import type { ValidationIssue } from "../types.js";
+import type { ValidationIssue } from "./types.js";
 
 export interface StandardSchemaIssue {
   readonly message: string;

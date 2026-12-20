@@ -5,6 +5,14 @@
  * row-value index comparisons and mixed-direction / nullable key expansions).
  */
 
+import {
+  type AnyPgCodec,
+  assertValidCodec,
+  codecs,
+  PgCanonInvariantError,
+  type PgCodec,
+  type PgNumeric,
+} from "@pgcanon/core";
 import type {
   AggregateExprNode,
   AnyArrayExprNode,
@@ -30,14 +38,6 @@ import type {
   TupleCmpExprNode,
   UnaryExprNode,
 } from "./ast.js";
-import {
-  type AnyPgCodec,
-  assertValidCodec,
-  codecs,
-  type PgCodec,
-  type PgNumeric,
-} from "./codecs.js";
-import { PgCanonInvariantError } from "./errors.js";
 import type { AnyTableDef, ColumnDef } from "./types/graph-types.js";
 
 export type TableColumnRefs<TTable extends AnyTableDef> = {

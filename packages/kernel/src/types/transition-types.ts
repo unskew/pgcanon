@@ -5,18 +5,24 @@
  * `onConstraint` registries, and deterministic test hooks.
  */
 
-import type { AnyExprNode } from "../ast.js";
-import type { CodecObjectShape, OutputShapeSpec, OutputValueOf } from "../codec-shape.js";
-import type { EffectBuilders } from "../compile-write.js";
-import type { AnyScope } from "../scopes.js";
 import type {
+  AnyScope,
+  CodecObjectShape,
+  IdempotencyDescriptor,
+  LockStrength,
+  OutputShapeSpec,
+  OutputValueOf,
   PgInstant,
   PreviewResult,
   RoundTripMetrics,
+  StandardSchemaV1,
   TransitionFailure,
+  TransitionIsolation,
   TransitionResult,
   ValidationIssue,
-} from "../types.js";
+} from "@pgcanon/core";
+import type { AnyExprNode } from "../ast.js";
+import type { EffectBuilders } from "../compile-write.js";
 import type { Graph, ScopeKind } from "./graph-types.js";
 import type {
   Projection,
@@ -24,12 +30,8 @@ import type {
   ProjectionStrategy,
   ScopeRuntimeContext,
 } from "./projection-types.js";
-import type { StandardSchemaV1 } from "./standard-schema.js";
 
-export type LockStrength =
-  "FOR NO KEY UPDATE" | "FOR UPDATE" | "FOR SHARE" | "FOR NO KEY UPDATE SKIP LOCKED";
-
-export type TransitionIsolation = "READ COMMITTED" | "SERIALIZABLE";
+export type { IdempotencyDescriptor, LockStrength, TransitionIsolation };
 
 export interface ScopeLockSpec {
   readonly kind: "scopeLock";
@@ -139,13 +141,6 @@ export interface CteStageSpec {
     readonly pgType: string;
     readonly sensitive?: boolean;
   }[];
-}
-
-export interface IdempotencyDescriptor {
-  readonly key: string;
-  readonly scope?: "principal" | "shared";
-  readonly canonicalInput: unknown;
-  readonly outcomeSchemaVersion?: number;
 }
 
 export interface TransitionTestHookContext {

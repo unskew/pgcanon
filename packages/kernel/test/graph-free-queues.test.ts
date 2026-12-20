@@ -6,20 +6,23 @@
  * cutoffs, and coalescing `dirty_rev` CAS completion with `attempts` reset.
  */
 
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { emitKernelBootstrapSql } from "../src/bootstrap-sql.js";
-import { codecs } from "../src/codecs.js";
-import { createPgDriver, type PgDriver } from "../src/driver.js";
-import { isPgCanonInvariantError, isPgDatabaseError } from "../src/errors.js";
+import {
+  asSystem,
+  codecs,
+  createPgDriver,
+  isPgCanonInvariantError,
+  isPgDatabaseError,
+  type PgDriver,
+} from "@pgcanon/core";
 import {
   claimQueueBatch,
   completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   queueFromOverlay,
-} from "../src/exec-queues.js";
-import { defineOverlay } from "../src/overlay.js";
-import { asSystem } from "../src/scopes.js";
+} from "@pgcanon/tx";
+import { defineOverlay, emitKernelBootstrapSql } from "@pgcanon/verify";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   type ClonedDatabaseHandle,
   cloneTemplateDatabase,

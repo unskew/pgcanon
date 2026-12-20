@@ -5,9 +5,9 @@
  * or `PgConnection`.
  */
 
-import { quoteIdent } from "./catalog-types.js";
-import type { PgConnection, PgDriver, PgLeasedConnection } from "./driver.js";
-import { PgCanonInvariantError } from "./errors.js";
+import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { quoteIdent } from "@pgcanon/verify";
 import { validateGraph } from "./graph.js";
 import type { AnyTableDef, CounterAnchorInvariant, Graph } from "./types/graph-types.js";
 

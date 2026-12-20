@@ -4,17 +4,16 @@
  * dry-run execution (`dryRunDecide`) for unit tests and optimistic UI previews.
  */
 
+import type { AnyScope, PgInstant, ValidationIssue } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { mintUuidV7 } from "@pgcanon/tx";
 import type { AnyExprNode, ColumnExprNode, ExprNode } from "./ast.js";
-import { PgCanonInvariantError } from "./errors.js";
-import { mintUuidV7 } from "./exec-receipts.js";
 import { expr } from "./expr.js";
 import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";
 import { WORLD_READ_SCOPE_KINDS } from "./projection-scope.js";
-import type { AnyScope } from "./scopes.js";
 import type { PolicyCommand, PolicyDef, RoleName } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { DecideOutcome, InsertManyEffectNode, Transition } from "./types/transition-types.js";
-import type { PgInstant, ValidationIssue } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // 1. Filter Combinators

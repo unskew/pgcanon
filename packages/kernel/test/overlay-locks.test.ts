@@ -6,20 +6,23 @@
  * `@pgcanon/kernel/testing` (zero `defineGraph`).
  */
 
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { emitKernelBootstrapSql } from "../src/bootstrap-sql.js";
-import { codecs } from "../src/codecs.js";
-import { createPgDriver, type PgDriver } from "../src/driver.js";
-import { isPgCanonInvariantError } from "../src/errors.js";
-import { withScope } from "../src/exec-with-scope.js";
-import { defineOverlay } from "../src/overlay.js";
+import {
+  asSystem,
+  asTenant,
+  codecs,
+  createPgDriver,
+  isPgCanonInvariantError,
+  type PgDriver,
+} from "@pgcanon/core";
 import {
   acquireLocks,
   compileOverlayLock,
   type OverlayLockRequest,
   planOverlayLockOrder,
-} from "../src/overlay-locks.js";
-import { asSystem, asTenant } from "../src/scopes.js";
+  withScope,
+} from "@pgcanon/tx";
+import { defineOverlay, emitKernelBootstrapSql } from "@pgcanon/verify";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   type ClonedDatabaseHandle,
   cloneTemplateDatabase,

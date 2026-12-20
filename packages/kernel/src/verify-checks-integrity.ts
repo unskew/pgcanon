@@ -11,7 +11,6 @@
  * `indisvalid AND indisready` index contracts.
  */
 
-import type { DeparsedCheckInfo, DeparsedIndexPredicateInfo } from "./catalog-deparse.js";
 import {
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
@@ -19,7 +18,8 @@ import {
   type CatalogSnapshot,
   type CatalogTriggerInfo,
   qualifiedName,
-} from "./catalog-types.js";
+} from "@pgcanon/verify";
+import type { DeparsedCheckInfo, DeparsedIndexPredicateInfo } from "./catalog-deparse.js";
 import type {
   AnyTableDef,
   ForeignKeyDeleteAction,

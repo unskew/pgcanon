@@ -6,6 +6,7 @@
  * excluding extension-owned objects and temp relations.
  */
 
+import type { PgConnection } from "@pgcanon/core";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -22,7 +23,6 @@ import {
   parsePgBool,
   parsePgTextArray,
 } from "./catalog-types.js";
-import type { PgConnection } from "./driver.js";
 
 export interface CatalogObjectsPart {
   readonly schemas: readonly string[];
