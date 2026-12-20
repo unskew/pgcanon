@@ -8,7 +8,7 @@
 
 import { codecs, type PgCodec, type PgNumeric } from "./codecs.js";
 import { PgCanonInvariantError } from "./errors.js";
-import { assertSqlIdentifier } from "./format-sql.js";
+import { assertSqlIdentifier } from "./sql-ident.js";
 import type {
   AnyColumnDef,
   CheckConstraintSpec,

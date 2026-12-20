@@ -49,6 +49,11 @@ export type {
   CatalogViewInfo,
 } from "./catalog-types.js";
 
+export interface IntrospectCatalogRawOptions {
+  readonly trackedRoles?: readonly string[] | undefined;
+  readonly runtimeRoles?: readonly string[] | undefined;
+}
+
 const FALLBACK_TRACKED_ROLES: readonly RoleName[] = [
   "migrator",
   "app_web",
@@ -102,8 +107,11 @@ function parseRoleSettings(raw: string | null): Record<string, string> {
   return out;
 }
 
-async function runIntrospectionOnConn(conn: PgConnection, graph: Graph): Promise<CatalogSnapshot> {
-  const { tracked, runtime } = graphRoleSets(graph);
+async function runIntrospectionOnConn(
+  conn: PgConnection,
+  tracked: readonly string[],
+  runtime: readonly string[],
+): Promise<CatalogSnapshot> {
   const userNs = userSchemaPredicate("n");
 
   // 1. Roles (role-wide settings overridden by per-database settings), flags & memberships
@@ -466,7 +474,26 @@ export async function introspectCatalog(
   clientOrPool: PgDriver | PgConnection,
   graph: Graph,
 ): Promise<CatalogSnapshot> {
-  return withCatalogSession(clientOrPool, false, (conn) => runIntrospectionOnConn(conn, graph));
+  const { tracked, runtime } = graphRoleSets(graph);
+  return withCatalogSession(clientOrPool, false, (conn) =>
+    runIntrospectionOnConn(conn, tracked, runtime),
+  );
+}
+
+/**
+ * Reads a full PG 18 catalog snapshot under `SET LOCAL search_path = pg_catalog`
+ * without requiring a TypeScript `Graph` object. Defaults to the standard kernel
+ * tracked/runtime role sets when omitted.
+ */
+export async function introspectCatalogRaw(
+  clientOrPool: PgDriver | PgConnection,
+  options?: IntrospectCatalogRawOptions,
+): Promise<CatalogSnapshot> {
+  const tracked = options?.trackedRoles ?? FALLBACK_TRACKED_ROLES;
+  const runtime = options?.runtimeRoles ?? FALLBACK_RUNTIME_ROLES;
+  return withCatalogSession(clientOrPool, false, (conn) =>
+    runIntrospectionOnConn(conn, tracked, runtime),
+  );
 }
 
 /**
@@ -479,8 +506,9 @@ export async function introspectCatalogWithDeparse(
   clientOrPool: PgDriver | PgConnection,
   graph: Graph,
 ): Promise<{ readonly snapshot: CatalogSnapshot; readonly deparsed: DeparsedDeclaredDefinitions }> {
+  const { tracked, runtime } = graphRoleSets(graph);
   return withCatalogSession(clientOrPool, true, async (conn) => {
-    const snapshot = await runIntrospectionOnConn(conn, graph);
+    const snapshot = await runIntrospectionOnConn(conn, tracked, runtime);
     await conn.query(`SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
     try {
       const deparsed = await deparseOnConn(conn, graph, snapshot);

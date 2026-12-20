@@ -15,8 +15,14 @@ import { emitKernelBootstrapSql } from "./bootstrap-sql.js";
 import { createPgDriver } from "./driver.js";
 import { emitCatalogGuards } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
+import type { SemanticOverlay } from "./overlay.js";
 import { scaffoldGraph } from "./scaffold-graph.js";
 import type { Graph } from "./types/graph-types.js";
+import {
+  loadSqlMigrationsFromDir,
+  type ReferenceSource,
+  verifyAgainstReference,
+} from "./verify-reference.js";
 import { type VerifyMode, verifySchema } from "./verify-schema.js";
 
 export interface CliIo {
@@ -55,11 +61,12 @@ Commands:
   bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
   scaffold    Introspect a live PG 18+ DB and emit starter defineGraph() TS
   verify      Verify a live PG 18+ DB against an exported Graph module
+  diff        Diff a live PG 18+ DB against a reference DB or SQL migrations
   guards      Emit fresh or live catalog-diffed DDL guard batches
 
 Exit codes:
   0  Success (or verify passed)
-  1  Verification failed (verify only)
+  1  Verification failed (verify/diff only)
   2  Usage, config, module-load, or connection error
 
 Run \`pgcanon <command> --help\` for command-specific options.
@@ -101,6 +108,20 @@ Options:
   --graph <path>            Path to a compiled JS/TS module exporting a Graph
   --export <name>           Export name (auto-detects if module exports exactly one Graph)
   --url <DATABASE_URL>      PostgreSQL connection string (or DATABASE_URL env var)
+  --mode <exact|compatible> Verification mode (default: exact)
+  --json                    Emit structured JSON report
+  -h, --help                Show this help
+`,
+  diff: `Usage: pgcanon diff --url <LIVE_URL> (--ref-url <REF_URL> | --migrations <dir> --admin-url <ADMIN_URL>) [options]
+
+Options:
+  --url <DATABASE_URL>      Live database URL (or DATABASE_URL env var)
+  --ref-url <REF_URL>       Already-migrated reference database URL
+  --migrations <dir>        Directory of ordered .sql migrations to build an ephemeral PG 18 reference DB
+  --admin-url <ADMIN_URL>   Admin connection URL used with --migrations (or PGCANON_ADMIN_URL env var)
+  --migrator-password <pw>  Optional migrator password (or PGCANON_MIGRATOR_PASSWORD env var)
+  --overlay <path>          Optional compiled JS/TS module exporting a SemanticOverlay
+  --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
   --mode <exact|compatible> Verification mode (default: exact)
   --json                    Emit structured JSON report
   -h, --help                Show this help
@@ -178,10 +199,22 @@ function errorText(
   err: unknown,
   rawUrl?: string,
   env?: Readonly<Record<string, string | undefined>>,
+  extraUrls?: readonly (string | undefined)[],
+  extraSecrets?: readonly (string | undefined)[],
 ): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  const redactedUrl = redactDatabaseUrls(msg, rawUrl);
-  return env !== undefined ? redactEnvPasswords(redactedUrl, env) : redactedUrl;
+  let out = err instanceof Error ? err.message : String(err);
+  out = redactDatabaseUrls(out, rawUrl);
+  for (const url of extraUrls ?? []) {
+    if (url !== undefined && url.length > 0) {
+      out = redactDatabaseUrls(out, url);
+    }
+  }
+  for (const secret of extraSecrets ?? []) {
+    if (secret !== undefined && secret.length >= 4) {
+      out = out.replaceAll(secret, "***");
+    }
+  }
+  return env !== undefined ? redactEnvPasswords(out, env) : out;
 }
 
 function resolveIo(io?: CliIo): ResolvedCliIo {
@@ -285,6 +318,68 @@ async function loadGraphFromModule(
   const graph = candidate as Graph;
   validateGraph(graph);
   return graph;
+}
+
+function isOverlayObject(value: unknown): value is SemanticOverlay {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  const spec = v["spec"];
+  if (typeof spec !== "object" || spec === null || Array.isArray(spec)) return false;
+  const s = spec as Record<string, unknown>;
+  return (
+    v["tables"] instanceof Map &&
+    v["ignoreTables"] instanceof Set &&
+    typeof s["tables"] === "object" &&
+    s["tables"] !== null &&
+    !Array.isArray(s["tables"])
+  );
+}
+
+async function loadOverlayFromModule(
+  cwd: string,
+  overlayPath: string,
+  exportName: string | undefined,
+): Promise<SemanticOverlay> {
+  const absPath = resolve(cwd, overlayPath);
+  const mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
+
+  let candidate: unknown;
+  if (exportName !== undefined) {
+    if (!Object.hasOwn(mod, exportName)) {
+      const available = Object.keys(mod).sort().join(", ");
+      throw new Error(
+        `Export "${exportName}" not found in ${overlayPath}. Available exports: [${available}].`,
+      );
+    }
+    candidate = mod[exportName];
+    if (!isOverlayObject(candidate)) {
+      throw new Error(
+        `Export "${exportName}" in ${overlayPath} is not a pgcanon SemanticOverlay object.`,
+      );
+    }
+  } else {
+    const byIdentity = new Map<object, string[]>();
+    for (const [key, value] of Object.entries(mod)) {
+      if (!isOverlayObject(value)) continue;
+      const names = byIdentity.get(value) ?? [];
+      names.push(key);
+      byIdentity.set(value, names);
+    }
+    if (byIdentity.size === 0) {
+      throw new Error(
+        `No exported SemanticOverlay found in ${overlayPath}. Export a defineOverlay(...) value or pass --overlay-export <name>.`,
+      );
+    }
+    if (byIdentity.size > 1) {
+      const names = [...byIdentity.values()].flat().sort().join(", ");
+      throw new Error(
+        `Multiple SemanticOverlay exports found in ${overlayPath}: [${names}]. Pass --overlay-export <name> to select one.`,
+      );
+    }
+    candidate = byIdentity.keys().next().value;
+  }
+
+  return candidate as SemanticOverlay;
 }
 
 function rejectPositionals(command: string, positionals: readonly string[]): void {
@@ -486,6 +581,147 @@ async function cmdVerify(args: readonly string[], io: ResolvedCliIo): Promise<nu
   }
 }
 
+async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: [...args],
+    strict: true,
+    allowPositionals: true,
+    options: {
+      url: { type: "string" },
+      "ref-url": { type: "string" },
+      migrations: { type: "string" },
+      "admin-url": { type: "string" },
+      "migrator-password": { type: "string" },
+      overlay: { type: "string" },
+      "overlay-export": { type: "string" },
+      mode: { type: "string", default: "exact" },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    io.stdout(COMMAND_HELP["diff"] ?? TOP_HELP);
+    return EXIT_OK;
+  }
+  rejectPositionals("diff", positionals);
+
+  if (values.mode !== "exact" && values.mode !== "compatible") {
+    throw new Error(
+      `Invalid --mode ${JSON.stringify(values.mode)}; expected "exact" or "compatible".`,
+    );
+  }
+  const mode: VerifyMode = values.mode;
+  const liveUrl = requireDatabaseUrl(values.url, io.env);
+  const refUrl = values["ref-url"];
+  const migrationsDir = values.migrations;
+  const normalizedRefUrl = refUrl !== undefined && refUrl.trim() !== "" ? refUrl : undefined;
+  const normalizedMigrationsDir =
+    migrationsDir !== undefined && migrationsDir.trim() !== "" ? migrationsDir : undefined;
+
+  if (normalizedRefUrl === undefined && normalizedMigrationsDir === undefined) {
+    throw new Error("Specify exactly one of --ref-url <REF_URL> or --migrations <dir>.");
+  }
+  if (normalizedRefUrl !== undefined && normalizedMigrationsDir !== undefined) {
+    throw new Error("Pass only one of --ref-url <REF_URL> or --migrations <dir>, not both.");
+  }
+
+  const adminUrl =
+    normalizedMigrationsDir !== undefined
+      ? (values["admin-url"] ?? io.env["PGCANON_ADMIN_URL"])
+      : undefined;
+  const normalizedAdminUrl =
+    adminUrl !== undefined && adminUrl.trim() !== "" ? adminUrl : undefined;
+  if (normalizedMigrationsDir !== undefined && normalizedAdminUrl === undefined) {
+    throw new Error(
+      "Missing admin URL for --migrations. Pass --admin-url <ADMIN_URL> or set PGCANON_ADMIN_URL.",
+    );
+  }
+  const migratorPassword = values["migrator-password"] ?? io.env["PGCANON_MIGRATOR_PASSWORD"];
+
+  const overlay =
+    values.overlay !== undefined && values.overlay.trim() !== ""
+      ? await loadOverlayFromModule(io.cwd, values.overlay, values["overlay-export"])
+      : undefined;
+
+  const migrations =
+    normalizedMigrationsDir !== undefined
+      ? await loadSqlMigrationsFromDir(resolve(io.cwd, normalizedMigrationsDir))
+      : undefined;
+
+  const liveDriver = createPgDriver({
+    connectionString: liveUrl,
+    max: 1,
+    applicationName: "pgcanon-cli-diff-live",
+  });
+  let refDriver: ReturnType<typeof createPgDriver> | undefined;
+  try {
+    let reference: ReferenceSource;
+    if (normalizedRefUrl !== undefined) {
+      refDriver = createPgDriver({
+        connectionString: normalizedRefUrl,
+        max: 1,
+        applicationName: "pgcanon-cli-diff-ref",
+      });
+      reference = { kind: "driver", driver: refDriver };
+    } else if (normalizedAdminUrl !== undefined && migrations !== undefined) {
+      reference = {
+        kind: "migrations",
+        adminUrl: normalizedAdminUrl,
+        migrations,
+        ...(migratorPassword !== undefined && migratorPassword.length > 0
+          ? { migratorPassword }
+          : {}),
+      };
+    } else {
+      throw new Error("Specify exactly one of --ref-url <REF_URL> or --migrations <dir>.");
+    }
+
+    const report = await verifyAgainstReference(liveDriver, reference, {
+      mode,
+      ...(overlay !== undefined ? { overlay } : {}),
+    });
+
+    if (values.json) {
+      io.stdout(
+        `${JSON.stringify(
+          {
+            ok: report.ok,
+            mode: report.mode,
+            errorCount: report.errors.length,
+            warningCount: report.warnings.length,
+            diagnostics: report.diagnostics,
+            catalogDiagnostics: report.catalogDiagnostics,
+            overlayDiagnostics: report.overlayDiagnostics,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else if (report.diagnostics.length === 0) {
+      io.stdout(`pgcanon diff (${report.mode}): OK (0 errors, 0 warnings)\n`);
+    } else {
+      const status = report.ok ? "OK" : "FAILED";
+      const lines = [
+        `pgcanon diff (${report.mode}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s))`,
+      ];
+      for (const d of report.diagnostics) {
+        lines.push(`[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${d.object})`);
+        lines.push(`  ${d.message}`);
+        lines.push(`  remediation: ${d.remediationSql}`);
+      }
+      io.stdout(`${lines.join("\n")}\n`);
+    }
+    return report.ok ? EXIT_OK : EXIT_VERIFY_FAILED;
+  } catch (err) {
+    io.stderr(
+      `pgcanon diff error: ${errorText(err, liveUrl, io.env, [refUrl, adminUrl], [migratorPassword])}\n`,
+    );
+    return EXIT_USAGE_ERROR;
+  } finally {
+    await Promise.allSettled([liveDriver.close(), refDriver?.close()]);
+  }
+}
+
 async function cmdGuards(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...args],
@@ -598,6 +834,8 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
         return await cmdScaffold(rest, resolved);
       case "verify":
         return await cmdVerify(rest, resolved);
+      case "diff":
+        return await cmdDiff(rest, resolved);
       case "guards":
         return await cmdGuards(rest, resolved);
       default:
@@ -605,20 +843,26 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
         return EXIT_USAGE_ERROR;
     }
   } catch (err) {
-    const rawUrl = extractFlagUrl(rest) ?? resolved.env["DATABASE_URL"];
-    resolved.stderr(`pgcanon ${first} error: ${errorText(err, rawUrl, resolved.env)}\n`);
+    const rawUrl = extractFlagValue(rest, "--url") ?? resolved.env["DATABASE_URL"];
+    const refUrl = extractFlagValue(rest, "--ref-url");
+    const adminUrl = extractFlagValue(rest, "--admin-url") ?? resolved.env["PGCANON_ADMIN_URL"];
+    const migratorPassword = extractFlagValue(rest, "--migrator-password");
+    resolved.stderr(
+      `pgcanon ${first} error: ${errorText(err, rawUrl, resolved.env, [refUrl, adminUrl], [migratorPassword])}\n`,
+    );
     return EXIT_USAGE_ERROR;
   }
 }
 
-function extractFlagUrl(args: readonly string[]): string | undefined {
+function extractFlagValue(args: readonly string[], flag: string): string | undefined {
+  const prefix = `${flag}=`;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === "--url") {
+    if (arg === flag) {
       return args[i + 1];
     }
-    if (arg?.startsWith("--url=")) {
-      return arg.slice("--url=".length);
+    if (arg?.startsWith(prefix)) {
+      return arg.slice(prefix.length);
     }
   }
   return undefined;
