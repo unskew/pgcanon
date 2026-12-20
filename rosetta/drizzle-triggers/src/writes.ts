@@ -206,17 +206,28 @@ export async function drizzleIngestWebhook(
 
 export async function drizzleMarkOutboxDelivered(
   workerPool: pg.Pool,
-  input: { readonly actor: string; readonly tenantId: string; readonly messageId: string },
+  input: {
+    readonly actor: string;
+    readonly tenantId: string;
+    readonly messageId: string;
+    readonly expectedAttempts?: number;
+  },
 ): Promise<TransitionResult<{ readonly deliveredAt: PgInstant }, never> & WithMetrics> {
   return await withDrizzleWrite(workerPool, {}, async (ctx) => {
     await ctx.envelopeQuery("SELECT * FROM app.enter_worker($1::text)", [input.actor]);
     ctx.countBodyQuery();
+    const conds = [
+      eq(outboxMessages.tenantId, input.tenantId),
+      eq(outboxMessages.id, input.messageId),
+      eq(outboxMessages.status, "processing"),
+    ];
+    if (input.expectedAttempts !== undefined) {
+      conds.push(eq(outboxMessages.attempts, input.expectedAttempts));
+    }
     const rows = await ctx.db
       .update(outboxMessages)
       .set({ status: "delivered", deliveredAt: sql`pg_catalog.now()` })
-      .where(
-        and(eq(outboxMessages.tenantId, input.tenantId), eq(outboxMessages.id, input.messageId)),
-      )
+      .where(and(...conds))
       .returning({
         deliveredAt: sql<string>`app.canonical_instant(${outboxMessages.deliveredAt})`,
       });
@@ -960,6 +971,46 @@ export async function drizzleW4IssueCredit(
       const hookCtx = { getBackendPid: ctx.getBackendPid };
       await opts?.testHooks?.afterEntry?.(hookCtx);
 
+      const principalKey = input.idempotencyScope === "shared" ? null : `user:${input.userId}`;
+      let receiptFp: string | undefined;
+      if (input.idempotencyKey !== undefined) {
+        const lookup = await lockAndLookupReceipt(ctx, {
+          tenantId: input.tenantId,
+          scopeKind: "tenant",
+          principalKey,
+          transitionName: "w4.issue_credit_adjustment",
+          key: input.idempotencyKey,
+          canonicalInput: {
+            proposalId: input.proposalId,
+            amountMinor: input.amountMinor,
+            reason: input.reason.trim(),
+            supersedesId: input.supersedesId ?? null,
+          },
+          fromWire: (w) => ({
+            adjustmentId: String(w["adjustmentId"]),
+            tenantId: String(w["tenantId"]),
+            proposalId: String(w["proposalId"]),
+            amountMinor: parsePgBigInt(String(w["amountMinor"]), "amountMinor"),
+            creditedMinorAfter: parsePgBigInt(
+              String(w["creditedMinorAfter"]),
+              "creditedMinorAfter",
+            ),
+            supersedesId: (w["supersedesId"] as string | null) ?? null,
+            createdAt: assertCanonicalPgInstant(String(w["createdAt"]), "createdAt"),
+          }),
+        });
+        if (lookup.kind === "conflict") {
+          return {
+            status: "rejected",
+            reason: { kind: "IdempotencyConflict", key: input.idempotencyKey },
+          };
+        }
+        if (lookup.kind === "replay") {
+          return { status: "replayed", receiptId: lookup.receiptId, value: lookup.value };
+        }
+        receiptFp = lookup.fingerprint;
+      }
+
       const propRes = await ctx.bodyQuery<{
         readonly id: string;
         readonly status: ProposalStatus;
@@ -1039,27 +1090,48 @@ export async function drizzleW4IssueCredit(
           id: creditAdjustments.id,
           createdAt: sql<string>`app.canonical_instant(${creditAdjustments.createdAt})`,
         });
+      const value: IssuedCreditAdjustmentValue = {
+        adjustmentId: ins[0]?.id ?? "",
+        tenantId: input.tenantId,
+        proposalId: input.proposalId,
+        amountMinor: input.amountMinor,
+        creditedMinorAfter: decision.creditedMinorAfter,
+        supersedesId: input.supersedesId ?? null,
+        createdAt: assertCanonicalPgInstant(ins[0]?.createdAt ?? "", "createdAt"),
+      };
+
+      let receiptId: string | undefined;
+      if (input.idempotencyKey !== undefined && receiptFp !== undefined) {
+        receiptId = await insertReceipt(ctx, {
+          tenantId: input.tenantId,
+          scopeKind: "tenant",
+          principalKey,
+          transitionName: "w4.issue_credit_adjustment",
+          key: input.idempotencyKey,
+          fingerprint: receiptFp,
+          wireOutcome: {
+            ...value,
+            amountMinor: value.amountMinor.toString(),
+            creditedMinorAfter: value.creditedMinorAfter.toString(),
+          },
+        });
+      }
       await opts?.testHooks?.beforeCommit?.(hookCtx);
 
-      return {
-        status: "applied",
-        value: {
-          adjustmentId: ins[0]?.id ?? "",
-          tenantId: input.tenantId,
-          proposalId: input.proposalId,
-          amountMinor: input.amountMinor,
-          creditedMinorAfter: decision.creditedMinorAfter,
-          supersedesId: input.supersedesId ?? null,
-          createdAt: assertCanonicalPgInstant(ins[0]?.createdAt ?? "", "createdAt"),
-        },
-      };
+      return { status: "applied", value, ...(receiptId !== undefined ? { receiptId } : {}) };
     },
   );
 }
 
 export async function drizzleW5SealExportBatch(
   webPool: pg.Pool,
-  input: { readonly tenantId: string; readonly userId: string; readonly batchCode: string },
+  input: {
+    readonly tenantId: string;
+    readonly userId: string;
+    readonly batchCode: string;
+    readonly idempotencyKey?: string;
+    readonly idempotencyScope?: "principal" | "shared";
+  },
   opts?: OracleCallOptions,
 ): Promise<
   TransitionResult<SealedExportBatchValue, SealBatchGuard, SealBatchConstraint> & WithMetrics
@@ -1079,6 +1151,38 @@ export async function drizzleW5SealExportBatch(
       );
       const hookCtx = { getBackendPid: ctx.getBackendPid };
       await opts?.testHooks?.afterEntry?.(hookCtx);
+
+      const batchCode = input.batchCode.trim();
+      const principalKey = input.idempotencyScope === "shared" ? null : `user:${input.userId}`;
+      let receiptFp: string | undefined;
+      if (input.idempotencyKey !== undefined) {
+        const lookup = await lockAndLookupReceipt(ctx, {
+          tenantId: input.tenantId,
+          scopeKind: "tenant",
+          principalKey,
+          transitionName: "w5.seal_export_batch",
+          key: input.idempotencyKey,
+          canonicalInput: { batchCode },
+          fromWire: (w) => ({
+            batchId: String(w["batchId"]),
+            tenantId: String(w["tenantId"]),
+            batchCode: String(w["batchCode"]),
+            itemCount: Number(w["itemCount"]),
+            totalAmountMinor: parsePgBigInt(String(w["totalAmountMinor"]), "totalAmountMinor"),
+            sealedAt: assertCanonicalPgInstant(String(w["sealedAt"]), "sealedAt"),
+          }),
+        });
+        if (lookup.kind === "conflict") {
+          return {
+            status: "rejected",
+            reason: { kind: "IdempotencyConflict", key: input.idempotencyKey },
+          };
+        }
+        if (lookup.kind === "replay") {
+          return { status: "replayed", receiptId: lookup.receiptId, value: lookup.value };
+        }
+        receiptFp = lookup.fingerprint;
+      }
 
       await ctx.bodyQuery(
         "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))",
@@ -1142,19 +1246,33 @@ export async function drizzleW5SealExportBatch(
           JSON.stringify({ batchId, batchCode: input.batchCode.trim(), itemCount: ids.length }),
         ],
       );
+      const value: SealedExportBatchValue = {
+        batchId,
+        tenantId: input.tenantId,
+        batchCode,
+        itemCount: ids.length,
+        totalAmountMinor: total,
+        sealedAt: assertCanonicalPgInstant(sealed[0]?.sealedAt ?? "", "sealedAt"),
+      };
+
+      let receiptId: string | undefined;
+      if (input.idempotencyKey !== undefined && receiptFp !== undefined) {
+        receiptId = await insertReceipt(ctx, {
+          tenantId: input.tenantId,
+          scopeKind: "tenant",
+          principalKey,
+          transitionName: "w5.seal_export_batch",
+          key: input.idempotencyKey,
+          fingerprint: receiptFp,
+          wireOutcome: {
+            ...value,
+            totalAmountMinor: value.totalAmountMinor.toString(),
+          },
+        });
+      }
       await opts?.testHooks?.beforeCommit?.(hookCtx);
 
-      return {
-        status: "applied",
-        value: {
-          batchId,
-          tenantId: input.tenantId,
-          batchCode: input.batchCode.trim(),
-          itemCount: ids.length,
-          totalAmountMinor: total,
-          sealedAt: assertCanonicalPgInstant(sealed[0]?.sealedAt ?? "", "sealedAt"),
-        },
-      };
+      return { status: "applied", value, ...(receiptId !== undefined ? { receiptId } : {}) };
     },
   );
 }

@@ -449,19 +449,14 @@ export async function drizzleR4ExploreLedger(
             rqbSql`${t.id} = ANY(ARRAY(SELECT id FROM app.search_ledger_transaction_ids(${input.searchQuery.trim()}::text, 500::int)))`,
           );
         }
-        if (input.accountId !== undefined || input.currency !== undefined) {
-          const subConds = [
-            rqbSql`le.tenant_id = ${t.tenantId}`,
-            rqbSql`le.transaction_id = ${t.id}`,
-          ];
-          if (input.accountId !== undefined) {
-            subConds.push(rqbSql`le.account_id = ${input.accountId}::uuid`);
-          }
-          if (input.currency !== undefined) {
-            subConds.push(rqbSql`le.currency = ${input.currency}::text`);
-          }
+        if (input.accountId !== undefined) {
           txConds.push(
-            rqbSql`EXISTS (SELECT 1 FROM public.ledger_entries le WHERE ${rqbSql.join(subConds, rqbSql` AND `)})`,
+            rqbSql`EXISTS (SELECT 1 FROM public.ledger_entries fe WHERE fe.tenant_id = ${t.tenantId} AND fe.transaction_id = ${t.id} AND fe.account_id = ${input.accountId}::uuid)`,
+          );
+        }
+        if (input.currency !== undefined) {
+          txConds.push(
+            rqbSql`EXISTS (SELECT 1 FROM public.ledger_entries ce WHERE ce.tenant_id = ${t.tenantId} AND ce.transaction_id = ${t.id} AND ce.currency = ${input.currency}::text)`,
           );
         }
         if (input.cursor !== undefined) {
@@ -686,7 +681,9 @@ export async function drizzleR5ClaimOutbox(
       `WITH claimed AS (
          SELECT tenant_id, id
            FROM public.outbox_messages
-          WHERE status = 'pending' AND available_at <= pg_catalog.now()
+          WHERE status IN ('pending', 'processing')
+            AND delivered_at IS NULL
+            AND available_at <= pg_catalog.now()
           ORDER BY available_at ASC, id ASC
           LIMIT $1::int
             FOR NO KEY UPDATE SKIP LOCKED

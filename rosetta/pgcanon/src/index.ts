@@ -176,6 +176,9 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
         scope: asSystem(input.actor),
         key: { tenant_id: input.tenantId, id: input.messageId },
         status: "delivered",
+        ...(input.expectedAttempts !== undefined
+          ? { expectedAttempts: input.expectedAttempts }
+          : { unsafeAllowUnfenced: true }),
       });
       if (!res.updated || res.deliveredAt === undefined || res.deliveredAt === null) {
         return { status: "rejected", reason: { kind: "NotFound" }, metrics: res.metrics };

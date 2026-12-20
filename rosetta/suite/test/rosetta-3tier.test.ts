@@ -366,6 +366,49 @@ describe.each(ALL_BASELINES)(
         expect(w5.value.totalAmountMinor).toBe(1_200n);
       }
 
+      // Keyed W4 idempotency replay & conflict (`classic-orm` lacks W4 receipt support and is outside this slice).
+      if (baseline !== "classic-orm") {
+        const w4Keyed = await db.port.issueCreditAdjustment({
+          tenantId: acmeId,
+          userId: aliceId,
+          proposalId: p1.id,
+          amountMinor: 300n,
+          reason: "Idempotent credit",
+          idempotencyKey: "ros-w4-idem-1",
+        });
+        expect(w4Keyed.status).toBe("applied");
+        if (w4Keyed.status === "applied") {
+          const w4Replay = await db.port.issueCreditAdjustment({
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: p1.id,
+            amountMinor: 300n,
+            reason: "Idempotent credit",
+            idempotencyKey: "ros-w4-idem-1",
+          });
+          expect(w4Replay.status).toBe("replayed");
+          if (w4Replay.status === "replayed") {
+            expect(w4Replay.value).toEqual(w4Keyed.value);
+          }
+
+          const w4Conflict = await db.port.issueCreditAdjustment({
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: p1.id,
+            amountMinor: 400n,
+            reason: "Idempotent credit",
+            idempotencyKey: "ros-w4-idem-1",
+          });
+          expect(w4Conflict.status).toBe("rejected");
+          if (w4Conflict.status === "rejected") {
+            expect(w4Conflict.reason).toEqual({
+              kind: "IdempotencyConflict",
+              key: "ros-w4-idem-1",
+            });
+          }
+        }
+      }
+
       // W6: Position swap + null clear + OCC StaleVersion
       const line1Id = p1.lineIds[0] ?? "";
       const line2Id = p1.lineIds[1] ?? "";
@@ -475,7 +518,64 @@ describe.each(ALL_BASELINES)(
         leaseSeconds: 60,
       });
       expect(claimed.status).toBe("ok");
-      if (claimed.status === "ok") expect(claimed.value.length).toBeGreaterThanOrEqual(1);
+      if (claimed.status === "ok") {
+        expect(claimed.value.length).toBeGreaterThanOrEqual(1);
+        const firstMsg = claimed.value[0];
+        expect(firstMsg).toBeDefined();
+        if (firstMsg !== undefined) {
+          const delivered = await db.port.markOutboxDelivered({
+            actor: "outbox-dispatcher",
+            tenantId: firstMsg.tenantId,
+            messageId: firstMsg.id,
+            expectedAttempts: firstMsg.attempts,
+          });
+          expect(delivered.status).toBe("applied");
+        }
+
+        // Expired-lease reclaim (`classic-orm` only claims `pending` and is outside this slice).
+        const secondMsg = claimed.value[1];
+        if (baseline !== "classic-orm" && secondMsg !== undefined) {
+          await db.admin.query(
+            `UPDATE public.outbox_messages
+                SET available_at = pg_catalog.now() - interval '5 seconds'
+              WHERE tenant_id = $1::uuid AND id = $2::uuid`,
+            [secondMsg.tenantId, secondMsg.id],
+          );
+          const reclaimed = await db.port.claimOutboxBatch({
+            actor: "outbox-dispatcher",
+            limit: 5,
+            leaseSeconds: 60,
+          });
+          expect(reclaimed.status).toBe("ok");
+          if (reclaimed.status === "ok") {
+            const match = reclaimed.value.find((m) => m.id === secondMsg.id);
+            expect(match).toBeDefined();
+            expect(match?.attempts).toBe(secondMsg.attempts + 1);
+            if (match !== undefined) {
+              // Stale-attempt fencing (`raw-pg` markOutboxDelivered lacks expectedAttempts and is outside this slice).
+              if (baseline === "drizzle-triggers" || baseline === "pgcanon") {
+                const staleAck = await db.port.markOutboxDelivered({
+                  actor: "outbox-dispatcher",
+                  tenantId: match.tenantId,
+                  messageId: match.id,
+                  expectedAttempts: secondMsg.attempts,
+                });
+                expect(staleAck.status).toBe("rejected");
+                if (staleAck.status === "rejected") {
+                  expect(staleAck.reason).toEqual({ kind: "NotFound" });
+                }
+              }
+              const fencedAck = await db.port.markOutboxDelivered({
+                actor: "outbox-dispatcher",
+                tenantId: match.tenantId,
+                messageId: match.id,
+                expectedAttempts: match.attempts,
+              });
+              expect(fencedAck.status).toBe("applied");
+            }
+          }
+        }
+      }
     });
 
     it("passes deterministic 2-connection concurrency schedules (W1 stale-role, W3 FOR SHARE pg_locks, W4 vs W6, W5; zero 40P01)", async () => {
@@ -703,6 +803,12 @@ describe.each(ALL_BASELINES)(
         const [r4, r6] = await Promise.all([w4Tx, w6Tx]);
         expect(r4.status).toBe("applied");
         expect(r6.status).toBe("rejected");
+        if (r6.status === "rejected") {
+          expect(r6.reason.kind).toBe("GuardFailed");
+          if (r6.reason.kind === "GuardFailed") {
+            expect(r6.reason.guard).toBe("belowCreditedAmount");
+          }
+        }
       }
 
       // 4. W5 concurrent different-batch seals serialized on advisory footprint
@@ -752,6 +858,12 @@ describe.each(ALL_BASELINES)(
         const [rs1, rs2] = await Promise.all([s1, s2]);
         expect(rs1.status).toBe("applied");
         expect(rs2.status).toBe("rejected");
+        if (rs2.status === "rejected") {
+          expect(rs2.reason.kind).toBe("GuardFailed");
+          if (rs2.reason.kind === "GuardFailed") {
+            expect(rs2.reason.guard).toBe("nothingToSeal");
+          }
+        }
       }
     });
   },
