@@ -67,10 +67,15 @@ export interface OverlayRowLockRequest<
   /** Codecs for every key column present in `keys` (plus `tenantKey` when tenant-scoped, defaulting to `codecs.uuid` if auto-injected!). */
   readonly keyCodecs: TKeyCodecs;
   /**
-   * Optional explicit ORDER BY columns (defaults to canonical sorted key column names,
-   * followed by `overlay.tables[table].primaryKey` when declared). May include stable
-   * unique tiebreaker columns outside `keys` (e.g. `orderBy: ["batch_id", "id"]` when
-   * locking by a non-unique selector).
+   * Optional explicit ORDER BY columns:
+   * - When `overlay.tables[table].primaryKey` is declared, `primaryKey` is ALWAYS
+   *   the canonical leading ORDER BY sequence across all selectors so concurrent
+   *   transactions never lock overlapping rows in opposing orders; omit `orderBy`
+   *   (recommended) or lead `orderBy` with `overlay.primaryKey` in exact order
+   *   (conflicting overrides throw `PGCANON_CONFLICTING_LOCK_ORDER`).
+   * - When `overlay.tables[table].primaryKey` is NOT declared, defaults to canonical
+   *   sorted orderable `keys` columns, and explicit `orderBy` tiebreakers (e.g.
+   *   `orderBy: ["batch_id", "id"]` with `orderByCodecs`) may be supplied.
    */
   readonly orderBy?: readonly string[] | undefined;
   /**
@@ -1008,6 +1013,8 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
   // so non-canonical spellings (e.g. uppercase UUIDs, unscaled numerics) follow DB equality.
   type RowPlanEntry = {
     readonly item: { readonly lock: OverlayRowLockRequest; readonly originalIndex: number };
+    /** Snapshot of the caller's declared table name captured before issuing SQL. */
+    readonly resultTable: string;
     readonly compiled: CompiledOverlayLock;
     readonly schema: string;
     readonly table: string;
@@ -1021,10 +1028,9 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
   type ExecGroup =
     | {
         readonly kind: "advisory";
-        readonly item: {
-          readonly lock: OverlayAdvisoryLockRequest;
-          readonly originalIndex: number;
-        };
+        readonly originalIndex: number;
+        /** Snapshot of the advisory key compiled into SQL, immune to post-await caller mutation. */
+        readonly key: string;
         readonly compiled: CompiledOverlayLock;
       }
     | { readonly kind: "rowNoop"; readonly originalIndex: number; readonly table: string }
@@ -1044,17 +1050,19 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     if (item.lock.kind === "advisory") {
       groups.push({
         kind: "advisory",
-        item: { lock: item.lock, originalIndex: item.originalIndex },
+        originalIndex: item.originalIndex,
+        key: typeof compiled.params[0] === "string" ? compiled.params[0] : item.lock.key,
         compiled,
       });
       continue;
     }
+    const resultTable = item.lock.table;
     if (compiled.isNoop) {
-      groups.push({ kind: "rowNoop", originalIndex: item.originalIndex, table: item.lock.table });
+      groups.push({ kind: "rowNoop", originalIndex: item.originalIndex, table: resultTable });
       continue;
     }
     const rowLock = item.lock;
-    const { schema, table, qualified } = qualifyTable(rowLock.table, rowLock.schema, overlay);
+    const { schema, table, qualified } = qualifyTable(resultTable, rowLock.schema, overlay);
     const strength = rowLock.strength ?? "FOR NO KEY UPDATE";
     const { normalizedKeys } = normalizeOverlayLockKeys(
       rowLock,
@@ -1095,6 +1103,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
 
     const entry: RowPlanEntry = {
       item: { lock: rowLock, originalIndex: item.originalIndex },
+      resultTable,
       compiled,
       schema,
       table,
@@ -1360,7 +1369,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       if (!group.compiled.isNoop) {
         await tx.conn.query(group.compiled.sql, group.compiled.params);
       }
-      results[group.item.originalIndex] = { kind: "advisory", key: group.item.lock.key };
+      results[group.originalIndex] = { kind: "advisory", key: group.key };
       continue;
     }
     if (group.kind === "rowNoop") {
@@ -1407,7 +1416,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         });
         results[only.item.originalIndex] = {
           kind: "rows",
-          table: only.item.lock.table,
+          table: only.resultTable,
           rows: decodedRows,
         };
       }
@@ -1475,7 +1484,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       if (member !== undefined && bucket !== undefined) {
         results[member.item.originalIndex] = {
           kind: "rows",
-          table: member.item.lock.table,
+          table: member.resultTable,
           rows: bucket,
         };
       }

@@ -206,17 +206,10 @@ export function toPrivilegeMisconfigError(error: PgDatabaseError): PgCanonInvari
   );
 }
 
-const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set([
-  "57P01",
-  "57P02",
-  "57P03",
-  "08000",
-  "08001",
-  "08003",
-  "08004",
-  "08006",
-  "08007",
-]);
+const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set(["57P01", "57P02", "57P03"]);
+
+/** Matches the entire PostgreSQL SQLSTATE class 08 (Connection Exception, incl. 08006, 08007, 08P01). */
+const PG_CLASS_08_SQLSTATE_RE = /^08[0-9A-Z]{3}$/i;
 
 /** Exact lower-cased message fragments emitted by node-postgres on connection loss. */
 const PG_CONNECTION_LOSS_MESSAGES: readonly string[] = [
@@ -229,14 +222,31 @@ const PG_CONNECTION_LOSS_MESSAGES: readonly string[] = [
 ];
 
 /**
- * Classifies a connection drop: PostgreSQL admin-shutdown / connection-exception
- * SQLSTATEs, an explicit Node errno allowlist, or node-postgres connection-loss
- * messages. Never a substring match on generic words such as "socket".
+ * Returns `true` for PostgreSQL SQLSTATE codes whose commit outcome cannot be
+ * proven rolled back once `COMMIT` has been dispatched over the wire:
+ * - Entire SQLSTATE class `08xxx` (Connection Exception, including PgBouncer `08P01`,
+ *   `08006`, `08007`),
+ * - `40003` (`statement_completion_unknown`),
+ * - `57P01`/`57P02`/`57P03` (admin/crash/cannot-connect-now shutdown).
+ */
+export function isCommitOutcomeUnknownSqlState(code: string | undefined): boolean {
+  if (typeof code !== "string" || code.length !== 5) return false;
+  return (
+    PG_CLASS_08_SQLSTATE_RE.test(code) || code === "40003" || CONNECTION_LOSS_SQLSTATES.has(code)
+  );
+}
+
+/**
+ * Classifies a connection drop: PostgreSQL admin-shutdown (`57P01`/`57P02`/`57P03`),
+ * the entire SQLSTATE class `08xxx` (including PgBouncer `08P01`), an explicit Node
+ * errno allowlist, or node-postgres connection-loss messages. Never a substring match
+ * on generic words such as "socket".
  */
 export function isConnectionLossError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (isPgDatabaseError(error)) {
-    return CONNECTION_LOSS_SQLSTATES.has(error.code ?? "");
+    const code = error.code ?? "";
+    return PG_CLASS_08_SQLSTATE_RE.test(code) || CONNECTION_LOSS_SQLSTATES.has(code);
   }
   const code = (error as { readonly code?: unknown }).code;
   if (typeof code === "string" && NODE_CONNECTION_ERRNOS.has(code)) {

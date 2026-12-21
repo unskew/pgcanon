@@ -12,6 +12,7 @@ import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
+  containsPreparedTxControl,
   lexSqlStatementTokens,
   parseCanonicalRelationIdentity,
   planMigrationStatements,
@@ -833,17 +834,26 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   return wrapPgPool(pool, true);
 }
 
+function emitSafeReleaseWarning(error: unknown, context: string): void {
+  try {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.emitWarning(`${context}: ${detail}`, { code: "PGCANON_RELEASE_ERROR" });
+  } catch {
+    // Never allow cleanup diagnostics to mask an established outcome.
+  }
+}
+
 /**
  * Non-throwing connection release boundary shared by transaction, queue, catalog,
  * migration, and test executors so a throwing pool/driver `release()` hook (such
- * as a synchronous `pg.Pool` `'release'` listener error) can never overwrite an
- * already-established transaction outcome (`applied`, `replayed`, `CommitUnknown`,
- * or primary error).
+ * as a synchronous `pg.Pool` `'release'` listener error) or an async rejecting
+ * `onReleaseError` observer can never overwrite an already-established transaction
+ * outcome or trigger an `unhandledRejection` crash.
  */
 export function safeReleaseConnection(
   conn: PgLeasedConnection | undefined,
   destroy: boolean,
-  onReleaseError?: (error: unknown) => void,
+  onReleaseError?: (error: unknown) => unknown,
 ): void {
   if (conn === undefined) return;
   try {
@@ -851,21 +861,28 @@ export function safeReleaseConnection(
   } catch (releaseError) {
     if (onReleaseError !== undefined) {
       try {
-        onReleaseError(releaseError);
+        const maybePromise: unknown = onReleaseError(releaseError);
+        if (
+          maybePromise !== null &&
+          (typeof maybePromise === "object" || typeof maybePromise === "function") &&
+          typeof (maybePromise as PromiseLike<unknown>).then === "function"
+        ) {
+          (maybePromise as PromiseLike<unknown>).then(undefined, (cbErr: unknown) => {
+            emitSafeReleaseWarning(
+              cbErr,
+              "Async onReleaseError observer rejected after transaction completion",
+            );
+          });
+        }
       } catch {
         // Never allow cleanup diagnostic callbacks to mask an established outcome.
       }
       return;
     }
-    try {
-      const detail = releaseError instanceof Error ? releaseError.message : String(releaseError);
-      process.emitWarning(
-        `Connection release failed after transaction completion (connection was disposed to preserve pool health): ${detail}`,
-        { code: "PGCANON_RELEASE_ERROR" },
-      );
-    } catch {
-      // Never allow cleanup diagnostics to mask an established outcome.
-    }
+    emitSafeReleaseWarning(
+      releaseError,
+      "Connection release failed after transaction completion (connection was disposed to preserve pool health)",
+    );
   }
 }
 
@@ -926,40 +943,6 @@ async function probeMigrationCatalogContext(
       }
     }
     return { hasPartitionedTarget: false, currentSchema };
-  }
-}
-
-interface PreparedXactRow {
-  readonly gid: string;
-  readonly owner: string | null;
-}
-
-async function listDatabasePreparedXacts(
-  conn: PgLeasedConnection,
-): Promise<{ readonly rows: readonly PreparedXactRow[]; readonly currentUser: string | null }> {
-  try {
-    const res = await conn.query<{
-      readonly gid: string;
-      readonly owner: string | null;
-      readonly cur_user: string | null;
-    }>(
-      `SELECT px.gid::text AS gid,
-              px.owner::text AS owner,
-              pg_catalog.current_user::text AS cur_user
-         FROM pg_catalog.pg_prepared_xacts px
-        WHERE px.database = pg_catalog.current_database()`,
-    );
-    const rows: PreparedXactRow[] = [];
-    let currentUser: string | null = null;
-    for (const row of res.rows) {
-      if (typeof row.cur_user === "string") currentUser = row.cur_user;
-      if (typeof row.gid === "string" && row.gid.length > 0) {
-        rows.push({ gid: row.gid, owner: typeof row.owner === "string" ? row.owner : null });
-      }
-    }
-    return { rows, currentUser };
-  } catch {
-    return { rows: [], currentUser: null };
   }
 }
 
@@ -1056,7 +1039,22 @@ export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
-  // In explicit `"transactional"` mode, never pre-parse or split the SQL — pass
+  // Reject two-phase prepared transaction control (`PREPARE TRANSACTION`, `COMMIT PREPARED`,
+  // `ROLLBACK PREPARED`) upfront across EVERY execution mode — including verbatim
+  // `"transactional"` mode — using a top-level scanner that never rejects valid SQL or
+  // splits/rewrites the verbatim script, and never interferes with concurrent sessions'
+  // prepared transactions on shared clusters.
+  if (containsPreparedTxControl(step.sql)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+      `Migration "${step.name}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
+      {
+        remediation:
+          "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
+      },
+    );
+  }
+  // In explicit `"transactional"` mode, never split or rewrite the SQL — pass
   // the script verbatim to PostgreSQL's Simple Query Protocol.
   const plan =
     step.executionMode === "transactional" ? undefined : planMigrationStatements(step.sql);
@@ -1072,9 +1070,6 @@ export async function executeSqlMigrationStep(
   }
   const conn = await driver.connect();
   try {
-    const beforePrepared = await listDatabasePreparedXacts(conn);
-    const beforePreparedGids = new Set(beforePrepared.rows.map((r) => r.gid));
-
     let splitStatements = false;
     if (step.executionMode === "statement-by-statement") {
       splitStatements = true;
@@ -1219,29 +1214,6 @@ export async function executeSqlMigrationStep(
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
         `Migration "${step.name}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
-      );
-    }
-
-    // Also verify no new two-phase prepared transaction (`PREPARE TRANSACTION`) was
-    // detached into `pg_prepared_xacts` during this step (even in verbatim `"transactional"`
-    // mode). Roll back ONLY transactions created by this step's own role so other owners'
-    // prepared transactions are never touched and disposable databases can still be dropped.
-    const afterPrepared = await listDatabasePreparedXacts(conn);
-    const newlyPrepared = afterPrepared.rows.filter((row) => !beforePreparedGids.has(row.gid));
-    if (newlyPrepared.length > 0) {
-      for (const row of newlyPrepared) {
-        if (afterPrepared.currentUser !== null && row.owner === afterPrepared.currentUser) {
-          const escapedGid = `'${row.gid.replaceAll("'", "''")}'`;
-          await conn.query(`ROLLBACK PREPARED ${escapedGid}`).catch(() => {});
-        }
-      }
-      throw new PgCanonInvariantError(
-        "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-        `Migration "${step.name}" left ${newlyPrepared.length} unresolved prepared transaction(s) (${newlyPrepared.map((r) => JSON.stringify(r.gid)).join(", ")}); two-phase prepared transactions are unsupported in managed migrations`,
-        {
-          remediation:
-            "Replace PREPARE TRANSACTION with standard single-phase SQL transactions so migrations commit deterministically and disposable databases remain droppable.",
-        },
       );
     }
   } catch (err) {

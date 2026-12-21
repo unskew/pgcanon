@@ -1535,14 +1535,72 @@ interface PlainPayloadOverride {
   readonly payloadBytes: number;
 }
 
+function extractBoundedPlainMaxPayloadBytes(
+  col: CatalogColumnInfo,
+  maxHeapTupleBytes: number,
+): number {
+  const bpcharChars = extractFixedCharPaddingBytes(col);
+  if (bpcharChars !== undefined) {
+    return Math.min(maxHeapTupleBytes, bpcharChars * 4);
+  }
+  const varcharMax = extractVarcharMaxChars(col);
+  if (varcharMax !== undefined) {
+    return Math.min(maxHeapTupleBytes, varcharMax * 4);
+  }
+  // Built-in varlena types with fixed or modifier-bounded maximum binary payloads
+  // (Opus R24 L2): `inet`/`cidr` (max 20B), `numeric(p,s)` (2B per base-10000 digit + 8B),
+  // and `varbit(n)` (4B bit_len header + ceil(n/8) bytes).
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  if (col.typeName === "inet" || col.typeName === "cidr" || norm === "inet" || norm === "cidr") {
+    return 20;
+  }
+  if (col.typeName === "numeric" && col.typeMod !== undefined && col.typeMod > 4) {
+    const precision = ((col.typeMod - 4) >> 16) & 0xffff;
+    if (precision > 0) {
+      return Math.min(maxHeapTupleBytes, Math.ceil(precision / 4) * 2 + 8);
+    }
+  } else {
+    const numMatch = /^numeric\((\d+)(?:,\d+)?\)$/.exec(norm);
+    if (numMatch !== null) {
+      const precision = Number.parseInt(numMatch[1] ?? "0", 10);
+      if (Number.isSafeInteger(precision) && precision > 0) {
+        return Math.min(maxHeapTupleBytes, Math.ceil(precision / 4) * 2 + 8);
+      }
+    }
+  }
+  if (col.typeName === "varbit" && col.typeMod !== undefined && col.typeMod > 0) {
+    return Math.min(maxHeapTupleBytes, 4 + Math.ceil(col.typeMod / 8));
+  }
+  const varbitMatch = /^bit varying\((\d+)\)$/.exec(norm);
+  if (varbitMatch !== null) {
+    const nbits = Number.parseInt(varbitMatch[1] ?? "0", 10);
+    if (Number.isSafeInteger(nbits) && nbits > 0) {
+      return Math.min(maxHeapTupleBytes, 4 + Math.ceil(nbits / 8));
+    }
+  }
+  return maxHeapTupleBytes;
+}
+
 function estimateSingleInsertShapeInlineBytes(
   physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
   shapeMode: InsertRowShapeMode,
   maxHeapTupleBytes = 8160,
   plainPayloadOverride?: PlainPayloadOverride,
+  physicalAttCount?: number,
 ): number {
-  let hasProvablyNull = false;
+  const totalTupleSlots = Math.max(
+    physicalCols.length,
+    typeof physicalAttCount === "number" &&
+      Number.isInteger(physicalAttCount) &&
+      physicalAttCount > 0
+      ? physicalAttCount
+      : 0,
+  );
+  // Dropped attributes (`attisdropped`) and virtual generated columns remain in `relnatts`
+  // as NULL slots on every constructed heap tuple (`heaptuple.c`), forcing a null bitmap
+  // sized to `BITMAPLEN(relnatts) = ceil(relnatts / 8)`.
+  let hasProvablyNull = totalTupleSlots > physicalCols.length;
   for (const col of physicalCols) {
     const isMatched = refColNames.has(col.name);
     const isIdentity = col.identity === "a" || col.identity === "d";
@@ -1555,7 +1613,7 @@ function estimateSingleInsertShapeInlineBytes(
     }
   }
 
-  let offset = alignUpBytes(23 + (hasProvablyNull ? Math.ceil(physicalCols.length / 8) : 0), 8);
+  let offset = alignUpBytes(23 + (hasProvablyNull ? Math.ceil(totalTupleSlots / 8) : 0), 8);
   if (offset < 24) offset = 24;
 
   for (const col of physicalCols) {
@@ -1676,6 +1734,7 @@ function maxFittingPlainPayloadBytes(
   minPayloadBytes: number,
   upperPayloadBytes: number,
   maxHeapTupleBytes: number,
+  physicalAttCount?: number,
 ): number {
   if (minPayloadBytes > upperPayloadBytes) return -1;
   const minSize = estimateSingleInsertShapeInlineBytes(
@@ -1684,6 +1743,7 @@ function maxFittingPlainPayloadBytes(
     shapeMode,
     maxHeapTupleBytes,
     { colName: targetColName, payloadBytes: minPayloadBytes },
+    physicalAttCount,
   );
   if (minSize > maxHeapTupleBytes) return -1;
   let lo = minPayloadBytes;
@@ -1696,6 +1756,7 @@ function maxFittingPlainPayloadBytes(
       shapeMode,
       maxHeapTupleBytes,
       { colName: targetColName, payloadBytes: mid },
+      physicalAttCount,
     );
     if (sz <= maxHeapTupleBytes) {
       lo = mid;
@@ -1708,21 +1769,24 @@ function maxFittingPlainPayloadBytes(
 
 /**
  * Evaluates sound physical heap tuple widths across four existing INSERT shapes
- * using real `pg_type.typalign`, `character(n)`/`bit(n)` padding, and PostgreSQL's
- * 24-byte post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`):
+ * using real `pg_type.typalign`, `pg_class.relnatts` (including dropped-column
+ * null-bitmap slots), `character(n)`/`bit(n)` padding, and PostgreSQL's 24-byte
+ * post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`):
  * 1. Minimal named-column INSERT (matched `NOT NULL` + extra non-null defaults),
  * 2. Default-populated INSERT (matched non-null defaults + extra non-null defaults),
  * 3. Full matched-column minimal INSERT (all matched columns populated; flagged if
  *    reference fit `<= maxHeapTupleBytes` and live exceeds it),
  * 4. Full matched-column post-TOAST INSERT (all matched columns holding arbitrary
  *    values after TOASTing; flagged if reference fit `<= maxHeapTupleBytes` and
- *    live exceeds it, OR if any matched unbounded `STORAGE PLAIN` column loses even
- *    1 byte of maximum storable payload at its real physical position/alignment).
+ *    live exceeds it, OR if any matched `STORAGE PLAIN` column loses even 1 byte
+ *    of maximum storable payload at its real physical position/alignment).
  */
 function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
   refCols: readonly CatalogColumnInfo[],
   maxHeapTupleBytes: number,
+  livePhysicalAttCount?: number,
+  refPhysicalAttCount?: number,
 ): {
   readonly incompatible: boolean;
   readonly minInlineBytes: number;
@@ -1731,63 +1795,75 @@ function checkTableAdditiveTupleWidth(
   const livePhysical = liveCols.filter((c) => c.generatedKind !== "v");
   const refPhysical = refCols.filter((c) => c.generatedKind !== "v");
   const refColNames = new Set(refCols.map((c) => c.name));
+  const liveTotalSlots = Math.max(
+    liveCols.length,
+    typeof livePhysicalAttCount === "number" && Number.isInteger(livePhysicalAttCount)
+      ? livePhysicalAttCount
+      : 0,
+  );
 
   const liveMinimal = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "minimalNotNull",
     maxHeapTupleBytes,
+    undefined,
+    livePhysicalAttCount,
   );
   const liveDefaults = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "matchedDefaults",
     maxHeapTupleBytes,
+    undefined,
+    livePhysicalAttCount,
   );
   const refAllMatched = estimateSingleInsertShapeInlineBytes(
     refPhysical,
     refColNames,
     "allMatchedPopulated",
     maxHeapTupleBytes,
+    undefined,
+    refPhysicalAttCount,
   );
   const liveAllMatched = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "allMatchedPopulated",
     maxHeapTupleBytes,
+    undefined,
+    livePhysicalAttCount,
   );
   const refAllPostToast = estimateSingleInsertShapeInlineBytes(
     refPhysical,
     refColNames,
     "allMatchedPostToast",
     maxHeapTupleBytes,
+    undefined,
+    refPhysicalAttCount,
   );
   const liveAllPostToast = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "allMatchedPostToast",
     maxHeapTupleBytes,
+    undefined,
+    livePhysicalAttCount,
   );
 
   // For EVERY matched variable-length `STORAGE PLAIN` column (bounded or unbounded,
-  // e.g. `varchar(2034) STORAGE PLAIN`, `character(2034) STORAGE PLAIN`, `text STORAGE PLAIN`),
+  // e.g. `varchar(2034)`, `character(2034)`, `text`, `numeric(12,2)`, `inet`, `varbit(16)`),
   // evaluate its exact maximum fitting payload at its actual physical position & alignment
-  // (including tuple header, null bitmap, and sibling columns) in both reference and live.
-  // Small bounded columns (e.g. `varchar(100)`) keep `liveMax === refMax === 400` (zero
-  // false positives), while boundary columns like `varchar(2034)` (`refMax = 8132`,
-  // `liveMax = 8124` after `ADD COLUMN x bigint DEFAULT 1`) are caught immediately.
+  // (including tuple header, `relnatts` null bitmap, and sibling columns) in both reference
+  // and live. Small bounded columns (`varchar(100)`, `numeric(12,2)`, `inet`, `varbit(16)`)
+  // keep `liveMax === refMax` (zero false positives), while boundary columns (`varchar(2034)`,
+  // `text` with dropped-column null-bitmap expansion) are caught immediately.
   let lostPlainHeadroomBytes = 0;
   for (const col of refPhysical) {
     if (!isVariableLengthPlainMatchedColumn(col)) continue;
     const bpcharChars = extractFixedCharPaddingBytes(col);
-    const varcharMax = extractVarcharMaxChars(col);
     const minPayloadBytes = bpcharChars ?? 0;
-    const upperPayloadBytes =
-      bpcharChars !== undefined
-        ? Math.min(maxHeapTupleBytes, bpcharChars * 4)
-        : varcharMax !== undefined
-          ? Math.min(maxHeapTupleBytes, varcharMax * 4)
-          : maxHeapTupleBytes;
+    const upperPayloadBytes = extractBoundedPlainMaxPayloadBytes(col, maxHeapTupleBytes);
     const modes: readonly InsertRowShapeMode[] = col.notNull
       ? ["minimalNotNull", "allMatchedPopulated", "allMatchedPostToast"]
       : ["allMatchedPopulated", "allMatchedPostToast"];
@@ -1800,6 +1876,7 @@ function checkTableAdditiveTupleWidth(
         minPayloadBytes,
         upperPayloadBytes,
         maxHeapTupleBytes,
+        refPhysicalAttCount,
       );
       if (refMax < minPayloadBytes) continue;
       const liveMax = maxFittingPlainPayloadBytes(
@@ -1810,6 +1887,7 @@ function checkTableAdditiveTupleWidth(
         minPayloadBytes,
         upperPayloadBytes,
         maxHeapTupleBytes,
+        livePhysicalAttCount,
       );
       if (liveMax < refMax) {
         lostPlainHeadroomBytes = Math.max(
@@ -1833,7 +1911,7 @@ function checkTableAdditiveTupleWidth(
   );
   return {
     incompatible:
-      liveCols.length > MAX_PG_TUPLE_COLUMNS ||
+      liveTotalSlots > MAX_PG_TUPLE_COLUMNS ||
       minInlineBytes > maxHeapTupleBytes ||
       allMatchedRegressed ||
       allPostToastRegressed ||
@@ -2045,6 +2123,93 @@ function boundedColumnMaxBytes(
   return undefined;
 }
 
+const SYNTHETICALLY_HASHABLE_SCALAR_TYPES = new Set<string>([
+  "boolean",
+  "smallint",
+  "integer",
+  "bigint",
+  "real",
+  "double precision",
+  "numeric",
+  "text",
+  "character varying",
+  "varchar",
+  "character",
+  "bpchar",
+  "bytea",
+  "uuid",
+  "date",
+  "interval",
+  "inet",
+  "cidr",
+  "macaddr",
+  "macaddr8",
+  "oid",
+  "xid",
+  "xid8",
+  "jsonb",
+  "bit",
+  "bit varying",
+  "varbit",
+  "name",
+  "char",
+  "pg_lsn",
+  "int4range",
+  "int8range",
+  "numrange",
+  "tsrange",
+  "tstzrange",
+  "daterange",
+  "int4multirange",
+  "int8multirange",
+  "nummultirange",
+  "tsmultirange",
+  "tstzmultirange",
+  "datemultirange",
+]);
+
+function isSyntheticallyHashableBaseType(
+  normType: string,
+  enumTypes: ReadonlySet<string>,
+): boolean {
+  if (SYNTHETICALLY_HASHABLE_SCALAR_TYPES.has(normType)) return true;
+  if (/^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(normType)) return true;
+  if (/^time(?:\(\d+\))? with(?:out)? time zone$/.test(normType)) return true;
+  if (
+    /^(?:character varying|varchar|character|bpchar|numeric|bit|bit varying|varbit)\(/.test(
+      normType,
+    )
+  ) {
+    return true;
+  }
+  return enumTypes.has(normType);
+}
+
+/**
+ * Fallback hash-opclass safety check for synthetic unit-test snapshots lacking live
+ * PostgreSQL `pg_opclass` introspection (`hashOpsSupported === undefined`). Rejects
+ * polymorphic arrays/domains/composites whose element type lacks built-in hash support
+ * (e.g. `json[]`, `xml[]`, `box[]`, `point[]`).
+ */
+function isSyntheticallyHashableColumn(
+  col: CatalogColumnInfo,
+  enumTypes: ReadonlySet<string>,
+): boolean {
+  if (col.isDomain === true) return false;
+  if (col.typeKind === "e") return true;
+  if (col.typeKind === "c") return false;
+  const trimmed = col.pgType.trim();
+  if (enumTypes.has(trimmed)) return true;
+  const norm = normalizePgTypeForDefaultCheck(trimmed);
+  if (norm.endsWith("[]")) {
+    const elemRaw = trimmed.replace(/(?:\[\])+$/, "").trim();
+    const elemNorm = normalizePgTypeForDefaultCheck(elemRaw);
+    if (enumTypes.has(elemRaw)) return true;
+    return isSyntheticallyHashableBaseType(elemNorm, enumTypes);
+  }
+  return isSyntheticallyHashableBaseType(norm, enumTypes);
+}
+
 function isBoundedExtraIndex(
   idx: CatalogIndexInfo,
   colsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
@@ -2072,14 +2237,32 @@ function isBoundedExtraIndex(
     return { safe: false, detail: "index declares no introspected column keys" };
   }
   // PostgreSQL hash indexes store only a 4-byte uint32 hash code in the index tuple
-  // (never the raw datum bytes), and do not support INCLUDE columns.
+  // (never the raw datum bytes), and do not support INCLUDE columns. However, polymorphic
+  // hash opclasses (`array_ops`, `range_ops`, `multirange_ops`, `record_ops`) succeed at
+  // `CREATE INDEX` time on empty tables even when an element/subtype lacks a hash function
+  // (e.g. `json[]` fails every non-null INSERT at runtime). Require catalog-proved
+  // `hashOpsSupported` (or provably hashable built-in scalar/enum elements on synthetic snapshots).
   if (idx.method === "hash") {
+    if (idx.hashOpsSupported === false) {
+      return {
+        safe: false,
+        detail:
+          "hash index uses a polymorphic operator class whose concrete column/element type lacks PostgreSQL runtime hash support (e.g. json[])",
+      };
+    }
     for (const colName of allCols) {
       if (colName === "") {
         return { safe: false, detail: "index contains an expression key" };
       }
-      if (!relCols.has(colName)) {
+      const col = relCols.get(colName);
+      if (col === undefined) {
         return { safe: false, detail: `column "${colName}" metadata unavailable` };
+      }
+      if (idx.hashOpsSupported === undefined && !isSyntheticallyHashableColumn(col, enumTypes)) {
+        return {
+          safe: false,
+          detail: `hash index column "${colName}" (${col.pgType}) lacks proven PostgreSQL runtime hash support`,
+        };
       }
     }
     return { safe: true };
@@ -2405,6 +2588,28 @@ function compareColumns(
     list.push(c);
     refColsByTable.set(tk, list);
   }
+  const liveAttCountByRel = new Map<string, number>();
+  for (const t of live.tables) {
+    if (t.physicalAttCount !== undefined) {
+      liveAttCountByRel.set(tupleKey(t.schema, t.name), t.physicalAttCount);
+    }
+  }
+  for (const p of live.partitions) {
+    if (p.physicalAttCount !== undefined) {
+      liveAttCountByRel.set(tupleKey(p.schema, p.name), p.physicalAttCount);
+    }
+  }
+  const refAttCountByRel = new Map<string, number>();
+  for (const t of ref.tables) {
+    if (t.physicalAttCount !== undefined) {
+      refAttCountByRel.set(tupleKey(t.schema, t.name), t.physicalAttCount);
+    }
+  }
+  for (const p of ref.partitions) {
+    if (p.physicalAttCount !== undefined) {
+      refAttCountByRel.set(tupleKey(p.schema, p.name), p.physicalAttCount);
+    }
+  }
   const maxHeapTupleBytes = resolveMaxPgHeapTupleBytes(live.blockSize ?? ref.blockSize);
   for (const tk of [...matchedTables].sort()) {
     const tCols = liveColsByTable.get(tk);
@@ -2417,7 +2622,13 @@ function compareColumns(
     if (firstCol === undefined) continue;
     const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
     const qt = qTable(firstCol.schema, firstCol.table);
-    const widthCheck = checkTableAdditiveTupleWidth(tCols, refCols, maxHeapTupleBytes);
+    const widthCheck = checkTableAdditiveTupleWidth(
+      tCols,
+      refCols,
+      maxHeapTupleBytes,
+      liveAttCountByRel.get(tk),
+      refAttCountByRel.get(tk),
+    );
     if (widthCheck.incompatible) {
       for (const c of tCols) {
         if (!refColSet.has(c.name)) {
@@ -2432,8 +2643,8 @@ function compareColumns(
         message:
           widthCheck.lostPlainHeadroomBytes !== undefined &&
           widthCheck.minInlineBytes <= maxHeapTupleBytes
-            ? `Table ${tkDisplay} additive columns reduce inline headroom by ${widthCheck.lostPlainHeadroomBytes} bytes on a table with an unbounded STORAGE PLAIN column and can break previously valid large-row INSERTs`
-            : `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
+            ? `Table ${tkDisplay} additive columns reduce inline headroom by ${widthCheck.lostPlainHeadroomBytes} bytes on a table with a STORAGE PLAIN column and can break previously valid large-row INSERTs`
+            : `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${Math.max(tCols.length, liveAttCountByRel.get(tk) ?? 0)} physical column slots (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
         remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's heap page limit`,
       });
     }

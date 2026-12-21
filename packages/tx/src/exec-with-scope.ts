@@ -16,6 +16,7 @@ import {
   assertValidScope,
   classifyInsufficientPrivilege,
   type IdempotencyDescriptor,
+  isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
   isPgCanonInvariantError,
   isPgDatabaseError,
@@ -60,7 +61,7 @@ import {
   securityBreachToThrow,
   type TxAccessMode,
 } from "./exec-scope.js";
-import { TxLeaseController } from "./tx-lifecycle.js";
+import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
 
 const MAX_RETRY_BACKOFF_MS = 50;
 
@@ -147,10 +148,10 @@ export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   readonly output?: ScopeOutputCodec<TValue, unknown> | undefined;
   /** Optional custom receipt store (defaults to `public.command_receipts` / `command_receipts_idempotency_unique`). */
   readonly receipts?: ReceiptStoreSpec | undefined;
-  /** Optional SQL trace observer (sensitive tokens redacted). */
-  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
-  /** Optional diagnostic callback invoked if pooled connection release throws after an outcome is established. */
-  readonly onReleaseError?: ((error: unknown) => void) | undefined;
+  /** Optional SQL trace observer (sensitive tokens redacted; async rejections are safely observed). */
+  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  /** Optional diagnostic callback invoked if pooled connection release throws after an outcome is established (sync throws and async rejections are safely observed). */
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 /**
@@ -597,6 +598,31 @@ function wrapTrackedConnection(conn: PgConnection, dbOriginErrors: WeakSet<objec
   };
 }
 
+function wrapTraceObserver(
+  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
+): ((event: ReadTraceEvent) => void) | undefined {
+  if (rawOnTrace === undefined) return undefined;
+  return (event: ReadTraceEvent): void => {
+    const maybePromise: unknown = rawOnTrace(event);
+    if (
+      maybePromise !== null &&
+      (typeof maybePromise === "object" || typeof maybePromise === "function") &&
+      typeof (maybePromise as PromiseLike<unknown>).then === "function"
+    ) {
+      (maybePromise as PromiseLike<unknown>).then(undefined, (err: unknown) => {
+        try {
+          const detail = err instanceof Error ? err.message : String(err);
+          process.emitWarning(`Async onTrace observer rejected: ${detail}`, {
+            code: "PGCANON_OBSERVER_ERROR",
+          });
+        } catch {
+          // Never allow observer rejection warnings to mask transaction outcomes.
+        }
+      });
+    }
+  };
+}
+
 function createGuardedConnection(
   conn: PgConnection,
   operation: string,
@@ -907,7 +933,7 @@ export async function withScope<
   const requiredRoles =
     options.requiredRoles !== undefined ? [...options.requiredRoles] : undefined;
   const applicationName = options.applicationName;
-  const onTrace = options.onTrace;
+  const onTrace = wrapTraceObserver(options.onTrace);
   const onReleaseError = options.onReleaseError;
   const onConstraint: Readonly<Record<string, TConstraint>> | undefined =
     options.onConstraint !== undefined ? Object.freeze({ ...options.onConstraint }) : undefined;
@@ -1344,17 +1370,24 @@ export async function withScope<
       // inspection so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors)
       // can never be masked or retried via its `.cause` — EXCEPT when COMMIT was
       // already dispatched on this attempt without a definitive PostgreSQL SQLSTATE
-      // abort response (e.g. a custom PgDriver wrapping a lost COMMIT socket error in
-      // PgCanonInvariantError): in that phase the durable outcome is unknown, so we
-      // poison the lease and return CommitUnknown preserving the wrapper in `cause`.
+      // abort response (e.g. a custom PgDriver wrapping a lost COMMIT socket error,
+      // `08xxx` including PgBouncer `08P01`, or `40003` in PgCanonInvariantError):
+      // in that phase the durable outcome is unknown, so we poison the lease and return
+      // CommitUnknown preserving the wrapper in `cause`.
+      const dispatchedCommitClass = wasCommitDispatched
+        ? classifyDispatchedCommitError(error)
+        : undefined;
       const invariant = findInCauseChain(error, (e) =>
         isPgCanonInvariantError(e) ? e : undefined,
       );
       if (invariant !== undefined) {
-        if (wasCommitDispatched && (connectionLost || pgError === undefined)) {
+        if (wasCommitDispatched && dispatchedCommitClass === "commit_unknown") {
           lease.markPoisoned();
           commitUncertain = true;
-          if (connectionLost && isKeyedIdempotent && attempt < maxRetries) {
+          const retryableCommitUnknown =
+            connectionLost ||
+            (pgError !== undefined && isCommitOutcomeUnknownSqlState(pgError.code));
+          if (retryableCommitUnknown && isKeyedIdempotent && attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
             continue;
           }
@@ -1425,7 +1458,7 @@ export async function withScope<
       }
 
       if (wasCommitDispatched) {
-        if (pgError === undefined) {
+        if (dispatchedCommitClass === "commit_unknown" || pgError === undefined) {
           commitUncertain = true;
           lease.markPoisoned();
           if (isKeyedIdempotent && attempt < maxRetries) {
@@ -1438,8 +1471,11 @@ export async function withScope<
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        // PostgreSQL already aborted/rolled back a COMMIT that returned a SQLSTATE error.
-        if (FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
+        // PostgreSQL already aborted/rolled back a COMMIT that returned a definitive SQLSTATE error.
+        if (
+          dispatchedCommitClass === "aborted_fatal" ||
+          FATAL_TIMEOUT_CODES.has(pgError.code ?? "")
+        ) {
           lease.markPoisoned();
         } else {
           lease.markEnded();

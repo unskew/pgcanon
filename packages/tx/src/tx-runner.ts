@@ -56,10 +56,10 @@ export interface TxRunnerDefaults {
   readonly isolation?: TransitionIsolation | undefined;
   /** Default `SET LOCAL lock_timeout` in milliseconds. */
   readonly lockTimeoutMs?: number | undefined;
-  /** Default SQL trace observer (sensitive tokens redacted). */
-  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
-  /** Default diagnostic callback invoked if connection release throws after an outcome is established. */
-  readonly onReleaseError?: ((error: unknown) => void) | undefined;
+  /** Default SQL trace observer (sensitive tokens redacted; async rejections are safely observed). */
+  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  /** Default diagnostic callback invoked if connection release throws after an outcome is established (sync throws and async rejections are safely observed). */
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 export interface TxRunner {

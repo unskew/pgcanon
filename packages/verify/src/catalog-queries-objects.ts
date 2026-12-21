@@ -289,6 +289,7 @@ export async function introspectSchemaObjects(
     readonly inherits: string | null;
     readonly non_owner_grantees: string | null;
     readonly reloptions: string | null;
+    readonly relnatts: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -313,7 +314,8 @@ export async function introspectSchemaObjects(
                WHERE i.inhrelid = c.oid
             ) AS inherits,
             ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees,
-            c.reloptions::text AS reloptions
+            c.reloptions::text AS reloptions,
+            c.relnatts::text AS relnatts
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -350,6 +352,7 @@ export async function introspectSchemaObjects(
     readonly persistence: string;
     readonly replica_identity: string;
     readonly reloptions: string | null;
+    readonly relnatts: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -378,7 +381,8 @@ export async function introspectSchemaObjects(
             i.inhdetachpending::text AS detach_pending,
             c.relpersistence::text AS persistence,
             c.relreplident::text AS replica_identity,
-            c.reloptions::text AS reloptions
+            c.reloptions::text AS reloptions,
+            c.relnatts::text AS relnatts
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -857,6 +861,7 @@ export async function introspectSchemaObjects(
     readonly backs_constraint: string;
     readonly has_expressions: string;
     readonly is_partition_inherited: string;
+    readonly hash_ops_supported: string | null;
   }>(
     `SELECT n.nspname,
             tc.relname AS tablename,
@@ -896,7 +901,88 @@ export async function introspectSchemaObjects(
               SELECT 1
                 FROM pg_catalog.pg_inherits pi
                WHERE pi.inhrelid = i.indexrelid
-            )::text AS is_partition_inherited
+            )::text AS is_partition_inherited,
+            CASE
+              WHEN am.amname <> 'hash' THEN NULL
+              ELSE (
+                SELECT COALESCE(pg_catalog.bool_and(
+                  CASE
+                    WHEN k.attnum <= 0 OR a.atttypid IS NULL THEN false
+                    WHEN opc.opcintype NOT IN (
+                      'pg_catalog.anyarray'::regtype,
+                      'pg_catalog.anyrange'::regtype,
+                      'pg_catalog.anymultirange'::regtype,
+                      'pg_catalog.record'::regtype
+                    ) THEN true
+                    ELSE (
+                      WITH RECURSIVE hc(typid, depth) AS (
+                        SELECT a.atttypid, 0
+                        UNION ALL
+                        SELECT next_oid, hc.depth + 1
+                          FROM hc
+                          JOIN pg_catalog.pg_type t ON t.oid = hc.typid
+                          CROSS JOIN LATERAL (
+                            SELECT t.typbasetype AS next_oid
+                             WHERE t.typtype = 'd' AND t.typbasetype <> 0
+                            UNION ALL
+                            SELECT t.typelem AS next_oid
+                             WHERE t.typelem <> 0 AND t.typlen = -1 AND t.typtype <> 'd'
+                            UNION ALL
+                            SELECT r.rngsubtype AS next_oid
+                              FROM pg_catalog.pg_range r
+                             WHERE t.typtype = 'r' AND r.rngtypid = t.oid
+                            UNION ALL
+                            SELECT r.rngsubtype AS next_oid
+                              FROM pg_catalog.pg_range r
+                             WHERE t.typtype = 'm' AND r.rngmultitypid = t.oid
+                            UNION ALL
+                            SELECT ca.atttypid AS next_oid
+                              FROM pg_catalog.pg_attribute ca
+                             WHERE t.typtype = 'c'
+                               AND t.typrelid <> 0
+                               AND ca.attrelid = t.typrelid
+                               AND ca.attnum > 0
+                               AND NOT ca.attisdropped
+                          ) sub
+                         WHERE hc.depth < 8
+                      )
+                      SELECT COALESCE(pg_catalog.bool_and(
+                        t.typtype = 'e'
+                        OR EXISTS (
+                          SELECT 1
+                            FROM pg_catalog.pg_opclass ho
+                           WHERE ho.opcmethod = am.oid
+                             AND ho.opcdefault
+                             AND (
+                               ho.opcintype = t.oid
+                               OR EXISTS (
+                                 SELECT 1
+                                   FROM pg_catalog.pg_cast bc
+                                  WHERE bc.castsource = t.oid
+                                    AND bc.casttarget = ho.opcintype
+                                    AND bc.castmethod = 'b'
+                                    AND bc.castcontext = 'i'
+                               )
+                             )
+                        )
+                      ), false)
+                        FROM hc
+                        JOIN pg_catalog.pg_type t ON t.oid = hc.typid
+                       WHERE NOT (t.typtype = 'd' AND t.typbasetype <> 0)
+                         AND NOT (t.typelem <> 0 AND t.typlen = -1)
+                         AND t.typtype NOT IN ('r', 'm', 'c')
+                    )
+                  END
+                ), false)
+                  FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                  LEFT JOIN unnest(i.indclass::oid[]) WITH ORDINALITY AS icls(opcoid, ord)
+                    ON icls.ord = k.ord
+                  LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid = icls.opcoid
+                  LEFT JOIN pg_catalog.pg_attribute a
+                    ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+                 WHERE k.ord <= i.indnkeyatts
+              )::text
+            END AS hash_ops_supported
        FROM pg_catalog.pg_index i
        JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
        JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
@@ -1224,6 +1310,7 @@ export async function introspectSchemaObjects(
       inherits: parsePgTextArray(t.inherits),
       nonOwnerGrantees: parsePgTextArray(t.non_owner_grantees),
       reloptions: parsePgTextArray(t.reloptions),
+      physicalAttCount: Number.parseInt(t.relnatts, 10),
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,
@@ -1246,6 +1333,7 @@ export async function introspectSchemaObjects(
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
       replicaIdentity: mapReplicaIdentity(p.replica_identity),
       reloptions: parsePgTextArray(p.reloptions),
+      physicalAttCount: Number.parseInt(p.relnatts, 10),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1325,6 +1413,9 @@ export async function introspectSchemaObjects(
       isPartitionInherited: parsePgBool(i.is_partition_inherited),
       isReplicaIdentity: parsePgBool(i.indisreplident),
       isClustered: parsePgBool(i.indisclustered),
+      ...(i.hash_ops_supported !== null
+        ? { hashOpsSupported: parsePgBool(i.hash_ops_supported) }
+        : {}),
     })),
     triggers: triggersRes.rows.map((t) => {
       const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));

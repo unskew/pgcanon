@@ -18,6 +18,7 @@ import {
   assertValidCodec,
   assertValidScope,
   classifyInsufficientPrivilege,
+  codecs,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgDatabaseError,
@@ -228,6 +229,85 @@ function assertNonNullIntegerQueueColumn(
   assertIntegerQueueColumn(columns, colName, roleLabel, schema, name, missingCode, false);
 }
 
+function isUuidLeaseEpochColumn(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string,
+): boolean {
+  const def = Object.hasOwn(columns, colName) ? columns[colName] : undefined;
+  if (def === undefined) return false;
+  return (
+    def.codec.pgType
+      .trim()
+      .toLowerCase()
+      .replace(/^pg_catalog\./, "") === "uuid"
+  );
+}
+
+function assertLeaseEpochQueueColumn(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string,
+  schema: string,
+  name: string,
+  missingCode: string,
+): void {
+  const def = Object.hasOwn(columns, colName) ? columns[colName] : undefined;
+  if (def === undefined) {
+    throw new PgCanonInvariantError(
+      missingCode,
+      `Queue "${schema}.${name}" leaseEpochColumn "${colName}" must be declared in columns`,
+    );
+  }
+  const pgType = def.codec.pgType
+    .trim()
+    .toLowerCase()
+    .replace(/^pg_catalog\./, "");
+  if (pgType === "uuid") {
+    // PG 18 `uuidv7()` claim tokens survive row pruning/recreation without repeating;
+    // the column may be nullable before first claim or NOT NULL with a default UUID.
+    return;
+  }
+  assertNonNullIntegerQueueColumn(columns, colName, "leaseEpochColumn", schema, name, missingCode);
+}
+
+function normalizeExpectedLeaseEpochParam(
+  value: bigint | number | string,
+  isUuid: boolean,
+): { readonly paramValue: string; readonly pgType: "uuid" | "bigint" } {
+  if (isUuid) {
+    if (typeof value !== "string") {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        "expectedLeaseEpoch must be a canonical UUID string for uuid leaseEpochColumn",
+      );
+    }
+    try {
+      return { paramValue: String(codecs.uuid.encode(value)), pgType: "uuid" };
+    } catch (err) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        `expectedLeaseEpoch must be a valid UUID string for uuid leaseEpochColumn: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+  }
+  if (typeof value === "bigint") {
+    if (value < 0n) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        "expectedLeaseEpoch must be a non-negative integer",
+      );
+    }
+    return { paramValue: value.toString(), pgType: "bigint" };
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return { paramValue: BigInt(value).toString(), pgType: "bigint" };
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_LEASE_FENCE",
+    "expectedLeaseEpoch must be a non-negative safe integer or bigint",
+  );
+}
+
 function validateResolvedQueueRoles(
   tableLabel: string,
   columns: Readonly<Record<string, QueueColumnDef>>,
@@ -264,10 +344,9 @@ function validateResolvedQueueRoles(
     );
   }
   if (roles.leaseEpochColumn !== undefined) {
-    assertNonNullIntegerQueueColumn(
+    assertLeaseEpochQueueColumn(
       columns,
       roles.leaseEpochColumn,
-      "leaseEpochColumn",
       schema,
       name,
       "PGCANON_UNKNOWN_COLUMN",
@@ -505,24 +584,10 @@ export function defineQueue<
   let leaseEpochColumn: string | undefined;
   if (spec.leaseEpochColumn !== undefined) {
     leaseEpochColumn = assertSqlIdentifier(spec.leaseEpochColumn, "queue.leaseEpochColumn");
-    assertNonNullIntegerQueueColumn(
-      columns,
-      leaseEpochColumn,
-      "leaseEpochColumn",
-      schema,
-      name,
-      "PGCANON_UNKNOWN_COLUMN",
-    );
+    assertLeaseEpochQueueColumn(columns, leaseEpochColumn, schema, name, "PGCANON_UNKNOWN_COLUMN");
   } else if (Object.hasOwn(columns, "lease_epoch")) {
     leaseEpochColumn = "lease_epoch";
-    assertNonNullIntegerQueueColumn(
-      columns,
-      leaseEpochColumn,
-      "leaseEpochColumn",
-      schema,
-      name,
-      "PGCANON_UNKNOWN_COLUMN",
-    );
+    assertLeaseEpochQueueColumn(columns, leaseEpochColumn, schema, name, "PGCANON_UNKNOWN_COLUMN");
   }
 
   let attemptedRevColumn: string | undefined;
@@ -752,6 +817,31 @@ function assertQueueTable(
  * ticket), `COMMIT` tag verification, and connection poisoning rules (`PGCxx`,
  * fatal timeouts and connection loss always destroy the connection).
  */
+function wrapQueueTraceObserver(
+  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
+): ((event: ReadTraceEvent) => void) | undefined {
+  if (rawOnTrace === undefined) return undefined;
+  return (event: ReadTraceEvent): void => {
+    const maybePromise: unknown = rawOnTrace(event);
+    if (
+      maybePromise !== null &&
+      (typeof maybePromise === "object" || typeof maybePromise === "function") &&
+      typeof (maybePromise as PromiseLike<unknown>).then === "function"
+    ) {
+      (maybePromise as PromiseLike<unknown>).then(undefined, (err: unknown) => {
+        try {
+          const detail = err instanceof Error ? err.message : String(err);
+          process.emitWarning(`Async onTrace observer rejected: ${detail}`, {
+            code: "PGCANON_OBSERVER_ERROR",
+          });
+        } catch {
+          // Never allow observer rejection warnings to mask queue outcomes.
+        }
+      });
+    }
+  };
+}
+
 async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   driver: PgDriver,
   scope: AnyScope,
@@ -759,10 +849,11 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   sql: string,
   params: readonly unknown[],
   redactedParams: readonly unknown[],
-  onTrace: ((event: ReadTraceEvent) => void) | undefined,
+  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
   decodeBeforeCommit?: (res: PgQueryResult<TRow>) => TOut,
-  onReleaseError?: (error: unknown) => void,
+  onReleaseError?: (error: unknown) => unknown,
 ): Promise<{ readonly res: TOut; readonly metrics: RoundTripMetrics }> {
+  const onTrace = wrapQueueTraceObserver(rawOnTrace);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {
@@ -912,8 +1003,8 @@ export interface ClaimQueueOptions {
   readonly deliveredAtColumn?: string;
   readonly selectColumns?: readonly string[];
   readonly orderByColumns?: readonly string[];
-  readonly onTrace?: (event: ReadTraceEvent) => void;
-  readonly onReleaseError?: ((error: unknown) => void) | undefined;
+  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 export type ClaimDescriptorQueueOptions<
@@ -1178,6 +1269,8 @@ export async function claimQueueBatch(
 
   const hasRevisionAwareAttempts =
     qAttemptsCol !== undefined && qAttemptedRevCol !== undefined && qRevCol !== undefined;
+  const leaseEpochIsUuid =
+    leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   const setParts = [
     `${qStatusCol} = ${pProcessing}`,
     `${qAvailCol} = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => ${pLease})`,
@@ -1192,7 +1285,13 @@ export async function claimQueueBatch(
             ? [`${qAttemptedRevCol} = ${qRevCol}`]
             : []),
         ]),
-    ...(qLeaseEpochCol !== undefined ? [`${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`] : []),
+    ...(qLeaseEpochCol !== undefined
+      ? [
+          leaseEpochIsUuid
+            ? `${qLeaseEpochCol} = pg_catalog.uuidv7()`
+            : `${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`,
+        ]
+      : []),
   ];
 
   const op = `queue.claim.${tbl.name}`;
@@ -1318,11 +1417,12 @@ export interface CompleteCoalescingOptions {
   readonly attemptsColumn?: string | undefined;
   readonly leaseEpochColumn?: string | undefined;
   /**
-   * Monotonic lease generation returned by `claimQueueBatch` when `lease_epoch` /
-   * `leaseEpochColumn` is declared. Never reset on completion, preventing stale
-   * completions from clobbering later claim cycles after `attempts` resets to `0`.
+   * Monotonic lease generation (or non-repeating PG 18 `uuidv7()` UUID claim token when
+   * `leaseEpochColumn` uses `codecs.uuid`) returned by `claimQueueBatch`. Never reset on
+   * completion, preventing stale completions from clobbering later claim cycles (and, with
+   * `uuid`, surviving row pruning + recreation without repeating).
    */
-  readonly expectedLeaseEpoch?: bigint | number | undefined;
+  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
   /**
    * Optional secondary lease fence on `attempts` (never required on its own for
    * coalescing queues, which require monotonic `expectedLeaseEpoch` by default
@@ -1331,8 +1431,8 @@ export interface CompleteCoalescingOptions {
   readonly expectedAttempts?: bigint | number | undefined;
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
   readonly unsafeAllowUnfenced?: boolean | undefined;
-  readonly onTrace?: (event: ReadTraceEvent) => void;
-  readonly onReleaseError?: ((error: unknown) => void) | undefined;
+  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 export type CompleteDescriptorCoalescingOptions<
@@ -1415,33 +1515,22 @@ export async function completeCoalescingItem(
         : tbl.columns["lease_epoch"] !== undefined
           ? "lease_epoch"
           : undefined;
-  let expectedLeaseEpochBigInt: bigint | undefined;
+  const leaseEpochIsUuid =
+    leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
+  let expectedLeaseEpochParam:
+    | { readonly paramValue: string; readonly pgType: "uuid" | "bigint" }
+    | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
-    if (typeof options.expectedLeaseEpoch === "bigint") {
-      if (options.expectedLeaseEpoch < 0n) {
-        throw new PgCanonInvariantError(
-          "PGCANON_INVALID_LEASE_FENCE",
-          "expectedLeaseEpoch must be a non-negative integer",
-        );
-      }
-      expectedLeaseEpochBigInt = options.expectedLeaseEpoch;
-    } else if (
-      Number.isSafeInteger(options.expectedLeaseEpoch) &&
-      options.expectedLeaseEpoch >= 0
-    ) {
-      expectedLeaseEpochBigInt = BigInt(options.expectedLeaseEpoch);
-    } else {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_LEASE_FENCE",
-        "expectedLeaseEpoch must be a non-negative safe integer or bigint",
-      );
-    }
     if (leaseEpochCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
         `Queue table "${tbl.name}" has no leaseEpochColumn to fence completion on`,
       );
     }
+    expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
+      options.expectedLeaseEpoch,
+      leaseEpochIsUuid,
+    );
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
@@ -1540,9 +1629,9 @@ export async function completeCoalescingItem(
   whereParts.push(
     `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
   );
-  if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
+  if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, false)}`,
     );
   }
   if (
@@ -1685,8 +1774,8 @@ export interface CompleteQueueOptions {
   readonly updatedAtColumn?: string | undefined;
   readonly attemptsColumn?: string | undefined;
   readonly leaseEpochColumn?: string | undefined;
-  /** Monotonic lease generation returned by `claimQueueBatch` when `lease_epoch` / `leaseEpochColumn` is declared. */
-  readonly expectedLeaseEpoch?: bigint | number | undefined;
+  /** Monotonic lease generation (or PG 18 `uuidv7()` UUID claim token) returned by `claimQueueBatch`. */
+  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
   /**
    * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required when
    * `attempts` is declared and `expectedLeaseEpoch` is not supplied (if `lease_epoch`
@@ -1698,8 +1787,8 @@ export interface CompleteQueueOptions {
   readonly retryDelaySeconds?: number | undefined;
   readonly lastErrorColumn?: string | undefined;
   readonly lastError?: string | null | undefined;
-  readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
-  readonly onReleaseError?: ((error: unknown) => void) | undefined;
+  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 export type CompleteDescriptorQueueOptions<
@@ -1872,33 +1961,22 @@ export async function completeQueueItem(
     updatedAtColumn: updatedAtCol,
     lastErrorColumn: lastErrorCol,
   });
-  let expectedLeaseEpochBigInt: bigint | undefined;
+  const leaseEpochIsUuid =
+    leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
+  let expectedLeaseEpochParam:
+    | { readonly paramValue: string; readonly pgType: "uuid" | "bigint" }
+    | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
-    if (typeof options.expectedLeaseEpoch === "bigint") {
-      if (options.expectedLeaseEpoch < 0n) {
-        throw new PgCanonInvariantError(
-          "PGCANON_INVALID_LEASE_FENCE",
-          "expectedLeaseEpoch must be a non-negative integer",
-        );
-      }
-      expectedLeaseEpochBigInt = options.expectedLeaseEpoch;
-    } else if (
-      Number.isSafeInteger(options.expectedLeaseEpoch) &&
-      options.expectedLeaseEpoch >= 0
-    ) {
-      expectedLeaseEpochBigInt = BigInt(options.expectedLeaseEpoch);
-    } else {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_LEASE_FENCE",
-        "expectedLeaseEpoch must be a non-negative safe integer or bigint",
-      );
-    }
     if (leaseEpochCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
         `Queue table "${tbl.name}" has no leaseEpochColumn to fence completion on`,
       );
     }
+    expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
+      options.expectedLeaseEpoch,
+      leaseEpochIsUuid,
+    );
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
@@ -1921,7 +1999,7 @@ export async function completeQueueItem(
     }
   } else if (
     attemptsCol !== undefined &&
-    expectedLeaseEpochBigInt === undefined &&
+    expectedLeaseEpochParam === undefined &&
     options.unsafeAllowUnfenced !== true
   ) {
     throw new PgCanonInvariantError(
@@ -2003,9 +2081,9 @@ export async function completeQueueItem(
   whereParts.push(
     `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
   );
-  if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
+  if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, false)}`,
     );
   }
   if (

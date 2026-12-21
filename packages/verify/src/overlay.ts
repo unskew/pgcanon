@@ -120,9 +120,26 @@ function normalizePgTypeAliasForPrimaryKey(pgType: string): string {
   if (norm === "bool") return "boolean";
   if (norm === "float4") return "real";
   if (norm === "float8") return "double precision";
-  if (norm === "timestamptz") return "timestamp with time zone";
-  if (norm === "timestamp") return "timestamp without time zone";
-  if (norm === "timetz") return "time with time zone";
+  if (norm === "timestamptz" || /^timestamptz\(\d+\)$/.test(norm)) {
+    return "timestamp with time zone";
+  }
+  if (/^timestamp\(\d+\) with time zone$/.test(norm)) return "timestamp with time zone";
+  if (
+    norm === "timestamp" ||
+    /^timestamp\(\d+\)$/.test(norm) ||
+    /^timestamp\(\d+\) without time zone$/.test(norm)
+  ) {
+    return "timestamp without time zone";
+  }
+  if (
+    norm === "timetz" ||
+    /^timetz\(\d+\)$/.test(norm) ||
+    /^time\(\d+\) with time zone$/.test(norm)
+  ) {
+    return "time with time zone";
+  }
+  if (/^time\(\d+\)(?: without time zone)?$/.test(norm)) return "time without time zone";
+  if (/^numeric\(\d+(?:,\d+)?\)$/.test(norm)) return "numeric";
   if (norm === "varchar") return "character varying";
   if (norm.startsWith("varchar(")) return `character varying${norm.slice("varchar".length)}`;
   if (norm === "bpchar" || norm === "char") return "character";
@@ -1988,11 +2005,70 @@ export function verifyOverlay(
         });
       }
       if (resolvedQueueRoles.leaseEpochColumn !== undefined) {
-        checkOverlayColumnExists(resolvedQueueRoles.leaseEpochColumn, "queue.leaseEpochColumn", {
-          requireNotNull: true,
-          requireInteger: true,
-          requireWritable: true,
-        });
+        const leaseColInfo = tableCols?.get(resolvedQueueRoles.leaseEpochColumn);
+        const isUuidLeaseToken =
+          leaseColInfo !== undefined &&
+          normalizePgTypeAliasForPrimaryKey(leaseColInfo.pgType) === "uuid";
+        if (isUuidLeaseToken) {
+          checkOverlayColumnExists(resolvedQueueRoles.leaseEpochColumn, "queue.leaseEpochColumn", {
+            requireWritable: true,
+          });
+        } else {
+          checkOverlayColumnExists(resolvedQueueRoles.leaseEpochColumn, "queue.leaseEpochColumn", {
+            requireNotNull: true,
+            requireInteger: true,
+            requireWritable: true,
+          });
+        }
+      }
+      // Astra R24 H2: Row-local integer `lease_epoch` counters reset to 0 if a completed
+      // coalescing row is pruned (`DELETE`) and later recreated for the same entity key,
+      // allowing a delayed stale completion to clobber new work. Coalescing queues MUST
+      // either use a non-repeating `uuid` (`pg_catalog.uuidv7()`) `leaseEpochColumn` OR
+      // retain rows permanently (zero retention/pruning, zero non-owner DELETE grants,
+      // and zero `ON DELETE CASCADE` FKs).
+      if (normalizedQueueMode === "coalescing") {
+        const leaseColInfo =
+          resolvedQueueRoles.leaseEpochColumn !== undefined
+            ? tableCols?.get(resolvedQueueRoles.leaseEpochColumn)
+            : undefined;
+        const hasUuidLeaseToken =
+          leaseColInfo !== undefined &&
+          normalizePgTypeAliasForPrimaryKey(leaseColInfo.pgType) === "uuid";
+        if (!hasUuidLeaseToken) {
+          const hasRetentionConfig =
+            tblSpec.lifecycle.retentionDays !== undefined ||
+            tblSpec.lifecycle.pruneFunction !== undefined;
+          const deleteCheckRoles = new Set<string>([
+            ...snapshot.runtimeRoles,
+            "retention_owner",
+            "purge_owner",
+          ]);
+          const rolesWithDelete = [...deleteCheckRoles].filter(
+            (role) => snapshot.privileges.tablePrivs[key]?.[role]?.["DELETE"] === true,
+          );
+          const cascadeFks = cons.filter((c) => c.type === "f" && c.deleteAction === "c");
+          if (hasRetentionConfig || rolesWithDelete.length > 0 || cascadeFks.length > 0) {
+            const reasons: string[] = [];
+            if (hasRetentionConfig) reasons.push("declares retentionDays/pruneFunction");
+            if (rolesWithDelete.length > 0) {
+              reasons.push(`grants DELETE to [${rolesWithDelete.join(", ")}]`);
+            }
+            if (cascadeFks.length > 0) {
+              reasons.push(
+                `has ON DELETE CASCADE FK(s) [${cascadeFks.map((c) => c.name).join(", ")}]`,
+              );
+            }
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "UNSAFE_COALESCING_QUEUE_PRUNING",
+              object: `table:${key}`,
+              message: `Coalescing queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`,
+              remediationSql: `-- Either change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) OR keep coalescing rows permanently (remove retentionDays/pruneFunction, REVOKE DELETE, and avoid ON DELETE CASCADE)`,
+            });
+          }
+        }
       }
       if (resolvedQueueRoles.attemptedRevColumn !== undefined) {
         checkOverlayColumnExists(

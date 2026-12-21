@@ -40,6 +40,8 @@ export interface CatalogTableInfo {
   readonly nonOwnerGrantees?: readonly string[] | undefined;
   /** Table storage/autovacuum relation options from `pg_class.reloptions`. */
   readonly reloptions?: readonly string[] | undefined;
+  /** Physical tuple descriptor attribute count (`pg_class.relnatts`, including dropped/virtual column slots). */
+  readonly physicalAttCount?: number | undefined;
 }
 
 export interface CatalogPartitionInfo {
@@ -73,6 +75,8 @@ export interface CatalogPartitionInfo {
   readonly replicaIdentity?: "d" | "n" | "f" | "i" | undefined;
   /** Partition storage/autovacuum relation options from `pg_class.reloptions`. */
   readonly reloptions?: readonly string[] | undefined;
+  /** Physical tuple descriptor attribute count (`pg_class.relnatts`, including dropped/virtual column slots). */
+  readonly physicalAttCount?: number | undefined;
 }
 
 export interface CatalogForeignChildInfo {
@@ -268,6 +272,13 @@ export interface CatalogIndexInfo {
   readonly isReplicaIdentity?: boolean | undefined;
   /** True when `pg_index.indisclustered` marks this index as the relation's `CLUSTER ON` index. */
   readonly isClustered?: boolean | undefined;
+  /**
+   * For `hash` indexes, true when PostgreSQL's `pg_opclass` proves runtime hash function
+   * support for every indexed column type (including recursive element/subtype/attribute
+   * unwrapping for polymorphic `array_ops`, `range_ops`, `multirange_ops`, and `record_ops`,
+   * catching e.g. `json[]` hash indexes that fail on non-null INSERT).
+   */
+  readonly hashOpsSupported?: boolean | undefined;
 }
 
 export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";

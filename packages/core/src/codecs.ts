@@ -507,7 +507,28 @@ function materializeStrictJsonValue(
               `Array subclass is forbidden for ${label}; materialize a plain array before storing in jsonb/receipts`,
             );
           }
+          if (Object.getOwnPropertySymbols(value).length > 0) {
+            throw new PgCanonInvariantError(
+              code,
+              `Symbol-keyed property on array is forbidden for ${label}; materialize a plain array before storing in jsonb/receipts`,
+            );
+          }
           const len = value.length;
+          for (const ownKey of Object.getOwnPropertyNames(value)) {
+            if (ownKey === "length") continue;
+            const idxNum = Number(ownKey);
+            if (
+              !Number.isInteger(idxNum) ||
+              idxNum < 0 ||
+              idxNum >= len ||
+              String(idxNum) !== ownKey
+            ) {
+              throw new PgCanonInvariantError(
+                code,
+                `Extra own property ${JSON.stringify(ownKey)} on array is forbidden for ${label}; materialize a plain array before storing in jsonb/receipts`,
+              );
+            }
+          }
           const out: unknown[] = new Array<unknown>(len);
           for (let idx = 0; idx < len; idx += 1) {
             const desc = Object.getOwnPropertyDescriptor(value, idx);

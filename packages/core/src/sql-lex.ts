@@ -969,6 +969,81 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
 }
 
 /**
+ * Scans `sql` at top-level semicolon boundaries (paren depth 0, outside quotes,
+ * comments, and dollar-quoted bodies — without requiring `BEGIN ATOMIC` balance
+ * so verbatim `"transactional"` scripts like `SELECT begin atomic` are never
+ * rejected) and returns `true` if any top-level statement starts with two-phase
+ * transaction control (`PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`).
+ */
+export function containsPreparedTxControl(sql: string): boolean {
+  if (!/\b(?:prepare|prepared)\b/i.test(sql)) {
+    return false;
+  }
+  const segs = lexSqlSegments(sql);
+  let parenDepth = 0;
+  let stmtHeadWords: string[] = [];
+  let seenNonWordStart = false;
+  const checkHead = (): boolean => {
+    const w0 = stmtHeadWords[0];
+    const w1 = stmtHeadWords[1];
+    return (
+      (w0 === "PREPARE" && w1 === "TRANSACTION") ||
+      ((w0 === "COMMIT" || w0 === "ROLLBACK") && w1 === "PREPARED")
+    );
+  };
+  const resetStmt = (): void => {
+    stmtHeadWords = [];
+    seenNonWordStart = false;
+  };
+  for (const seg of segs) {
+    if (seg.kind === "comment") continue;
+    if (seg.kind !== "code") {
+      if (parenDepth === 0 && stmtHeadWords.length < 2) {
+        seenNonWordStart = true;
+      }
+      continue;
+    }
+    const text = seg.text;
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "(") {
+        parenDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+        i += 1;
+        continue;
+      }
+      if (ch === ";" && parenDepth === 0) {
+        if (checkHead()) return true;
+        resetStmt();
+        i += 1;
+        continue;
+      }
+      if (parenDepth === 0 && stmtHeadWords.length < 2 && !seenNonWordStart) {
+        if (ch !== undefined && /\s/.test(ch)) {
+          i += 1;
+          continue;
+        }
+        const wordMatch = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(text.slice(i));
+        if (wordMatch !== null) {
+          stmtHeadWords.push(wordMatch[0].toUpperCase());
+          if (checkHead()) return true;
+          i += wordMatch[0].length;
+          continue;
+        }
+        seenNonWordStart = true;
+      }
+      i += 1;
+    }
+  }
+  return checkHead();
+}
+
+/**
  * Classifies a SQL migration script for transaction-scoped / catalog-dependent
  * utility detection in `executeSqlMigrationStep`.
  */

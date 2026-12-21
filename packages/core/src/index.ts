@@ -95,6 +95,7 @@ export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   assertNever,
   classifyInsufficientPrivilege,
+  isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
@@ -177,6 +178,7 @@ export type {
 } from "./sql-lex.js";
 export {
   analyzeMigrationRetrySafety,
+  containsPreparedTxControl,
   extractCatalogDependentNonTxTargets,
   hasExplicitTransactionControl,
   lexSqlSegments,

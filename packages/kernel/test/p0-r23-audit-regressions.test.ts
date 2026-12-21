@@ -725,47 +725,19 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
     expect(codecs.interval.encode("PT-1.123456000S")).toBe("PT-1.123456S");
 
     // 3. Astra M4: planMigrationStatements flags PREPARE TRANSACTION / COMMIT|ROLLBACK PREPARED,
-    //    and verbatim "transactional" mode detects newly created pg_prepared_xacts, rolling back
-    //    ONLY our own role's prepared transaction without touching another owner's prepared tx!
+    //    and verbatim "transactional" mode rejects PREPARE TRANSACTION upfront BEFORE connecting!
     expect(
       planMigrationStatements("BEGIN; SELECT 1; PREPARE TRANSACTION 'g1';").hasPreparedTxControl,
     ).toBe(true);
     expect(planMigrationStatements("COMMIT PREPARED 'g1';").hasPreparedTxControl).toBe(true);
     expect(planMigrationStatements("ROLLBACK PREPARED 'g1';").hasPreparedTxControl).toBe(true);
 
-    const issuedSqls: string[] = [];
-    let afterStep = false;
+    let connectedForPrepared = false;
     const mockPrepDriver: PgDriver = {
       async connect(): Promise<PgLeasedConnection> {
+        connectedForPrepared = true;
         return {
-          async query<TRow = Record<string, unknown>>(sql: string): Promise<PgQueryResult<TRow>> {
-            issuedSqls.push(sql);
-            if (sql.includes("pg_prepared_xacts")) {
-              if (!afterStep) {
-                return {
-                  rows: [
-                    { gid: "other_owner_tx", owner: "other_role", cur_user: "migrator" },
-                  ] as TRow[],
-                  rowCount: 1,
-                  command: "SELECT",
-                };
-              }
-              return {
-                rows: [
-                  { gid: "other_owner_tx", owner: "other_role", cur_user: "migrator" },
-                  { gid: "my_leaked_tx", owner: "migrator", cur_user: "migrator" },
-                ] as TRow[],
-                rowCount: 2,
-                command: "SELECT",
-              };
-            }
-            if (sql.startsWith("SAVEPOINT ")) {
-              const err = Object.assign(new Error("no active tx"), { code: "25P01" });
-              throw err;
-            }
-            if (sql.includes("PREPARE TRANSACTION")) {
-              afterStep = true;
-            }
+          async query<TRow = Record<string, unknown>>(): Promise<PgQueryResult<TRow>> {
             return { rows: [], rowCount: 0, command: "OK" };
           },
           release() {},
@@ -786,9 +758,7 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
       (err: unknown) =>
         isPgCanonInvariantError(err) && err.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
     );
-    // Rolled back ONLY our own leaked tx, NEVER touching `other_owner_tx`!
-    expect(issuedSqls.some((s) => s.includes("ROLLBACK PREPARED 'my_leaked_tx'"))).toBe(true);
-    expect(issuedSqls.some((s) => s.includes("other_owner_tx"))).toBe(false);
+    expect(connectedForPrepared).toBe(false);
 
     // 4. Live PG 18.7 checks: interval round-trip, PREPARE TRANSACTION rejection upfront,
     //    Opus L1 mixed qualified/unqualified partitioned scripts, and custom output codec snapshot!

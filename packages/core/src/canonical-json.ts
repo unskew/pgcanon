@@ -157,10 +157,32 @@ function canonicalJsonStringifyInner(
             `Array subclass at ${path} is forbidden in canonical JSON`,
           );
         }
+        if (Object.getOwnPropertySymbols(value).length > 0) {
+          throw new PgCanonInvariantError(
+            "PGCANON_UNSUPPORTED_CANONICAL_TYPE",
+            `Symbol-keyed property on array at ${path} is forbidden in canonical JSON`,
+          );
+        }
+        const len = value.length;
+        const ownNames = Object.getOwnPropertyNames(value);
+        for (const ownKey of ownNames) {
+          if (ownKey === "length") continue;
+          const idxNum = Number(ownKey);
+          if (
+            !Number.isInteger(idxNum) ||
+            idxNum < 0 ||
+            idxNum >= len ||
+            String(idxNum) !== ownKey
+          ) {
+            throw new PgCanonInvariantError(
+              "PGCANON_UNSUPPORTED_CANONICAL_TYPE",
+              `Extra own property ${JSON.stringify(ownKey)} on array at ${path} is forbidden in canonical JSON`,
+            );
+          }
+        }
         ancestors.add(value);
         try {
           const items: string[] = [];
-          const len = value.length;
           for (let idx = 0; idx < len; idx += 1) {
             const desc = Object.getOwnPropertyDescriptor(value, idx);
             if (desc === undefined) {
