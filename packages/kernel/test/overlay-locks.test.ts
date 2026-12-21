@@ -268,41 +268,60 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
   });
 
   it("fails closed with PGCANON_LOCK_ORDER_CYCLE on explicit lockOrder cycles and self-loops", () => {
-    const cycleOverlay = defineOverlay({
+    const cycleSpec = {
       tables: {
-        a: { scope: { kind: "tenant" } },
-        b: { scope: { kind: "tenant" } },
-        c: { scope: { kind: "tenant" } },
+        a: { scope: { kind: "tenant" as const } },
+        b: { scope: { kind: "tenant" as const } },
+        c: { scope: { kind: "tenant" as const } },
       },
       lockOrder: [
         ["a", "b"],
         ["b", "c"],
         ["c", "a"],
-      ],
-    });
-    expectInvariantCode(() => planOverlayLockOrder([], cycleOverlay), "PGCANON_LOCK_ORDER_CYCLE");
-
-    const selfLoopOverlay = defineOverlay({
-      tables: {
-        a: { scope: { kind: "tenant" } },
-      },
-      lockOrder: [["a", "a"]],
-    });
+      ] as readonly (readonly [string, string])[],
+    };
+    expectInvariantCode(() => defineOverlay(cycleSpec), "PGCANON_LOCK_ORDER_CYCLE");
     expectInvariantCode(
-      () => planOverlayLockOrder([], selfLoopOverlay),
+      () =>
+        planOverlayLockOrder([], {
+          spec: cycleSpec,
+          tables: new Map([
+            ["public.a", { scope: { kind: "tenant" } }],
+            ["public.b", { scope: { kind: "tenant" } }],
+            ["public.c", { scope: { kind: "tenant" } }],
+          ]),
+          ignoreTables: new Set(),
+        }),
+      "PGCANON_LOCK_ORDER_CYCLE",
+    );
+
+    const selfLoopSpec = {
+      tables: {
+        a: { scope: { kind: "tenant" as const } },
+      },
+      lockOrder: [["a", "a"]] as readonly (readonly [string, string])[],
+    };
+    expectInvariantCode(() => defineOverlay(selfLoopSpec), "PGCANON_LOCK_ORDER_CYCLE");
+    expectInvariantCode(
+      () =>
+        planOverlayLockOrder([], {
+          spec: selfLoopSpec,
+          tables: new Map([["public.a", { scope: { kind: "tenant" } }]]),
+          ignoreTables: new Set(),
+        }),
       "PGCANON_LOCK_ORDER_CYCLE",
     );
 
     // Explicit lockOrder contradicting a counterOnAnchor edge fails closed (prevents trigger deadlocks).
-    const conflictOverlay = defineOverlay({
+    const conflictSpec = {
       tables: {
-        accounts: { scope: { kind: "tenant" } },
-        wallets: { scope: { kind: "tenant" } },
+        accounts: { scope: { kind: "tenant" as const } },
+        wallets: { scope: { kind: "tenant" as const } },
       },
-      lockOrder: [["accounts", "wallets"]],
+      lockOrder: [["accounts", "wallets"]] as readonly (readonly [string, string])[],
       invariants: [
         {
-          kind: "counterOnAnchor",
+          kind: "counterOnAnchor" as const,
           name: "conflicting_anchor",
           anchorTable: "wallets",
           counterColumn: "acct_count",
@@ -314,9 +333,18 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
           recomputeSql: "SELECT 1",
         },
       ],
-    });
+    };
+    expectInvariantCode(() => defineOverlay(conflictSpec), "PGCANON_LOCK_ORDER_CONFLICT");
     expectInvariantCode(
-      () => planOverlayLockOrder([], conflictOverlay),
+      () =>
+        planOverlayLockOrder([], {
+          spec: conflictSpec,
+          tables: new Map([
+            ["public.accounts", { scope: { kind: "tenant" } }],
+            ["public.wallets", { scope: { kind: "tenant" } }],
+          ]),
+          ignoreTables: new Set(),
+        }),
       "PGCANON_LOCK_ORDER_CONFLICT",
     );
   });

@@ -18,6 +18,7 @@ pnpm add @pgcanon/core pg
 - **Single-Owner Brands:** Module-private `WeakSet` scope and codec brands (`asTenant`, `asUser`, `asSystem`, `asActor`, `asGuest`, `asShareToken`, `defineCodec`).
 - **Canonical Wire Codecs:** `codecs` (`uuid`, `text`, `integer`, `smallint`, `bigint`, `doublePrecision`, `boolean`, `timestamptz` / `PgInstant`, `date`, `bytea`, `interval`, `numeric` / `PgNumeric`, `jsonb`, `array`, `enum`, `pgEnum`, `jsonArray`, `countNumber`, `sumBigInt`), `outputShape`, `nullableField`, `canonicalJsonStringify`.
   - **JSONB precision note:** `codecs.jsonb` decodes via JavaScript `JSON.parse`, so IEEE-754 numbers outside `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` ($\pm 2^{53} - 1$) lose precision inside arbitrary JSON objects. Store precision-sensitive large integers or decimals as strings inside `jsonb`, or use top-level `codecs.bigint` / `codecs.numeric` / `codecs.jsonArray(codecs.bigint)`.
+  - **PostgreSQL array domain note:** `codecs.array` (and built-in array codecs such as `codecs.textArray`) models standard 1-based, 1-dimensional dense PostgreSQL arrays (`array_lower = 1`); non-default custom PostgreSQL array lower bounds (e.g. `'[0:1]={a,b}'`) are normalized to standard 0-indexed JavaScript arrays.
 - **SQL & Connection Utilities:** `normalizePgConnectionString`, `rewritePgConnectionString` (URI + libpq `key=value`), `lexSqlSegments`, `splitTopLevelSqlStatements`, `requiresNonTransactionalExecution`, `resolveReceiptStoreSpec`, `assertSqlIdentifier`, `ParamCollector`, error classifiers, and shared types.
 
 ## Minimal Example
