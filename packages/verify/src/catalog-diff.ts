@@ -1280,12 +1280,38 @@ function measureQuotedDefaultBytes(defaultExpr: string | null | undefined): numb
 
 const MAX_INLINE_PLAIN_DEFAULT_BYTES = 64;
 const MAX_UNKNOWN_STORAGE_DEFAULT_BYTES = 512;
-const MAX_PG_HEAP_TUPLE_BYTES = 8160;
+const DEFAULT_PG_BLOCK_SIZE_BYTES = 8192;
+const PG_TOAST_POINTER_BYTES = 18;
 const MAX_PG_TUPLE_COLUMNS = 1600;
+
+function resolveMaxPgHeapTupleBytes(blockSize: number | undefined): number {
+  const bs =
+    typeof blockSize === "number" && Number.isInteger(blockSize) && blockSize >= 1024
+      ? blockSize
+      : DEFAULT_PG_BLOCK_SIZE_BYTES;
+  // PostgreSQL `MaxHeapTupleSize` (`src/include/access/htup_details.h`):
+  // MAXALIGN_DOWN(BLCKSZ - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)))
+  return Math.floor((bs - 24 - 4) / 8) * 8;
+}
+
+function isPlainStringVarlenaType(col: CatalogColumnInfo): boolean {
+  if (col.isDomain === true) return false;
+  if (col.typeName !== undefined) {
+    return (
+      (col.typeSchema === undefined || col.typeSchema === "pg_catalog") &&
+      (col.typeName === "text" || col.typeName === "varchar")
+    );
+  }
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  return norm === "text" || norm === "character varying" || /^character varying\(\d+\)$/.test(norm);
+}
 
 function extractFixedCharPaddingBytes(col: CatalogColumnInfo): number | undefined {
   if (col.typeName === "bpchar" && col.typeMod !== undefined && col.typeMod > 4) {
     return col.typeMod - 4;
+  }
+  if (col.typeName !== undefined && col.typeName !== "bpchar") {
+    return undefined;
   }
   const norm = normalizePgTypeForDefaultCheck(col.pgType);
   const m = /^character\((\d+)\)$/.exec(norm);
@@ -1293,6 +1319,48 @@ function extractFixedCharPaddingBytes(col: CatalogColumnInfo): number | undefine
     return Number.parseInt(m[1] ?? "0", 10);
   }
   return undefined;
+}
+
+function extractFixedBitPayloadBytes(col: CatalogColumnInfo): number | undefined {
+  if (col.typeName === "bit" && col.typeMod !== undefined && col.typeMod > 0) {
+    // PostgreSQL `VarBit` stores a 4-byte `bit_len` header + ceil(nbits / 8) bytes.
+    return 4 + Math.ceil(col.typeMod / 8);
+  }
+  if (col.typeName !== undefined && col.typeName !== "bit") {
+    return undefined;
+  }
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  const m = /^bit\((\d+)\)$/.exec(norm);
+  if (m !== null) {
+    const nbits = Number.parseInt(m[1] ?? "0", 10);
+    return nbits > 0 ? 4 + Math.ceil(nbits / 8) : undefined;
+  }
+  return undefined;
+}
+
+function extractVarcharMaxChars(col: CatalogColumnInfo): number | undefined {
+  if (col.typeName === "varchar" && col.typeMod !== undefined && col.typeMod > 4) {
+    return col.typeMod - 4;
+  }
+  if (col.typeName !== undefined && col.typeName !== "varchar") {
+    return undefined;
+  }
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  const m = /^character varying\((\d+)\)$/.exec(norm);
+  if (m !== null) {
+    return Number.parseInt(m[1] ?? "0", 10);
+  }
+  return undefined;
+}
+
+function varlenaInlineOffset(offset: number, payloadBytes: number): number {
+  // PostgreSQL `heap_form_tuple` packs varlena payloads <= 126 bytes into a
+  // 1-byte unaligned short header (`VARATT_CAN_MAKE_SHORT`); larger payloads
+  // require a 4-byte aligned varlena header.
+  if (payloadBytes <= 126) {
+    return offset + payloadBytes + 1;
+  }
+  return alignUpBytes(offset, 4) + payloadBytes + 4;
 }
 
 function resolveFixedColumnByteWidth(col: CatalogColumnInfo): number | undefined {
@@ -1334,24 +1402,42 @@ function hasSafeExtraColumnStorage(col: CatalogColumnInfo): boolean {
   if (!col.hasDefault || isProvablyNullDefaultExpr(col.defaultExpr)) return true;
   const litBytes = measureQuotedDefaultBytes(col.defaultExpr);
   const bpcharPadBytes = extractFixedCharPaddingBytes(col);
+  const bitPayloadBytes = extractFixedBitPayloadBytes(col);
   const fixedWidth = resolveFixedColumnByteWidth(col);
-  const effectiveLitBytes =
-    litBytes !== undefined ? Math.max(litBytes, bpcharPadBytes ?? 0) : bpcharPadBytes;
+  const plainString = isPlainStringVarlenaType(col);
+  const effectivePlainStringBytes = plainString && litBytes !== undefined ? litBytes : undefined;
+  const effectiveFixedVarlenaBytes =
+    bpcharPadBytes !== undefined
+      ? litBytes !== undefined
+        ? Math.max(litBytes, bpcharPadBytes)
+        : bpcharPadBytes
+      : bitPayloadBytes;
+
   if (col.storage === "p") {
     if (fixedWidth !== undefined) {
       return litBytes === undefined || litBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES;
     }
-    // Variable-length `STORAGE PLAIN` disables both compression and TOAST: accept only
-    // provably tiny literal defaults (e.g. `''` or short constants <= 64 bytes).
-    return effectiveLitBytes !== undefined && effectiveLitBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES;
+    if (effectiveFixedVarlenaBytes !== undefined) {
+      return effectiveFixedVarlenaBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES;
+    }
+    // Variable-length `STORAGE PLAIN` disables both compression and TOAST: accept ONLY
+    // plain `text`/`varchar` columns with provably tiny literal defaults (<= 64 bytes).
+    // Never infer PostgreSQL binary datum size of non-string types (`integer[]`, `jsonb`,
+    // `numeric`, `bytea`, etc.) from their SQL text literal length.
+    return (
+      effectivePlainStringBytes !== undefined &&
+      effectivePlainStringBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES
+    );
   }
   if (col.storage === undefined) {
-    if (effectiveLitBytes !== undefined && effectiveLitBytes > MAX_UNKNOWN_STORAGE_DEFAULT_BYTES) {
+    const checkBytes = effectiveFixedVarlenaBytes ?? effectivePlainStringBytes;
+    if (checkBytes !== undefined && checkBytes > MAX_UNKNOWN_STORAGE_DEFAULT_BYTES) {
       return false;
     }
     return true;
   }
-  // EXTENDED ('x'), MAIN ('m'), and EXTERNAL ('e') all permit out-of-line TOAST storage.
+  // EXTENDED ('x'), MAIN ('m'), and EXTERNAL ('e') all permit out-of-line TOAST storage
+  // (bounded above at 18 bytes per column by `checkTableAdditiveTupleWidth`).
   return true;
 }
 
@@ -1409,12 +1495,30 @@ function resolveColumnAlignmentBytes(col: CatalogColumnInfo): number {
   return FIXED_COLUMN_ALIGN_BYTES[norm] ?? 1;
 }
 
-type InsertRowShapeMode = "minimalNotNull" | "matchedDefaults" | "allMatchedPopulated";
+type InsertRowShapeMode =
+  "minimalNotNull" | "matchedDefaults" | "allMatchedPopulated" | "allMatchedPostToast";
+
+function isUnboundedPlainMatchedVarlena(
+  col: CatalogColumnInfo,
+  maxHeapTupleBytes: number,
+): boolean {
+  if (col.storage !== "p") return false;
+  if (resolveFixedColumnByteWidth(col) !== undefined) return false;
+  if (extractFixedCharPaddingBytes(col) !== undefined) return false;
+  if (extractFixedBitPayloadBytes(col) !== undefined) return false;
+  const varcharMax = extractVarcharMaxChars(col);
+  if (varcharMax !== undefined && varcharMax * 4 + 4 <= maxHeapTupleBytes) {
+    return false;
+  }
+  return true;
+}
 
 function estimateSingleInsertShapeInlineBytes(
   physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
   shapeMode: InsertRowShapeMode,
+  skipUnboundedPlainMatched = false,
+  maxHeapTupleBytes = 8160,
 ): number {
   let hasProvablyNull = false;
   for (const col of physicalCols) {
@@ -1441,9 +1545,20 @@ function estimateSingleInsertShapeInlineBytes(
       ? hasNonNullDefault
       : shapeMode === "matchedDefaults" && hasNonNullDefault;
     const populated = isMatched
-      ? shapeMode === "allMatchedPopulated" || col.notNull || populatedByDefault
+      ? shapeMode === "allMatchedPopulated" ||
+        shapeMode === "allMatchedPostToast" ||
+        col.notNull ||
+        populatedByDefault
       : populatedByDefault;
     if (!populated) continue;
+
+    if (
+      skipUnboundedPlainMatched &&
+      isMatched &&
+      isUnboundedPlainMatchedVarlena(col, maxHeapTupleBytes)
+    ) {
+      continue;
+    }
 
     const fixedWidth = resolveFixedColumnByteWidth(col);
     if (fixedWidth !== undefined) {
@@ -1452,49 +1567,87 @@ function estimateSingleInsertShapeInlineBytes(
       continue;
     }
 
-    // Variable-length column:
-    if (isMatched && !populatedByDefault) {
-      // Caller supplies some value; minimum possible varlena is 1-byte short header.
-      offset += 1;
+    // Known fixed-length padded varlena types (`character(n)` and `bit(n)`):
+    // physical width applies equally to matched AND extra columns.
+    const bpcharPad = extractFixedCharPaddingBytes(col);
+    const bitPayload = extractFixedBitPayloadBytes(col);
+    const fixedVarlenaPayload = bpcharPad ?? bitPayload;
+    if (fixedVarlenaPayload !== undefined) {
+      if (col.storage === "p") {
+        offset = varlenaInlineOffset(offset, fixedVarlenaPayload);
+      } else if (isMatched && !populatedByDefault && shapeMode !== "allMatchedPostToast") {
+        offset += Math.min(PG_TOAST_POINTER_BYTES, fixedVarlenaPayload + 1);
+      } else {
+        // Post-TOAST bound: inline short datum (<= 17B payload -> <= 18B) or 18B TOAST pointer.
+        offset += Math.min(PG_TOAST_POINTER_BYTES, fixedVarlenaPayload + 1);
+      }
       continue;
     }
-    const litBytes = measureQuotedDefaultBytes(col.defaultExpr);
-    const bpcharPad = extractFixedCharPaddingBytes(col);
-    const effectiveBytes = litBytes !== undefined ? Math.max(litBytes, bpcharPad ?? 0) : bpcharPad;
-    if (col.storage === "p" && effectiveBytes !== undefined) {
-      // PLAIN disables both compression and out-of-line TOAST.
-      if (effectiveBytes <= 126) {
-        offset += effectiveBytes + 1;
+
+    // General variable-length column:
+    if (isMatched && !populatedByDefault) {
+      if (shapeMode === "allMatchedPostToast") {
+        if (col.storage === "p") {
+          const varcharMax = extractVarcharMaxChars(col);
+          if (varcharMax !== undefined) {
+            // Bounded `varchar(n)` with `STORAGE PLAIN` (ASCII upper bound).
+            offset = varlenaInlineOffset(offset, varcharMax);
+          } else {
+            offset += PG_TOAST_POINTER_BYTES;
+          }
+        } else {
+          // Any EXTENDED/MAIN/EXTERNAL varlena compresses or externalizes to <= 18B TOAST pointer.
+          offset += PG_TOAST_POINTER_BYTES;
+        }
       } else {
-        offset = alignUpBytes(offset, 4) + effectiveBytes + 4;
+        // Minimal valid value for matched varlena column without default is a 1-byte short header.
+        offset += 1;
       }
-    } else if (col.storage === "e" && effectiveBytes !== undefined) {
-      // EXTERNAL disables compression: values stay inline (< 18B) or occupy an
-      // 18-byte VARTAG_ONDISK external TOAST pointer (1-byte tag + 16-byte struct + 1-byte header).
-      offset += effectiveBytes < 18 ? effectiveBytes + 1 : 18;
-    } else if (effectiveBytes !== undefined) {
-      // EXTENDED/MAIN allow compression and TOAST: values < 18B stay inline;
-      // larger defaults still require at least 8 inline bytes even compressed/TOASTed.
-      offset += effectiveBytes < 18 ? effectiveBytes + 1 : 8;
+      continue;
+    }
+
+    // Extra or default-populated variable-length column:
+    // ONLY plain `text`/`varchar` quoted string literals have a provably exact inline byte
+    // width without running PostgreSQL type input functions. For ALL other varlena types
+    // (`integer[]`, `jsonb`, `numeric`, `bytea`, `tsvector`, domains, expressions, etc.),
+    // use PostgreSQL's mathematically proven 18-byte post-TOAST upper bound (matching
+    // `TOAST_POINTER_SIZE = 18` in `heaptoast.c`) so wide defaults can never slip past.
+    const litBytes = isPlainStringVarlenaType(col)
+      ? measureQuotedDefaultBytes(col.defaultExpr)
+      : undefined;
+    if (col.storage === "p") {
+      if (litBytes !== undefined) {
+        offset = varlenaInlineOffset(offset, litBytes);
+      } else {
+        // Unknown-size `STORAGE PLAIN` default cannot be TOASTed; fail closed.
+        offset += maxHeapTupleBytes + 1;
+      }
+    } else if (litBytes !== undefined) {
+      offset += Math.min(PG_TOAST_POINTER_BYTES, litBytes + 1);
     } else {
-      offset += 1;
+      offset += PG_TOAST_POINTER_BYTES;
     }
   }
   return alignUpBytes(offset, 8);
 }
 
 /**
- * Evaluates conservative lower-bound inline heap tuple sizes across three existing
- * INSERT shapes using real `pg_type.typalign` alignment and per-storage TOAST bounds:
+ * Evaluates sound physical heap tuple widths across four existing INSERT shapes
+ * using real `pg_type.typalign`, `character(n)`/`bit(n)` padding, and PostgreSQL's
+ * 18-byte post-TOAST inline bound (`TOAST_POINTER_SIZE` in `heaptoast.c`):
  * 1. Minimal named-column INSERT (matched `NOT NULL` + extra non-null defaults),
  * 2. Default-populated INSERT (matched non-null defaults + extra non-null defaults),
- * 3. Full matched-column INSERT (all matched columns populated + extra non-null defaults,
- *    flagged whenever the shape was physically feasible in reference (`<= 8,160` bytes)
- *    and extra columns push it past PostgreSQL's 8,160-byte heap tuple limit).
+ * 3. Full matched-column minimal INSERT (all matched columns populated; flagged if
+ *    reference fit `<= maxHeapTupleBytes` and live exceeds it),
+ * 4. Full matched-column post-TOAST INSERT (all matched columns holding arbitrary
+ *    values after TOASTing; flagged if reference fit `<= maxHeapTupleBytes` and
+ *    live exceeds it, OR if any matched unbounded `STORAGE PLAIN` column loses
+ *    inline headroom due to extra column/null-bitmap overhead).
  */
 function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
   refCols: readonly CatalogColumnInfo[],
+  maxHeapTupleBytes: number,
 ): { readonly incompatible: boolean; readonly minInlineBytes: number } {
   const livePhysical = liveCols.filter((c) => c.generatedKind !== "v");
   const refPhysical = refCols.filter((c) => c.generatedKind !== "v");
@@ -1504,35 +1657,89 @@ function checkTableAdditiveTupleWidth(
     livePhysical,
     refColNames,
     "minimalNotNull",
+    false,
+    maxHeapTupleBytes,
   );
   const liveDefaults = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "matchedDefaults",
+    false,
+    maxHeapTupleBytes,
   );
   const refAllMatched = estimateSingleInsertShapeInlineBytes(
     refPhysical,
     refColNames,
     "allMatchedPopulated",
+    false,
+    maxHeapTupleBytes,
   );
   const liveAllMatched = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "allMatchedPopulated",
+    false,
+    maxHeapTupleBytes,
+  );
+  const refAllPostToast = estimateSingleInsertShapeInlineBytes(
+    refPhysical,
+    refColNames,
+    "allMatchedPostToast",
+    false,
+    maxHeapTupleBytes,
+  );
+  const liveAllPostToast = estimateSingleInsertShapeInlineBytes(
+    livePhysical,
+    refColNames,
+    "allMatchedPostToast",
+    false,
+    maxHeapTupleBytes,
   );
 
+  // If the reference table contains an unbounded matched `STORAGE PLAIN` varlena column
+  // (e.g. `payload text STORAGE PLAIN`), ANY positive growth in inline overhead from
+  // extra columns or null-bitmap expansion shrinks the maximum storable payload and
+  // breaks previously valid large-row INSERTs.
+  const hasUnboundedPlain = refPhysical.some((c) =>
+    isUnboundedPlainMatchedVarlena(c, maxHeapTupleBytes),
+  );
+  let plainHeadroomRegressed = false;
+  if (hasUnboundedPlain) {
+    const refOverhead = estimateSingleInsertShapeInlineBytes(
+      refPhysical,
+      refColNames,
+      "allMatchedPostToast",
+      true,
+      maxHeapTupleBytes,
+    );
+    const liveOverhead = estimateSingleInsertShapeInlineBytes(
+      livePhysical,
+      refColNames,
+      "allMatchedPostToast",
+      true,
+      maxHeapTupleBytes,
+    );
+    plainHeadroomRegressed = liveOverhead > refOverhead;
+  }
+
   const allMatchedRegressed =
-    refAllMatched <= MAX_PG_HEAP_TUPLE_BYTES && liveAllMatched > MAX_PG_HEAP_TUPLE_BYTES;
+    refAllMatched <= maxHeapTupleBytes && liveAllMatched > maxHeapTupleBytes;
+  const allPostToastRegressed =
+    refAllPostToast <= maxHeapTupleBytes && liveAllPostToast > maxHeapTupleBytes;
   const minInlineBytes = Math.max(
     liveMinimal,
     liveDefaults,
     allMatchedRegressed ? liveAllMatched : 0,
+    allPostToastRegressed ? liveAllPostToast : 0,
+    plainHeadroomRegressed ? maxHeapTupleBytes + 1 : 0,
   );
   return {
     incompatible:
       liveCols.length > MAX_PG_TUPLE_COLUMNS ||
-      minInlineBytes > MAX_PG_HEAP_TUPLE_BYTES ||
-      allMatchedRegressed,
+      minInlineBytes > maxHeapTupleBytes ||
+      allMatchedRegressed ||
+      allPostToastRegressed ||
+      plainHeadroomRegressed,
     minInlineBytes,
   };
 }
@@ -2064,6 +2271,7 @@ function compareColumns(
     list.push(c);
     refColsByTable.set(tk, list);
   }
+  const maxHeapTupleBytes = resolveMaxPgHeapTupleBytes(live.blockSize ?? ref.blockSize);
   for (const tk of [...matchedTables].sort()) {
     const tCols = liveColsByTable.get(tk);
     if (tCols === undefined || tCols.length === 0) continue;
@@ -2075,7 +2283,7 @@ function compareColumns(
     if (firstCol === undefined) continue;
     const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
     const qt = qTable(firstCol.schema, firstCol.table);
-    const widthCheck = checkTableAdditiveTupleWidth(tCols, refCols);
+    const widthCheck = checkTableAdditiveTupleWidth(tCols, refCols, maxHeapTupleBytes);
     if (widthCheck.incompatible) {
       for (const c of tCols) {
         if (!refColSet.has(c.name)) {
@@ -2087,8 +2295,8 @@ function compareColumns(
         category: "integrity",
         code: "INCOMPATIBLE_TABLE_TUPLE_WIDTH",
         object: `table:${tkDisplay}`,
-        message: `Table ${tkDisplay} additive columns produce at least ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${MAX_PG_HEAP_TUPLE_BYTES}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
-        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's 8 KiB heap page limit`,
+        message: `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
+        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's heap page limit`,
       });
     }
   }
@@ -4440,6 +4648,72 @@ function compareViewsAndMatviews(
         message: `Materialized view ${key} referenced tables drifted (live=[${l.referencedTables.join(", ")}], reference=[${r.referencedTables.join(", ")}])`,
         remediationSql: `-- Align materialized view ${qm} definition with reference migrations`,
       });
+    }
+    if (
+      l.reloptions !== undefined &&
+      r.reloptions !== undefined &&
+      !sameStringSet(l.reloptions, r.reloptions)
+    ) {
+      const refOptKeys = new Set(r.reloptions.map((o) => o.split("=")[0] ?? o).filter(Boolean));
+      const extraLiveKeys = l.reloptions
+        .map((o) => o.split("=")[0] ?? o)
+        .filter((k) => k.length > 0 && !refOptKeys.has(k));
+      const remParts: string[] = [];
+      if (r.reloptions.length > 0) {
+        remParts.push(`ALTER MATERIALIZED VIEW ${qm} SET (${r.reloptions.join(", ")});`);
+      }
+      if (extraLiveKeys.length > 0) {
+        remParts.push(`ALTER MATERIALIZED VIEW ${qm} RESET (${extraLiveKeys.join(", ")});`);
+      }
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "MATVIEW_OPTIONS_DRIFT",
+        object: `matview:${key}`,
+        message: `Materialized view ${key} reloptions drifted (live=[${l.reloptions.join(", ")}], reference=[${r.reloptions.join(", ")}])`,
+        remediationSql:
+          remParts.length > 0
+            ? remParts.join(" ")
+            : `-- Align materialized view ${qm} storage options with reference migrations`,
+      });
+    }
+    if (l.columns !== undefined && r.columns !== undefined) {
+      const liveMvCols = new Map(l.columns.map((c) => [c.name, c]));
+      for (const rCol of r.columns) {
+        const lCol = liveMvCols.get(rCol.name);
+        if (lCol === undefined) continue;
+        const colDisplay = `${key}.${rCol.name}`;
+        const qc = quoteIdent(rCol.name);
+        if (
+          lCol.storage !== undefined &&
+          rCol.storage !== undefined &&
+          lCol.storage !== rCol.storage
+        ) {
+          const relaxedOnly = isColumnStorageAtLeastAsPermissive(lCol.storage, rCol.storage);
+          out.push({
+            severity: relaxedOnly ? extraSeverity : "error",
+            category: "integrity",
+            code: "MATVIEW_COLUMN_STORAGE_DRIFT",
+            object: `matview_column:${colDisplay}`,
+            message: `Materialized view column ${colDisplay} TOAST storage drifted (live=${formatColumnStorage(lCol.storage)}, reference=${formatColumnStorage(rCol.storage)})`,
+            remediationSql: `ALTER MATERIALIZED VIEW ${qm} ALTER COLUMN ${qc} SET STORAGE ${formatColumnStorage(rCol.storage)};`,
+          });
+        }
+        if (
+          lCol.compression !== undefined &&
+          rCol.compression !== undefined &&
+          lCol.compression !== rCol.compression
+        ) {
+          out.push({
+            severity: extraSeverity,
+            category: "integrity",
+            code: "MATVIEW_COLUMN_COMPRESSION_DRIFT",
+            object: `matview_column:${colDisplay}`,
+            message: `Materialized view column ${colDisplay} TOAST compression drifted (live=${formatColumnCompression(lCol.compression)}, reference=${formatColumnCompression(rCol.compression)})`,
+            remediationSql: `ALTER MATERIALIZED VIEW ${qm} ALTER COLUMN ${qc} SET COMPRESSION ${formatColumnCompression(rCol.compression)};`,
+          });
+        }
+      }
     }
   }
   for (const [mKey, m] of liveMvs) {

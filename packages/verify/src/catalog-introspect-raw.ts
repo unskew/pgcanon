@@ -189,10 +189,12 @@ export async function runIntrospectionOnConn(
 
   const dbTempPrivRes = await conn.query<{
     readonly current_db: string;
+    readonly block_size: string;
     readonly public_temp: string;
     readonly temp_roles: string | null;
   }>(
     `SELECT pg_catalog.current_database() AS current_db,
+            pg_catalog.current_setting('block_size') AS block_size,
             pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
@@ -202,6 +204,9 @@ export async function runIntrospectionOnConn(
     [existingRuntime],
   );
   const currentDatabase = dbTempPrivRes.rows[0]?.current_db;
+  const parsedBlockSize = Number.parseInt(dbTempPrivRes.rows[0]?.block_size ?? "", 10);
+  const blockSize =
+    Number.isInteger(parsedBlockSize) && parsedBlockSize >= 1024 ? parsedBlockSize : undefined;
   const tempRoleSet = new Set(parsePgTextArray(dbTempPrivRes.rows[0]?.temp_roles ?? null));
   const tempByRole: Record<string, boolean> = {};
   for (const role of existingRuntime) {
@@ -475,6 +480,7 @@ export async function runIntrospectionOnConn(
 
   return {
     ...(currentDatabase !== undefined ? { currentDatabase } : {}),
+    ...(blockSize !== undefined ? { blockSize } : {}),
     ...objects,
     runtimeRoles: existingRuntime,
     roles: rolesRes.rows.map((r) => {

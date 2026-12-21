@@ -458,6 +458,7 @@ export async function introspectSchemaObjects(
     readonly has_public_grants: string;
     readonly select_roles: string | null;
     readonly relispopulated: string;
+    readonly reloptions: string | null;
     readonly ref_tables: string | null;
   }>(
     `WITH RECURSIVE deps(root, relid, visited) AS (
@@ -490,6 +491,7 @@ export async function introspectSchemaObjects(
                   OR pg_catalog.has_any_column_privilege(rr, mv.oid, 'SELECT')
             ) AS select_roles,
             mv.relispopulated::text AS relispopulated,
+            mv.reloptions::text AS reloptions,
             (
               SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
                 FROM deps d
@@ -1271,6 +1273,7 @@ export async function introspectSchemaObjects(
       selectByRole: roleFlagMap(runtimeRoles, m.select_roles),
       populated: parsePgBool(m.relispopulated),
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
+      reloptions: parsePgTextArray(m.reloptions),
       columns: matviewColumnsByRel.get(`${m.nspname}\0${m.relname}`) ?? [],
     })),
     columns: tableColumns,

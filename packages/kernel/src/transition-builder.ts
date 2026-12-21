@@ -521,7 +521,7 @@ function makeBuilder<
     output(nextOutput) {
       return makeBuilder(graph, name, {
         ...frozenState,
-        output: nextOutput as CodecObjectShape<OutputShapeSpec>,
+        output: nextOutput as unknown as CodecObjectShape<OutputShapeSpec>,
       }) as never;
     },
 

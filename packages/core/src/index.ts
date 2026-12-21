@@ -22,6 +22,7 @@ export type {
   OutputShapeSpec,
   OutputValueOf,
   OutputWireOf,
+  StringKeyedOutputShapeSpec,
 } from "./codec-shape.js";
 export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
@@ -85,9 +86,11 @@ export {
   assertNever,
   classifyInsufficientPrivilege,
   isConnectionLossError,
+  isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   isPgDatabaseError,
   isSecurityBreachError,
+  PgCanonCommitUnknownError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
   toSecurityBreachError,
@@ -154,6 +157,7 @@ export {
 export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
 export {
   analyzeMigrationRetrySafety,
+  extractCatalogDependentNonTxTargets,
   hasExplicitTransactionControl,
   lexSqlSegments,
   requiresNonTransactionalExecution,

@@ -7,8 +7,31 @@
  * `PGCxx` security breach ALWAYS destroys the connection.
  */
 
+import { isConnectionLossError, isPgDatabaseError } from "@pgcanon/core";
+
 export type TxConnPhase =
   "clean" | "begin_dispatched" | "open" | "commit_dispatched" | "ended" | "poisoned";
+
+export type CommitErrorClassification = "commit_unknown" | "aborted_fatal" | "aborted_clean";
+
+/**
+ * Classifies an error thrown AFTER `COMMIT` was dispatched over the wire:
+ * - Connection loss or non-PG transport/driver errors -> `"commit_unknown"`
+ *   (durable outcome cannot be proven; poison connection and surface `CommitUnknown`).
+ * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"` (server aborted
+ *   and terminated the session; poison connection).
+ * - Other genuine PostgreSQL SQLSTATEs (e.g. `40001`, deferred `23503`) ->
+ *   `"aborted_clean"` (definitive server-side rollback; connection ended cleanly).
+ */
+export function classifyDispatchedCommitError(error: unknown): CommitErrorClassification {
+  if (isConnectionLossError(error) || !isPgDatabaseError(error)) {
+    return "commit_unknown";
+  }
+  if (error.code === "25P03" || error.code === "25P04") {
+    return "aborted_fatal";
+  }
+  return "aborted_clean";
+}
 
 export class TxLeaseController {
   private _phase: TxConnPhase = "clean";

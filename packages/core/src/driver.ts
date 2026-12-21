@@ -13,6 +13,8 @@ import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
   analyzeMigrationRetrySafety,
+  extractCatalogDependentNonTxTargets,
+  hasExplicitTransactionControl,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";
@@ -460,291 +462,289 @@ function normalizePgRawQueryResult<TRow>(
 
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   assertNoBinaryMode((pool as { readonly options?: unknown }).options, "pg.Pool");
-  return {
-    async connect(): Promise<PgLeasedConnection> {
-      const client = await pool.connect();
-      try {
-        assertNoBinaryMode(client, "pg.PoolClient");
-      } catch (err) {
-        client.release();
-        throw err;
+  const connect = async (): Promise<PgLeasedConnection> => {
+    const client = await pool.connect();
+    try {
+      assertNoBinaryMode(client, "pg.PoolClient");
+    } catch (err) {
+      client.release();
+      throw err;
+    }
+    // Capture asynchronous backend-termination errors (e.g. PG 18 25P03/25P04 FATAL
+    // timeouts arriving while idle between queries) so the next query surfaces the
+    // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
+    let asyncFatalError: Error | undefined;
+    const onClientError = (err: Error): void => {
+      if (asyncFatalError === undefined) {
+        asyncFatalError = err;
       }
-      // Capture asynchronous backend-termination errors (e.g. PG 18 25P03/25P04 FATAL
-      // timeouts arriving while idle between queries) so the next query surfaces the
-      // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
-      let asyncFatalError: Error | undefined;
-      const onClientError = (err: Error): void => {
-        if (asyncFatalError === undefined) {
-          asyncFatalError = err;
-        }
-      };
-      client.on("error", onClientError);
+    };
+    client.on("error", onClientError);
 
-      // Observe server-pushed PostgreSQL ParameterStatus ('S') frames with zero extra
-      // round-trips so session-persisted `standard_conforming_strings = off` (e.g. via
-      // `set_config('standard_conforming_strings', 'off', false)` or inside PL/pgSQL)
-      // always destroys the pooled connection on release instead of poisoning later leases.
-      let reportedStandardConformingStrings: string | undefined;
-      const wireConn = (
-        client as unknown as {
-          readonly connection?: {
-            on?(event: string, listener: (msg: unknown) => void): void;
-            off?(event: string, listener: (msg: unknown) => void): void;
-            removeListener?(event: string, listener: (msg: unknown) => void): void;
-          };
-        }
-      ).connection;
-      const onParamStatus = (msg: unknown): void => {
-        if (typeof msg !== "object" || msg === null) return;
-        const rec = msg as { readonly parameterName?: unknown; readonly parameterValue?: unknown };
-        if (
-          rec.parameterName === "standard_conforming_strings" &&
-          typeof rec.parameterValue === "string"
-        ) {
-          reportedStandardConformingStrings = rec.parameterValue.toLowerCase();
-        }
-      };
-      wireConn?.on?.("parameterStatus", onParamStatus);
+    // Observe server-pushed PostgreSQL ParameterStatus ('S') frames with zero extra
+    // round-trips so session-persisted `standard_conforming_strings = off` (e.g. via
+    // `set_config('standard_conforming_strings', 'off', false)` or inside PL/pgSQL)
+    // always destroys the pooled connection on release instead of poisoning later leases.
+    let reportedStandardConformingStrings: string | undefined;
+    const wireConn = (
+      client as unknown as {
+        readonly connection?: {
+          on?(event: string, listener: (msg: unknown) => void): void;
+          off?(event: string, listener: (msg: unknown) => void): void;
+          removeListener?(event: string, listener: (msg: unknown) => void): void;
+        };
+      }
+    ).connection;
+    const onParamStatus = (msg: unknown): void => {
+      if (typeof msg !== "object" || msg === null) return;
+      const rec = msg as { readonly parameterName?: unknown; readonly parameterValue?: unknown };
+      if (
+        rec.parameterName === "standard_conforming_strings" &&
+        typeof rec.parameterValue === "string"
+      ) {
+        reportedStandardConformingStrings = rec.parameterValue.toLowerCase();
+      }
+    };
+    wireConn?.on?.("parameterStatus", onParamStatus);
 
-      let released = false;
-      return {
-        async query<TRow = Record<string, unknown>>(
-          sql: string,
-          params?: readonly unknown[],
-        ): Promise<PgQueryResult<TRow>> {
-          if (released) {
-            throw new PgCanonInvariantError(
-              "PGCANON_RELEASED_CONNECTION",
-              "Attempted to execute SQL on an already released PgLeasedConnection.",
-            );
-          }
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          assertNoUndefinedParams(params, sql);
-          try {
-            const result = await client.query(buildRawTextQueryConfig(sql, params));
-            return normalizePgQueryResult<TRow>(
-              result as pg.QueryResult | readonly pg.QueryResult[],
-            );
-          } catch (error) {
-            if (asyncFatalError !== undefined) {
-              throw asyncFatalError;
-            }
-            throw error;
-          }
-        },
-        async querySingleStatement<TRow = Record<string, unknown>>(
-          sql: string,
-          params?: readonly unknown[],
-        ): Promise<PgQueryResult<TRow>> {
-          if (released) {
-            throw new PgCanonInvariantError(
-              "PGCANON_RELEASED_CONNECTION",
-              "Attempted to execute SQL on an already released PgLeasedConnection.",
-            );
-          }
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          assertNoUndefinedParams(params, sql);
-          try {
-            const result = await client.query(buildRawTextQueryConfig(sql, params, true));
-            return normalizePgQueryResult<TRow>(
-              result as pg.QueryResult | readonly pg.QueryResult[],
-            );
-          } catch (error) {
-            if (asyncFatalError !== undefined) {
-              throw asyncFatalError;
-            }
-            throw error;
-          }
-        },
-        async execScript(sql: string): Promise<void> {
-          if (released) {
-            throw new PgCanonInvariantError(
-              "PGCANON_RELEASED_CONNECTION",
-              "Attempted to execute SQL script on an already released PgLeasedConnection.",
-            );
-          }
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          try {
-            await client.query(buildRawTextQueryConfig(sql, undefined));
-          } catch (error) {
-            if (asyncFatalError !== undefined) {
-              throw asyncFatalError;
-            }
-            throw error;
-          }
-        },
-        async queryRaw<TRow = unknown>(
-          config: PgRawQueryConfig,
-          params?: readonly unknown[],
-        ): Promise<PgRawQueryResult<TRow>> {
-          if (released) {
-            throw new PgCanonInvariantError(
-              "PGCANON_RELEASED_CONNECTION",
-              "Attempted to execute SQL on an already released PgLeasedConnection.",
-            );
-          }
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          const effectiveParams = params ?? config.values;
-          assertNoUndefinedParams(effectiveParams, config.text);
-          const queryConfig: ExtendedPgQueryConfig = {
-            text: config.text,
-            ...(config.name !== undefined && config.singleStatement !== true
-              ? { name: config.name }
-              : {}),
-            ...(config.rowMode !== undefined ? { rowMode: config.rowMode } : {}),
-            ...(config.types !== undefined ? { types: config.types } : {}),
-            ...(config.singleStatement === true ? { queryMode: "extended" as const } : {}),
-          };
-          try {
-            const result =
-              effectiveParams === undefined
-                ? await client.query(queryConfig)
-                : await client.query(queryConfig, [...effectiveParams]);
-            return normalizePgRawQueryResult<TRow>(
-              result as pg.QueryResult | readonly pg.QueryResult[],
-            );
-          } catch (error) {
-            if (asyncFatalError !== undefined) {
-              throw asyncFatalError;
-            }
-            throw error;
-          }
-        },
-        supportsProtocolPipelining: false,
-        async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
-          if (released) {
-            throw new PgCanonInvariantError(
-              "PGCANON_RELEASED_CONNECTION",
-              "Attempted to execute SQL pipeline on an already released PgLeasedConnection.",
-            );
-          }
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          for (const stmt of queries) {
-            assertNoUndefinedParams(stmt.params, stmt.sql);
-          }
-          if (queries.length === 0) {
-            return [];
-          }
-          // Dispatch all queued statements synchronously on the single pg client socket
-          // before awaiting any reply; drain all replies via Promise.allSettled so an
-          // early error never leaves unhandled rejections or unread socket frames behind.
-          const pending = queries.map((stmt) =>
-            client.query(buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement)),
+    let released = false;
+    return {
+      async query<TRow = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ): Promise<PgQueryResult<TRow>> {
+        if (released) {
+          throw new PgCanonInvariantError(
+            "PGCANON_RELEASED_CONNECTION",
+            "Attempted to execute SQL on an already released PgLeasedConnection.",
           );
-          const settled = await Promise.allSettled(pending);
+        }
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        assertNoUndefinedParams(params, sql);
+        try {
+          const result = await client.query(buildRawTextQueryConfig(sql, params));
+          return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
+        } catch (error) {
           if (asyncFatalError !== undefined) {
             throw asyncFatalError;
           }
-          const out: PgQueryResult[] = [];
-          for (const item of settled) {
-            if (item.status === "rejected") {
-              throw item.reason;
-            }
-            out.push(
-              normalizePgQueryResult(item.value as pg.QueryResult | readonly pg.QueryResult[]),
-            );
+          throw error;
+        }
+      },
+      async querySingleStatement<TRow = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ): Promise<PgQueryResult<TRow>> {
+        if (released) {
+          throw new PgCanonInvariantError(
+            "PGCANON_RELEASED_CONNECTION",
+            "Attempted to execute SQL on an already released PgLeasedConnection.",
+          );
+        }
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        assertNoUndefinedParams(params, sql);
+        try {
+          const result = await client.query(buildRawTextQueryConfig(sql, params, true));
+          return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
+        } catch (error) {
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
           }
-          return out;
-        },
-        release(destroy = false): void {
-          if (released) {
-            return;
+          throw error;
+        }
+      },
+      async execScript(sql: string): Promise<void> {
+        if (released) {
+          throw new PgCanonInvariantError(
+            "PGCANON_RELEASED_CONNECTION",
+            "Attempted to execute SQL script on an already released PgLeasedConnection.",
+          );
+        }
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        try {
+          await client.query(buildRawTextQueryConfig(sql, undefined));
+        } catch (error) {
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
           }
-          released = true;
-          client.off("error", onClientError);
-          if (wireConn?.off !== undefined) {
-            wireConn.off("parameterStatus", onParamStatus);
-          } else {
-            wireConn?.removeListener?.("parameterStatus", onParamStatus);
+          throw error;
+        }
+      },
+      async queryRaw<TRow = unknown>(
+        config: PgRawQueryConfig,
+        params?: readonly unknown[],
+      ): Promise<PgRawQueryResult<TRow>> {
+        if (released) {
+          throw new PgCanonInvariantError(
+            "PGCANON_RELEASED_CONNECTION",
+            "Attempted to execute SQL on an already released PgLeasedConnection.",
+          );
+        }
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        const effectiveParams = params ?? config.values;
+        assertNoUndefinedParams(effectiveParams, config.text);
+        const queryConfig: ExtendedPgQueryConfig = {
+          text: config.text,
+          ...(config.name !== undefined && config.singleStatement !== true
+            ? { name: config.name }
+            : {}),
+          ...(config.rowMode !== undefined ? { rowMode: config.rowMode } : {}),
+          ...(config.types !== undefined ? { types: config.types } : {}),
+          ...(config.singleStatement === true ? { queryMode: "extended" as const } : {}),
+        };
+        try {
+          const result =
+            effectiveParams === undefined
+              ? await client.query(queryConfig)
+              : await client.query(queryConfig, [...effectiveParams]);
+          return normalizePgRawQueryResult<TRow>(
+            result as pg.QueryResult | readonly pg.QueryResult[],
+          );
+        } catch (error) {
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
           }
-          const sessionGucPoisoned =
-            reportedStandardConformingStrings !== undefined &&
-            reportedStandardConformingStrings !== "on";
-          const shouldDestroy = destroy || asyncFatalError !== undefined || sessionGucPoisoned;
-          try {
-            client.release(shouldDestroy);
-          } catch (releaseErr) {
-            // In pg-pool, `this.emit('release', err, client)` fires AFTER the one-shot
-            // release guard flips to true and BEFORE `_remove(client)` / `_idle.push(...)`.
-            // If an application `'release'` listener throws synchronously, pg-pool strands
-            // the client in `_clients` forever (permanently consuming pool capacity and
-            // blocking `pool.end()`). Always dispose the abandoned client and reclaim its
-            // slot immediately, while preserving the caller's established transaction result.
-            const raw = client as unknown as {
-              readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
-              readonly end?: (cb?: () => void) => unknown;
-            };
-            const poolInternal = pool as unknown as {
-              readonly _clients?: readonly unknown[];
-              readonly _remove?: (c: unknown, cb?: () => void) => void;
-              readonly _pulseQueue?: () => void;
-            };
-            if (shouldDestroy) {
-              try {
-                raw.connection?.stream?.destroy?.();
-              } catch {
-                // Best-effort immediate abort for tainted sessions.
-              }
+          throw error;
+        }
+      },
+      supportsProtocolPipelining: false,
+      async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
+        if (released) {
+          throw new PgCanonInvariantError(
+            "PGCANON_RELEASED_CONNECTION",
+            "Attempted to execute SQL pipeline on an already released PgLeasedConnection.",
+          );
+        }
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        for (const stmt of queries) {
+          assertNoUndefinedParams(stmt.params, stmt.sql);
+        }
+        if (queries.length === 0) {
+          return [];
+        }
+        // Dispatch all queued statements synchronously on the single pg client socket
+        // before awaiting any reply; drain all replies via Promise.allSettled so an
+        // early error never leaves unhandled rejections or unread socket frames behind.
+        const pending = queries.map((stmt) =>
+          client.query(buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement)),
+        );
+        const settled = await Promise.allSettled(pending);
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        const out: PgQueryResult[] = [];
+        for (const item of settled) {
+          if (item.status === "rejected") {
+            throw item.reason;
+          }
+          out.push(
+            normalizePgQueryResult(item.value as pg.QueryResult | readonly pg.QueryResult[]),
+          );
+        }
+        return out;
+      },
+      release(destroy = false): void {
+        if (released) {
+          return;
+        }
+        released = true;
+        client.off("error", onClientError);
+        if (wireConn?.off !== undefined) {
+          wireConn.off("parameterStatus", onParamStatus);
+        } else {
+          wireConn?.removeListener?.("parameterStatus", onParamStatus);
+        }
+        const sessionGucPoisoned =
+          reportedStandardConformingStrings !== undefined &&
+          reportedStandardConformingStrings !== "on";
+        const shouldDestroy = destroy || asyncFatalError !== undefined || sessionGucPoisoned;
+        try {
+          client.release(shouldDestroy);
+        } catch (releaseErr) {
+          // In pg-pool, `this.emit('release', err, client)` fires AFTER the one-shot
+          // release guard flips to true and BEFORE `_remove(client)` / `_idle.push(...)`.
+          // If an application `'release'` listener throws synchronously, pg-pool strands
+          // the client in `_clients` forever (permanently consuming pool capacity and
+          // blocking `pool.end()`). Always dispose the abandoned client and reclaim its
+          // slot immediately, while preserving the caller's established transaction result.
+          const raw = client as unknown as {
+            readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
+            readonly end?: (cb?: () => void) => unknown;
+          };
+          const poolInternal = pool as unknown as {
+            readonly _clients?: readonly unknown[];
+            readonly _remove?: (c: unknown, cb?: () => void) => void;
+            readonly _pulseQueue?: () => void;
+          };
+          if (shouldDestroy) {
+            try {
+              raw.connection?.stream?.destroy?.();
+            } catch {
+              // Best-effort immediate abort for tainted sessions.
             }
-            let reclaimedViaPool = false;
-            if (
-              typeof poolInternal._remove === "function" &&
-              Array.isArray(poolInternal._clients) &&
-              poolInternal._clients.includes(client)
-            ) {
-              reclaimedViaPool = true;
-              try {
-                poolInternal._remove(client, () => {
-                  try {
-                    poolInternal._pulseQueue?.();
-                  } catch {
-                    // Best-effort waiter wakeup.
-                  }
-                });
-                // `_remove` removes `client` from `_clients` synchronously before `client.end()`,
-                // so pulsing immediately lets queued checkouts allocate a replacement right away.
-                poolInternal._pulseQueue?.();
-              } catch {
-                reclaimedViaPool = false;
-              }
-            }
-            if (!reclaimedViaPool) {
-              try {
-                raw.connection?.stream?.destroy?.();
-              } catch {
-                // Best-effort abort.
-              }
-              try {
-                const endResult = raw.end?.();
-                if (endResult instanceof Promise) {
-                  void endResult.catch(() => {});
+          }
+          let reclaimedViaPool = false;
+          if (
+            typeof poolInternal._remove === "function" &&
+            Array.isArray(poolInternal._clients) &&
+            poolInternal._clients.includes(client)
+          ) {
+            reclaimedViaPool = true;
+            try {
+              poolInternal._remove(client, () => {
+                try {
+                  poolInternal._pulseQueue?.();
+                } catch {
+                  // Best-effort waiter wakeup.
                 }
-              } catch {
-                // Best-effort close.
-              }
+              });
+              // `_remove` removes `client` from `_clients` synchronously before `client.end()`,
+              // so pulsing immediately lets queued checkouts allocate a replacement right away.
+              poolInternal._pulseQueue?.();
+            } catch {
+              reclaimedViaPool = false;
             }
-            throw releaseErr;
           }
-        },
-      };
-    },
+          if (!reclaimedViaPool) {
+            try {
+              raw.connection?.stream?.destroy?.();
+            } catch {
+              // Best-effort abort.
+            }
+            try {
+              const endResult = raw.end?.();
+              if (endResult instanceof Promise) {
+                void endResult.catch(() => {});
+              }
+            } catch {
+              // Best-effort close.
+            }
+          }
+          throw releaseErr;
+        }
+      },
+    };
+  };
+
+  return {
+    connect,
 
     async query<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
     ): Promise<PgQueryResult<TRow>> {
       assertNoUndefinedParams(params, sql);
-      const conn = await this.connect();
+      const conn = await connect();
       let destroy = false;
       try {
         return await conn.query<TRow>(sql, params);
@@ -757,7 +757,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     },
 
     async execScript(sql: string): Promise<void> {
-      const conn = await this.connect();
+      const conn = await connect();
       let destroy = false;
       try {
         await conn.query(sql);
@@ -856,94 +856,116 @@ export interface SqlMigrationExecutionStep {
   readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }
 
+async function hasPartitionedMigrationUtilityTarget(
+  conn: PgLeasedConnection,
+  targets: readonly string[],
+): Promise<boolean> {
+  if (targets.length === 0) return false;
+  try {
+    const batch = await conn.query<{ readonly has_part: string }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM pg_catalog.unnest($1::text[]) AS t(target)
+           JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.target)
+          WHERE c.relkind IN ('p', 'I')
+       )::text AS has_part`,
+      [targets],
+    );
+    return batch.rows[0]?.has_part === "t" || batch.rows[0]?.has_part === "true";
+  } catch {
+    // One target may be syntactically invalid for `to_regclass`; probe individually
+    // and ignore malformed target strings so PostgreSQL handles them in SQL execution.
+    for (const target of targets) {
+      try {
+        const res = await conn.query<{ readonly relkind: string }>(
+          "SELECT c.relkind::text AS relkind FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1::text)",
+          [target],
+        );
+        const rk = res.rows[0]?.relkind;
+        if (rk === "p" || rk === "I") {
+          return true;
+        }
+      } catch {
+        // Ignore unparseable target identifier.
+      }
+    }
+    return false;
+  }
+}
+
 /**
- * Executes a single SQL migration script on ONE leased connection (either via
- * Simple Query Protocol or statement-by-statement when non-transactional DDL is
- * required) and then verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`)
- * state via `SAVEPOINT` -> `25P01`. Rejects any migration that leaves an explicit
- * transaction open or aborted (`PGCANON_MIGRATION_UNCOMMITTED_TX`) so uncommitted
- * DDL can never be silently rolled back on disconnect.
+ * Executes a single SQL migration script on ONE leased connection in a single
+ * pass (NEVER replaying after executing any prefix, so non-transactional side
+ * effects such as sequence `nextval`/identity advances or `PREPARE` can never
+ * execute twice).
+ *
+ * Mode resolution BEFORE statement 0:
+ * - `"statement-by-statement"`: executes each top-level statement in autocommit
+ *   mode, throwing `PGCANON_MIGRATION_PARTIALLY_APPLIED` if statement `i > 0` fails.
+ * - `"transactional"`: executes the full script once via Simple Query Protocol.
+ * - `"auto"` (default):
+ *   1. Scripts with explicit `BEGIN`/`COMMIT` run via Simple Query Protocol as written.
+ *   2. Scripts with unconditionally non-transactional DDL (`VACUUM`, `CREATE/DROP INDEX
+ *      CONCURRENTLY`, `REINDEX CONCURRENTLY|SCHEMA|DATABASE|SYSTEM`, bare `CLUSTER`,
+ *      `ALTER SYSTEM`, `CREATE/DROP DATABASE|TABLESPACE`, `DISCARD ALL`,
+ *      `DETACH PARTITION CONCURRENTLY`) run statement-by-statement once.
+ *   3. Multi-statement scripts with top-level `REINDEX TABLE|INDEX` or `CLUSTER <table>`
+ *      and zero transaction-scoped/advisory-lock statements probe PostgreSQL
+ *      `pg_class.relkind` via `to_regclass` BEFORE executing statement 0; if any target
+ *      is already a partitioned relation (`'p'`/`'I'`), the script runs statement-by-
+ *      statement once. Otherwise it runs atomically in one implicit transaction with no
+ *      automatic replay.
+ *
+ * Always verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`) state via
+ * `SAVEPOINT` -> `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`) and always disposes
+ * the dedicated migration connection so session state never leaks back to a pool.
  */
 export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
-  const splitStatements =
-    step.executionMode === "statement-by-statement" ||
-    (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
   const conn = await driver.connect();
   try {
-    if (splitStatements) {
-      for (const stmt of splitTopLevelSqlStatements(step.sql)) {
-        await conn.query(stmt);
-      }
-    } else {
-      try {
-        await conn.query(step.sql);
-      } catch (err) {
-        // PostgreSQL-authoritative fallback for catalog-dependent non-transactional
-        // utility commands (`REINDEX TABLE|INDEX` or `CLUSTER` on a partitioned relation):
-        // in `"auto"` mode, execute as one implicit transaction first so ordinary
-        // migrations ALWAYS retain full transactional atomicity. Only if:
-        //   1. PostgreSQL itself raises `25001` with `"cannot run inside a transaction block"`
-        //      (excluding `SET TRANSACTION` after snapshot and `VACUUM` inside `DO`/functions),
-        //   2. the script actually contains a top-level `REINDEX` or `CLUSTER` statement,
-        //   3. the script contains NO explicit transaction control, transaction-scoped
-        //      statements (`SET LOCAL`, `SET TRANSACTION`, `SET CONSTRAINTS`, `LOCK`,
-        //      `DECLARE`/`FETCH`/`MOVE`/`CLOSE`), or session advisory locks, AND
-        //   4. `SAVEPOINT` -> `25P01` confirms PostgreSQL completely rolled back the
-        //      implicit transaction to idle ('I'),
-        // retry statement-by-statement. If a retry fails after committing an earlier
-        // statement, surface `PGCANON_MIGRATION_PARTIALLY_APPLIED` explicitly.
-        const isTopLevelPreventInTxBlock =
-          isPgDatabaseError(err) &&
-          err.code === "25001" &&
-          (err.routine !== undefined
-            ? err.routine === "PreventInTransactionBlock"
-            : err.message.toLowerCase().includes("cannot run inside a transaction block"));
-        const safety =
-          step.executionMode !== "transactional" && isTopLevelPreventInTxBlock
-            ? analyzeMigrationRetrySafety(step.sql)
-            : undefined;
-        const stmts =
-          safety?.hasCatalogDependentNonTxCandidate && !safety.hasTransactionScopedOrAdvisorySql
-            ? splitTopLevelSqlStatements(step.sql)
-            : [];
-        if (stmts.length > 1) {
-          let isIdle = false;
-          try {
-            await conn.query("SAVEPOINT _pgcanon_migration_retry_idle_check");
-            isIdle = false;
-          } catch (probeErr) {
-            if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
-              isIdle = true;
-            } else {
-              throw err;
-            }
+    let splitStatements = false;
+    if (step.executionMode === "statement-by-statement") {
+      splitStatements = true;
+    } else if (step.executionMode !== "transactional") {
+      if (hasExplicitTransactionControl(step.sql)) {
+        splitStatements = false;
+      } else if (requiresNonTransactionalExecution(step.sql)) {
+        splitStatements = true;
+      } else {
+        const safety = analyzeMigrationRetrySafety(step.sql);
+        if (safety.hasCatalogDependentNonTxCandidate && !safety.hasTransactionScopedOrAdvisorySql) {
+          const stmts = splitTopLevelSqlStatements(step.sql);
+          if (stmts.length > 1) {
+            const targets = extractCatalogDependentNonTxTargets(step.sql);
+            splitStatements = await hasPartitionedMigrationUtilityTarget(conn, targets);
           }
-          if (!isIdle) {
-            throw err;
-          }
-          for (let i = 0; i < stmts.length; i += 1) {
-            const stmt = stmts[i];
-            if (stmt === undefined) continue;
-            try {
-              await conn.query(stmt);
-            } catch (stmtErr) {
-              if (i > 0) {
-                throw new PgCanonInvariantError(
-                  "PGCANON_MIGRATION_PARTIALLY_APPLIED",
-                  `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during non-transactional replay after ${i} prior statement(s) already committed: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
-                  { cause: stmtErr },
-                );
-              }
-              throw stmtErr;
-            }
-          }
-        } else {
-          throw err;
         }
       }
+    }
+
+    if (splitStatements) {
+      const stmts = splitTopLevelSqlStatements(step.sql);
+      for (let i = 0; i < stmts.length; i += 1) {
+        const stmt = stmts[i];
+        if (stmt === undefined) continue;
+        try {
+          await conn.query(stmt);
+        } catch (stmtErr) {
+          if (i > 0) {
+            throw new PgCanonInvariantError(
+              "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+              `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${i} prior statement(s) already committed: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              { cause: stmtErr },
+            );
+          }
+          throw stmtErr;
+        }
+      }
+    } else {
+      await conn.query(step.sql);
     }
 
     // Verify PostgreSQL is NOT inside an open or aborted explicit transaction block:

@@ -10,6 +10,7 @@
 
 import {
   type AnyPgCodec,
+  type AnyScope,
   assertPgTypeName,
   assertSqlIdentifier,
   assertValidCodec,
@@ -25,6 +26,7 @@ import {
   quoteDoubleIdent,
   resolveOverlayTableKey,
   resolveOverlayTenantColumn,
+  type ScopeRuntimeContext,
   type SemanticOverlay,
   validateOverlayLockOrder,
 } from "@pgcanon/core";
@@ -279,7 +281,82 @@ function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap
   return validateOverlayLockOrder(overlay.spec, overlay.tables);
 }
 
-function canonicalRowTieKey(lock: OverlayRowLockRequest): string {
+function normalizeOverlayLockKeys(
+  lock: OverlayRowLockRequest,
+  qualified: string,
+  overlay: SemanticOverlay | undefined,
+  scope?: AnyScope,
+  runtime?: ScopeRuntimeContext,
+): {
+  readonly normalizedKeys: readonly Readonly<Record<string, unknown>>[];
+  readonly injectedTenantKey: string | undefined;
+} {
+  const tableOverlay = overlay?.tables.get(qualified);
+  const resolvedTenantCol =
+    tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
+  const rawRuntimeTenantId =
+    runtime?.tenantId ??
+    (scope !== undefined && "tenantId" in scope && typeof scope.tenantId === "string"
+      ? scope.tenantId
+      : undefined);
+  const runtimeTenantId =
+    rawRuntimeTenantId !== undefined && rawRuntimeTenantId.trim() !== ""
+      ? canonicalizeIdentityArg(rawRuntimeTenantId, `${qualified}.runtimeTenantId`)
+      : rawRuntimeTenantId;
+  const shouldEnforceTenant =
+    resolvedTenantCol !== undefined &&
+    scope !== undefined &&
+    (scope.kind === "tenant" || scope.kind === "system" || scope.kind === "invite") &&
+    runtimeTenantId !== undefined;
+  const tenantKey = resolvedTenantCol ?? "tenant_id";
+
+  let injectedTenantKey: string | undefined;
+  const normalizedKeys: Readonly<Record<string, unknown>>[] = lock.keys.map((rawKey, idx) => {
+    if (!isPlainRecord(rawKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LOCK_KEY",
+        `Row lock key at index ${idx} on "${qualified}" must be a plain object`,
+      );
+    }
+    if (resolvedTenantCol !== undefined && Object.hasOwn(rawKey, tenantKey)) {
+      const suppliedTenant = rawKey[tenantKey];
+      const canonicalSupplied =
+        typeof suppliedTenant === "string" && suppliedTenant.trim() !== ""
+          ? canonicalizeIdentityArg(suppliedTenant, `${qualified}.${tenantKey}`)
+          : suppliedTenant;
+      if (
+        shouldEnforceTenant &&
+        runtimeTenantId !== undefined &&
+        canonicalSupplied !== runtimeTenantId
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_TENANT_MISMATCH",
+          `Caller-supplied "${qualified}.${tenantKey}" does not match the scope's tenant`,
+        );
+      }
+      if (canonicalSupplied !== suppliedTenant) {
+        return { ...rawKey, [tenantKey]: canonicalSupplied };
+      }
+      return rawKey;
+    }
+    if (!shouldEnforceTenant || runtimeTenantId === undefined) {
+      return rawKey;
+    }
+    injectedTenantKey = tenantKey;
+    return { [tenantKey]: runtimeTenantId, ...rawKey };
+  });
+
+  return { normalizedKeys, injectedTenantKey };
+}
+
+function canonicalRowTieKey(
+  lock: OverlayRowLockRequest,
+  qualified: string,
+  overlay: SemanticOverlay | undefined,
+): string {
+  const tableOverlay = overlay?.tables.get(qualified);
+  const resolvedTenantCol =
+    tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
   const encodedKeys = lock.keys
     .map((rawKey) => {
       if (!isPlainRecord(rawKey)) {
@@ -287,7 +364,15 @@ function canonicalRowTieKey(lock: OverlayRowLockRequest): string {
       }
       const cols = Object.keys(rawKey).sort(compareCodeUnits);
       const tuple: (readonly [string, unknown])[] = cols.map((col) => {
-        const val = rawKey[col];
+        let val = rawKey[col];
+        if (
+          resolvedTenantCol !== undefined &&
+          col === resolvedTenantCol &&
+          typeof val === "string" &&
+          val.trim() !== ""
+        ) {
+          val = canonicalizeIdentityArg(val, `${qualified}.${col}`);
+        }
         const codec = Object.hasOwn(lock.keyCodecs, col) ? lock.keyCodecs[col] : undefined;
         if (codec !== undefined && val !== undefined && val !== null) {
           assertValidCodec(codec, `keyCodecs.${col}`);
@@ -339,7 +424,7 @@ export function planOverlayLockOrder(
         originalIndex,
         qualified,
         rank: topoRank.get(qualified),
-        tieKey: canonicalRowTieKey(lock),
+        tieKey: canonicalRowTieKey(lock, qualified, overlay),
       });
     }
   }
@@ -406,57 +491,13 @@ export function compileOverlayLock(
     );
   }
 
-  const tableOverlay = options?.overlay?.tables.get(qualified);
-  const scope = options?.scope;
-  const rawRuntimeTenantId =
-    options?.runtime?.tenantId ??
-    (scope !== undefined && "tenantId" in scope && typeof scope.tenantId === "string"
-      ? scope.tenantId
-      : undefined);
-  const runtimeTenantId =
-    rawRuntimeTenantId !== undefined && rawRuntimeTenantId.trim() !== ""
-      ? canonicalizeIdentityArg(rawRuntimeTenantId, `${qualified}.runtimeTenantId`)
-      : rawRuntimeTenantId;
-  const resolvedTenantCol =
-    tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
-  const shouldEnforceTenant =
-    resolvedTenantCol !== undefined &&
-    scope !== undefined &&
-    (scope.kind === "tenant" || scope.kind === "system" || scope.kind === "invite") &&
-    runtimeTenantId !== undefined;
-  const tenantKey = resolvedTenantCol ?? "tenant_id";
-
-  let injectedTenantKey: string | undefined;
-  const normalizedKeys: Readonly<Record<string, unknown>>[] = lock.keys.map((rawKey, idx) => {
-    if (!isPlainRecord(rawKey)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_LOCK_KEY",
-        `Row lock key at index ${idx} on "${qualified}" must be a plain object`,
-      );
-    }
-    if (!shouldEnforceTenant || runtimeTenantId === undefined) {
-      return rawKey;
-    }
-    if (Object.hasOwn(rawKey, tenantKey)) {
-      const suppliedTenant = rawKey[tenantKey];
-      const canonicalSupplied =
-        typeof suppliedTenant === "string" && suppliedTenant.trim() !== ""
-          ? canonicalizeIdentityArg(suppliedTenant, `${qualified}.${tenantKey}`)
-          : suppliedTenant;
-      if (canonicalSupplied !== runtimeTenantId) {
-        throw new PgCanonInvariantError(
-          "PGCANON_TENANT_MISMATCH",
-          `Caller-supplied "${qualified}.${tenantKey}" does not match the scope's tenant`,
-        );
-      }
-      if (canonicalSupplied !== suppliedTenant) {
-        return { ...rawKey, [tenantKey]: canonicalSupplied };
-      }
-      return rawKey;
-    }
-    injectedTenantKey = tenantKey;
-    return { [tenantKey]: runtimeTenantId, ...rawKey };
-  });
+  const { normalizedKeys, injectedTenantKey } = normalizeOverlayLockKeys(
+    lock,
+    qualified,
+    options?.overlay,
+    options?.scope,
+    options?.runtime,
+  );
 
   const firstKey = normalizedKeys[0];
   if (firstKey === undefined) {
@@ -834,18 +875,12 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const rowLock = item.lock;
     const { schema, table, qualified } = qualifyTable(rowLock.table, rowLock.schema, overlay);
     const strength = rowLock.strength ?? "FOR NO KEY UPDATE";
-    const tableOverlay = overlay?.tables.get(qualified);
-    const resolvedTenantCol =
-      tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
-    const tenantKey = resolvedTenantCol ?? "tenant_id";
-    const shouldEnforceTenant =
-      resolvedTenantCol !== undefined &&
-      (tx.scope.kind === "tenant" || tx.scope.kind === "system" || tx.scope.kind === "invite") &&
-      tx.runtime.tenantId !== undefined;
-    const normalizedKeys = rowLock.keys.map((k) =>
-      shouldEnforceTenant && tx.runtime.tenantId !== undefined && !Object.hasOwn(k, tenantKey)
-        ? { [tenantKey]: tx.runtime.tenantId, ...k }
-        : k,
+    const { normalizedKeys } = normalizeOverlayLockKeys(
+      rowLock,
+      qualified,
+      overlay,
+      tx.scope,
+      tx.runtime,
     );
     const keyCols = Object.keys(normalizedKeys[0] ?? {}).sort(compareCodeUnits);
     const requestedOrder = rowLock.orderBy ?? keyCols;

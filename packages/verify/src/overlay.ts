@@ -1742,6 +1742,28 @@ export function verifyOverlay(
           }
         }
       }
+      // `claimQueueBatch` binds PostgreSQL system columns `(tableoid, ctid)` to guarantee
+      // exact physical-tuple updates; PostgreSQL requires table-level `SELECT` (column-level
+      // SELECT grants cannot cover system columns). Flag any runtime role holding only
+      // column-level SELECT on a declared queue table.
+      for (const role of snapshot.runtimeRoles) {
+        const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+        const anyColPriv = snapshot.privileges.anyColumnPrivs[key]?.[role];
+        const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+        const hasColumnOnlySelect =
+          tblPriv?.["SELECT"] !== true &&
+          (anyColPriv?.["SELECT"] === true || (colPriv?.SELECT.length ?? 0) > 0);
+        if (hasColumnOnlySelect) {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "MISSING_QUEUE_TABLE_SELECT",
+            object: `table:${key}:${role}`,
+            message: `Queue ${key} grants only column-level SELECT to runtime role "${role}", but claimQueueBatch reads system columns (tableoid, ctid) which require table-level SELECT`,
+            remediationSql: `GRANT SELECT ON TABLE ${qt} TO ${quoteIdent(role)};`,
+          });
+        }
+      }
       if (resolvedQueueRoles.statusColumn !== undefined) {
         checkOverlayColumnExists(resolvedQueueRoles.statusColumn, "queue.statusColumn", {
           requireWritable: true,

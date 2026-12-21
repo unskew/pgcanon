@@ -369,6 +369,23 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
   const t3 = tokens[3];
   if (t0 === undefined) return false;
   if (t0 === "VACUUM") return true;
+  if (t0 === "CLUSTER") {
+    // Bare `CLUSTER` / `CLUSTER (option, ...)` (without a target table) always
+    // executes across all tables in the database and cannot run inside a tx block.
+    let idx = 1;
+    if (tokens[idx] === "(") {
+      let depth = 1;
+      idx += 1;
+      while (idx < tokens.length && depth > 0) {
+        if (tokens[idx] === "(") depth += 1;
+        else if (tokens[idx] === ")") depth -= 1;
+        idx += 1;
+      }
+    }
+    if (tokens[idx] === undefined) {
+      return true;
+    }
+  }
   if (t0 === "ALTER" && t1 === "SYSTEM") return true;
   if (t0 === "DISCARD" && t1 === "ALL") return true;
   if ((t0 === "CREATE" || t0 === "DROP") && (t1 === "DATABASE" || t1 === "TABLESPACE")) {
@@ -491,6 +508,121 @@ export function analyzeMigrationRetrySafety(sql: string): {
     hasTransactionScopedOrAdvisorySql,
     hasExplicitTxControl,
   };
+}
+
+interface TargetLexToken {
+  readonly kind: "word" | "ident" | "punct";
+  readonly raw: string;
+  readonly upper: string;
+}
+
+function lexStatementTargetTokens(stmt: string, limit = 64): TargetLexToken[] {
+  const out: TargetLexToken[] = [];
+  for (const seg of lexSqlSegments(stmt)) {
+    if (out.length >= limit) break;
+    if (seg.kind === "quotedIdent") {
+      out.push({ kind: "ident", raw: seg.text, upper: seg.text.toUpperCase() });
+      continue;
+    }
+    if (seg.kind !== "code") continue;
+    for (const m of seg.text.matchAll(/[A-Za-z_][A-Za-z0-9_$]*|[().,]/g)) {
+      const raw = m[0];
+      out.push({
+        kind: raw === "(" || raw === ")" || raw === "." || raw === "," ? "punct" : "word",
+        raw,
+        upper: raw.toUpperCase(),
+      });
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
+function readQualifiedTarget(
+  tokens: readonly TargetLexToken[],
+  startIdx: number,
+): { readonly target: string; readonly nextIdx: number } | undefined {
+  const first = tokens[startIdx];
+  if (first === undefined || first.kind === "punct") return undefined;
+  let target = first.raw;
+  let idx = startIdx + 1;
+  while (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ".") {
+    const next = tokens[idx + 1];
+    if (next === undefined || next.kind === "punct") break;
+    target += `.${next.raw}`;
+    idx += 2;
+  }
+  return { target, nextIdx: idx };
+}
+
+/**
+ * Extracts target relation/index names from top-level catalog-dependent utility
+ * commands (`REINDEX [(opts)] TABLE|INDEX <target>` and `CLUSTER [(opts)] <target>`)
+ * so `executeSqlMigrationStep` can query PostgreSQL `pg_class.relkind` BEFORE
+ * executing statement 0 (deciding single-pass execution mode up front with zero
+ * double-execution replay).
+ */
+export function extractCatalogDependentNonTxTargets(sql: string): readonly string[] {
+  const targets = new Set<string>();
+  for (const stmt of splitTopLevelSqlStatements(sql)) {
+    const tokens = lexStatementTargetTokens(stmt);
+    const t0 = tokens[0];
+    if (t0 === undefined || t0.kind !== "word") continue;
+
+    if (t0.upper === "REINDEX") {
+      let idx = 1;
+      if (tokens[idx]?.raw === "(") {
+        let depth = 1;
+        idx += 1;
+        while (idx < tokens.length && depth > 0) {
+          if (tokens[idx]?.raw === "(") depth += 1;
+          else if (tokens[idx]?.raw === ")") depth -= 1;
+          idx += 1;
+        }
+      }
+      const kindTok = tokens[idx];
+      if (kindTok?.kind !== "word" || (kindTok.upper !== "TABLE" && kindTok.upper !== "INDEX")) {
+        continue;
+      }
+      idx += 1;
+      if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "CONCURRENTLY") {
+        idx += 1;
+      }
+      const parsed = readQualifiedTarget(tokens, idx);
+      if (parsed !== undefined) {
+        targets.add(parsed.target);
+      }
+      continue;
+    }
+
+    if (t0.upper === "CLUSTER") {
+      let idx = 1;
+      if (tokens[idx]?.raw === "(") {
+        let depth = 1;
+        idx += 1;
+        while (idx < tokens.length && depth > 0) {
+          if (tokens[idx]?.raw === "(") depth += 1;
+          else if (tokens[idx]?.raw === ")") depth -= 1;
+          idx += 1;
+        }
+      }
+      if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "VERBOSE") {
+        idx += 1;
+      }
+      const first = readQualifiedTarget(tokens, idx);
+      if (first === undefined) continue;
+      // Legacy PG syntax: `CLUSTER index_name ON table_name`
+      if (tokens[first.nextIdx]?.kind === "word" && tokens[first.nextIdx]?.upper === "ON") {
+        const onTable = readQualifiedTarget(tokens, first.nextIdx + 1);
+        if (onTable !== undefined) {
+          targets.add(onTable.target);
+        }
+      } else {
+        targets.add(first.target);
+      }
+    }
+  }
+  return [...targets];
 }
 
 /**

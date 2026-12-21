@@ -2,7 +2,7 @@
 
 Shared leaf package for the `pgcanon` PostgreSQL 18+ toolkit (`@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`).
 
-Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (with `pg` `>=8.13.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
+Requires **PostgreSQL 18+**, **Node.js `>=22.12.0`**, and **TypeScript `>=5.4`** (with `pg` `>=8.13.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
 
 ## Install
 
@@ -19,7 +19,7 @@ pnpm add @pgcanon/core pg
 - **Canonical Wire Codecs:** `codecs` (`uuid`, `text`, `integer`, `smallint`, `bigint`, `doublePrecision`, `boolean`, `timestamptz` / `PgInstant`, `date`, `bytea`, `interval`, `numeric` / `PgNumeric`, `jsonb`, `array`, `enum`, `pgEnum`, `jsonArray`, `countNumber`, `sumBigInt`), `outputShape`, `nullableField`, `canonicalJsonStringify`.
   - **JSONB precision note:** `codecs.jsonb` decodes via JavaScript `JSON.parse`, so IEEE-754 numbers outside `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` ($\pm 2^{53} - 1$) lose precision inside arbitrary JSON objects. Store precision-sensitive large integers or decimals as strings inside `jsonb`, or use top-level `codecs.bigint` / `codecs.numeric` / `codecs.jsonArray(codecs.bigint)`.
   - **PostgreSQL array domain note:** `codecs.array` (and built-in array codecs such as `codecs.textArray`) models standard 1-based, 1-dimensional dense PostgreSQL arrays (`array_ndims = 1`, `array_lower = 1`); multi-dimensional arrays (`PGCANON_MULTIDIM_ARRAY`) and non-empty arrays with non-default lower bounds such as `'[0:1]={a,b}'` (`PGCANON_NON_DEFAULT_ARRAY_BOUNDS`) fail closed rather than silently losing dimensionality or subscript information.
-- **SQL & Connection Utilities:** `normalizePgConnectionString`, `rewritePgConnectionString` (URI + libpq `key=value`), `lexSqlSegments`, `splitTopLevelSqlStatements`, `requiresNonTransactionalExecution`, `resolveReceiptStoreSpec`, `assertSqlIdentifier`, `ParamCollector`, error classifiers, and shared types.
+- **SQL & Connection Utilities:** `normalizePgConnectionString`, `rewritePgConnectionString` (URI + libpq `key=value`), `executeSqlMigrationStep` (single-pass migration execution with `"auto"` / `"transactional"` / `"statement-by-statement"` modes, zero double-execution replay, `PGCANON_MIGRATION_PARTIALLY_APPLIED` partial-commit diagnostics, `PGCANON_MIGRATION_UNCOMMITTED_TX` idle verification, and dedicated connection disposal), `lexSqlSegments`, `splitTopLevelSqlStatements`, `requiresNonTransactionalExecution`, `resolveReceiptStoreSpec`, `assertSqlIdentifier`, `ParamCollector`, error classifiers (`PgCanonInvariantError`, `PgCanonCommitUnknownError`, `isPgCanonCommitUnknownError`), and shared types.
 
 ## Minimal Example
 

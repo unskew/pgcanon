@@ -17,7 +17,9 @@ import {
   assertSqlIdentifier,
   assertValidCodec,
   assertValidScope,
+  classifyInsufficientPrivilege,
   isConnectionLossError,
+  isPgCanonCommitUnknownError,
   isPgDatabaseError,
   normalizeQueueMode,
   type OutputShapeField,
@@ -25,6 +27,7 @@ import {
   type OutputValueOf,
   opComment,
   ParamCollector,
+  PgCanonCommitUnknownError,
   PgCanonInvariantError,
   type PgDriver,
   type PgInstant,
@@ -49,7 +52,7 @@ import {
   type ReadTraceEvent,
   securityBreachToThrow,
 } from "./exec-scope.js";
-import { TxLeaseController } from "./tx-lifecycle.js";
+import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
 
 export interface QueueColumnDef {
   readonly codec: AnyPgCodec;
@@ -792,26 +795,40 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
       );
     }
     if (commitOutcome === "unknown") {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNEXPECTED_COMMIT_TAG",
-        `COMMIT for "${op}" returned missing or inconclusive command tag ${JSON.stringify(commitRes.command ?? null)} (expected "COMMIT"); lease outcome is unknown and the connection was destroyed`,
+      throw new PgCanonCommitUnknownError(
+        op,
+        `COMMIT for "${op}" returned missing or inconclusive command tag ${JSON.stringify(commitRes.command ?? null)} (expected "COMMIT"); durable outcome is unknown and the connection was destroyed`,
+        { commandTag: commitRes.command },
       );
     }
     return { res: decoded, metrics: { envelopeRoundTrips, bodyRoundTrips } };
   } catch (error) {
+    if (isPgCanonCommitUnknownError(error)) {
+      lease.markPoisoned();
+      throw error;
+    }
     const breach = securityBreachToThrow(error);
     if (breach !== undefined) {
       lease.markPoisoned();
       throw breach;
     }
-    if (isConnectionLossError(error)) {
-      lease.markPoisoned();
-    } else if (lease.isCommitDispatched) {
-      if (!isPgDatabaseError(error) || error.code === "25P03" || error.code === "25P04") {
+    if (lease.isCommitDispatched) {
+      const classification = classifyDispatchedCommitError(error);
+      if (classification === "commit_unknown") {
+        lease.markPoisoned();
+        throw new PgCanonCommitUnknownError(
+          op,
+          `COMMIT for "${op}" failed after dispatch without a definitive PostgreSQL rollback response; durable outcome is unknown and the connection was destroyed: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+      if (classification === "aborted_fatal") {
         lease.markPoisoned();
       } else {
         lease.markEnded();
       }
+    } else if (isConnectionLossError(error)) {
+      lease.markPoisoned();
     } else if (lease.isOpen && conn !== undefined) {
       if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
         lease.markPoisoned();
@@ -823,6 +840,26 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
       }
     } else if (lease.phase !== "clean" && lease.phase !== "ended") {
       lease.markPoisoned();
+    }
+    if (
+      op.startsWith("queue.claim.") &&
+      isPgDatabaseError(error) &&
+      error.code === "42501" &&
+      classifyInsufficientPrivilege(error) === "misconfig"
+    ) {
+      const isTablePerm = /\bpermission denied for (?:table|relation)\b/i.test(error.message);
+      throw new PgCanonInvariantError(
+        "PGCANON_PRIVILEGE_MISCONFIG",
+        isTablePerm
+          ? `Queue claim "${op}" failed with PostgreSQL 42501 (${error.message}); claimQueueBatch binds system columns (tableoid, ctid) and requires table-level SELECT plus UPDATE on mutable delivery columns`
+          : `Queue claim "${op}" failed with PostgreSQL 42501 privilege misconfiguration: ${error.message}`,
+        {
+          cause: error,
+          remediation: isTablePerm
+            ? "Grant table-level SELECT (not column-only SELECT) plus UPDATE on mutable delivery columns to the queue worker role."
+            : "Verify table, column, and function EXECUTE grants for the queue worker role.",
+        },
+      );
     }
     throw error;
   } finally {
@@ -915,15 +952,16 @@ export async function claimQueueBatch(
 }> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(target, options.table, false);
-  if (!Number.isInteger(options.limit) || options.limit < 1) {
+  const limit = options.limit;
+  if (!Number.isInteger(limit) || limit < 1) {
     throw new PgCanonInvariantError("PGCANON_INVALID_LIMIT", `Queue limit must be >= 1`);
   }
   const MIN_QUEUE_LEASE_SECONDS = 0.001;
-
-  if (!Number.isFinite(options.leaseSeconds) || options.leaseSeconds < MIN_QUEUE_LEASE_SECONDS) {
+  const leaseSeconds = options.leaseSeconds;
+  if (!Number.isFinite(leaseSeconds) || leaseSeconds < MIN_QUEUE_LEASE_SECONDS) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_LEASE",
-      `leaseSeconds must be a finite number >= ${MIN_QUEUE_LEASE_SECONDS} (1ms minimum so millisecond/microsecond timestamptz leases never round to zero), got ${String(options.leaseSeconds)}`,
+      `leaseSeconds must be a finite number >= ${MIN_QUEUE_LEASE_SECONDS} (1ms minimum so millisecond/microsecond timestamptz leases never round to zero), got ${String(leaseSeconds)}`,
     );
   }
 
@@ -1119,8 +1157,8 @@ export async function claimQueueBatch(
           "PGCANON_INVALID_MAX_ATTEMPTS",
         )
       : undefined;
-  const pLease = params.add(options.leaseSeconds, "double precision", false);
-  const pLimit = params.add(options.limit, "integer", false);
+  const pLease = params.add(leaseSeconds, "double precision", false);
+  const pLimit = params.add(limit, "integer", false);
 
   const hasRevisionAwareAttempts =
     qAttemptsCol !== undefined && qAttemptedRevCol !== undefined && qRevCol !== undefined;
@@ -1200,10 +1238,10 @@ export async function claimQueueBatch(
     params.redactedParams,
     onTrace,
     (res) => {
-      if (res.rows.length > options.limit) {
+      if (res.rows.length > limit) {
         throw new PgCanonInvariantError(
           "PGCANON_QUEUE_CARDINALITY_VIOLATION",
-          `claimQueueBatch("${tbl.schema}.${tbl.name}") updated ${res.rows.length} rows exceeding limit=${options.limit}; rolling back lease`,
+          `claimQueueBatch("${tbl.schema}.${tbl.name}") updated ${res.rows.length} rows exceeding limit=${limit}; rolling back lease`,
         );
       }
       return res.rows.map((raw) => {
@@ -1461,9 +1499,12 @@ export async function completeCoalescingItem(
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
+  const onTrace = options.onTrace;
+  const onReleaseError = options.onReleaseError;
+  const claimedRev = options.claimedRev;
   const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
-  const pClaimedRev = params.add(options.claimedRev.toString(), "bigint", false);
+  const pClaimedRev = params.add(claimedRev.toString(), "bigint", false);
   const pDone = params.add(statusBinding.encode(doneStatus), statusBinding.pgType, false);
   const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
 
@@ -1546,7 +1587,7 @@ export async function completeCoalescingItem(
     sql,
     params.params,
     params.redactedParams,
-    options.onTrace,
+    onTrace,
     (raw) => {
       if (raw.rows.length > 1) {
         throw new PgCanonInvariantError(
@@ -1592,7 +1633,7 @@ export async function completeCoalescingItem(
         requeued,
       };
     },
-    options.onReleaseError,
+    onReleaseError,
   );
   return { ...res, metrics };
 }
@@ -1881,15 +1922,19 @@ export async function completeQueueItem(
       `completeQueueItem on "${tbl.name}" cannot fence completion because neither lease_epoch nor attempts is declared (add a fence column or pass unsafeAllowUnfenced: true explicitly)`,
     );
   }
+  const retryDelaySeconds = options.retryDelaySeconds;
+  const lastError = options.lastError;
+  const onTrace = options.onTrace;
+  const onReleaseError = options.onReleaseError;
   if (
-    options.retryDelaySeconds !== undefined &&
-    (!Number.isFinite(options.retryDelaySeconds) ||
-      options.retryDelaySeconds < 0 ||
-      (options.retryDelaySeconds > 0 && options.retryDelaySeconds < 0.001))
+    retryDelaySeconds !== undefined &&
+    (!Number.isFinite(retryDelaySeconds) ||
+      retryDelaySeconds < 0 ||
+      (retryDelaySeconds > 0 && retryDelaySeconds < 0.001))
   ) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_RETRY_DELAY",
-      `retryDelaySeconds must be 0 or a finite number >= 0.001 (1ms minimum so positive delays never round to zero), got ${String(options.retryDelaySeconds)}`,
+      `retryDelaySeconds must be 0 or a finite number >= 0.001 (1ms minimum so positive delays never round to zero), got ${String(retryDelaySeconds)}`,
     );
   }
 
@@ -1914,15 +1959,15 @@ export async function completeQueueItem(
   if (qUpdatedAtCol !== undefined) {
     setParts.push(`${qUpdatedAtCol} = pg_catalog.now()`);
   }
-  if (options.retryDelaySeconds !== undefined && qAvailCol !== undefined) {
-    const pDelay = params.add(options.retryDelaySeconds, "double precision", false);
+  if (retryDelaySeconds !== undefined && qAvailCol !== undefined) {
+    const pDelay = params.add(retryDelaySeconds, "double precision", false);
     setParts.push(
       `${qAvailCol} = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => ${pDelay})`,
     );
   }
-  if (options.lastErrorColumn !== undefined && options.lastError !== undefined) {
-    const errCol = quoteDoubleIdent(assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol"));
-    setParts.push(`${errCol} = ${params.add(options.lastError, "text", false)}`);
+  if (lastErrorCol !== undefined && lastError !== undefined) {
+    const errCol = quoteDoubleIdent(lastErrorCol);
+    setParts.push(`${errCol} = ${params.add(lastError, "text", false)}`);
   }
 
   const whereParts: string[] = [];
@@ -1958,7 +2003,7 @@ export async function completeQueueItem(
   }
 
   const checkAvailTypeOnRetry =
-    options.retryDelaySeconds !== undefined && availCol !== undefined && qAvailCol !== undefined;
+    retryDelaySeconds !== undefined && availCol !== undefined && qAvailCol !== undefined;
   const pMetaSchema = params.add(tbl.schema, "text", false);
   const pMetaTable = params.add(tbl.name, "text", false);
   const pRetryAvailCol = checkAvailTypeOnRetry ? params.add(availCol, "text", false) : undefined;
@@ -2011,7 +2056,7 @@ export async function completeQueueItem(
     sql,
     params.params,
     params.redactedParams,
-    options.onTrace,
+    onTrace,
     (raw) => {
       if (raw.rows.length > 1) {
         throw new PgCanonInvariantError(
@@ -2070,7 +2115,7 @@ export async function completeQueueItem(
           : {}),
       };
     },
-    options.onReleaseError,
+    onReleaseError,
   );
   return { ...res, metrics };
 }

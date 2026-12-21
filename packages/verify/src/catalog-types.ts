@@ -157,7 +157,9 @@ export interface CatalogMatviewInfo {
   readonly populated?: boolean | undefined;
   /** Schema-qualified base tables reached directly or transitively through views/matviews. */
   readonly referencedTables: readonly string[];
-  /** Introspected columns (`pg_attribute` on `relkind = 'm'`) used for index boundedness verification. */
+  /** Storage parameters from `pg_class.reloptions` (e.g. `["fillfactor=70"]`). */
+  readonly reloptions?: readonly string[] | undefined;
+  /** Introspected columns (`pg_attribute` on `relkind = 'm'`) used for storage/compression and index boundedness verification. */
   readonly columns?: readonly CatalogColumnInfo[] | undefined;
 }
 
@@ -413,6 +415,8 @@ export interface CatalogPrivilegeMatrix {
 export interface CatalogSnapshot {
   /** Database name returned by `pg_catalog.current_database()` during introspection. */
   readonly currentDatabase?: string | undefined;
+  /** PostgreSQL `block_size` in bytes (default 8192) used for exact heap tuple width checks. */
+  readonly blockSize?: number | undefined;
   /** Non-system schemas present in the database (extension/temp/toast schemas excluded). */
   readonly schemas: readonly string[];
   readonly schemaDetails?: readonly CatalogSchemaInfo[] | undefined;

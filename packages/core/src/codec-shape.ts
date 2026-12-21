@@ -36,6 +36,14 @@ export type OutputShapeField = AnyPgCodec | AnyOutputFieldSpec;
 
 export type OutputShapeSpec = Readonly<Record<string, OutputShapeField>>;
 
+/**
+ * Compile-time guard forbidding symbol-keyed properties on declarative output
+ * shapes, which JSON receipts and SQL column projections cannot serialize.
+ */
+export type StringKeyedOutputShapeSpec<TSpec extends OutputShapeSpec> = {
+  readonly [K in keyof TSpec]: K extends string ? TSpec[K] : never;
+};
+
 type FieldValue<TField> =
   TField extends OutputFieldSpec<infer V, unknown, infer N>
     ? N extends true
@@ -55,11 +63,11 @@ type FieldWire<TField> =
       : never;
 
 export type OutputValueOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec]: FieldValue<TSpec[K]>;
+  readonly [K in keyof TSpec & string]: FieldValue<TSpec[K]>;
 };
 
 export type OutputWireOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec]: FieldWire<TSpec[K]>;
+  readonly [K in keyof TSpec & string]: FieldWire<TSpec[K]>;
 };
 
 export interface CodecObjectShape<TSpec extends OutputShapeSpec = OutputShapeSpec> {
@@ -103,6 +111,65 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+interface ValidatedShapeEntry {
+  readonly key: string;
+  readonly codec: AnyPgCodec;
+  readonly nullable: boolean;
+}
+
+/**
+ * Validates that an output shape specification contains ONLY own enumerable
+ * data properties with string keys (rejecting symbol keys, non-enumerable
+ * own properties, and getter/setter accessors) and returns both the immutable
+ * runtime field list and a frozen snapshot of the accepted spec map.
+ */
+function extractValidatedShapeSpec<TSpec extends OutputShapeSpec>(
+  fields: TSpec,
+  caller: string,
+): {
+  readonly entries: readonly ValidatedShapeEntry[];
+  readonly frozenFields: TSpec;
+} {
+  if (!isPlainRecord(fields)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OUTPUT_SHAPE",
+      `${caller} expects a plain field-codec map object`,
+    );
+  }
+  const ownSymbols = Object.getOwnPropertySymbols(fields);
+  if (ownSymbols.length > 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OUTPUT_SHAPE",
+      `${caller} does not support symbol-keyed fields (${ownSymbols.map((s) => String(s)).join(", ")}); JSON receipts and SQL projections require enumerable string keys`,
+    );
+  }
+  const entries: ValidatedShapeEntry[] = [];
+  const snapshot: Record<string, OutputShapeField> = {};
+  for (const key of Object.getOwnPropertyNames(fields)) {
+    const desc = Object.getOwnPropertyDescriptor(fields, key);
+    if (desc === undefined) continue;
+    if (!desc.enumerable) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OUTPUT_SHAPE",
+        `${caller} field "${key}" must be an enumerable data property`,
+      );
+    }
+    if (desc.get !== undefined || desc.set !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OUTPUT_SHAPE",
+        `${caller} field "${key}" must be a plain data property (getter/setter accessors are forbidden)`,
+      );
+    }
+    const spec = desc.value as OutputShapeField;
+    entries.push(Object.freeze({ key, ...unwrapField(spec) }));
+    snapshot[key] = spec;
+  }
+  return {
+    entries: Object.freeze(entries),
+    frozenFields: Object.freeze(snapshot) as TSpec,
+  };
+}
+
 /**
  * The bare `codecs.jsonb` codec represents a PostgreSQL `jsonb` value whose domain
  * includes JSON `null` (`'null'::jsonb`, distinct from SQL `NULL`).
@@ -134,12 +201,9 @@ function encodeNonNullWire(codec: AnyPgCodec, value: unknown, label: string): un
  * without breaking flat `{ field: codec }` shapes.
  */
 function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
-  fields: TSpec,
+  fields: TSpec & StringKeyedOutputShapeSpec<TSpec>,
 ): PgCodec<OutputValueOf<TSpec>, OutputWireOf<TSpec>> {
-  const entries = Object.entries(fields).map(([key, spec]) => ({
-    key,
-    ...unwrapField(spec),
-  }));
+  const { entries } = extractValidatedShapeSpec(fields, "shape.object");
 
   const toWireObj = (value: OutputValueOf<TSpec>): OutputWireOf<TSpec> => {
     if (!isPlainRecord(value)) {
@@ -283,16 +347,13 @@ export const shape = Object.freeze({
  * codecs up front and deriving lossless `toWire`, `fromWire`, and `decodeRow`).
  */
 export function outputShape<const TSpec extends OutputShapeSpec>(
-  fields: TSpec,
+  fields: TSpec & StringKeyedOutputShapeSpec<TSpec>,
 ): CodecObjectShape<TSpec> {
-  const entries = Object.entries(fields).map(([key, spec]) => ({
-    key,
-    ...unwrapField(spec),
-  }));
+  const { entries, frozenFields } = extractValidatedShapeSpec(fields, "outputShape");
 
   return Object.freeze({
     kind: "codecObjectShape",
-    fields,
+    fields: frozenFields,
 
     toWire(value: OutputValueOf<TSpec>): OutputWireOf<TSpec> {
       const rec = value as Record<string, unknown>;

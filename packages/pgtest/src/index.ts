@@ -36,5 +36,6 @@ export type {
 export {
   assertPgIdentifier,
   cloneTemplateDatabase,
+  isRecoverableCloneMethodError,
   prepareTemplateDatabase,
 } from "./template-db.js";

@@ -345,22 +345,24 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
       expect(afterMig.rows[0]?.sp).not.toBe("app");
       expect(afterMig.rows[0]?.locks).toBe("0");
 
-      // Opus L1: locale-independent `routine === "PreventInTransactionBlock"` triggers retry even on non-English message
+      // Zero-replay pre-execution check: partitioned REINDEX target is detected via pg_class
+      // BEFORE statement 0 regardless of server lc_messages locale (single-pass execution, never replayed).
       let callCount = 0;
-      const deDriver: PgDriver = {
+      const preCheckDriver: PgDriver = {
         async connect(): Promise<PgLeasedConnection> {
           return {
             async query<TRow = Record<string, unknown>>(sql: string): Promise<PgQueryResult<TRow>> {
               if (sql.startsWith("SAVEPOINT ")) {
                 throw Object.assign(new Error("no tx"), { code: "25P01" });
               }
-              callCount += 1;
-              if (callCount === 1) {
-                throw Object.assign(
-                  new Error("REINDEX kann nicht innerhalb eines Transaktionsblocks laufen"),
-                  { code: "25001", routine: "PreventInTransactionBlock" },
-                );
+              if (sql.includes("pg_catalog.to_regclass")) {
+                return {
+                  rows: [{ has_part: "t" } as unknown as TRow],
+                  rowCount: 1,
+                  command: "SELECT",
+                };
               }
+              callCount += 1;
               return { rows: [], rowCount: 0, command: "OK" };
             },
             release() {},
@@ -371,11 +373,11 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
         },
         async close() {},
       };
-      await executeSqlMigrationStep(deDriver, {
-        name: "r19_german_locale_reindex.sql",
+      await executeSqlMigrationStep(preCheckDriver, {
+        name: "r19_locale_independent_part_reindex.sql",
         sql: "SELECT 1; REINDEX TABLE public.part_events;",
       });
-      expect(callCount).toBe(3); // 1 batch attempt + 2 split statements
+      expect(callCount).toBe(2); // 2 split statements executed ONCE (zero retry/replay!)
     } finally {
       await managedDriver.close();
       await rawPool.end().catch(() => {});

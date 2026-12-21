@@ -261,6 +261,27 @@ async function dropDatabaseForce(
 }
 
 const CLONE_FALLBACK_SQLSTATES = new Set(["0A000", "22023", "58P01", "58030"]);
+const CLONE_FALLBACK_ROUTINES = new Set(["copy_file", "copydir", "copy_file_clone"]);
+
+/**
+ * Identifies PostgreSQL 18 `file_copy_method = 'clone'` failures caused by an
+ * unsupported build or filesystem — including Linux `EOPNOTSUPP`/`ENOTSUP` where
+ * PostgreSQL's `errcode_for_file_access()` in `copydir.c` maps the OS error to
+ * `XX000` (`ERRCODE_INTERNAL_ERROR`) — without blindly retrying unrelated `XX000`
+ * server errors.
+ */
+export function isRecoverableCloneMethodError(error: unknown): boolean {
+  if (!isPgDatabaseError(error)) return false;
+  if (CLONE_FALLBACK_SQLSTATES.has(error.code ?? "")) {
+    return true;
+  }
+  if (error.code === "XX000") {
+    if (error.file === "copydir.c") return true;
+    if (error.routine !== undefined && CLONE_FALLBACK_ROUTINES.has(error.routine)) return true;
+    if (/could not clone file/i.test(error.message)) return true;
+  }
+  return false;
+}
 
 function createIdempotentDropper(
   adminUrl: string,
@@ -505,8 +526,21 @@ export async function cloneTemplateDatabase(
           cloneCreated = true;
           fileCopyMethod = "clone";
         } catch (error) {
-          // Fallback to FILE_COPY with copy method if build or filesystem rejects reflinks.
-          if (isPgDatabaseError(error) && CLONE_FALLBACK_SQLSTATES.has(error.code ?? "")) {
+          // Fallback to FILE_COPY with copy method if build or filesystem rejects reflinks
+          // (including Linux EOPNOTSUPP mapped by PG `copydir.c` to `XX000`). Confirm clean
+          // destination state before re-running `CREATE DATABASE` so we never overwrite an
+          // existing database.
+          if (isRecoverableCloneMethodError(error)) {
+            const destCheck = await conn.query<{ readonly exists_flag: string }>(
+              "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1::text)::text AS exists_flag",
+              [safeClone],
+            );
+            if (
+              destCheck.rows[0]?.exists_flag === "t" ||
+              destCheck.rows[0]?.exists_flag === "true"
+            ) {
+              throw error;
+            }
             await conn.query("SET file_copy_method = 'copy'");
             await conn.query(
               `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,

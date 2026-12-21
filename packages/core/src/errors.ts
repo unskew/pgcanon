@@ -6,6 +6,7 @@
  */
 
 const INVARIANT_ERROR_BRAND = Symbol.for("pgcanon/invariant-error");
+const COMMIT_UNKNOWN_ERROR_BRAND = Symbol.for("pgcanon/commit-unknown-error");
 
 export interface PgDatabaseError extends Error {
   readonly code?: string;
@@ -16,6 +17,7 @@ export interface PgDatabaseError extends Error {
   readonly table?: string;
   readonly column?: string;
   readonly constraint?: string;
+  readonly file?: string;
   readonly routine?: string;
 }
 
@@ -40,6 +42,43 @@ export function isPgCanonInvariantError(value: unknown): value is PgCanonInvaria
     value !== null &&
     INVARIANT_ERROR_BRAND in value &&
     (value as Record<symbol, unknown>)[INVARIANT_ERROR_BRAND] === true
+  );
+}
+
+/**
+ * Thrown by operation-owned executors (such as queue claim/completion APIs) when
+ * `COMMIT` was already dispatched over the wire and PostgreSQL neither confirmed
+ * `"COMMIT"` nor returned a definitive server-side abort/rollback. Callers MUST
+ * treat the durable transaction outcome as unknown (never assuming rollback).
+ */
+export class PgCanonCommitUnknownError extends PgCanonInvariantError {
+  readonly [COMMIT_UNKNOWN_ERROR_BRAND] = true;
+  readonly operation: string;
+  readonly phase = "commit" as const;
+  readonly commandTag?: string | undefined;
+
+  constructor(
+    operation: string,
+    message: string,
+    options?: { readonly cause?: unknown; readonly commandTag?: string | undefined },
+  ) {
+    super("PGCANON_COMMIT_UNKNOWN", message, {
+      ...(options?.cause !== undefined ? { cause: options.cause } : {}),
+    });
+    this.name = "PgCanonCommitUnknownError";
+    this.operation = operation;
+    if (options?.commandTag !== undefined) {
+      this.commandTag = options.commandTag;
+    }
+  }
+}
+
+export function isPgCanonCommitUnknownError(value: unknown): value is PgCanonCommitUnknownError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    COMMIT_UNKNOWN_ERROR_BRAND in value &&
+    (value as Record<symbol, unknown>)[COMMIT_UNKNOWN_ERROR_BRAND] === true
   );
 }
 

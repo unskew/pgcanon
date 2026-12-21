@@ -139,16 +139,28 @@ const manifests = PUBLISHABLE_PACKAGES.map((pkg) => ({
 
 // Verify EVERY non-publishable workspace package across packages/*, examples/*,
 // and rosetta/* remains strictly private (zero hardcoded omission drift).
+const privatePackageNames = new Set();
 for (const dir of enumeratePrivateWorkspaceDirs()) {
   const manifest = readManifest(dir);
   if (manifest.data.private !== true) {
     console.error(`Error: ${dir}/package.json must keep "private": true.`);
     process.exit(1);
   }
+  if (typeof manifest.data.name === "string" && manifest.data.name.length > 0) {
+    privatePackageNames.add(manifest.data.name);
+  }
 }
 
-// Verify every publishable package is explicitly public in BOTH --check and bump paths.
+// Verify every publishable package matches its expected name, is explicitly public,
+// and has zero runtime/peer/optional dependencies on private workspace packages.
+const PUBLISHABLE_NAME_SET = new Set(PUBLISHABLE_PACKAGES.map((p) => p.name));
 for (const m of manifests) {
+  if (m.data.name !== m.name) {
+    console.error(
+      `Error: ${m.dir}/package.json declares name ${JSON.stringify(m.data.name)} (expected ${JSON.stringify(m.name)}).`,
+    );
+    process.exit(1);
+  }
   if (m.data.private === true) {
     console.error(`Error: publishable package ${m.name} still has "private": true.`);
     process.exit(1);
@@ -156,6 +168,22 @@ for (const m of manifests) {
   if (m.data.publishConfig?.access !== "public") {
     console.error(`Error: publishable package ${m.name} must set publishConfig.access = "public".`);
     process.exit(1);
+  }
+  for (const field of ["dependencies", "peerDependencies", "optionalDependencies"]) {
+    const deps = m.data[field];
+    if (deps && typeof deps === "object") {
+      for (const depName of Object.keys(deps)) {
+        if (
+          privatePackageNames.has(depName) ||
+          (depName.startsWith("@pgcanon/") && !PUBLISHABLE_NAME_SET.has(depName))
+        ) {
+          console.error(
+            `Error: publishable package ${m.name} lists private/unpublishable package "${depName}" in ${field}.`,
+          );
+          process.exit(1);
+        }
+      }
+    }
   }
 }
 
@@ -180,7 +208,10 @@ if (!existsSync(changelogPath)) {
   process.exit(1);
 }
 const changelogText = readFileSync(changelogPath, "utf8");
-const headingRe = new RegExp(`^## \\[${escapeRegExp(releaseVersion)}\\](?:\\s+-\\s+\\d{4}-\\d{2}-\\d{2})?\\s*$`, "m");
+const headingRe = new RegExp(
+  `^## \\[${escapeRegExp(releaseVersion)}\\]\\s+-\\s+\\d{4}-\\d{2}-\\d{2}\\s*$`,
+  "m",
+);
 if (!headingRe.test(changelogText)) {
   console.error(
     `Error: CHANGELOG.md does not contain a "## [${releaseVersion}] - YYYY-MM-DD" release heading.`,
