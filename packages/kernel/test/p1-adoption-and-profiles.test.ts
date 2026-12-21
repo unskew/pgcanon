@@ -14,7 +14,7 @@
  *   isolated ephemeral PG 18 cluster so role mutations never affect parallel suites.
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -30,9 +30,11 @@ import {
   type PgClusterHandle,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
+  verifyPg18Server,
 } from "@pgcanon/pgtest";
 import {
   emitKernelBootstrapSql,
+  emitTenantEntrySql,
   loadSqlMigrationsFromDir,
   verifyKernelRuntimeContract,
 } from "@pgcanon/verify";
@@ -152,14 +154,17 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
     await mkdir(migDir, { recursive: true });
 
     try {
-      // CLI --version / -v
+      // CLI --version / -v (derived dynamically from @pgcanon/verify package.json so lockstep bumps stay green)
+      const verifyPkg = JSON.parse(
+        await readFile(resolve("packages/verify/package.json"), "utf8"),
+      ) as { readonly version: string };
       const v1 = await execVerifyCli(["--version"]);
       expect(v1.code).toBe(0);
       expect(v1.stderr).toBe("");
-      expect(v1.stdout.trim()).toBe("@pgcanon/verify 0.1.0");
+      expect(v1.stdout.trim()).toBe(`@pgcanon/verify ${verifyPkg.version}`);
       const v2 = await execVerifyCli(["-v"]);
       expect(v2.code).toBe(0);
-      expect(v2.stdout.trim()).toBe("@pgcanon/verify 0.1.0");
+      expect(v2.stdout.trim()).toBe(`@pgcanon/verify ${verifyPkg.version}`);
 
       // Migration 0001: Drizzle Kit style with `--> statement-breakpoint` + CREATE INDEX CONCURRENTLY
       await writeFile(
@@ -260,17 +265,29 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
   });
 
   it("verifies managed-host bootstrap profiles (self-hosted, AWS RDS app-schema, Cloud SQL/Neon/Supabase IaC, and migrator NOBYPASSRLS) end-to-end on isolated PG 18.7", async () => {
-    // Boot a dedicated isolated ephemeral PG 18 cluster so altering cluster-wide roles
-    // (unpinning role GUCs, search_owner/migrator NOBYPASSRLS) never interferes with parallel tests.
-    const prevExternal = process.env["PGCANON_TEST_ADMIN_URL"];
-    delete process.env["PGCANON_TEST_ADMIN_URL"];
-    let cluster: PgClusterHandle | undefined;
-    const clusterPromise = ensurePg18Cluster();
-    if (prevExternal !== undefined) {
-      process.env["PGCANON_TEST_ADMIN_URL"] = prevExternal;
+    // Use dedicated PGCANON_PROFILE_TEST_ADMIN_URL when supplied (e.g. Docker Compose isolated service),
+    // otherwise boot an isolated ephemeral local PG 18 cluster so altering cluster-wide roles never
+    // interferes with parallel test suites.
+    let cluster: PgClusterHandle;
+    const profileExternalUrl = process.env["PGCANON_PROFILE_TEST_ADMIN_URL"];
+    if (profileExternalUrl !== undefined && profileExternalUrl.trim() !== "") {
+      const info = await verifyPg18Server(profileExternalUrl);
+      cluster = {
+        adminUrl: profileExternalUrl,
+        serverVersion: info.serverVersion,
+        serverVersionNum: info.serverVersionNum,
+        managed: false,
+        async stop() {},
+      };
+    } else {
+      const prevExternal = process.env["PGCANON_TEST_ADMIN_URL"];
+      delete process.env["PGCANON_TEST_ADMIN_URL"];
+      const clusterPromise = ensurePg18Cluster();
+      if (prevExternal !== undefined) {
+        process.env["PGCANON_TEST_ADMIN_URL"] = prevExternal;
+      }
+      cluster = await clusterPromise;
     }
-
-    cluster = await clusterPromise;
     const tmpRoot = await mkdtemp(join(tmpdir(), "pgc-p1-profiles-"));
     try {
       const admin = createPgDriver({ connectionString: cluster.adminUrl, max: 1 });
@@ -487,6 +504,85 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             await liveDrv.close();
             await live.drop();
             await tpl.drop();
+          }
+        }
+
+        // Profile 5 (Astra H7): Genuine NON-SUPERUSER managed-host admin executing full bootstrap +
+        // emitTenantEntrySql (first run AND idempotent re-run!) with transient schema CREATE grant/revoke.
+        {
+          await admin.query(`
+            DO $$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'managed_admin') THEN
+                CREATE ROLE managed_admin LOGIN NOSUPERUSER CREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'managed_admin_pw';
+              END IF;
+            END $$;
+            GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO managed_admin WITH ADMIN OPTION;
+          `);
+          await admin.query(`CREATE DATABASE pgc_prof_nonsuper OWNER managed_admin`);
+          const managedAdminUrl = rewritePgConnectionString(cluster.adminUrl, {
+            database: "pgc_prof_nonsuper",
+            user: "managed_admin",
+            password: "managed_admin_pw",
+          });
+          const nonSuperDrv = createPgDriver({ connectionString: managedAdminUrl, max: 1 });
+          try {
+            const bootSql = emitKernelBootstrapSql({
+              tableSchema: "app",
+              managePublicSchema: false,
+              createRoles: false,
+              pinRoleSettings: false,
+              allowSearchOwnerBypassRls: false,
+            });
+            // Run 1: fresh database under NOSUPERUSER managed_admin (must succeed on ALTER TABLE/FUNCTION OWNER TO!)
+            await nonSuperDrv.execScript?.(bootSql);
+            // Run 2: idempotent re-run under NOSUPERUSER managed_admin (exercises replaceOwnedFunctionSql non-super path!)
+            await nonSuperDrv.execScript?.(bootSql);
+
+            await nonSuperDrv.execScript?.(`
+              SET ROLE migrator;
+              CREATE TABLE app.tenants (id uuid PRIMARY KEY);
+              CREATE TABLE app.users (id uuid PRIMARY KEY);
+              CREATE TABLE app.tenant_members (
+                tenant_id uuid NOT NULL REFERENCES app.tenants(id),
+                user_id uuid NOT NULL REFERENCES app.users(id),
+                role text NOT NULL,
+                PRIMARY KEY (tenant_id, user_id)
+              );
+              RESET ROLE;
+            `);
+            const tenantEntrySql = emitTenantEntrySql({
+              tenantsTable: "app.tenants",
+              usersTable: "app.users",
+              membersTable: "app.tenant_members",
+            });
+            await nonSuperDrv.execScript?.(tenantEntrySql);
+            // Re-run tenantEntrySql idempotently as NOSUPERUSER too!
+            await nonSuperDrv.execScript?.(tenantEntrySql);
+
+            // Verify contract passes AND zero definer roles retain CREATE on schema app!
+            const contract = await verifyKernelRuntimeContract(nonSuperDrv, {
+              tableSchema: "app",
+              pinRoleSettings: false,
+              allowSearchOwnerBypassRls: false,
+              allowMigratorBypassRls: false,
+            });
+            expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);
+            const createCheck = await nonSuperDrv.query<{
+              readonly role: string;
+              readonly has_create: string;
+            }>(
+              `SELECT r AS role, pg_catalog.has_schema_privilege(r, 'app', 'CREATE')::text AS has_create
+                 FROM unnest(ARRAY['invariant_owner', 'audit_writer', 'retention_owner', 'app_web', 'app_worker']) AS r`,
+            );
+            for (const row of createCheck.rows) {
+              expect(row.has_create, `Role ${row.role} must not retain CREATE on schema app`).toBe(
+                "false",
+              );
+            }
+          } finally {
+            await nonSuperDrv.close();
+            await admin.query("DROP DATABASE IF EXISTS pgc_prof_nonsuper WITH (FORCE)");
           }
         }
 

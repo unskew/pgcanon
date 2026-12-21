@@ -111,7 +111,7 @@ const demoOverlay = defineOverlay({
       },
     },
     job_outbox: {
-      scope: { kind: "sink" },
+      scope: { kind: "sink", tenantKey: "tenant_id" },
       lifecycle: {
         kind: "queue",
         mode: "standard",
@@ -282,8 +282,11 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
       expect(cliErr).toBe("");
       expect(code).toBe(0);
       expect(cliOut).toContain('ALTER TABLE "public"."items" FORCE ROW LEVEL SECURITY;');
+      expect(cliOut).toContain("BEGIN;");
+      expect(cliOut).toContain("COMMIT;");
       expect(cliOut).toContain("BEFORE UPDATE OR DELETE ON");
       expect(cliOut).toContain("BEFORE TRUNCATE ON");
+      expect(cliOut).not.toContain("SET LOCAL ROLE ");
       expect(cliOut).not.toContain("SET ROLE ");
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });

@@ -413,6 +413,7 @@ void [
       const scopeDir = join(unpackedConsumerDir, "node_modules/@pgcanon");
       await mkdir(scopeDir, { recursive: true });
 
+      const packedTgzByPkg = new Map<string, string>();
       for (const pkg of ["core", "tx", "verify", "pgtest"] as const) {
         const pkgDir = resolve(PACKAGES_DIR, pkg);
         const { stdout: packOut } = await execFile(
@@ -426,6 +427,7 @@ void [
           .map((l) => l.trim())
           .find((l) => l.endsWith(".tgz"));
         expect(tgzPath, `pnpm pack for @pgcanon/${pkg} must produce a .tgz`).toBeTruthy();
+        packedTgzByPkg.set(`@pgcanon/${pkg}`, `file:${tgzPath as string}`);
 
         const { stdout: tarList } = await execFile("tar", ["-tzf", tgzPath as string]);
         const entries = tarList
@@ -479,9 +481,14 @@ void [
           readonly exports?: Record<string, unknown>;
           readonly dependencies?: Record<string, string>;
         };
+        const sourceManifest = JSON.parse(
+          await readFile(resolve(REPO_ROOT, "packages", pkg, "package.json"), "utf8"),
+        ) as { readonly version: string };
+        expect(packedManifest.version).toBe(sourceManifest.version);
         expect(packedManifest.private).not.toBe(true);
         expect(packedManifest.license).toBe("MIT");
         expect(packedManifest.engines?.node).toBe(">=22.12.0");
+        expect(packedManifest.exports?.["./package.json"]).toBe("./package.json");
         expect(JSON.stringify(packedManifest.exports)).not.toContain("pgcanon-source");
         for (const [depName, depRange] of Object.entries(packedManifest.dependencies ?? {})) {
           expect(
@@ -490,6 +497,18 @@ void [
           ).toBe(false);
           if (depName === "@pgcanon/core") {
             expect(depRange).toBe(`^${packedManifest.version}`);
+          }
+        }
+
+        // Assert zero dangling //# sourceMappingURL= references in any shipped dist/*.js or dist/*.d.ts file.
+        for (const entry of entries) {
+          if (entry.endsWith(".js") || entry.endsWith(".d.ts")) {
+            const rel = entry.replace(/^package\//, "");
+            const content = await readFile(join(dest, rel), "utf8");
+            expect(
+              content.includes("sourceMappingURL="),
+              `${pkg}/${rel} must not contain dangling sourceMappingURL comment`,
+            ).toBe(false);
           }
         }
       }
@@ -628,6 +647,22 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       const _bal: bigint | undefined = walletLock.rows[0]?.balance;
       const _memo: string | null | undefined = walletLock.rows[0]?.memo;
       void [_bal, _memo];
+      // Astra H4: excess keyCodecs omitted from keys must NOT infer absent fields as required numbers!
+      const [excessLock] = await runner.acquireLocks(tx, [
+        {
+          kind: "rows",
+          table: "wallets",
+          keys: [{ id: fromId }],
+          keyCodecs: { id: codecs.uuid, n: codecs.integer },
+        },
+      ]);
+      const _lockedId: string | undefined = excessLock.rows[0]?.id;
+      void _lockedId;
+      if (excessLock.rows[0] !== undefined) {
+        // @ts-expect-error — n was not in keys so it must NOT be inferred as number!
+        const _badExcess: number = excessLock.rows[0].n;
+        void _badExcess;
+      }
       const client: pg.PoolClient = tx.pgClient;
       const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
       return rows.rows.length;
@@ -640,6 +675,19 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
     leaseSeconds: 30,
     selectColumns: ["tenant_id", "id", "attempts", "delivered_at"],
   });
+  // Astra H4: dynamic non-tuple selectColumns array MUST infer Partial row (not required attempts)!
+  const dynamicCols: ("id" | "attempts")[] = ["id"];
+  const dynBatch = await runner.claimQueueBatch(q1, {
+    scope: workerScope,
+    limit: 5,
+    leaseSeconds: 30,
+    selectColumns: dynamicCols,
+  });
+  if (dynBatch.items[0] !== undefined) {
+    // @ts-expect-error — dynamic array selectColumns yields Partial row; attempts may be undefined!
+    const _badDyn: number = dynBatch.items[0].attempts;
+    void _badDyn;
+  }
   for (const item of batch.items) {
     const _delivered: string | null = item.delivered_at;
     void _delivered;
@@ -770,15 +818,94 @@ void runDrizzle;
       }
 
       // Execute unpacked ESM packages + unpacked CLI bin directly under Node.
+      const verifyPkgJson = JSON.parse(
+        await readFile(resolve(REPO_ROOT, "packages/verify/package.json"), "utf8"),
+      ) as { readonly version: string };
       const unpackedBin = join(scopeDir, "verify/dist/bin.js");
       await access(unpackedBin, fsConstants.X_OK);
       const binOut = await execFile(unpackedBin, ["--help"]);
       expect(binOut.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
       expect(binOut.stdout).not.toContain("@pgcanon/kernel");
       const versionOut = await execFile(unpackedBin, ["--version"]);
-      expect(versionOut.stdout.trim()).toBe("@pgcanon/verify 0.1.0");
+      expect(versionOut.stdout.trim()).toBe(`@pgcanon/verify ${verifyPkgJson.version}`);
       const stubsHelpOut = await execFile(unpackedBin, ["stubs", "--help"]);
       expect(stubsHelpOut.stdout).toContain("Usage: pgcanon stubs --overlay <path>");
+
+      // Independent clean package-manager install from local .tgz tarballs (zero manual node_modules symlinks):
+      // verifies real pnpm dependency deduplication, single @pgcanon/core WeakSet identity, and CLI execution.
+      const pmInstallDir = await mkdtemp(join(tmpdir(), "pgcanon-pnpm-tarball-install-"));
+      try {
+        const tgzByPkg = Object.fromEntries(packedTgzByPkg.entries());
+        const pgVer = (
+          JSON.parse(
+            await readFile(
+              resolve(REPO_ROOT, "packages/core/node_modules/pg/package.json"),
+              "utf8",
+            ),
+          ) as { readonly version: string }
+        ).version;
+        await writeFile(
+          join(pmInstallDir, "package.json"),
+          JSON.stringify(
+            {
+              name: "clean-tarball-consumer",
+              private: true,
+              type: "module",
+              dependencies: {
+                ...tgzByPkg,
+                pg: pgVer,
+              },
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        );
+        await writeFile(
+          join(pmInstallDir, "pnpm-workspace.yaml"),
+          `overrides:\n  "@pgcanon/core": ${JSON.stringify(tgzByPkg["@pgcanon/core"])}\n`,
+          "utf8",
+        );
+        await execFile(
+          "pnpm",
+          ["install", "--offline", "--ignore-scripts", "--no-lockfile", "--prefer-offline"],
+          { cwd: pmInstallDir },
+        );
+        const pmRun = await execFile(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            [
+              `import assert from "node:assert/strict";`,
+              `import { createRequire } from "node:module";`,
+              `const core = await import("@pgcanon/core");`,
+              `const tx = await import("@pgcanon/tx");`,
+              `const verify = await import("@pgcanon/verify");`,
+              `const verifyCli = await import("@pgcanon/verify/cli");`,
+              `const pgtest = await import("@pgcanon/pgtest");`,
+              `const req = createRequire(import.meta.url);`,
+              `assert.equal(req("@pgcanon/core/package.json").version, ${JSON.stringify(verifyPkgJson.version)});`,
+              `const s = core.asTenant("01960000-0000-7000-8000-000000000010", "01960000-0000-7000-8000-000000000001");`,
+              `assert.equal(tx.isValidScope(s), true);`,
+              `assert.equal(typeof verify.emitOverlayPolicyStubs, "function");`,
+              `assert.equal(typeof verifyCli.runCli, "function");`,
+              `assert.equal(typeof pgtest.prepareTemplateDatabase, "function");`,
+              `console.log("PNPM_TARBALL_INSTALL_OK");`,
+            ].join("\n"),
+          ],
+          { cwd: pmInstallDir },
+        );
+        expect(pmRun.stdout).toContain("PNPM_TARBALL_INSTALL_OK");
+        const pmBinOut = await execFile(
+          join(pmInstallDir, "node_modules/.bin/pgcanon"),
+          ["--version"],
+          { cwd: pmInstallDir },
+        );
+        expect(pmBinOut.stdout.trim()).toBe(`@pgcanon/verify ${verifyPkgJson.version}`);
+      } finally {
+        await rm(pmInstallDir, { recursive: true, force: true });
+      }
 
       const esmOut = await execFile(
         process.execPath,

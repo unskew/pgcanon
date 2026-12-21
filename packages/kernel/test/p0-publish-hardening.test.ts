@@ -518,7 +518,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
             if (sql === "COMMIT") return { rows: [], rowCount: null, command: "COMMIT" } as never;
             if (sql === "ROLLBACK")
               return { rows: [], rowCount: null, command: "ROLLBACK" } as never;
-            if (sql.includes("UPDATE public.tile_dirty\n")) {
+            if (sql.includes('UPDATE "public"."tile_dirty"\n')) {
               return {
                 rows: [{ status_after: "done", rev_after: "1" }],
                 rowCount: 1,
@@ -540,7 +540,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       limit: 5,
       leaseSeconds: 30,
     });
-    expect(executedSql.some((s) => s.includes("lease_epoch = lease_epoch + 1"))).toBe(true);
+    expect(executedSql.some((s) => s.includes('"lease_epoch" = "lease_epoch" + 1'))).toBe(true);
 
     await expectInvariantCode(
       () =>
@@ -564,8 +564,8 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       executedSql.find(
         (s) => s.includes("queue.complete_coalescing.tile_dirty") && s.includes("UPDATE "),
       ) ?? "";
-    expect(completeSql).toContain("lease_epoch = $");
-    expect(completeSql).not.toContain("lease_epoch = 0");
+    expect(completeSql).toContain('"lease_epoch" = $');
+    expect(completeSql).not.toContain('"lease_epoch" = 0');
 
     // H8: compileOverlayLock appends remaining keyCols to orderBy for total ordering.
     const compiledTotal = compileOverlayLock({

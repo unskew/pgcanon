@@ -96,6 +96,7 @@ const QUEUES_MIGRATION_SQL = [
   "  rx integer NOT NULL,",
   "  ry integer NOT NULL,",
   "  dirty_rev bigint NOT NULL DEFAULT 1,",
+  "  lease_epoch bigint NOT NULL DEFAULT 0,",
   "  status text NOT NULL DEFAULT 'pending'",
   "    CONSTRAINT tile_dirty_outbox_status_check CHECK (status IN ('pending', 'processing', 'done')),",
   "  attempts integer NOT NULL DEFAULT 0,",
@@ -109,7 +110,7 @@ const QUEUES_MIGRATION_SQL = [
   "ALTER TABLE jobs.tile_dirty_outbox FORCE ROW LEVEL SECURITY;",
   "REVOKE ALL ON jobs.tile_dirty_outbox FROM PUBLIC;",
   "GRANT SELECT ON jobs.tile_dirty_outbox TO app_worker;",
-  "GRANT UPDATE (status, attempts, available_at, updated_at) ON jobs.tile_dirty_outbox TO app_worker;",
+  "GRANT UPDATE (status, attempts, lease_epoch, available_at, updated_at) ON jobs.tile_dirty_outbox TO app_worker;",
   "CREATE POLICY tile_dirty_outbox_worker_ceiling ON jobs.tile_dirty_outbox",
   "  AS RESTRICTIVE FOR ALL TO app_worker",
   "  USING ((SELECT app.scope_kind()) = 'worker')",
@@ -156,7 +157,7 @@ const queueOverlay = defineOverlay({
         revColumn: "dirty_rev",
         retentionDays: 30,
         ageColumn: "created_at",
-        mutableDeliveryColumns: ["status", "attempts", "available_at", "updated_at"],
+        mutableDeliveryColumns: ["status", "attempts", "lease_epoch", "available_at", "updated_at"],
         pruneFunction: "app.prune_tile_dirty_outbox",
       },
     },
@@ -172,7 +173,7 @@ const queueOverlay = defineOverlay({
         mode: "coalescing",
         retentionDays: 30,
         ageColumn: "created_at",
-        mutableDeliveryColumns: ["status", "attempts", "available_at", "updated_at"],
+        mutableDeliveryColumns: ["status", "attempts", "lease_epoch", "available_at", "updated_at"],
         pruneFunction: "app.prune_broken_coalescing",
       },
     },
@@ -195,6 +196,7 @@ const tileQueueColumns = {
   rx: codecs.integer,
   ry: codecs.integer,
   dirty_rev: codecs.bigint,
+  lease_epoch: codecs.bigint,
   status: codecs.text,
   attempts: codecs.integer,
   available_at: codecs.timestamptz,
@@ -705,7 +707,7 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       scope,
       key: { rx: 0, ry: 0 },
       claimedRev: 1n,
-      expectedAttempts: 1,
+      expectedLeaseEpoch: 1n,
     });
     expect(requeued).toMatchObject({
       found: true,
@@ -714,12 +716,12 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       requeued: true,
     });
 
-    // Clean completion on (1, 0) marks done and resets attempts = 0.
+    // Clean completion on (1, 0) marks done and resets attempts = 0 while preserving monotonic lease_epoch = 1.
     const cleanDone = await completeCoalescingItem(worker, tileQueueOverlay, {
       scope,
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
-      expectedAttempts: 1,
+      expectedLeaseEpoch: 1n,
     });
     expect(cleanDone).toMatchObject({
       found: true,
@@ -728,7 +730,8 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       requeued: false,
     });
 
-    // Re-dirty, claim with maxAttempts: 2, and complete (1, 0) 3 times past maxAttempts.
+    // Re-dirty, claim with maxAttempts: 2, and complete (1, 0) 3 times past maxAttempts,
+    // verifying a delayed completion from an earlier cycle (epoch 1) cannot clobber a later cycle!
     for (let cycle = 1; cycle <= 3; cycle += 1) {
       await admin.query(
         `UPDATE jobs.tile_dirty_outbox
@@ -748,12 +751,24 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       expect(tile).toBeDefined();
       expect(tile?.["attempts"]).toBe(1);
       const claimedRev = tile?.["dirty_rev"] as bigint;
+      const claimedEpoch = tile?.["lease_epoch"] as bigint;
+      expect(claimedEpoch).toBe(BigInt(cycle + 1));
+
+      // Delayed ABA completion carrying earlier cycle's lease_epoch = 1n + attempts = 1 MUST fail!
+      const staleAba = await completeCoalescingItem(worker, tileQueueOverlay, {
+        scope,
+        key: { rx: 1, ry: 0 },
+        claimedRev,
+        expectedLeaseEpoch: 1n,
+        expectedAttempts: 1,
+      });
+      expect(staleAba).toMatchObject({ found: false, requeued: false });
 
       const done = await completeCoalescingItem(worker, tileQueueOverlay, {
         scope,
         key: { rx: 1, ry: 0 },
         claimedRev,
-        expectedAttempts: 1,
+        expectedLeaseEpoch: claimedEpoch,
       });
       expect(done).toMatchObject({ found: true, statusAfter: "done", requeued: false });
 

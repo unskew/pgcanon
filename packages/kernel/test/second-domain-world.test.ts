@@ -160,13 +160,14 @@ const worldTables = {
       revColumn: "dirty_rev",
       retentionDays: 30,
       ageColumn: "created_at",
-      mutableDeliveryColumns: ["status", "attempts", "available_at", "updated_at"],
+      mutableDeliveryColumns: ["status", "attempts", "lease_epoch", "available_at", "updated_at"],
       pruneFunction: "app.prune_region_dirty_outbox",
     },
     columns: {
       rx: col.integer(),
       ry: col.integer(),
       dirty_rev: col.bigint().default(),
+      lease_epoch: col.bigint().default(),
       status: col.enum("pending", "processing", "done").default(),
       attempts: col.integer().default(),
       available_at: col.timestamptz().default(),
@@ -175,7 +176,10 @@ const worldTables = {
     },
     primaryKey: ["rx", "ry"],
     grants: {
-      app_worker: { select: true, update: ["status", "attempts", "available_at", "updated_at"] },
+      app_worker: {
+        select: true,
+        update: ["status", "attempts", "lease_epoch", "available_at", "updated_at"],
+      },
       retention_owner: { select: true, delete: true },
     },
     foreignKeys: [
@@ -873,6 +877,7 @@ const WORLD_MIGRATION_SQL = [
   "  rx integer NOT NULL,",
   "  ry integer NOT NULL,",
   "  dirty_rev bigint NOT NULL DEFAULT 1,",
+  "  lease_epoch bigint NOT NULL DEFAULT 0,",
   "  status text NOT NULL DEFAULT 'pending'",
   "    CONSTRAINT region_dirty_outbox_status_check CHECK (status IN ('pending', 'processing', 'done')),",
   "  attempts integer NOT NULL DEFAULT 0,",
@@ -1391,7 +1396,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       "UPDATE public.region_dirty_outbox SET dirty_rev = dirty_rev + 1 WHERE rx = 0 AND ry = 0",
     );
 
-    // Omitting expectedAttempts on a coalescing queue with `attempts` fails closed.
+    // Omitting expectedLeaseEpoch on a coalescing queue with `lease_epoch` fails closed.
     await expect(
       completeCoalescingItem(worker, worldGraph, {
         table: "region_dirty_outbox",
@@ -1408,7 +1413,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       scope: asSystem("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 1n,
-      expectedAttempts: 1,
+      expectedLeaseEpoch: 1n,
     });
     expect(requeued).toMatchObject({
       found: true,
@@ -1422,7 +1427,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       scope: asSystem("tile-worker"),
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
-      expectedAttempts: 1,
+      expectedLeaseEpoch: 1n,
     });
     expect(completed).toMatchObject({
       found: true,
@@ -1431,7 +1436,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       requeued: false,
     });
 
-    // Simulate expired processing lease on (0, 0); next claimQueueBatch reclaims it with attempts = 2.
+    // Simulate expired processing lease on (0, 0); next claimQueueBatch reclaims it with lease_epoch = 2, attempts = 2.
     await admin.query(
       `UPDATE public.region_dirty_outbox
           SET status = 'processing', available_at = pg_catalog.now() - interval '5 seconds'
@@ -1444,15 +1449,21 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       leaseSeconds: 60,
     });
     expect(reclaimed.items).toHaveLength(1);
-    expect(reclaimed.items[0]).toMatchObject({ rx: 0, ry: 0, attempts: 2, dirty_rev: 2n });
+    expect(reclaimed.items[0]).toMatchObject({
+      rx: 0,
+      ry: 0,
+      attempts: 2,
+      lease_epoch: 2n,
+      dirty_rev: 2n,
+    });
 
-    // Stale expired worker (attempts = 1) cannot clobber active worker's processing lease (attempts = 2)!
+    // Stale expired worker (lease_epoch = 1) cannot clobber active worker's processing lease (lease_epoch = 2)!
     const staleClobber = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
       scope: asSystem("stale-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
-      expectedAttempts: 1,
+      expectedLeaseEpoch: 1n,
     });
     expect(staleClobber).toMatchObject({ found: false, requeued: false });
 
@@ -1464,13 +1475,13 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     );
     expect(stillProcessing.rows[0]).toEqual({ status: "processing", attempts: "2" });
 
-    // Active worker (attempts = 2) completes cleanly, and a subsequent duplicate completion finds 0 rows.
+    // Active worker (lease_epoch = 2) completes cleanly, and a subsequent duplicate completion finds 0 rows.
     const activeDone = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
       scope: asSystem("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
-      expectedAttempts: 2,
+      expectedLeaseEpoch: 2n,
     });
     expect(activeDone).toMatchObject({
       found: true,
@@ -1484,7 +1495,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       scope: asSystem("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
-      expectedAttempts: 2,
+      expectedLeaseEpoch: 2n,
     });
     expect(duplicateDone).toMatchObject({ found: false, requeued: false });
   });
@@ -1498,7 +1509,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
         scope: workerScope,
         key: { rx: 0, ry: 0 },
         outcome: "delivered",
-        expectedAttempts: 1,
+        expectedLeaseEpoch: 1n,
       }),
     ).rejects.toSatisfy(
       (err: unknown) =>
@@ -1531,13 +1542,14 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       const item = claimed.items[0];
       expect(item?.["attempts"]).toBe(1);
       const claimedRev = item?.["dirty_rev"] as bigint;
+      const claimedEpoch = item?.["lease_epoch"] as bigint;
 
       const done = await completeCoalescingItem(worker, worldGraph, {
         table: "region_dirty_outbox",
         scope: workerScope,
         key: { rx: 0, ry: 0 },
         claimedRev,
-        expectedAttempts: 1,
+        expectedLeaseEpoch: claimedEpoch,
       });
       expect(done).toMatchObject({ found: true, statusAfter: "done", requeued: false });
 
