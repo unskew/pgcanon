@@ -76,6 +76,8 @@ await withScope(
   },
 );
 
+// Bare `asSystem(actor)` targets `sink`/`system`-classified cross-tenant queues;
+// for `tenant`-classified queues, use `asSystem("outbox-worker").forTenant(tenantId, reason)`.
 const workerScope = asSystem("outbox-worker");
 const { items } = await claimQueueBatch(workerDriver, outbox, {
   scope: workerScope,

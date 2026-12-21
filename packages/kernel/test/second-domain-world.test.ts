@@ -1436,7 +1436,8 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       requeued: false,
     });
 
-    // Simulate expired processing lease on (0, 0); next claimQueueBatch reclaims it with lease_epoch = 2, attempts = 2.
+    // Simulate expired processing lease on (0, 0); rev-mismatch requeue reset attempts to 0 for rev 2,
+    // so reclaiming increments attempts to 1 while advancing monotonic lease_epoch to 2.
     await admin.query(
       `UPDATE public.region_dirty_outbox
           SET status = 'processing', available_at = pg_catalog.now() - interval '5 seconds'
@@ -1452,7 +1453,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     expect(reclaimed.items[0]).toMatchObject({
       rx: 0,
       ry: 0,
-      attempts: 2,
+      attempts: 1,
       lease_epoch: 2n,
       dirty_rev: 2n,
     });
@@ -1473,7 +1474,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     }>(
       `SELECT status, attempts::text AS attempts FROM public.region_dirty_outbox WHERE rx = 0 AND ry = 0`,
     );
-    expect(stillProcessing.rows[0]).toEqual({ status: "processing", attempts: "2" });
+    expect(stillProcessing.rows[0]).toEqual({ status: "processing", attempts: "1" });
 
     // Active worker (lease_epoch = 2) completes cleanly, and a subsequent duplicate completion finds 0 rows.
     const activeDone = await completeCoalescingItem(worker, worldGraph, {

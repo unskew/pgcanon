@@ -165,18 +165,6 @@ const queueOverlay = defineOverlay({
       scope: { kind: "world", readPolicy: "public" },
       lifecycle: { kind: "mutable" },
     },
-    broken_coalescing: {
-      scope: { kind: "world", readPolicy: "custom" },
-      lifecycle: {
-        kind: "queue",
-        claimable: true,
-        mode: "coalescing",
-        retentionDays: 30,
-        ageColumn: "created_at",
-        mutableDeliveryColumns: ["status", "attempts", "lease_epoch", "available_at", "updated_at"],
-        pruneFunction: "app.prune_broken_coalescing",
-      },
-    },
   },
 });
 
@@ -362,9 +350,24 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_QUEUE_TABLE" }));
 
     expect(() =>
-      queueFromOverlay(queueOverlay, "broken_coalescing", {
-        primaryKey: ["id"],
-        columns: { id: codecs.uuid },
+      defineOverlay({
+        tables: {
+          broken_coalescing: {
+            scope: { kind: "world", readPolicy: "custom" },
+            lifecycle: {
+              kind: "queue",
+              claimable: true,
+              mode: "coalescing",
+            } as never,
+          },
+        },
+      }),
+    ).toThrowError(expect.objectContaining({ code: "PGCANON_OVERLAY_INVALID_LIFECYCLE" }));
+
+    expect(() =>
+      queueFromOverlay(queueOverlay, "jobs.tile_dirty_outbox", {
+        primaryKey: ["rx"],
+        columns: { rx: codecs.integer },
       }),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_COALESCING_QUEUE" }));
   });

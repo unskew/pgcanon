@@ -688,6 +688,19 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
     const _badDyn: number = dynBatch.items[0].attempts;
     void _badDyn;
   }
+  // Astra M-08: union-valued fixed-length tuple [unionKey] as const MUST infer Partial (not required attempts)!
+  const runtimeKey = ("id" as "id" | "attempts");
+  const unionTupleBatch = await runner.claimQueueBatch(q1, {
+    scope: workerScope,
+    limit: 5,
+    leaseSeconds: 30,
+    selectColumns: [runtimeKey] as const,
+  });
+  if (unionTupleBatch.items[0] !== undefined) {
+    // @ts-expect-error — union-valued tuple position yields Partial row; attempts may be undefined!
+    const _badUnionTuple: number = unionTupleBatch.items[0].attempts;
+    void _badUnionTuple;
+  }
   for (const item of batch.items) {
     const _delivered: string | null = item.delivered_at;
     void _delivered;

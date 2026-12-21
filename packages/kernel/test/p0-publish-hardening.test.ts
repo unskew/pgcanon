@@ -585,7 +585,11 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
         async query(sql: string, params?: readonly unknown[]) {
           lockSqls.push({ sql, params });
           return {
-            rows: [{ id: "1" }, { id: "2" }, { id: "3" }],
+            rows: [
+              { id: "1", __pgcanon_req_idxs: "{0}" },
+              { id: "2", __pgcanon_req_idxs: "{1}" },
+              { id: "3", __pgcanon_req_idxs: "{0}" },
+            ],
             rowCount: 3,
             command: "SELECT",
           } as never;

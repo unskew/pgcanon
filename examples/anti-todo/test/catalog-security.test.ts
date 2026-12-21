@@ -1009,7 +1009,8 @@ describe("Audit remediation — unforgeable scope proofs & rollback-proof system
       expect(demote.rowCount).toBe(0);
 
       // A NULL element in required_roles can no longer turn a mismatch into a pass.
-      await web.query("SELECT * FROM app.enter_user($1::uuid)", [aliceId]);
+      await web.query("ROLLBACK");
+      await web.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
       await expectSqlState(
         web,
         "42501",
