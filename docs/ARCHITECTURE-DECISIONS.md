@@ -2,7 +2,7 @@
 
 This document records the **seven binding Architecture Decision Records** established after independent adversarial audit cycles (Claude Opus [1M] XHigh and GPT-6.3-Astra XHigh) and the completed live 4-way Rosetta benchmark on PostgreSQL 18.7 (at benchmark freeze: `25/25` test files, `208/208` tests; see [ROSETTA-REPORT.md](ROSETTA-REPORT.md)).
 
-Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pitch to a **composable PostgreSQL 18+ Custody, Verification & Execution Toolkit** that wraps Drizzle, Kysely, `sqlc`, or raw `pg` instead of forcing teams to replace their query layer.
+Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pitch to a **composable PostgreSQL 15+ Custody, Verification & Execution Toolkit** that wraps Drizzle, Kysely, `sqlc`, or raw `pg` instead of forcing teams to replace their query layer.
 
 ## Summary
 
@@ -13,7 +13,7 @@ Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pi
 | **ADR-003** | Freeze `Projection` / `expr` AST DSL as optional companion | Accepted | Freeze `@pgcanon/kernel/projection` at current tested surface |
 | **ADR-004** | Freeze `rosetta/` as a completed historical benchmark | Accepted | Minimal harness maintenance only; no new ORM parity baselines |
 | **ADR-005** | Unbundle into composable custody, execution & concurrency layers | Accepted | Physical `@pgcanon/{core,tx,verify,pgtest}` split; `@pgcanon/verify` owns `pgcanon` bin (`diff`, `bootstrap`, `stubs`); `@pgcanon/kernel` owns workspace-only `pgcanon-kernel` (all 6 commands) |
-| **ADR-006** | PostgreSQL 18+ stays canonical; PG 16/17 is a future option | Accepted | Explicit capability-gating surface recorded for future opt-in tier |
+| **ADR-006** | Published packages support PostgreSQL 15+; the private kernel stays on 18+ | Accepted (amended) | One capability descriptor; same-major catalog diffs only |
 | **ADR-007** | Keep `@pgcanon/kernel` permanently private | Accepted | Publish only `@pgcanon/{core,pgtest,tx,verify}`; retain `@pgcanon/kernel` as internal reference/verification suite |
 
 ---
@@ -55,7 +55,7 @@ Maintaining a second full schema mirror in TypeScript duplicates source-of-truth
 
 ### Decision
 1. **Make `verifyAgainstReference(live, reference, { overlay })` and CLI `pgcanon diff` the primary verification architecture.**
-   - Introspect the live database's raw `pg_catalog` snapshot (`introspectCatalogRaw`) and diff it (`diffCatalogSnapshots`) directly against a freshly migrated ephemeral PostgreSQL 18 reference database.
+   - Introspect the live database's raw `pg_catalog` snapshot (`introspectCatalogRaw`) and diff it (`diffCatalogSnapshots`) directly against a freshly migrated ephemeral reference database of the same PostgreSQL major.
    - Compare tables (including partition keys), partitions (including partition bounds), columns, defaults, constraints, indexes, triggers, deparsed RLS policies + `pg_depend` proof-function dependencies, grants, roles, and **canonicalized `pg_get_functiondef` SHA-256 digests** (capturing signature, volatility, `SECURITY DEFINER`, `SET search_path`, and body while preserving significant literal whitespace; falling back to normalized `prosrc` only when `pg_get_functiondef` is unavailable — zero keyword-regex body guessing).
 2. **Pair the reference oracle with a compact ~50–120 LOC `SemanticOverlay` (`defineOverlay` / `verifyOverlay`).**
    - Declare **only** properties PostgreSQL's catalog cannot infer from DDL alone:
@@ -152,32 +152,35 @@ Unbundle `pgcanon` into physically separated workspace packages that **wrap** Dr
 
 ---
 
-## ADR-006 — PostgreSQL 18+ Stays Canonical; PG 16/17 Compatibility Is an Explicit Future Option
+## ADR-006 — Published Packages Support PostgreSQL 15+; the Private Kernel Stays on 18+
 
-**Status:** Accepted
+**Status:** Accepted (amended 2026-12-21; the original decision kept everything on PostgreSQL 18+)
 
 ### Context (Empirical Evidence)
-The reference architecture intentionally targets PostgreSQL 18+ so the specification and tests stay honest without `#ifdef`-style dialect branches. All live integration suites run continuously against real PostgreSQL 18.7 (`server_version_num >= 180000`).
-
-### Structural Ceiling
-Supporting PG 16/17 prematurely introduces version-branched catalog queries, SQL fallbacks, and multi-version CI matrices before external adopters actually request older server versions.
+The 18+ floor kept the design focused until the first release. It also excluded hosts that do not offer 18 (Supabase ships 15 and 17). An inventory showed the four published packages needed PostgreSQL 18 only for `uuidv7()` defaults, `pg_get_acl()`, `pg_constraint.conenforced`, and `file_copy_method`, all of which have equivalents or can be omitted. PostgreSQL 15 is the floor because `UNIQUE NULLS NOT DISTINCT`, `security_invoker` views, and `STRATEGY FILE_COPY` first appear there.
 
 ### Decision
-1. **Keep PostgreSQL 18+ as the canonical target** for the reference kernel, bootstrap SQL, catalog oracle, and test suite.
-2. **Record the exact capability-gating surface** below so any future external release can add an explicit PG 16/17 compatibility tier cleanly by gating on `server_version_num` rather than retrofitting ad-hoc checks:
+1. **`@pgcanon/{core,tx,verify,pgtest}` support PostgreSQL 15 and newer.** `@pgcanon/kernel`, `examples/anti-todo`, and `rosetta/` stay on 18+ (`MERGE ... RETURNING`, `RETURNING OLD/NEW`).
+2. **Prefer one SQL text that works everywhere over a branch.** Where servers really differ, `packages/core/src/pg-capabilities.ts` is the only place that maps a version to named capabilities; other modules read a capability, never a version number:
 
-| PG 18+ Capability | Where Used Today | Future PG 16/17 Gating / Fallback Option |
+| Feature | From | Below that version |
 |---|---|---|
-| `uuidv7()` | Default server-side PK generation in SQL migrations | Require app/kernel UUIDv7 minting or extension fallback; never assume built-in `uuidv7()` on `< 180000` |
-| `RETURNING OLD / NEW` | Writable CTE transitions & transition diffs | Gate on `>= 180000`; fall back to pre-update `SELECT ... FOR NO KEY UPDATE` / `OLD` capture CTE |
-| `pg_constraint.conenforced` & `contype = 'n'` (`NOT NULL` constraints) | Catalog introspection & `verifySchema` / `diffCatalogSnapshots` | Gate column/enum reads on `server_version_num >= 180000`; fall back to `pg_attribute.attnotnull` on PG 16/17 and treat enforcement checks as PG 18+ |
-| `transaction_timeout` | Role-level GUC pinning (`ALTER ROLE ... SET`) & `25P04` timeout classification | Gate GUC emission and verification on `>= 170000` (PG 17+); on PG 16 rely on `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` |
-| `file_copy_method = clone` (`STRATEGY FILE_COPY`) | Fast APFS template DB cloning in `@pgcanon/pgtest` | Keep `STRATEGY FILE_COPY` (supported on PG 15+), omit `file_copy_method = clone` option on `< 180000` |
-| `pg_get_acl()` | ACL inspection in `catalog-introspect.ts` / `verifySchema` | Gate on `>= 180000`; fall back to `aclexplode(...)` catalog queries on PG 16/17 |
+| Per-grant `INHERIT` / `SET` on role membership | 16 | Reported from the member's `rolinherit`; `SET` is always allowed |
+| `transaction_timeout` | 17 | Not pinned; `verifyRuntimeContract` reports the warning `KERNEL_TRANSACTION_TIMEOUT_UNAVAILABLE` |
+| `MAINTAIN` privilege | 17 | Not checked, because it cannot be granted |
+| `NOT ENFORCED` constraints (`conenforced`) | 18 | Every constraint is enforced |
+| `file_copy_method = clone` | 18 | Template clones use plain `STRATEGY FILE_COPY` |
+
+3. **Compare catalogs only within one major.** Majors store the same schema differently (18 adds a `NOT NULL` row to `pg_constraint`), so a cross-major diff reports false drift. `verifyAgainstReference` and `diffCatalogSnapshots` fail with `PGCANON_PG_MAJOR_MISMATCH`, before any reference database is created.
+
+### Weaker Guarantees on Older Majors
+- **15 and 16:** the server cannot bound a transaction's total duration. `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` still apply. We did not add a client-side deadline: it could not cover time spent inside the server.
+- **15:** role inheritance is a property of the member, not of each grant, and only a superuser can create a `BYPASSRLS` role.
 
 ### Enforcement / Boundary Rules
-- Do not add speculative PG 16/17 version branches to core modules until an explicit compatibility tier is approved.
-- Keep `server_version_num` checks isolated to capability descriptors if/when a PG 16/17 tier is introduced.
+- `pnpm test` runs on 18; `pnpm test:compat` runs the published-package suites on 15, 16, 17, and 19. Both must pass before a release.
+- Do not add a version check outside `pg-capabilities.ts`, except the bootstrap SQL's own floor check and server-side feature test.
+- Drop a major when the PostgreSQL project stops supporting it (15: November 2027).
 
 ---
 

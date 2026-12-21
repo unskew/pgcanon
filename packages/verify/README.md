@@ -2,7 +2,7 @@
 
 Fails your CI when a live PostgreSQL database differs from your migrations, including RLS policies, grants, triggers, and function bodies. Also provides the `pgcanon` CLI, which generates the roles and functions `@pgcanon/tx` needs and starter RLS policies.
 
-Depends only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` overlays work on all `>=22.12.0`).
+Depends only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 15+** and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` overlays work on all `>=22.12.0`).
 
 ## Install
 
@@ -14,7 +14,7 @@ pnpm add -D @pgcanon/verify
 
 ## APIs
 
-- **Reference-DB Catalog Oracle:** `verifyAgainstReference` (runs catalog introspection and `verifyRuntimeContract` inside one coherent `REPEATABLE READ READ ONLY` snapshot when `checkRuntimeContract: "auto" | "always"` or an options object is supplied, rejecting unknown modes before I/O and reporting `runtimeContractChecked`), `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertPg18Server`, `loadSqlMigrationsFromDir`
+- **Reference-DB Catalog Oracle:** `verifyAgainstReference` (runs catalog introspection and `verifyRuntimeContract` inside one coherent `REPEATABLE READ READ ONLY` snapshot when `checkRuntimeContract: "auto" | "always"` or an options object is supplied, rejecting unknown modes before I/O and reporting `runtimeContractChecked`), `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertSupportedPgServer`, `loadSqlMigrationsFromDir`
 - **Compact Semantic Overlay & Starter Stubs:** `defineOverlay` (re-exported from `@pgcanon/core` so runtime apps can import it from `@pgcanon/tx` while keeping `@pgcanon/verify` a pure `devDependency`), `verifyOverlay` (exempts verified bootstrap `command_receipts` and `system_access_log` strictly when `verifyRuntimeContract` succeeds and returns `verifiedSystemTableSchema`, and shares one queue grant resolver with `defineOverlay` and `emitOverlayPolicyStubs`), `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
 - **Bootstrap & Runtime Contract:** `emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract` (`expectSearchOwnerBypassRls`, `expectMigratorBypassRls`, `pinRoleSettings`, `allowRuntimeTempTables`)
 
@@ -25,7 +25,7 @@ Pure modules (`bootstrap-sql.ts`, `catalog-diff.ts`, `catalog-diff-helpers.ts`, 
 Run via `pnpm exec pgcanon`:
 
 ```sh
-# 1. Emit initial PG 18+ kernel bootstrap SQL (secret-free; defer system tables until public.tenants exists)
+# 1. Emit initial PG 15+ kernel bootstrap SQL (secret-free; defer system tables until public.tenants exists)
 pnpm exec pgcanon bootstrap --no-system-tables --out sql/0001_bootstrap.sql
 
 # 2. After domain tables exist, emit system tables (with real tenants FKs) + enter_user / enter_tenant_user
@@ -39,10 +39,10 @@ pnpm exec pgcanon bootstrap \
 # 3. Emit starter transaction-wrapped FORCE RLS, proof-verified ceiling, retention, and trigger SQL from your overlay
 pnpm exec pgcanon stubs --overlay ./src/overlay.ts --out sql/0004_rls_stubs.sql
 
-# 4. Diff a live PG 18+ DB against an already-migrated reference DB (recommended for Prisma/Flyway/golang-migrate/dbmate)
+# 4. Diff a live PG 15+ DB against an already-migrated reference DB (recommended for Prisma/Flyway/golang-migrate/dbmate)
 pnpm exec pgcanon diff --url "$DATABASE_URL" --ref-url "$REF_DATABASE_URL" --overlay ./dist/overlay.js --json
 
-# Or diff against flat ordered .sql migrations on a separate ephemeral PG 18 cluster
+# Or diff against flat ordered .sql migrations on a separate ephemeral cluster of the same major
 pnpm exec pgcanon diff \
   --url "$DATABASE_URL" \
   --migrations ./migrations \

@@ -103,7 +103,7 @@ Following two independent adversarial audit cycles (Claude Opus [1M] XHigh and G
   2. Heuristic PL/pgSQL body checks — replaced by normalized `prosrc` SHA-256 diffing against the reference DB.
   3. `@pgcanon/kernel/projection` (`ast.ts`, `expr.ts`, `projection*.ts`, `compile-projection-*.ts`) — frozen optional companion (Drizzle 0.45.4 RQB already matches 6-query read parity on `R1–R5`; no window functions, recursive CTE builders, `UNION`, or general query-builder features).
   4. `rosetta/` 4-way benchmark — frozen historical record in [ROSETTA-REPORT.md](ROSETTA-REPORT.md).
-- **PG 18+ canonical, PG 16/17 optional later (ADR-006):** Keep PostgreSQL 18+ canonical while recording the exact `server_version_num` capability-gating surface if a future external release opts into PG 16/17 compatibility.
+- **PG 15+ for the published packages, PG 18+ for the private kernel (ADR-006, amended):** One capability descriptor covers the differences between majors, and catalogs are only compared within one major.
 
 ---
 
@@ -111,7 +111,7 @@ Following two independent adversarial audit cycles (Claude Opus [1M] XHigh and G
 
 To keep the ontology sharp and the reference kernel readable, `pgcanon` will **not**:
 
-- **Support multiple SQL dialects or legacy Postgres versions.** **PostgreSQL 18+ only.** Targeting PG 18+ lets us rely cleanly on `uuidv7()`, `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING`, `RETURNING OLD/NEW`, `transaction_timeout`, `UNIQUE NULLS NOT DISTINCT`, `file_copy_method = clone`, `pg_get_acl()`, and PG 18 `pg_constraint` (`conenforced`, `contype = 'n'`).
+- **Support multiple SQL dialects or end-of-life Postgres versions.** PostgreSQL only: 15+ for the published packages, 18+ for the private kernel, which relies on `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING` and `RETURNING OLD/NEW` (ADR-006).
 - **Own DDL migration lifecycle.** Users author and run plain SQL migrations. `pgcanon` ships diffed, lock-safe `emitCatalogGuards(graph)` and `verifySchema(clientOrPool, graph, { mode })` (with actionable remediation SQL in diagnostics) without becoming a migration runner.
 - **Wrap 100% of PostgreSQL syntax.** Keep the typed expression AST intentionally compact (~80% algebraic core) and offer typed `expr.sql(codec)` for reads and traced `unsafeSql(scope, sql, codec)` for rare imperative writes inside the capability envelope.
 - **Run a proxy server or custom wire protocol.** It is a plain library over a thin `PgDriver` port (shipping a `pg` adapter by default, pipelining-ready), tested behind transaction-mode PgBouncer.

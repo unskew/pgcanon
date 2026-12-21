@@ -1,11 +1,11 @@
 # `@pgcanon/kernel`
 
-Full-kernel umbrella package over the standalone PostgreSQL 18+ packages:
+Full-kernel umbrella package (PostgreSQL 18+) over the standalone PostgreSQL 15+ packages:
 
 - `@pgcanon/core` — shared primitives (scopes with single module-private `WeakSet` brand, codecs, canonical JSON, driver port, SQL identifier/lexer helpers, shared types)
 - `@pgcanon/tx` — Graph-free transaction custody envelope (`withScope`, `asPgClient`, overlay lock planner, lease-fenced queues, receipts)
 - `@pgcanon/verify` — Graph-free Reference-DB Catalog Oracle, `SemanticOverlay`, bootstrap SQL, and the `pgcanon` CLI (`diff`, `bootstrap`)
-- `@pgcanon/pgtest` — PostgreSQL 18+ `STRATEGY FILE_COPY` template cloning and deterministic 2-connection concurrency test harness
+- `@pgcanon/pgtest` — PostgreSQL 15+ `STRATEGY FILE_COPY` template cloning and deterministic 2-connection concurrency test harness
 
 ## Full-Kernel Surfaces Hosted Here
 

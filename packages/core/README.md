@@ -2,7 +2,7 @@
 
 The driver, scopes, codecs, and types shared by `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`. Those packages install it for you, so you rarely need to add it yourself.
 
-Requires **PostgreSQL 18+**, **Node.js `>=22.12.0`**, and **TypeScript `>=5.4`** (with `pg` `>=8.13.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
+Requires **PostgreSQL 15+**, **Node.js `>=22.12.0`**, and **TypeScript `>=5.4`** (with `pg` `>=8.13.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
 
 ## Install
 

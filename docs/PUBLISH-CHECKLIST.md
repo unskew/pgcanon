@@ -13,8 +13,8 @@ It reflects the consolidated findings of independent read-only audit rounds (ini
 | Package | Role | Standalone Entry Point |
 |---|---|---|
 | `@pgcanon/core` | Internal/shared leaf primitives (`PgDriver`, `fromPgPool`, `asPgClient`, `WeakSet` scope/codec brands, lossless codecs, canonical JSON, errors, shared types) | Shared leaf (`workspace:^` + lockstep `0.1.x` releases so one physical instance loads) |
-| `@pgcanon/pgtest` | `STRATEGY FILE_COPY` template DB cloning + deterministic `pg_blocking_pids()` / `pg_locks` concurrency harness | **Testing-first:** standalone PG 18 test isolation & lock-race testing (zero custody infrastructure required) |
-| `@pgcanon/verify` | Reference-DB `pg_catalog` oracle, compact `SemanticOverlay`, starter RLS/trigger stubs, PG 18+ bootstrap SQL, `pgcanon` CLI (`diff`, `bootstrap`, `stubs`) | **Verification-first:** CI catalog drift gate via `--ref-url` or `--migrations`, with or without an overlay |
+| `@pgcanon/pgtest` | `STRATEGY FILE_COPY` template DB cloning + deterministic `pg_blocking_pids()` / `pg_locks` concurrency harness | **Testing-first:** standalone real-PostgreSQL test isolation & lock-race testing (zero custody infrastructure required) |
+| `@pgcanon/verify` | Reference-DB `pg_catalog` oracle, compact `SemanticOverlay`, starter RLS/trigger stubs, PG 15+ bootstrap SQL, `pgcanon` CLI (`diff`, `bootstrap`, `stubs`) | **Verification-first:** CI catalog drift gate via `--ref-url` or `--migrations`, with or without an overlay |
 | `@pgcanon/tx` | `withScope`, zero-cast `tx.pgClient`, `acquireLocks`, lease-fenced queues, receipts | **Execution-first:** operation-owned scoped transactions, retries, lock ordering, outbox workers |
 
 These three user-facing packages are **independent entry points**, not a single mandatory ladder: teams can adopt `@pgcanon/pgtest`, `pgcanon diff --ref-url`, or `@pgcanon/tx` in any order.
@@ -126,7 +126,7 @@ These three user-facing packages are **independent entry points**, not a single 
 - [x] **Live-tested Kysely & `sqlc` integration:** Added ~35-LOC Kysely `Driver` copy-paste recipe (`examples/kysely-sqlc/src/kysely-adapter.ts`, `kysely` test-only `devDependency`) and zero-cast `sqlc-gen-ts` (`rowMode: "array"`) live PostgreSQL 18.7 integration tests (`examples/kysely-sqlc/test/kysely-and-sqlc.test.ts`), keeping `@pgcanon/tx` zero-ORM-dependency.
 - [x] **Managed-host profile verification matrix:** Verified Self-hosted/Docker, AWS RDS/Aurora (`--table-schema app --no-manage-public`), Cloud SQL/Neon/Supabase IaC (`--no-create-roles --no-pin-role-settings --no-search-bypass-rls`), restricted `migrator NOBYPASSRLS` (`--no-migrator-bypass-rls`), and non-superuser managed-host bootstrap end-to-end against both `verifyKernelRuntimeContract` and `pgcanon diff` on an isolated local PG 18.7 cluster, not on the hosted services themselves (including auto-detection of `tableSchema: "app"` and `--table-schema` override).
 - [x] **Share/invite entry generalization:** Renamed `shareProposalId` / `app.share_proposal_id()` / `proposal_id` → generic `shareResourceId` / `app.share_resource_id()` / `resource_id` across `@pgcanon/{core,tx,verify}`, bootstrap SQL, runtime contract verification, and examples, and verified `asUser(userId).withInvitation(token)` matrix documentation (deferring speculative share/invite SQL emitters).
-- [ ] **PG 15–17 compatibility evaluation for `@pgcanon/pgtest` (deferred post-`0.1.0`, ADR-006 unchanged):** Keep strict PG 18+ across all 4 packages for `0.1.0`; revisit PG 15–17 on `@pgcanon/pgtest` only once tested against live PG 16/17.
+- [x] **PostgreSQL 15+ for all 4 packages (ADR-006 amended):** `pnpm test:compat` runs the published-package suites on live PostgreSQL 15, 16, 17, and 19.
 
 ---
 
@@ -142,6 +142,5 @@ These three user-facing packages are **independent entry points**, not a single 
 
 ## Post-`0.1.0` / Deferred Architectural Avenues
 
-- **PG 15–17 tier for `@pgcanon/pgtest` / PG 16–17 tier for `@pgcanon/verify`:** Revisit via ADR-006 amendment once live PG 16/17 testing is in place.
 - **Configurable tenant/user/actor ID types (`uuid | bigint | text`):** Lift the `0.1.0` `uuid`-only principal/tenant ID ceiling.
 - **Optional `libpg_query` (`PgQueryParserPort`) adapter** (ADR-001).

@@ -41,7 +41,7 @@ These terms come up throughout the docs:
 
 ## Requirements
 
-- **PostgreSQL 18 or newer.** The [managed PostgreSQL guide](docs/MANAGED-PG-AND-CLI.md#2-managed-postgresql-profiles--constraints-matrix) lists the versions each host offers.
+- **PostgreSQL 15 or newer.** The test suite runs on 15, 16, 17, 18, and 19. On 15 and 16 the server cannot limit how long a whole transaction runs ([details](docs/MANAGED-PG-AND-CLI.md#what-differs-before-postgresql-18)). The [managed PostgreSQL guide](docs/MANAGED-PG-AND-CLI.md#2-managed-postgresql-profiles--constraints-matrix) lists the versions each host offers.
 - **Node.js `>=22.12.0`** and **`pg >=8.13.0 <9`**. Passing a `.ts` overlay to the CLI needs Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`.
 
 ## Quickstarts
@@ -225,7 +225,7 @@ if (result.status === "commit_unknown") {
 - **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Aurora, Cloud SQL, Neon), and incremental adoption.
 - **[Internal kernel](docs/ARCHITECTURE-DECISIONS.md)** — `@pgcanon/kernel` is a private workspace package used to develop and check the public ones. It will not be published (ADR-007).
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-007.
-- **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PG 18 testing discipline.
+- **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PostgreSQL testing discipline.
 - **[North Star](docs/NORTH-STAR.md)**, **[Ontology](docs/ONTOLOGY.md)**, **[Rosetta Report](docs/ROSETTA-REPORT.md)**, **[Iteration Plan](docs/ITERATION-PLAN.md)**, **[Anti-Todo Domain](docs/ITERATION-0-DOMAIN.md)** — Architectural background and historical benchmark records.
 
 ## Local Development

@@ -2,7 +2,7 @@
 
 Test how two PostgreSQL transactions behave when they race, without sleeps or mocks. Each test gets its own copy of a real database, and the harness waits until PostgreSQL reports that one connection is blocked by the other. It can start a temporary PostgreSQL server and PgBouncer for you.
 
-Depends only on `@pgcanon/core` (plus peer `pg` `>=8.13.0 <9`) — it does not need `@pgcanon/tx`, `@pgcanon/verify`, or any database setup. Requires **PostgreSQL 18+** (`initdb`/`pg_ctl` on `PATH` or `PGCANON_TEST_ADMIN_URL`) and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
+Depends only on `@pgcanon/core` (plus peer `pg` `>=8.13.0 <9`) — it does not need `@pgcanon/tx`, `@pgcanon/verify`, or any database setup. Requires **PostgreSQL 15+** (`initdb`/`pg_ctl` on `PATH` or `PGCANON_TEST_ADMIN_URL`) and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
 
 ## Install
 
@@ -22,7 +22,7 @@ import {
   withTwoConnections,
 } from "@pgcanon/pgtest";
 
-// Boots a disposable local PG 18+ cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
+// Boots a disposable local PG 15+ cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
 await withPgCluster(async (cluster) => {
   await withTemplateDatabase(
     {
@@ -59,7 +59,7 @@ await withPgCluster(async (cluster) => {
 
 - **Scoped lifecycle helpers (recommended):** `withPgCluster`, `withTemplateDatabase`, `withClonedDatabase`, `withTwoConnections` (with bounded `acquireTimeoutMs` and unified `teardownTimeoutMs`) — handle setup, rollback of open transactions, settlement of tracked racing queries, and teardown automatically.
 - **Driver (`@pgcanon/core` re-exports):** `createPgDriver`, `fromPgPool`, `PgDriver`, `PgConnection`, `PgDriverConfig`, `FromPgPoolOptions`
-- **Cluster (`cluster.ts`):** `ensurePgCluster`, `verifyPgServer`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster (dynamically discovering installed PG `>= 18` binaries).
+- **Cluster (`cluster.ts`):** `ensurePgCluster`, `verifyPgServer`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 15+ cluster (dynamically discovering installed PG `>= 15` binaries).
 - **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `SqlMigrationStep`, `PrepareTemplateOptions`, `WithClonedDatabaseOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` unless `replaceExisting: true`, serializing lifecycle sections via advisory locks on `coordinationDatabase`, and binding teardown to the created database OID) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic `'copy'` fallback and full `datacl` / `pg_db_role_setting` parity).
 - **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps.
 - **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port.
@@ -68,6 +68,6 @@ await withPgCluster(async (cluster) => {
 
 | Variable                 | Purpose                                                                                                                           |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `PGCANON_TEST_ADMIN_URL` | Use an existing PostgreSQL 18+ cluster instead of booting an ephemeral one.                                                       |
+| `PGCANON_TEST_ADMIN_URL` | Use an existing PostgreSQL 15+ cluster instead of booting an ephemeral one.                                                       |
 | `PGCANON_PG_BIN`         | Override the directory containing PostgreSQL `>= 18` `initdb` & `pg_ctl` (fails closed with `PGCANON_PG_BIN_INVALID` if invalid). |
 | `PGCANON_PGBOUNCER_BIN`  | Override the path to the `pgbouncer` executable.                                                                                  |
