@@ -10,7 +10,8 @@
 
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
-import { PgCanonInvariantError } from "./errors.js";
+import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import { requiresNonTransactionalExecution, splitTopLevelSqlStatements } from "./sql-lex.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -725,4 +726,69 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   pool.on("error", () => {});
 
   return wrapPgPool(pool, true);
+}
+
+export interface SqlMigrationExecutionStep {
+  readonly name: string;
+  readonly sql: string;
+  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
+}
+
+/**
+ * Executes a single SQL migration script on ONE leased connection (either via
+ * Simple Query Protocol or statement-by-statement when non-transactional DDL is
+ * required) and then verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`)
+ * state via `SAVEPOINT` -> `25P01`. Rejects any migration that leaves an explicit
+ * transaction open or aborted (`PGCANON_MIGRATION_UNCOMMITTED_TX`) so uncommitted
+ * DDL can never be silently rolled back on disconnect.
+ */
+export async function executeSqlMigrationStep(
+  driver: PgDriver,
+  step: SqlMigrationExecutionStep,
+): Promise<void> {
+  const splitStatements =
+    step.executionMode === "statement-by-statement" ||
+    (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
+  const conn = await driver.connect();
+  let destroy = false;
+  try {
+    if (splitStatements) {
+      for (const stmt of splitTopLevelSqlStatements(step.sql)) {
+        await conn.query(stmt);
+      }
+    } else {
+      await conn.query(step.sql);
+    }
+
+    // Verify PostgreSQL is NOT inside an open or aborted explicit transaction block:
+    // `SAVEPOINT` deterministically raises `25P01` when idle ('I'), succeeds when in
+    // an open transaction ('T'), and raises `25P02` when in an aborted transaction ('E').
+    let leftInTransaction = false;
+    try {
+      await conn.query("SAVEPOINT _pgcanon_migration_idle_check");
+      leftInTransaction = true;
+    } catch (probeErr) {
+      if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
+        leftInTransaction = false;
+      } else if (isPgDatabaseError(probeErr) && probeErr.code === "25P02") {
+        leftInTransaction = true;
+      } else {
+        throw probeErr;
+      }
+    }
+    if (leftInTransaction) {
+      destroy = true;
+      await conn.query("ROLLBACK").catch(() => {});
+      throw new PgCanonInvariantError(
+        "PGCANON_MIGRATION_UNCOMMITTED_TX",
+        `Migration "${step.name}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
+      );
+    }
+  } catch (err) {
+    destroy = true;
+    await conn.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    conn.release(destroy);
+  }
 }

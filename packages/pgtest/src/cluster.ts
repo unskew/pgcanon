@@ -230,36 +230,47 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
 
     let stopped = false;
     let inFlightStop: Promise<void> | undefined;
+    let emergencyRunning = false;
     const syncStopAndRemove = (): void => {
-      if (stopped) return;
-      stopped = true;
+      if (stopped || emergencyRunning) return;
+      emergencyRunning = true;
       let stopConfirmed = false;
       try {
-        execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"], {
-          stdio: "ignore",
-          timeout: 5_000,
-        });
-        stopConfirmed = true;
-      } catch {
-        // Confirm via pg_ctl status (exit code 3 = no server running) before deleting PGDATA.
         try {
-          execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"], {
+          execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"], {
             stdio: "ignore",
-            timeout: 2_000,
+            timeout: 5_000,
           });
-        } catch (statusErr) {
-          const status = (statusErr as { readonly status?: unknown }).status;
-          if (status === 3) {
-            stopConfirmed = true;
+          stopConfirmed = true;
+        } catch {
+          // Confirm via pg_ctl status (exit code 3 = no server running) before deleting PGDATA.
+          try {
+            execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"], {
+              stdio: "ignore",
+              timeout: 2_000,
+            });
+          } catch (statusErr) {
+            const status = (statusErr as { readonly status?: unknown }).status;
+            if (status === 3) {
+              stopConfirmed = true;
+            }
           }
         }
-      }
-      if (stopConfirmed) {
-        try {
-          rmSync(rootDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort emergency teardown on process exit.
+        if (stopConfirmed) {
+          let removed = false;
+          try {
+            rmSync(rootDir, { recursive: true, force: true });
+            removed = true;
+          } catch {
+            // Best-effort emergency teardown on process exit; leave `stopped = false`
+            // if directory removal failed so a subsequent explicit `stop()` can retry.
+          }
+          if (removed) {
+            stopped = true;
+          }
         }
+      } finally {
+        emergencyRunning = false;
       }
     };
     const onExit = (): void => {

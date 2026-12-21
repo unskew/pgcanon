@@ -235,15 +235,17 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(trimmedArr.sqlExpr("t.tags")).toContain("pg_catalog.btrim(__pgc_el)");
     expect(trimmedArr.sqlExpr("t.tags")).not.toBe("pg_catalog.to_json(t.tags)::text");
 
-    // Astra M10: bulk array-key lock compilation emits VALUES ($1::text[]), never unnest($1::text[][])
+    // Astra M10 / R9 L1: bulk array-key lock compilation binds O(K) PG array literals via unnest($1::text[]) + ::text[], never unnest($1::text[][])
     const bulkArrLock = compileOverlayLock({
       kind: "rows",
       table: "paths",
       keys: [{ path: ["a"] }, { path: ["b"] }],
       keyCodecs: { path: codecs.array(codecs.text) },
     });
-    expect(bulkArrLock.sql).toContain("VALUES ($1::text[]), ($2::text[])");
+    expect(bulkArrLock.sql).toContain('unnest($1::text[]) AS _u("path")');
+    expect(bulkArrLock.sql).toContain('_u."path"::text[] AS "path"');
     expect(bulkArrLock.sql).not.toContain("text[][]");
+    expect(bulkArrLock.params).toHaveLength(1);
 
     // Opus L3: withScope rejects invalid isolation and accessMode before touching driver
     let connectCalled = false;

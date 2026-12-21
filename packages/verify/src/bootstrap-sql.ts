@@ -1986,6 +1986,12 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
     options?.passwords?.appWorker !== undefined && options.passwords.appWorker !== ""
       ? options.passwords.appWorker
       : undefined;
+  if (rotatePasswords && !createRoles) {
+    throw new PgCanonInvariantError(
+      "PGCANON_CONFLICTING_BOOTSTRAP_OPTIONS",
+      "rotatePasswords: true cannot be combined with createRoles: false; role DDL is disabled so password rotation statements would not be emitted.",
+    );
+  }
   if (
     rotatePasswords &&
     migratorPw === undefined &&

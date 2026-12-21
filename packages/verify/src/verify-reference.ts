@@ -12,14 +12,14 @@ import { resolve } from "node:path";
 import {
   BOOTSTRAP_SECRET_TABLES,
   createPgDriver,
+  executeSqlMigrationStep,
+  isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
-  requiresNonTransactionalExecution,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
-  splitTopLevelSqlStatements,
   type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
@@ -394,28 +394,11 @@ async function withEphemeralReferenceDb<T>(
         applicationName: "pgcanon-ref-migrate",
       });
       try {
-        const splitStatements =
-          step.executionMode === "statement-by-statement" ||
-          (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
-        if (splitStatements) {
-          const conn = await stepDriver.connect();
-          let stepErr = false;
-          try {
-            for (const stmt of splitTopLevelSqlStatements(step.sql)) {
-              await conn.query(stmt);
-            }
-          } catch (err) {
-            stepErr = true;
-            throw err;
-          } finally {
-            conn.release(stepErr);
-          }
-        } else if (stepDriver.execScript !== undefined) {
-          await stepDriver.execScript(step.sql);
-        } else {
-          await stepDriver.query(step.sql);
-        }
+        await executeSqlMigrationStep(stepDriver, step);
       } catch (error) {
+        if (isPgCanonInvariantError(error) && error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX") {
+          throw error;
+        }
         const detail = isPgDatabaseError(error)
           ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
           : "";
@@ -664,6 +647,7 @@ export async function verifyAgainstReference(
   const refKernelSysSchemas = findKernelSystemTableSchemas(refSnap);
   const liveKernelSysSchemas = findKernelSystemTableSchemas(liveSnap);
   const refHasKernelPruners = hasKernelSystemPrunerFunctions(refSnap);
+  const liveHasKernelPruners = hasKernelSystemPrunerFunctions(liveSnap);
   const explicitContractObj =
     typeof options?.checkRuntimeContract === "object" && options.checkRuntimeContract !== null
       ? options.checkRuntimeContract
@@ -672,11 +656,17 @@ export async function verifyAgainstReference(
     ? options.overlay.spec.receipts.table.split(".")[0]
     : undefined;
 
-  if (hasBootstrapSecrets && explicitContractObj?.includeSystemTables !== false) {
+  // Always protect kernel-shaped system tables whenever bootstrap secrets exist,
+  // regardless of `--no-system-tables`, so ignore flags can never hide tampered
+  // `command_receipts` / `system_access_log` tables.
+  if (hasBootstrapSecrets) {
     const protectedSysSchemas = new Set<string>([
       ...refKernelSysSchemas,
       ...liveKernelSysSchemas,
-      ...(explicitContractObj?.tableSchema !== undefined ? [explicitContractObj.tableSchema] : []),
+      ...(explicitContractObj?.tableSchema !== undefined &&
+      explicitContractObj.includeSystemTables !== false
+        ? [explicitContractObj.tableSchema]
+        : []),
     ]);
     for (const sc of protectedSysSchemas) {
       protectedTables.add(`${sc}.command_receipts`);
@@ -803,6 +793,23 @@ export async function verifyAgainstReference(
     if (contractOpts.includeSystemTables === false) {
       derivedIncludeSystemTables = false;
       derivedTableSchema = contractOpts.tableSchema ?? overlayReceiptSchema ?? "public";
+      const presentKernelSchemas = [
+        ...new Set([...refKernelSysSchemas, ...liveKernelSysSchemas]),
+      ].sort();
+      if (presentKernelSchemas.length > 0 || refHasKernelPruners || liveHasKernelPruners) {
+        extraDiagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "KERNEL_SYSTEM_TABLES_PRESENT_CONFLICT",
+          object:
+            presentKernelSchemas.length > 0
+              ? `schemas:${presentKernelSchemas.join(",")}`
+              : "app.prune_command_receipts",
+          message: `--no-system-tables (includeSystemTables: false) was specified, but kernel system tables or retention pruners exist on the database (${presentKernelSchemas.length > 0 ? presentKernelSchemas.join(", ") : "app.prune_*"})`,
+          remediationSql:
+            "-- Remove --no-system-tables (and pass --table-schema <schema> if using a non-public system table schema)",
+        });
+      }
     } else if (contractOpts.tableSchema !== undefined) {
       derivedTableSchema = contractOpts.tableSchema;
       derivedIncludeSystemTables =

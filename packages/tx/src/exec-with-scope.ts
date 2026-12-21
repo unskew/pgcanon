@@ -1220,7 +1220,9 @@ export async function withScope<
 
       // Check kernel invariant errors BEFORE connection-loss / PG SQLSTATE inspection
       // so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors) can never
-      // be masked or retried via its `.cause`.
+      // be masked or retried via its `.cause`. If a prior attempt already dispatched
+      // COMMIT with an unresolved outcome (`commitUncertain`), preserve `CommitUnknown`
+      // and retain the invariant error in `cause` instead of discarding uncertainty.
       const invariant = findInCauseChain(error, (e) =>
         isPgCanonInvariantError(e) ? e : undefined,
       );
@@ -1232,6 +1234,13 @@ export async function withScope<
           );
         } else if (lease.phase !== "clean" && lease.phase !== "ended") {
           lease.markPoisoned();
+        }
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown", cause: invariant },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
         }
         throw invariant;
       }

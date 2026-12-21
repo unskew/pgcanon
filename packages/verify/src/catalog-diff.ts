@@ -7,7 +7,6 @@
  */
 
 import {
-  functionBodySha256,
   sha256Hex,
   type VerifyDiagnostic,
   type VerifyMode,
@@ -587,6 +586,16 @@ function comparePartitions(
         remediationSql: `-- Re-attach partition ${qt} to ${qTable(ref.parentSchema, ref.parentName)}`,
       });
     }
+    if (live.isForeign === true) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "FOREIGN_PARTITION",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} is a foreign table (relkind='f'); foreign partitions bypass local PostgreSQL table storage and RLS verification`,
+        remediationSql: `ALTER TABLE ${qTable(live.parentSchema, live.parentName)} DETACH PARTITION ${qt};`,
+      });
+    }
     if (
       live.persistence !== undefined &&
       ref.persistence !== undefined &&
@@ -719,13 +728,24 @@ function comparePartitions(
   for (const [pKey, part] of liveMap) {
     if (!refMap.has(pKey)) {
       const displayKey = qualifiedName(part.schema, part.name);
+      const qt = qTable(part.schema, part.name);
+      if (part.isForeign === true) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "FOREIGN_PARTITION",
+          object: `partition:${displayKey}`,
+          message: `Extra partition ${displayKey} is a foreign table (relkind='f') not present in reference catalog; writes routed through ${qualifiedName(part.parentSchema, part.parentName)} can leave local storage`,
+          remediationSql: `ALTER TABLE ${qTable(part.parentSchema, part.parentName)} DETACH PARTITION ${qt};`,
+        });
+        continue;
+      }
       const unprotected =
         !part.rlsEnabled ||
         !part.rlsForced ||
         part.directAppGrants.length > 0 ||
         part.hasPublicGrants === true ||
         part.hasPublicColumnGrants === true;
-      const qt = qTable(part.schema, part.name);
       out.push({
         severity: unprotected ? "error" : extraSeverity,
         category: unprotected ? "security" : "integrity",
@@ -1543,16 +1563,54 @@ function compareExtraPartitionsOfMatchedRoots(
     polsByRel.set(rk, list);
   }
 
+  const childrenByParent = new Map<string, CatalogPartitionInfo[]>();
+  for (const part of livePartitions.values()) {
+    const pk = tupleKey(part.parentSchema, part.parentName);
+    const list = childrenByParent.get(pk) ?? [];
+    list.push(part);
+    childrenByParent.set(pk, list);
+  }
+  const hasCompleteLeafDefaultRouting = (
+    partKey: string,
+    visited: Set<string> = new Set(),
+  ): boolean => {
+    if (visited.has(partKey)) return false;
+    visited.add(partKey);
+    const children = childrenByParent.get(partKey) ?? [];
+    for (const child of children) {
+      if (child.isForeign === true) continue;
+      if (child.partitionBound?.trim().toUpperCase() === "DEFAULT") {
+        if (child.isPartitioned !== true) return true;
+        if (hasCompleteLeafDefaultRouting(tupleKey(child.schema, child.name), visited)) return true;
+      }
+    }
+    return false;
+  };
+
   for (const part of extraParts) {
     const pKey = tupleKey(part.schema, part.name);
     const parentKey = tupleKey(part.parentSchema, part.parentName);
     const pDisplay = qualifiedName(part.schema, part.name);
     const qt = qTable(part.schema, part.name);
 
-    // 1. Partition-local column tightening / generated expression mismatch vs parent
+    // 0. Live-only sub-partitioned intermediate node without a complete DEFAULT leaf
+    //    can hijack routing from an existing parent DEFAULT partition and fail writes.
+    if (part.isPartitioned === true && !hasCompleteLeafDefaultRouting(pKey)) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "INCOMPATIBLE_EXTRA_SUBPARTITION",
+        object: `partition:${pDisplay}`,
+        message: `Extra sub-partitioned partition ${pDisplay} (${part.partitionKey ?? "partitioned"}) lacks a complete leaf DEFAULT child partition; parent-routed writes matching its bound can fail with no destination leaf`,
+        remediationSql: `-- Add a complete DEFAULT leaf partition under ${qt} or update reference migrations before deploying`,
+      });
+    }
+
+    // 1. Partition-local column tightening / generated expression & metadata drift vs parent
     const partCols = colsByRel.get(pKey);
     const parentCols = colsByRel.get(parentKey);
     if (partCols !== undefined && parentCols !== undefined) {
+      const parentDisplay = qualifiedName(part.parentSchema, part.parentName);
       for (const [colName, col] of partCols) {
         const pCol = parentCols.get(colName);
         if (pCol === undefined) continue;
@@ -1561,23 +1619,90 @@ function compareExtraPartitionsOfMatchedRoots(
           col.generated || col.generatedKind === "s" || col.generatedKind === "v";
         const parentGenerated =
           pCol.generated || pCol.generatedKind === "s" || pCol.generatedKind === "v";
+        if (col.pgType !== pCol.pgType) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "COLUMN_TYPE_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" type (${col.pgType}) differs from parent ${parentDisplay} (${pCol.pgType})`,
+            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} type with parent`,
+          });
+        }
         if (col.notNull && !pCol.notNull) {
           out.push({
             severity: "error",
             category: "integrity",
             code: "INCOMPATIBLE_EXTRA_COLUMN",
             object: `column:${colDisplay}`,
-            message: `Extra partition ${pDisplay} tightens column "${colName}" to NOT NULL while parent ${qualifiedName(part.parentSchema, part.parentName)} allows NULL; parent-routed writes may fail`,
+            message: `Extra partition ${pDisplay} tightens column "${colName}" to NOT NULL while parent ${parentDisplay} allows NULL; parent-routed writes may fail`,
             remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} DROP NOT NULL;`,
           });
-        } else if (colGenerated && !parentGenerated) {
+        }
+        if (colGenerated !== parentGenerated) {
           out.push({
             severity: "error",
             category: "integrity",
-            code: "INCOMPATIBLE_EXTRA_COLUMN",
+            code: "COLUMN_GENERATED_DRIFT",
             object: `column:${colDisplay}`,
-            message: `Extra partition ${pDisplay} defines generated column "${colName}" not generated on parent ${qualifiedName(part.parentSchema, part.parentName)}; parent-routed writes may fail`,
-            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} with parent`,
+            message: `Extra partition ${pDisplay} column "${colName}" generated state (${colGenerated}) differs from parent ${parentDisplay} (${parentGenerated}); parent-routed writes may compute or reject different values`,
+            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} generation with parent`,
+          });
+        } else if (colGenerated) {
+          const kindDrifted =
+            col.generatedKind !== undefined &&
+            pCol.generatedKind !== undefined &&
+            col.generatedKind !== pCol.generatedKind;
+          const exprDrifted =
+            col.defaultExpr !== undefined &&
+            pCol.defaultExpr !== undefined &&
+            col.defaultExpr !== pCol.defaultExpr;
+          if (kindDrifted) {
+            out.push({
+              severity: "error",
+              category: "integrity",
+              code: "COLUMN_GENERATED_DRIFT",
+              object: `column:${colDisplay}`,
+              message: `Extra partition ${pDisplay} generated column "${colName}" kind (${JSON.stringify(col.generatedKind)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.generatedKind)})`,
+              remediationSql: `-- Align partition ${qt} generated column ${quoteIdent(colName)} kind with parent`,
+            });
+          } else if (exprDrifted) {
+            out.push({
+              severity: "error",
+              category: "integrity",
+              code: "COLUMN_DEFAULT_DRIFT",
+              object: `column:${colDisplay}`,
+              message: `Extra partition ${pDisplay} generated column "${colName}" expression (${JSON.stringify(col.defaultExpr)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.defaultExpr)}); parent-routed writes would store different values`,
+              remediationSql: `-- Align partition ${qt} generated column ${quoteIdent(colName)} expression with parent`,
+            });
+          }
+        }
+        if (
+          col.identity !== undefined &&
+          pCol.identity !== undefined &&
+          col.identity !== pCol.identity
+        ) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "COLUMN_IDENTITY_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" identity (${JSON.stringify(col.identity)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.identity)})`,
+            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} identity with parent`,
+          });
+        }
+        if (
+          col.collation !== undefined &&
+          pCol.collation !== undefined &&
+          (col.collation ?? null) !== (pCol.collation ?? null)
+        ) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "COLUMN_COLLATION_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" collation (${JSON.stringify(col.collation)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.collation)})`,
+            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} collation with parent`,
           });
         }
       }
@@ -2044,7 +2169,7 @@ function compareFunctions(
       } else {
         const fallbackDescriptor = (fn: CatalogFunctionInfo): string =>
           JSON.stringify({
-            source: functionBodySha256(fn.source),
+            source: sha256Hex(fn.source.trim()),
             probin: fn.probin ?? null,
             volatility: fn.volatility ?? null,
             parallel: fn.parallel ?? null,

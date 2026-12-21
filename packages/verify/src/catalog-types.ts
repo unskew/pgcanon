@@ -53,6 +53,8 @@ export interface CatalogPartitionInfo {
   readonly partitionBound?: string | null | undefined;
   /** True when this child partition is itself a partitioned table (`relkind = 'p'`). */
   readonly isPartitioned?: boolean | undefined;
+  /** True when this child partition is a foreign table (`relkind = 'f'`). */
+  readonly isForeign?: boolean | undefined;
   /** Deparsed partition key (`pg_get_partkeydef(c.oid)`) for sub-partitioned children, or null. */
   readonly partitionKey?: string | null | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */

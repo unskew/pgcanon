@@ -191,7 +191,7 @@ export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly S
   return out;
 }
 
-const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|;/g;
+const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|[;()]/g;
 const STATEMENT_HEAD_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|\d+|[(),]/g;
 const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
 const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
@@ -212,6 +212,7 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   let buf = "";
   let hasCode = false;
   let atomicDepth = 0;
+  let parenDepth = 0;
   let atAtomicStmtStart = false;
   let pendingBegin = false;
   let prevTokenUpper = "";
@@ -259,29 +260,55 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
       }
       buf += between;
 
-      if (tok === ";") {
+      if (tok === "(") {
+        parenDepth += 1;
         pendingBegin = false;
-        if (atomicDepth === 0) {
+        atAtomicStmtStart = false;
+        prevTokenUpper = "";
+        prevCodeNonWsChar = "(";
+        buf += "(";
+        hasCode = true;
+      } else if (tok === ")") {
+        if (parenDepth === 0) {
+          throw unbalanced("Unmatched closing parenthesis ')' in SQL text");
+        }
+        parenDepth -= 1;
+        pendingBegin = false;
+        atAtomicStmtStart = false;
+        prevTokenUpper = "";
+        prevCodeNonWsChar = ")";
+        buf += ")";
+        hasCode = true;
+      } else if (tok === ";") {
+        pendingBegin = false;
+        if (atomicDepth === 0 && parenDepth === 0) {
           flushStmt();
         } else {
           buf += ";";
           hasCode = true;
-          atAtomicStmtStart = true;
+          if (atomicDepth > 0 && parenDepth === 0) {
+            atAtomicStmtStart = true;
+          }
           prevTokenUpper = ";";
           prevCodeNonWsChar = ";";
         }
       } else {
         const upper = tok.toUpperCase();
-        if (upper === "BEGIN" && prevCodeNonWsChar !== "." && prevTokenUpper !== "AS") {
+        if (
+          parenDepth === 0 &&
+          upper === "BEGIN" &&
+          prevCodeNonWsChar !== "." &&
+          prevTokenUpper !== "AS"
+        ) {
           pendingBegin = true;
           atAtomicStmtStart = false;
-        } else if (upper === "ATOMIC" && pendingBegin) {
+        } else if (parenDepth === 0 && upper === "ATOMIC" && pendingBegin) {
           atomicDepth += 1;
           pendingBegin = false;
           atAtomicStmtStart = true;
         } else {
           pendingBegin = false;
-          if (atomicDepth > 0 && atAtomicStmtStart && upper === "END") {
+          if (atomicDepth > 0 && parenDepth === 0 && atAtomicStmtStart && upper === "END") {
             atomicDepth -= 1;
           }
           atAtomicStmtStart = false;
@@ -306,6 +333,9 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
     buf += tail;
   }
 
+  if (parenDepth > 0) {
+    throw unbalanced("Unclosed '(' in SQL text");
+  }
   if (atomicDepth > 0) {
     throw unbalanced("Unclosed BEGIN ATOMIC ... END block in SQL text");
   }

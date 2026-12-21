@@ -280,7 +280,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p')
+        AND c.relkind IN ('r', 'p', 'f')
         AND c.relispartition
         AND c.relpersistence <> 't'
         AND ${notExtensionMember("c")}
@@ -729,6 +729,7 @@ export async function introspectSchemaObjects(
       hasPublicColumnGrants: parsePgBool(p.has_public_col_grants),
       partitionBound: p.partition_bound,
       isPartitioned: p.relkind === "p",
+      isForeign: p.relkind === "f",
       partitionKey: p.partition_key,
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
     })),

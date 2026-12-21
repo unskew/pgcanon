@@ -34,6 +34,7 @@ import {
   type RoundTripMetrics,
   type SemanticOverlay,
   type TableLifecycle,
+  validateQueueColumnRoleDisjointness,
 } from "@pgcanon/core";
 import {
   enterScopeOnConn,
@@ -211,28 +212,7 @@ function validateResolvedQueueRoles(
     readonly lastErrorColumn?: string | undefined;
   },
 ): void {
-  const seen = new Map<string, string>();
-  const roleEntries: ReadonlyArray<readonly [string, string | undefined]> = [
-    ["statusColumn", roles.statusColumn],
-    ["availableAtColumn", roles.availableAtColumn],
-    ["attemptsColumn", roles.attemptsColumn],
-    ["leaseEpochColumn", roles.leaseEpochColumn],
-    ["revColumn", roles.revColumn],
-    ["deliveredAtColumn", roles.deliveredAtColumn],
-    ["updatedAtColumn", roles.updatedAtColumn],
-    ["lastErrorColumn", roles.lastErrorColumn],
-  ];
-  for (const [role, col] of roleEntries) {
-    if (col === undefined) continue;
-    const prevRole = seen.get(col);
-    if (prevRole !== undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_QUEUE_SPEC",
-        `Queue "${tableLabel}" column "${col}" cannot be assigned to both ${prevRole} and ${role}`,
-      );
-    }
-    seen.set(col, role);
-  }
+  validateQueueColumnRoleDisjointness(tableLabel, roles);
   const dot = tableLabel.indexOf(".");
   const schema = dot === -1 ? "public" : tableLabel.slice(0, dot);
   const name = dot === -1 ? tableLabel : tableLabel.slice(dot + 1);

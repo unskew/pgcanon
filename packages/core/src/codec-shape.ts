@@ -112,6 +112,22 @@ function allowsJsonNull(codec: AnyPgCodec): boolean {
 }
 
 /**
+ * Encodes a non-null field value via `codec.toWire` and fails closed if a
+ * non-`jsonb` codec returns `null` or `undefined`, which would collide with
+ * field-level nullability (or be dropped by `JSON.stringify`) on receipt replay.
+ */
+function encodeNonNullWire(codec: AnyPgCodec, value: unknown, label: string): unknown {
+  const wire = codec.toWire(value);
+  if (wire === undefined || (wire === null && !allowsJsonNull(codec))) {
+    throw new PgCanonInvariantError(
+      "PGCANON_WIRE_NULL_ENCODING",
+      `Codec "${codec.name}" returned ${wire === undefined ? "undefined" : "null"} from toWire() for ${label}, which collides with field-level nullability in JSON receipts; return a non-null JSON wire value or use nullableField(...) for SQL NULL`,
+    );
+  }
+  return wire;
+}
+
+/**
  * Structured nested codec builders (`shape.object`, `shape.array`, `shape.nullable`).
  * `shape.object` and `shape.array` return registered `jsonb` `PgCodec`s so they
  * compose freely inside `outputShape(...)`, `Transition.output`, and nested fields
@@ -144,7 +160,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
         }
         out[key] = null;
       } else {
-        out[key] = codec.toWire(v);
+        out[key] = encodeNonNullWire(codec, v, `nested field "${key}"`);
       }
     }
     return out as OutputWireOf<TSpec>;
@@ -212,7 +228,7 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
         }
         out[idx] = null as FieldWire<TItem>;
       } else {
-        out[idx] = codec.toWire(v) as FieldWire<TItem>;
+        out[idx] = encodeNonNullWire(codec, v, `shape.array[${idx}]`) as FieldWire<TItem>;
       }
     }
     return out;
@@ -292,7 +308,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
           }
           out[key] = null;
         } else {
-          out[key] = codec.toWire(v);
+          out[key] = encodeNonNullWire(codec, v, `output field "${key}"`);
         }
       }
       return out as OutputWireOf<TSpec>;

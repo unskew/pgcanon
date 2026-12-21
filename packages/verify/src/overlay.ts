@@ -17,6 +17,7 @@ import {
   type VerifyDiagnostic,
   type VerifyMode,
   validateOverlayLockOrder,
+  validateQueueColumnRoleDisjointness,
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
@@ -213,6 +214,10 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
       for (const col of lifecycle.mutableDeliveryColumns ?? []) {
         assertOverlayIdent(col, `tables[${key}].lifecycle.mutableDeliveryColumns`);
       }
+      validateQueueColumnRoleDisjointness(key, {
+        revColumn: lifecycle.mode === "coalescing" ? lifecycle.revColumn : undefined,
+        leaseEpochColumn: lifecycle.leaseEpochColumn,
+      });
       return;
     default:
       throw new PgCanonInvariantError(
@@ -1329,6 +1334,30 @@ export function verifyOverlay(
     }
 
     if (tblSpec.lifecycle?.kind === "queue") {
+      const resolvedQueueRoles = {
+        statusColumn: tableCols?.has("status") ? "status" : undefined,
+        availableAtColumn: tableCols?.has("available_at") ? "available_at" : undefined,
+        attemptsColumn: tableCols?.has("attempts") ? "attempts" : undefined,
+        deliveredAtColumn: tableCols?.has("delivered_at") ? "delivered_at" : undefined,
+        updatedAtColumn: tableCols?.has("updated_at") ? "updated_at" : undefined,
+        revColumn:
+          tblSpec.lifecycle.mode === "coalescing" ? tblSpec.lifecycle.revColumn : undefined,
+        leaseEpochColumn:
+          tblSpec.lifecycle.leaseEpochColumn ??
+          (tableCols?.has("lease_epoch") ? "lease_epoch" : undefined),
+      };
+      try {
+        validateQueueColumnRoleDisjointness(key, resolvedQueueRoles);
+      } catch (err) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_QUEUE_COLUMN",
+          object: `table:${key}`,
+          message: err instanceof Error ? err.message : String(err),
+          remediationSql: `-- Assign distinct column names for revColumn, leaseEpochColumn, and standard queue delivery columns on ${qt}`,
+        });
+      }
       if (tblSpec.lifecycle.mode === "coalescing" && tblSpec.lifecycle.revColumn !== undefined) {
         const revCol = tblSpec.lifecycle.revColumn;
         checkOverlayColumnExists(revCol, "queue.revColumn", {
@@ -1506,6 +1535,39 @@ export function verifyOverlay(
     if (inv.kind === "counterOnAnchor") {
       const anchorKey = resolveTableKey(inv.anchorTable, overlay);
       const sourceKey = resolveTableKey(inv.sourceTable, overlay);
+      if (!liveTables.has(anchorKey)) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_INVARIANT_TABLE",
+          object: `table:${anchorKey}`,
+          message: `Counter-on-anchor invariant "${inv.name}" references missing anchor table ${anchorKey}`,
+          remediationSql: `-- Verify anchorTable "${inv.anchorTable}" exists in catalog`,
+        });
+      }
+      if (!liveTables.has(sourceKey)) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_INVARIANT_TABLE",
+          object: `table:${sourceKey}`,
+          message: `Counter-on-anchor invariant "${inv.name}" references missing source table ${sourceKey}`,
+          remediationSql: `-- Verify sourceTable "${inv.sourceTable}" exists in catalog`,
+        });
+      }
+      if (inv.counterColumn.length > 0 && liveTables.has(anchorKey)) {
+        const anchorCols = columnsByTable.get(anchorKey);
+        if (anchorCols === undefined || !anchorCols.has(inv.counterColumn)) {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "MISSING_OVERLAY_COLUMN",
+            object: `column:${anchorKey}.${inv.counterColumn}`,
+            message: `Counter-on-anchor invariant "${inv.name}" references nonexistent counterColumn ${anchorKey}.${inv.counterColumn}`,
+            remediationSql: `-- Fix overlay counterColumn or add ${quoteIdent(inv.counterColumn)} to ${qTableKey(anchorKey)}`,
+          });
+        }
+      }
       if (inv.constraintName.length > 0) {
         checkInvariantConstraint(
           inv.constraintName,
@@ -1538,6 +1600,28 @@ export function verifyOverlay(
       }
     } else if (inv.kind === "states") {
       const tableKey = resolveTableKey(inv.table, overlay);
+      if (!liveTables.has(tableKey)) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_INVARIANT_TABLE",
+          object: `table:${tableKey}`,
+          message: `State-machine invariant on "${inv.table}" references missing table ${tableKey}`,
+          remediationSql: `-- Verify table "${inv.table}" exists in catalog`,
+        });
+      } else if (inv.column.length > 0) {
+        const stateCols = columnsByTable.get(tableKey);
+        if (stateCols === undefined || !stateCols.has(inv.column)) {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "MISSING_OVERLAY_COLUMN",
+            object: `column:${tableKey}.${inv.column}`,
+            message: `State-machine invariant references nonexistent column ${tableKey}.${inv.column}`,
+            remediationSql: `-- Fix overlay state column or add ${quoteIdent(inv.column)} to ${qTableKey(tableKey)}`,
+          });
+        }
+      }
       if (inv.constraintName.length > 0) {
         checkInvariantConstraint(
           inv.constraintName,
@@ -1555,6 +1639,16 @@ export function verifyOverlay(
       }
     } else if (inv.kind === "setInvariant") {
       const tableKey = resolveTableKey(inv.table, overlay);
+      if (!liveTables.has(tableKey)) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_INVARIANT_TABLE",
+          object: `table:${tableKey}`,
+          message: `Set-invariant "${inv.name}" references missing table ${tableKey}`,
+          remediationSql: `-- Verify table "${inv.table}" exists in catalog`,
+        });
+      }
       for (const constraintName of inv.constraintNames) {
         if (constraintName.length > 0) {
           checkInvariantConstraint(

@@ -630,36 +630,43 @@ export function compileOverlayLock(
     ];
   } else {
     const aliasCols = keyCols.map((col) => quoteDoubleIdent(col));
-    const distinctCols = keyCols.map((col) => `_u.${quoteDoubleIdent(col)}`).join(", ");
     const onParts = keyCols.map(
       (col) => `t.${quoteDoubleIdent(col)} = _k.${quoteDoubleIdent(col)}`,
     );
-    const hasArrayKey = keyCols.some((col) =>
-      (resolvedKeyCodecs.get(col)?.pgType ?? "").endsWith("[]"),
-    );
-    let fromKeySetSql: string;
-    if (hasArrayKey) {
-      // PostgreSQL treats `text[][]` as the same type as `text[]` and `unnest()` flattens
-      // scalar elements; use `VALUES ($1::type[], ...)` to preserve array-valued keys intact.
-      const valueTuples = uniqueRows.map((row) => {
-        const elems = keyCols.map((col) => {
-          const codec = resolvedKeyCodecs.get(col);
-          const pgType = assertPgTypeName(codec?.pgType ?? "text", `keyCodecs.${col}`);
-          params.push(row[col]);
-          return `$${params.length}::${pgType}`;
-        });
-        return `(${elems.join(", ")})`;
-      });
-      fromKeySetSql = `(VALUES ${valueTuples.join(", ")}) AS _u(${aliasCols.join(", ")})`;
-    } else {
-      const unnestArgs = keyCols.map((col, idx) => {
-        const codec = resolvedKeyCodecs.get(col);
-        const arrType = assertPgTypeName(`${codec?.pgType ?? "text"}[]`, `keyCodecs.${col}[]`);
-        params.push(uniqueRows.map((row) => row[col]));
-        return `$${idx + 1}::${arrType}`;
-      });
-      fromKeySetSql = `unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`;
+    // Keep parameter count O(K) even for array-valued keys: scalar key columns
+    // bind directly as `$n::type[]`, while array-valued key columns bind canonical
+    // PG array literals as `$n::text[]` and cast each row via `_u."col"::type[]`
+    // (avoiding both 2D `unnest()` flattening and PostgreSQL's 65,535 bind limit).
+    const unnestArgs = keyCols.map((col, idx) => {
+      const codec = resolvedKeyCodecs.get(col);
+      const rawPgType = codec?.pgType ?? "text";
+      if (rawPgType.endsWith("[]")) {
+        assertPgTypeName(rawPgType, `keyCodecs.${col}`);
+        params.push(uniqueRows.map((row) => String(row[col])));
+        return `$${idx + 1}::text[]`;
+      }
+      const arrType = assertPgTypeName(`${rawPgType}[]`, `keyCodecs.${col}[]`);
+      params.push(uniqueRows.map((row) => row[col]));
+      return `$${idx + 1}::${arrType}`;
+    });
+    if (params.length > 65_535) {
+      throw new PgCanonInvariantError(
+        "PGCANON_MAX_BIND_PARAMS_EXCEEDED",
+        `Lock query on "${qualified}" requires ${params.length} parameters, exceeding PostgreSQL's 65,535 parameter limit`,
+      );
     }
+    const distinctCols = keyCols
+      .map((col) => {
+        const qCol = quoteDoubleIdent(col);
+        const rawPgType = resolvedKeyCodecs.get(col)?.pgType ?? "text";
+        if (rawPgType.endsWith("[]")) {
+          const safeType = assertPgTypeName(rawPgType, `keyCodecs.${col}`);
+          return `_u.${qCol}::${safeType} AS ${qCol}`;
+        }
+        return `_u.${qCol}`;
+      })
+      .join(", ");
+    const fromKeySetSql = `unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`;
     sqlLines = [
       opComment(op),
       `SELECT ${selectList}`,
@@ -947,35 +954,27 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const qReqIdxCol = quoteDoubleIdent(reqIdxCol);
     const qReqIdxsAlias = quoteDoubleIdent(reqIdxsAlias);
     const qReqArrCol = quoteDoubleIdent(reqArrCol);
-    const hasArrayKey = first.keyCols.some((col) =>
-      (mergedKeyCodecs[col]?.pgType ?? "").endsWith("[]"),
-    );
-    let mergedFromSql: string;
-    if (hasArrayKey) {
-      const valueTuples: string[] = [];
-      for (let rowIdx = 0; rowIdx < reqIdxArray.length; rowIdx += 1) {
-        const elems = first.keyCols.map((col) => {
-          const codec = mergedKeyCodecs[col] ?? codecs.uuid;
-          const pgType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
-          params.push(encodedColArrays.get(col)?.[rowIdx]);
-          return `$${params.length}::${pgType}`;
-        });
-        params.push(reqIdxArray[rowIdx]);
-        elems.push(`$${params.length}::int4`);
-        valueTuples.push(`(${elems.join(", ")})`);
+    // Keep merged lock parameters O(K + 1) regardless of row count (even for array-valued keys).
+    const unnestArgs = first.keyCols.map((col, colIdx) => {
+      const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+      if (codec.pgType.endsWith("[]")) {
+        assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
+        params.push((encodedColArrays.get(col) ?? []).map((v) => String(v)));
+        return `$${colIdx + 1}::text[]`;
       }
-      mergedFromSql = `(VALUES ${valueTuples.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
-    } else {
-      const unnestArgs = first.keyCols.map((col, colIdx) => {
-        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
-        const arrType = assertPgTypeName(`${codec.pgType}[]`, `keyCodecs.${col}[]`);
-        params.push(encodedColArrays.get(col) ?? []);
-        return `$${colIdx + 1}::${arrType}`;
-      });
-      params.push(reqIdxArray);
-      unnestArgs.push(`$${first.keyCols.length + 1}::int4[]`);
-      mergedFromSql = `unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
+      const arrType = assertPgTypeName(`${codec.pgType}[]`, `keyCodecs.${col}[]`);
+      params.push(encodedColArrays.get(col) ?? []);
+      return `$${colIdx + 1}::${arrType}`;
+    });
+    params.push(reqIdxArray);
+    unnestArgs.push(`$${first.keyCols.length + 1}::int4[]`);
+    if (params.length > 65_535) {
+      throw new PgCanonInvariantError(
+        "PGCANON_MAX_BIND_PARAMS_EXCEEDED",
+        `Merged lock query on "${qualified}" requires ${params.length} parameters, exceeding PostgreSQL's 65,535 parameter limit`,
+      );
     }
+    const mergedFromSql = `unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
 
     const selectList = Object.entries(mergedReturnCodecs)
       .map(([col, codec]) => {
@@ -1003,14 +1002,35 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const onParts = first.keyCols.map(
       (col) => `t.${quoteDoubleIdent(col)} = _rg.${quoteDoubleIdent(col)}`,
     );
-    const uKeyCols = qKeyCols.map((q) => `_u.${q}`).join(", ");
+    const uKeySelectCols = first.keyCols
+      .map((col) => {
+        const qCol = quoteDoubleIdent(col);
+        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+        if (codec.pgType.endsWith("[]")) {
+          const safeType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
+          return `_u.${qCol}::${safeType} AS ${qCol}`;
+        }
+        return `_u.${qCol}`;
+      })
+      .join(", ");
+    const uKeyGroupCols = first.keyCols
+      .map((col) => {
+        const qCol = quoteDoubleIdent(col);
+        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+        if (codec.pgType.endsWith("[]")) {
+          const safeType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
+          return `_u.${qCol}::${safeType}`;
+        }
+        return `_u.${qCol}`;
+      })
+      .join(", ");
     const sqlLines = [
       opComment(`acquire_locks.lock.${first.table}`),
       `WITH _req_groups AS MATERIALIZED (`,
-      `  SELECT ${uKeyCols},`,
+      `  SELECT ${uKeySelectCols},`,
       `         pg_catalog.array_agg(DISTINCT _u.${qReqIdxCol} ORDER BY _u.${qReqIdxCol}) AS ${qReqArrCol}`,
       `    FROM ${mergedFromSql}`,
-      `   GROUP BY ${uKeyCols}`,
+      `   GROUP BY ${uKeyGroupCols}`,
       `)`,
       `SELECT ${selectList}, _rg.${qReqArrCol}::text AS ${qReqIdxsAlias}`,
       `FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,

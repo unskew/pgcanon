@@ -236,3 +236,47 @@ export function validateOverlayLockOrder(
   }
   return rank;
 }
+
+export interface QueueColumnRoles {
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly revColumn?: string | undefined;
+  readonly deliveredAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly lastErrorColumn?: string | undefined;
+}
+
+/**
+ * Pure shared validator ensuring every declared queue state/lease/revision column
+ * role resolves to a distinct column name. Shared identically by `defineOverlay`,
+ * `verifyOverlay`, `defineQueue`, `queueFromOverlay`, and queue runtime operations.
+ */
+export function validateQueueColumnRoleDisjointness(
+  tableLabel: string,
+  roles: QueueColumnRoles,
+): void {
+  const seen = new Map<string, string>();
+  const roleEntries: ReadonlyArray<readonly [string, string | undefined]> = [
+    ["statusColumn", roles.statusColumn],
+    ["availableAtColumn", roles.availableAtColumn],
+    ["attemptsColumn", roles.attemptsColumn],
+    ["leaseEpochColumn", roles.leaseEpochColumn],
+    ["revColumn", roles.revColumn],
+    ["deliveredAtColumn", roles.deliveredAtColumn],
+    ["updatedAtColumn", roles.updatedAtColumn],
+    ["lastErrorColumn", roles.lastErrorColumn],
+  ];
+  for (const [role, col] of roleEntries) {
+    if (col === undefined) continue;
+    const prevRole = seen.get(col);
+    if (prevRole !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Queue "${tableLabel}" column "${col}" cannot be assigned to both ${prevRole} and ${role}`,
+      );
+    }
+    seen.set(col, role);
+  }
+}

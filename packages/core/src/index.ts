@@ -28,7 +28,7 @@ export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
 export type { PgConnectionStringOverrides } from "./conn-url.js";
 export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
-export type { ResolvedReceiptStore } from "./contracts.js";
+export type { QueueColumnRoles, ResolvedReceiptStore } from "./contracts.js";
 export {
   BOOTSTRAP_SECRET_TABLES,
   CANONICAL_APP_SCHEMA,
@@ -36,6 +36,7 @@ export {
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
   resolveReceiptStoreSpec,
   validateOverlayLockOrder,
+  validateQueueColumnRoleDisjointness,
 } from "./contracts.js";
 export type {
   AsPgClientOptions,
@@ -49,8 +50,14 @@ export type {
   PgRawQueryConfig,
   PgRawQueryResult,
   PgStatement,
+  SqlMigrationExecutionStep,
 } from "./driver.js";
-export { asPgClient, createPgDriver, fromPgPool } from "./driver.js";
+export {
+  asPgClient,
+  createPgDriver,
+  executeSqlMigrationStep,
+  fromPgPool,
+} from "./driver.js";
 export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   assertNever,

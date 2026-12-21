@@ -6,11 +6,11 @@
 
 import {
   createPgDriver,
+  executeSqlMigrationStep,
+  isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
-  requiresNonTransactionalExecution,
-  splitTopLevelSqlStatements,
 } from "@pgcanon/core";
 import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
@@ -315,29 +315,14 @@ export async function prepareTemplateDatabase(
                 });
           const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
           try {
-            const splitStatements =
-              step.executionMode === "statement-by-statement" ||
-              (step.executionMode !== "transactional" &&
-                requiresNonTransactionalExecution(step.sql));
-            if (splitStatements) {
-              const conn = await driver.connect();
-              let stepErr = false;
-              try {
-                for (const stmt of splitTopLevelSqlStatements(step.sql)) {
-                  await conn.query(stmt);
-                }
-              } catch (err) {
-                stepErr = true;
-                throw err;
-              } finally {
-                conn.release(stepErr);
-              }
-            } else if (driver.execScript !== undefined) {
-              await driver.execScript(step.sql);
-            } else {
-              await driver.query(step.sql);
-            }
+            await executeSqlMigrationStep(driver, step);
           } catch (error) {
+            if (
+              isPgCanonInvariantError(error) &&
+              error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX"
+            ) {
+              throw error;
+            }
             const detail = isPgDatabaseError(error)
               ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
               : "";
