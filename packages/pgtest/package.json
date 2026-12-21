@@ -41,7 +41,8 @@
       },
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "publishConfig": {
     "access": "public",
@@ -49,12 +50,13 @@
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
-      }
+      },
+      "./package.json": "./package.json"
     }
   },
   "scripts": {
     "build": "tsc -b",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "tsc -b --clean && pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

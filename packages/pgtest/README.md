@@ -2,14 +2,74 @@
 
 Standalone PostgreSQL 18+ test harness providing fast `STRATEGY FILE_COPY` template cloning, ephemeral PG 18 cluster management, transaction-mode PgBouncer orchestration, and deterministic 2-connection concurrency synchronization via `pg_blocking_pids()` and `pg_locks`.
 
-Depends only on `@pgcanon/core` (plus peer `pg` `>=8.11.0 <9`) — zero custody setup or `@pgcanon/tx`/`@pgcanon/verify` imports required. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`**.
+Depends only on `@pgcanon/core` (plus peer `pg` `>=8.11.0 <9`) — zero custody setup or `@pgcanon/tx`/`@pgcanon/verify` imports required. Requires **PostgreSQL 18+** (`initdb`/`pg_ctl` on `PATH` or `PGCANON_TEST_ADMIN_URL`) and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
+
+## Install
+
+```bash
+pnpm add -D @pgcanon/pgtest pg
+```
+
+## Quickstart
+
+```ts
+import {
+  cloneTemplateDatabase,
+  createPgDriver,
+  ensurePg18Cluster,
+  getBackendPid,
+  inspectActiveLocks,
+  prepareTemplateDatabase,
+  waitUntilBlockedBy,
+} from "@pgcanon/pgtest";
+
+// Boots a disposable local PG 18 cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
+const cluster = await ensurePg18Cluster();
+const template = await prepareTemplateDatabase({
+  adminUrl: cluster.adminUrl,
+  templateName: "pgc_quickstart_tpl",
+  migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
+});
+const clone = await cloneTemplateDatabase(template, "pgc_quickstart_run");
+// Use max >= 3 (or a separate observer driver) so waitUntilBlockedBy has an idle connection.
+const driver = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 4 });
+try {
+  await driver.query("INSERT INTO items (id) VALUES (1)");
+  const [c1, c2] = [await driver.connect(), await driver.connect()];
+  try {
+    const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
+    await c1.query("BEGIN");
+    await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+    const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+    await waitUntilBlockedBy({
+      observer: driver,
+      blockedPid: pid2,
+      expectedBlockerPid: pid1,
+      racingPromise: racer,
+    });
+    const locks = await inspectActiveLocks(driver, [pid1, pid2]);
+    await c1.query("COMMIT");
+    await racer;
+    console.log("Verified locks:", locks.length);
+  } finally {
+    c1.release();
+    c2.release();
+  }
+} finally {
+  // Caller owns teardown in reverse order: driver -> clone -> template -> cluster.
+  await driver.close();
+  await clone.drop();
+  await template.drop();
+  await cluster.stop();
+}
+```
 
 ## Exports
 
 - **Driver (`@pgcanon/core` re-exports):** `createPgDriver`, `fromPgPool`, `PgDriver`, `PgConnection`, `PgDriverConfig`, `FromPgPoolOptions`
-- **Cluster (`cluster.ts`):** `ensurePg18Cluster`, `verifyPg18Server`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster (verifying `server_version_num >= 180000`).
-- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `assertPgIdentifier`, `SqlMigrationStep`, `PrepareTemplateOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` if an unowned DB exists unless `replaceExisting: true`, and cleaning up on migration failure) and clones isolated databases with `STRATEGY FILE_COPY` (preferring `file_copy_method = 'clone'` with `0A000` fallback to `'copy'`).
-- **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps, failing immediately if a racing query settles early.
+- **Cluster (`cluster.ts`):** `ensurePg18Cluster`, `verifyPg18Server`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster (checking `initdb --version` upfront and verifying `server_version_num >= 180000`).
+- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `assertPgIdentifier`, `SqlMigrationStep`, `PrepareTemplateOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` if an unowned DB exists unless `replaceExisting: true`, cleaning up on failure, and working with non-superuser `CREATEDB` admin URLs) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with `0A000` fallback to `'copy'`).
+- **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps, with a bounded observer deadline and immediate failure if a racing query settles early.
 - **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port.
 
 ## Environment Variables

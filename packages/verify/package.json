@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Lean Graph-free PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL, and `pgcanon` CLI (`diff`, `bootstrap`).",
+  "description": "Standalone PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL, and pgcanon CLI (diff, bootstrap, stubs).",
   "keywords": [
     "postgresql",
     "postgres",
@@ -53,7 +53,8 @@
       },
       "types": "./dist/cli.d.ts",
       "default": "./dist/cli.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "publishConfig": {
     "access": "public",
@@ -65,12 +66,13 @@
       "./cli": {
         "types": "./dist/cli.d.ts",
         "default": "./dist/cli.js"
-      }
+      },
+      "./package.json": "./package.json"
     }
   },
   "scripts": {
     "build": "tsc -b && chmod +x dist/bin.js",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "tsc -b --clean && pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

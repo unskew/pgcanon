@@ -37,7 +37,7 @@ export const billingOverlay = defineOverlay({
       lifecycle: { kind: "appendOnly" },
     },
     webhook_outbox: {
-      scope: { kind: "sink" },
+      scope: { kind: "sink", tenantKey: "tenant_id" },
       lifecycle: {
         kind: "queue",
         claimable: true,
@@ -58,7 +58,7 @@ export const billingOverlay = defineOverlay({
       lifecycle: {
         kind: "appendOnlyWithRetention",
         minAgeDays: 365,
-        actor: "system_access_log",
+        actor: "retention_owner",
         ageColumn: "entered_at",
         pruneFunction: "app.prune_system_access_log",
       },
@@ -68,7 +68,7 @@ export const billingOverlay = defineOverlay({
       lifecycle: {
         kind: "appendOnlyWithRetention",
         minAgeDays: 30,
-        actor: "command_receipts",
+        actor: "retention_owner",
         ageColumn: "created_at",
         pruneFunction: "app.prune_command_receipts",
       },

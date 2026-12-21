@@ -2,9 +2,47 @@
 
 Shared leaf package for the `pgcanon` PostgreSQL 18+ toolkit (`@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`).
 
-Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (with `pg` `>=8.11.0 <9` as a peer dependency).
+Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (with `pg` `>=8.11.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
 
-Owns the thin `PgDriver` port (`createPgDriver`, `fromPgPool`, zero-cast `asPgClient`), the single module-private `WeakSet` scope and codec brands (`asTenant`, `asUser`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), lossless wire codecs (`PgInstant`, `bigint`, `PgNumeric`, `outputShape`), canonical JSON fingerprinting, SQL identifier/lexer helpers, error classifiers, and shared types.
+## Install
 
-- Managed `pgcanon` queries (`conn.query`, `conn.pipeline`, `driver.query`) apply per-query raw-text `types` overrides (never mutating global `pg.types.setTypeParser`) and preserve PostgreSQL Simple Query protocol when `params === undefined`.
-- Caller-facing `tx.pgClient.query(...)` / `conn.queryRaw(...)` preserve standard `pg` type parsers (real JS `boolean`, `number`, parsed `jsonb`) while blocking manual lifecycle calls (`connect`/`release`/`end`).
+```bash
+pnpm add @pgcanon/core pg
+```
+
+## What It Owns
+
+- **Driver Port:** `createPgDriver`, `fromPgPool`, zero-cast `asPgClient` (`pg.PoolClient` promise-based query facade).
+  - Managed `pgcanon` queries (`conn.query`, `conn.pipeline`, `driver.query`) apply per-query raw-text `types` overrides (never mutating global `pg.types.setTypeParser`) and preserve PostgreSQL Simple Query protocol when `params === undefined`.
+  - Caller-facing `tx.pgClient.query(...)` / `conn.queryRaw(...)` preserve standard `pg` type parsers (real JS `boolean`, `number`, parsed `jsonb`) while rejecting callback-style calls, streams, and manual `connect`/`release`/`end`.
+- **Single-Owner Brands:** Module-private `WeakSet` scope and codec brands (`asTenant`, `asUser`, `asSystem`, `asActor`, `asGuest`, `asShareToken`, `defineCodec`).
+- **Canonical Wire Codecs:** `codecs` (`uuid`, `text`, `integer`, `smallint`, `bigint`, `doublePrecision`, `boolean`, `timestamptz` / `PgInstant`, `date`, `bytea`, `interval`, `numeric` / `PgNumeric`, `jsonb`, `array`, `enum`, `pgEnum`, `jsonArray`, `countNumber`, `sumBigInt`), `outputShape`, `nullableField`, `canonicalJsonStringify`.
+  - **JSONB precision note:** `codecs.jsonb` decodes via JavaScript `JSON.parse`, so IEEE-754 numbers outside `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` ($\pm 2^{53} - 1$) lose precision inside arbitrary JSON objects. Store precision-sensitive large integers or decimals as strings inside `jsonb`, or use top-level `codecs.bigint` / `codecs.numeric` / `codecs.jsonArray(codecs.bigint)`.
+- **SQL & Connection Utilities:** `normalizePgConnectionString`, `rewritePgConnectionString` (URI + libpq `key=value`), `lexSqlSegments`, `splitTopLevelSqlStatements`, `requiresNonTransactionalExecution`, `resolveReceiptStoreSpec`, `assertSqlIdentifier`, `ParamCollector`, error classifiers, and shared types.
+
+## Minimal Example
+
+```ts
+import { codecs, createPgDriver, outputShape } from "@pgcanon/core";
+
+const shape = outputShape({
+  id: codecs.uuid,
+  totalMinor: codecs.bigint,
+  createdAt: codecs.timestamptz,
+});
+
+const driver = createPgDriver({ connectionString: process.env["DATABASE_URL"], max: 4 });
+try {
+  const res = await driver.query<{ readonly now_utc: string }>(
+    "SELECT pg_catalog.to_char(pg_catalog.now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS now_utc",
+  );
+  const wire = shape.toWire({
+    id: "01950000-0000-7000-8000-000000000001",
+    totalMinor: 9007199254740993n,
+    createdAt: codecs.timestamptz.decode(res.rows[0]?.now_utc ?? ""),
+  });
+  console.log(shape.fromWire(wire));
+} finally {
+  await driver.close();
+}
+```

@@ -1,8 +1,8 @@
 # pgcanon
 
-**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, unforgeable role/RLS/audit scopes, operation-owned transactions, lossless codecs, idempotency receipts, lock ordering, and lease-fenced queues.
+**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, proof-verified role/RLS/audit scopes (blocking GUC tampering and forged TypeScript scope objects), operation-owned transactions, lossless scalar wire codecs, idempotency receipts, deterministic lock planning, and lease-fenced queues.
 
-Requires **PostgreSQL 18+** (`server_version_num >= 180000`) and **Node.js `>=22.12.0`**.
+Requires **PostgreSQL 18+** (`server_version_num >= 180000`) and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0` or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` works on all `>=22.12.0`).
 
 ## Packages (`0.1.0`)
 
@@ -12,7 +12,7 @@ Adopt any of the three user-facing entry points independently—no all-or-nothin
 |---|---|---|
 | **Testing-first** | `@pgcanon/pgtest` | Standalone `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` concurrency harness + optional PgBouncer helper. Zero custody setup required. |
 | **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). |
-| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions, `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), typed deadlock-free `acquireLocks`, typed lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch`, `completeQueueItem`, `completeCoalescingItem`), and keyed idempotency receipts. |
+| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions, `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), typed deterministic `acquireLocks`, typed lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch`, `completeQueueItem`, `completeCoalescingItem`), and keyed idempotency receipts. |
 | **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, single module-private `WeakSet` scope/codec brands, lossless codecs, canonical JSON, error classifiers, and shared types. |
 
 > **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) stays permanently private as an internal reference/verification suite so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
@@ -41,7 +41,8 @@ const template = await prepareTemplateDatabase({
   migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
 });
 const clone = await cloneTemplateDatabase(template, "pgc_lock_demo_run");
-const driver = createPgDriver({ connectionString: clone.urlFor("postgres") });
+// Use max >= 3 (or a separate observer driver) so waitUntilBlockedBy has a free connection while c1 and c2 are leased.
+const driver = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 4 });
 try {
   await driver.query("INSERT INTO items (id) VALUES (1)");
   const [c1, c2] = [await driver.connect(), await driver.connect()];
@@ -77,26 +78,38 @@ try {
 Diff a live PostgreSQL 18 database's catalog (tables, partitions, columns + defaults, constraints, indexes, triggers, views/matviews, deparsed RLS policies, schema/table/column/`PUBLIC` grants, roles, DB-level settings, default ACLs, and normalized `pg_get_functiondef` digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
 
 ```ts
-import { defineOverlay, verifyAgainstReference } from "@pgcanon/verify";
+import { createPgDriver, defineOverlay, verifyAgainstReference } from "@pgcanon/verify";
 
 export const overlay = defineOverlay({
   tables: {
+    tenants: { scope: { kind: "tenant", tenantKey: "id" }, lifecycle: { kind: "mutable" } },
     wallets: { scope: { kind: "tenant" }, lifecycle: { kind: "mutable" } },
     wallet_events: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
-    webhook_outbox: { scope: { kind: "sink" }, lifecycle: { kind: "queue", mode: "standard" } },
+    webhook_outbox: {
+      scope: { kind: "sink", tenantKey: "tenant_id" },
+      lifecycle: { kind: "queue", mode: "standard" },
+    },
   },
   lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
   receipts: { table: "public.command_receipts" },
+  ignoreOverlayTables: ["public.system_access_log", "public.command_receipts"],
 });
 
-const report = await verifyAgainstReference(
-  liveDriver,
-  { kind: "driver", driver: referenceDriver },
-  { overlay, mode: "exact" },
-);
+const liveDriver = createPgDriver({ connectionString: process.env["LIVE_MIGRATOR_URL"], max: 2 });
+const referenceDriver = createPgDriver({ connectionString: process.env["REF_MIGRATOR_URL"], max: 2 });
+try {
+  const report = await verifyAgainstReference(
+    liveDriver,
+    { kind: "driver", driver: referenceDriver },
+    { overlay, mode: "exact" },
+  );
+  if (!report.ok) throw new Error(JSON.stringify(report.errors, null, 2));
+} finally {
+  await Promise.all([liveDriver.close(), referenceDriver.close()]);
+}
 ```
 
-Or run the CLI directly in CI (prefer `--ref-url` with Prisma, Flyway, golang-migrate, or dbmate; `--overlay` accepts compiled `.js` or native Node `>=22.12.0` `.ts`):
+Or run the CLI directly in CI (prefer `--ref-url` with Prisma, Flyway, golang-migrate, or dbmate; `--overlay` accepts compiled `.js` on Node `>=22.12.0` or native `.ts` on Node `>=22.18.0`, or `--experimental-strip-types` on `22.12–22.17`):
 
 ```bash
 # Emit starter FORCE RLS, scope ceiling policy, and appendOnly trigger SQL from your overlay
@@ -152,7 +165,7 @@ const result = await txRunner.withScope(
 - **[Publishability Checklist](docs/PUBLISH-CHECKLIST.md)** — Tracked `0.1.0` readiness gates and post-`0.1.0` roadmap.
 - **[Changelog](CHANGELOG.md)** — Release notes and known `0.1.0` limitations.
 - **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Cloud SQL, Neon, Supabase), and incremental adoption.
-- **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-006.
+- **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-007.
 - **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PG 18 testing discipline.
 - **[North Star](docs/NORTH-STAR.md)**, **[Ontology](docs/ONTOLOGY.md)**, **[Rosetta Report](docs/ROSETTA-REPORT.md)**, **[Iteration Plan](docs/ITERATION-PLAN.md)**, **[Anti-Todo Domain](docs/ITERATION-0-DOMAIN.md)** — Architectural background and historical benchmark records.
 

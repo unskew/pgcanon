@@ -1,39 +1,47 @@
 # `@pgcanon/verify`
 
-Standalone, Graph-free PostgreSQL 18+ verification and bootstrap toolkit depending only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`**.
+Standalone PostgreSQL 18+ Reference-DB Catalog Oracle, compact `SemanticOverlay` verifier, starter RLS stub emitter, bootstrap SQL generator, and `pgcanon` CLI depending only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` overlays work on all `>=22.12.0`).
+
+## Install
+
+```bash
+pnpm add -D @pgcanon/verify
+```
+
+> **Tip:** Prefer a local devDependency + `pnpm exec pgcanon` over `npx @pgcanon/verify` when using `--overlay` so your overlay module and the CLI share a single installed copy of `@pgcanon/core`.
 
 ## APIs
 
 - **Reference-DB Catalog Oracle:** `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertPg18Server`, `loadSqlMigrationsFromDir`
-- **Compact Semantic Overlay & Starter Stubs:** `defineOverlay`, `verifyOverlay`, `emitOverlayPolicyStubs` (zero I/O; opt-in starter RLS/policy/trigger SQL)
+- **Compact Semantic Overlay & Starter Stubs:** `defineOverlay`, `verifyOverlay`, `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
 - **Bootstrap & Runtime Contract:** `emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`
 - **Introspection primitives:** `withCatalogSession`, `runIntrospectionOnConn`, `introspectSchemaObjects`, `userSchemaPredicate`, `FALLBACK_TRACKED_ROLES`, `FALLBACK_RUNTIME_ROLES`, `qualifiedName`, `quoteIdent`, `parsePgBool`, `parsePgTextArray`, `mapPgPolicyCmd`
 
-Pure modules (`catalog-diff.ts`, `catalog-types.ts`, `overlay.ts`) perform zero I/O and never import `pg`.
+Pure modules (`catalog-diff.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`) perform zero I/O and never import `pg`.
 
 ## CLI (`pgcanon`)
 
-Run via `pnpm exec pgcanon` or `npx @pgcanon/verify`:
+Run via `pnpm exec pgcanon`:
 
 ```sh
-# Emit idempotent PG 18+ kernel bootstrap SQL (secret-free by default)
-pnpm exec pgcanon bootstrap --out sql/0001_bootstrap.sql
+# 1. Emit initial PG 18+ kernel bootstrap SQL (secret-free; defer system tables until public.tenants exists)
+pnpm exec pgcanon bootstrap --no-system-tables --out sql/0001_bootstrap.sql
 
-# Emit tenant/user scope entrypoints after domain tables exist
+# 2. After domain tables exist, emit system tables (with real tenants FKs) + enter_user / enter_tenant_user
 pnpm exec pgcanon bootstrap \
   --no-create-roles --no-pin-role-settings --no-manage-public \
   --tenants-table public.tenants \
   --users-table public.users \
   --members-table public.tenant_members \
-  --out sql/0002_entries_and_system.sql
+  --out sql/0003_entries_and_system.sql
 
-# Emit starter FORCE RLS, scope ceiling policy, and appendOnly trigger SQL from your overlay
-pnpm exec pgcanon stubs --overlay ./src/overlay.ts --out sql/0003_rls_stubs.sql
+# 3. Emit starter transaction-wrapped FORCE RLS, proof-verified ceiling, retention, and trigger SQL from your overlay
+pnpm exec pgcanon stubs --overlay ./src/overlay.ts --out sql/0004_rls_stubs.sql
 
-# Diff a live PG 18+ DB against an already-migrated reference DB (recommended for Prisma/Flyway/golang-migrate/dbmate)
+# 4. Diff a live PG 18+ DB against an already-migrated reference DB (recommended for Prisma/Flyway/golang-migrate/dbmate)
 pnpm exec pgcanon diff --url "$DATABASE_URL" --ref-url "$REF_DATABASE_URL" --overlay ./dist/overlay.js --json
 
-# Diff a live PG 18+ DB against flat ordered .sql migrations on a separate PG 18 cluster
+# Or diff against flat ordered .sql migrations on a separate ephemeral PG 18 cluster
 pnpm exec pgcanon diff \
   --url "$DATABASE_URL" \
   --migrations ./migrations \
@@ -42,10 +50,11 @@ pnpm exec pgcanon diff \
   --ignore-owners
 ```
 
-Exit codes: `0` ok, `1` verification failed, `2` usage/config/runtime error.
+Exit codes: `0` ok, `1` verification failed (`diff`), `2` usage/config/module-load/runtime error.
 
-## Bootstrap Scope Functions (`0.1.0`)
+## Bootstrap Scope Functions & Policy Proof Verification (`0.1.0`)
 
-- `emitKernelBootstrapSql()` provisions `app.enter_guest()`, `app.enter_actor(uuid)`, `app.enter_worker(text)`, `app.issue_system_audit(...)`, and `app.attach_system_audit(...)` — all enforcing a fail-closed `PGC02` guard rejecting `SUPERUSER` and `BYPASSRLS` session roles.
-- `emitTenantEntrySql()` (or `pgcanon bootstrap --users-table ... --members-table ...`) provisions `invariant_owner`-owned `app.enter_user(uuid)` and `app.enter_tenant_user(uuid, uuid, text[])` (clearing all scope GUCs including `app.actor_id`) plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner` and `audit_writer`.
-- Applications using `asUser(id).withInviteToken(token)` or `asShareToken(token)` supply `app.enter_invitation(uuid, text)` / `app.enter_share_token(text)` (returning `(now_utc, tenant_id, resource_id)` and setting `app.share_resource_id`) in their own migrations. `0.1.0` requires `uuid` principal/tenant/actor IDs.
+- `emitKernelBootstrapSql()` provisions `app.enter_guest()`, `app.enter_actor(uuid)`, `app.enter_worker(text)`, `app.issue_system_audit(...)`, and `app.attach_system_audit(...)` — all enforcing a fail-closed `PGC02` guard rejecting `SUPERUSER`/`BYPASSRLS` roles and `PGC01` single-entry guards preventing mid-transaction scope switching.
+- `emitTenantEntrySql()` (or `pgcanon bootstrap --users-table ... --members-table ...`) provisions `invariant_owner`-owned `app.enter_user(uuid)` and `app.enter_tenant_user(uuid, uuid, text[])` (clearing all scope GUCs including `app.actor_id` and enforcing `PGC01` re-entry protection) plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner` and `audit_writer`.
+- `emitOverlayPolicyStubs()` / `pgcanon stubs` gates `app_worker` on `tenant` tables strictly on audited `scope_kind() = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven())` (never bare `'worker'`, never `system_scope_pinned()`), and `verifyOverlay` verifies via `pg_depend` that tenant restrictive ceilings depend on `app.web_scope_proven()` / `app.system_entry_proven()`.
+- Applications using `asUser(id).withInvitation(token)` or `asShareToken(token)` supply `app.enter_invitation(uuid, text)` / `app.enter_share_token(text)` (returning `(now_utc, tenant_id, resource_id)` and setting `app.share_resource_id`) in their own migrations. `0.1.0` requires `uuid` principal/tenant/actor IDs.

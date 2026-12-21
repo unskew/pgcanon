@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-This document records the **six binding Architecture Decision Records** established after two independent adversarial audit cycles (Claude Opus [1M] XHigh and GPT-6.3-Astra XHigh) and the live 4-way Rosetta benchmark on PostgreSQL 18.7 (`25/25` test files, `208/208` tests; see [ROSETTA-REPORT.md](ROSETTA-REPORT.md)).
+This document records the **seven binding Architecture Decision Records** established after independent adversarial audit cycles (Claude Opus [1M] XHigh and GPT-6.3-Astra XHigh) and the completed live 4-way Rosetta benchmark on PostgreSQL 18.7 (at benchmark freeze: `25/25` test files, `208/208` tests; see [ROSETTA-REPORT.md](ROSETTA-REPORT.md)).
 
 Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pitch to a **composable PostgreSQL 18+ Custody, Verification & Execution Toolkit** that wraps Drizzle, Kysely, `sqlc`, or raw `pg` instead of forcing teams to replace their query layer.
 
@@ -9,11 +9,12 @@ Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pi
 | ADR | Title | Status | Core Boundary |
 |---|---|---|---|
 | **ADR-001** | Shut down hand-rolled regex/token SQL grammar analysis | Accepted | Freeze `sql-fragment-check.ts`, `compile-cte.ts` regexes, `format-sql.ts` heuristics |
-| **ADR-002** | Reference-DB Catalog Oracle + Compact Semantic Overlay | Accepted | `verifyAgainstReference` / `pgcanon diff` + `defineOverlay`; no new heuristic PL/pgSQL body checks |
+| **ADR-002** | Reference-DB Catalog Oracle + Compact Semantic Overlay | Accepted | `verifyAgainstReference` / `pgcanon diff` + `defineOverlay`; normalized `pg_get_functiondef` SHA-256 digests (`prosrc` fallback), zero heuristic PL/pgSQL body checks |
 | **ADR-003** | Freeze `Projection` / `expr` AST DSL as optional companion | Accepted | Freeze `@pgcanon/kernel/projection` at current tested surface |
 | **ADR-004** | Freeze `rosetta/` as a completed historical benchmark | Accepted | Minimal harness maintenance only; no new ORM parity baselines |
-| **ADR-005** | Unbundle into composable custody, execution & concurrency layers | Accepted | Physical `@pgcanon/{core,tx,verify,pgtest}` split; `@pgcanon/verify` owns `pgcanon` bin; `@pgcanon/kernel` umbrella owns `pgcanon-kernel` + optional `/projection` |
+| **ADR-005** | Unbundle into composable custody, execution & concurrency layers | Accepted | Physical `@pgcanon/{core,tx,verify,pgtest}` split; `@pgcanon/verify` owns `pgcanon` bin (`diff`, `bootstrap`, `stubs`); `@pgcanon/kernel` owns workspace-only `pgcanon-kernel` (all 6 commands) |
 | **ADR-006** | PostgreSQL 18+ stays canonical; PG 16/17 is a future option | Accepted | Explicit capability-gating surface recorded for future opt-in tier |
+| **ADR-007** | Keep `@pgcanon/kernel` permanently private | Accepted | Publish only `@pgcanon/{core,pgtest,tx,verify}`; retain `@pgcanon/kernel` as internal reference/verification suite |
 
 ---
 
@@ -55,7 +56,7 @@ Maintaining a second full schema mirror in TypeScript duplicates source-of-truth
 ### Decision
 1. **Make `verifyAgainstReference(live, reference, { overlay })` and CLI `pgcanon diff` the primary verification architecture.**
    - Introspect the live database's raw `pg_catalog` snapshot (`introspectCatalogRaw`) and diff it (`diffCatalogSnapshots`) directly against a freshly migrated ephemeral PostgreSQL 18 reference database.
-   - Compare tables, columns, defaults, constraints, indexes, triggers, deparsed RLS policies, grants, roles, and **exact whitespace-normalized `prosrc` SHA-256 hashes** (zero keyword-regex body guessing).
+   - Compare tables (including partition keys), partitions (including partition bounds), columns, defaults, constraints, indexes, triggers, deparsed RLS policies + `pg_depend` proof-function dependencies, grants, roles, and **canonicalized `pg_get_functiondef` SHA-256 digests** (capturing signature, volatility, `SECURITY DEFINER`, `SET search_path`, and body while preserving significant literal whitespace; falling back to normalized `prosrc` only when `pg_get_functiondef` is unavailable — zero keyword-regex body guessing).
 2. **Pair the reference oracle with a compact ~50–120 LOC `SemanticOverlay` (`defineOverlay` / `verifyOverlay`).**
    - Declare **only** properties PostgreSQL's catalog cannot infer from DDL alone:
      - `scope`
@@ -70,7 +71,7 @@ Maintaining a second full schema mirror in TypeScript duplicates source-of-truth
 
 ### Enforcement / Boundary Rules
 - `catalog-diff.ts` and `overlay.ts` remain pure, zero-I/O modules (no `pg` imports, deterministic diff output).
-- Do not add new regex/keyword heuristics inspecting PL/pgSQL `prosrc`; drift detection compares normalized `prosrc` SHA-256 digests against the reference database migrated from source-controlled SQL.
+- Do not add new regex/keyword heuristics inspecting PL/pgSQL bodies; drift detection compares canonicalized `pg_get_functiondef` SHA-256 digests (with `prosrc` fallback) against the reference database migrated from source-controlled SQL.
 - Do not require a full TypeScript `Graph` mirror to adopt `@pgcanon/verify`.
 
 ---
@@ -136,10 +137,10 @@ Unbundle `pgcanon` into physically separated workspace packages that **wrap** Dr
 | Package / Subpath | Primary Exports | Dependency Constraint | Status |
 |---|---|---|---|
 | **`@pgcanon/core`** | Tiny leaf package: `driver`, zero-cast `asPgClient` returning `pg.PoolClient`, single module-private `WeakSet` scope brand in `scopes`, lossless `codecs` / `codec-shape` / `canonical-json`, `errors`, `hash`, `sql-ident` / `ParamCollector`, `sql-lex`, `standard-schema`, shared types | Depends only on `pg`; zero I/O in pure modules; sole owner of the `WeakSet` scope brand | Active primary leaf |
-| **`@pgcanon/tx`** | Lean, `Graph`-free execution & custody: `withScope`, `asPgClient` (zero-cast `pg.PoolClient` adapter for Drizzle/Kysely/`pg` with in-flight leak tracking & manual tx-control blocking), `acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`, `defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`, `exec-scope`, `exec-receipts`, re-exported core primitives | Depends **only** on `@pgcanon/core` + `pg`; **zero** `Graph`, `Projection`, `Transition`, `atomic`, `format-sql`, `sql-fragment-check`, or `exec-read` imports | Active primary surface |
-| **`@pgcanon/verify`** | Lean, `Graph`-free verification & bootstrap: `verifyAgainstReference`, `loadSqlMigrationsFromDir`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, plus executable **`pgcanon` bin** (`diff`, `bootstrap`) | Depends **only** on `@pgcanon/core` + `pg`; **zero** `Graph`, `Projection`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, or `reconcileCounters` imports; pure `catalog-diff.ts` / `overlay.ts` | Active primary surface |
-| **`@pgcanon/pgtest`** | Standalone concurrency harness: `STRATEGY FILE_COPY` template DB cloning (`prepareTemplateDatabase`, `cloneTemplateDatabase`), deterministic 2-connection `pg_blocking_pids()` / `pg_locks` harness (`createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`), PgBouncer helper | Depends **only** on `@pgcanon/core` + `pg`; test-only harness, zero mocks, zero PGlite | Active primary surface |
-| **`@pgcanon/kernel`** | Full-kernel umbrella: `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `reconcileCounters`, `scaffoldGraph`, subpath re-exports (`@pgcanon/kernel/tx`, `@pgcanon/kernel/verify`, `@pgcanon/kernel/pgtest`), frozen `@pgcanon/kernel/projection`, and **`pgcanon-kernel` bin** (all 5 CLI commands: `diff`, `bootstrap`, `scaffold`, `verify`, `guards`) with zero bin collision | Depends on `@pgcanon/{core,tx,verify,pgtest}` + `pg`; `/projection` frozen per ADR-003 | Full-kernel umbrella (`/projection` frozen) |
+| **`@pgcanon/tx`** | Lean, `Graph`-free execution & custody: `withScope`, `createTxRunner`, `asPgClient` (zero-cast `pg.PoolClient` adapter for Drizzle/Kysely/`sqlc`/`pg` with in-flight leak tracking & manual tx-control blocking), `acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`, `defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`, `exec-scope`, `exec-receipts`, re-exported core primitives | Depends **only** on `@pgcanon/core` + `pg`; **zero** `Graph`, `Projection`, `Transition`, `atomic`, `format-sql`, `sql-fragment-check`, or `exec-read` imports | Active primary surface (published) |
+| **`@pgcanon/verify`** | Lean, `Graph`-free verification & bootstrap: `verifyAgainstReference`, `loadSqlMigrationsFromDir`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `defineOverlay`, `verifyOverlay`, `emitOverlayPolicyStubs`, `emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`, plus executable **`pgcanon` bin** (`diff`, `bootstrap`, `stubs`) | Depends **only** on `@pgcanon/core` + `pg`; **zero** `Graph`, `Projection`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, or `reconcileCounters` imports; pure `catalog-diff.ts` / `overlay.ts` / `overlay-stubs.ts` | Active primary surface (published) |
+| **`@pgcanon/pgtest`** | Standalone concurrency harness: `STRATEGY FILE_COPY` template DB cloning (`prepareTemplateDatabase`, `cloneTemplateDatabase`), deterministic 2-connection `pg_blocking_pids()` / `pg_locks` harness (`createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`), PgBouncer helper | Depends **only** on `@pgcanon/core` + `pg`; test-only harness, zero mocks, zero PGlite | Active primary surface (published) |
+| **`@pgcanon/kernel`** | Full-kernel internal umbrella: `Graph`, `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, `reconcileCounters`, `scaffoldGraph`, subpath re-exports (`@pgcanon/kernel/tx`, `@pgcanon/kernel/verify`, `@pgcanon/kernel/pgtest`), frozen `@pgcanon/kernel/projection`, and **`pgcanon-kernel` bin** (all 6 CLI commands: `diff`, `bootstrap`, `stubs`, `scaffold`, `verify`, `guards`) with zero bin collision | Depends on `@pgcanon/{core,tx,verify,pgtest}` + `pg`; permanently `"private": true` per ADR-007; `/projection` frozen per ADR-003 | Internal workspace suite (private) |
 
 ### Enforcement / Boundary Rules
 - `@pgcanon/core` is the sole owner of the module-private `WeakSet` scope brand so capability tokens validate cleanly across `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel` without duplication.
@@ -156,7 +157,7 @@ Unbundle `pgcanon` into physically separated workspace packages that **wrap** Dr
 **Status:** Accepted
 
 ### Context (Empirical Evidence)
-The reference architecture intentionally targets PostgreSQL 18+ so the specification and tests stay honest without `#ifdef`-style dialect branches. Today, live verification runs on PostgreSQL 18.7 (`25/25` test files, `208/208` tests).
+The reference architecture intentionally targets PostgreSQL 18+ so the specification and tests stay honest without `#ifdef`-style dialect branches. All live integration suites run continuously against real PostgreSQL 18.7 (`server_version_num >= 180000`).
 
 ### Structural Ceiling
 Supporting PG 16/17 prematurely introduces version-branched catalog queries, SQL fallbacks, and multi-version CI matrices before external adopters actually request older server versions.
@@ -177,3 +178,18 @@ Supporting PG 16/17 prematurely introduces version-branched catalog queries, SQL
 ### Enforcement / Boundary Rules
 - Do not add speculative PG 16/17 version branches to core modules until an explicit compatibility tier is approved.
 - Keep `server_version_num` checks isolated to capability descriptors if/when a PG 16/17 tier is introduced.
+
+---
+
+## ADR-007 — Keep `@pgcanon/kernel` Permanently Private as an Internal Reference & Verification Suite
+
+**Status:** Accepted
+
+### Context (Empirical Evidence)
+After unbundling `@pgcanon/{core,pgtest,tx,verify}` (ADR-005), `@pgcanon/kernel` holds ~59% of the workspace's implementation lines — dominated by the full-`Graph` `Transition` compiler, `atomic`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, and frozen `@pgcanon/kernel/projection` / `sql-fragment-check.ts` surfaces (ADR-001 through ADR-003). External PostgreSQL teams adopting `pgcanon` alongside Drizzle, Kysely, `sqlc`, or raw `pg` need the lean composable toolkit (`@pgcanon/{core,pgtest,tx,verify}`), not a second full schema-mirroring ORM surface.
+
+### Decision
+1. **Publish only `@pgcanon/core`, `@pgcanon/pgtest`, `@pgcanon/tx`, and `@pgcanon/verify`** in lockstep `0.1.x` releases.
+2. **Keep `@pgcanon/kernel` permanently `"private": true`** as an internal monorepo reference and verification suite (alongside `examples/*` and `rosetta/suite`), enforced by `scripts/release.mjs`.
+3. **Keep public READMEs, CLI help, and published package manifests free of pointers directing external users to `@pgcanon/kernel` or `pgcanon-kernel`.**
+4. Revisit publishing any subset of `@pgcanon/kernel` only if concrete external demand emerges for full-`Graph` `Transition`s.

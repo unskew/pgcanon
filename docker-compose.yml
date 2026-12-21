@@ -35,6 +35,18 @@ services:
       timeout: 3s
       retries: 10
 
+  postgres_profiles:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pgcanon_admin
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   rosetta:
     build:
       context: .
@@ -42,8 +54,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      postgres_profiles:
+        condition: service_healthy
       pgbouncer:
         condition: service_started
     environment:
       PGCANON_TEST_ADMIN_URL: postgres://postgres:pgcanon_admin@postgres:5432/postgres
+      PGCANON_PROFILE_TEST_ADMIN_URL: postgres://postgres:pgcanon_admin@postgres_profiles:5432/postgres
     command: ["pnpm", "test"]

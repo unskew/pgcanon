@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Lean Graph-free PostgreSQL 18+ scoped transaction envelope (withScope, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
+  "description": "Standalone PostgreSQL 18+ scoped transaction envelope (withScope, createTxRunner, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
   "keywords": [
     "postgresql",
     "postgres",
@@ -42,7 +42,8 @@
       },
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "publishConfig": {
     "access": "public",
@@ -50,12 +51,13 @@
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
-      }
+      },
+      "./package.json": "./package.json"
     }
   },
   "scripts": {
     "build": "tsc -b",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "tsc -b --clean && pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

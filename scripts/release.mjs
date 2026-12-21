@@ -2,7 +2,7 @@
 /**
  * Zero-dependency lockstep release helper for the 4 publishable `0.1.x` packages:
  * `@pgcanon/core`, `@pgcanon/pgtest`, `@pgcanon/tx`, and `@pgcanon/verify`
- * (`@pgcanon/kernel` remains private).
+ * (`@pgcanon/kernel`, `examples/*`, and `rosetta/*` remain private).
  *
  * Usage:
  *   node scripts/release.mjs --check [--allow-dirty] [--skip-tests]
@@ -13,7 +13,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -24,7 +24,17 @@ const PUBLISHABLE_PACKAGES = [
   { name: "@pgcanon/verify", dir: "packages/verify" },
 ];
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const PRIVATE_WORKSPACE_PACKAGES = [
+  "packages/kernel",
+  "examples/anti-todo",
+  "examples/drizzle-starter",
+  "examples/kysely-sqlc",
+  "rosetta/suite",
+];
+
+// Strict SemVer 2.0.0 validation (no leading zeros on numeric identifiers).
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 const PUBLISH_FILTER_ARGS = PUBLISHABLE_PACKAGES.flatMap((p) => ["--filter", p.name]);
 
 function run(cmd, args) {
@@ -39,6 +49,10 @@ function capture(cmd, args) {
 function readManifest(dir) {
   const path = resolve(dir, "package.json");
   return { path, data: JSON.parse(readFileSync(path, "utf8")) };
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const { values, positionals } = parseArgs({
@@ -61,9 +75,14 @@ if (values.help || (!values.check && positionals.length === 0)) {
   node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests]
 
 Manages lockstep versions across @pgcanon/{core,pgtest,tx,verify}.
-Never runs \`pnpm publish\` automatically; always verifies build, typecheck, lint,
-live PG 18 tests, and \`publish --dry-run\` first.`);
+Never runs \`pnpm publish\` automatically; always verifies manifests, CHANGELOG,
+clean build, typecheck, lint, live PG 18 tests, and \`publish --dry-run\` first.`);
   process.exit(values.help ? 0 : 2);
+}
+
+if (positionals.length > 1) {
+  console.error(`Error: unexpected extra positional arguments: ${positionals.slice(1).join(" ")}`);
+  process.exit(2);
 }
 
 if (values.check && positionals.length > 0) {
@@ -71,9 +90,19 @@ if (values.check && positionals.length > 0) {
   process.exit(2);
 }
 
+if (values.check && (values.commit || values.tag)) {
+  console.error("Error: --commit and --tag cannot be combined with --check.");
+  process.exit(2);
+}
+
+if (values.tag && !values.commit) {
+  console.error("Error: --tag requires --commit.");
+  process.exit(2);
+}
+
 const targetVersion = positionals[0];
 if (targetVersion !== undefined && !SEMVER_RE.test(targetVersion)) {
-  console.error(`Error: invalid SemVer version "${targetVersion}".`);
+  console.error(`Error: invalid SemVer 2.0.0 version "${targetVersion}".`);
   process.exit(2);
 }
 
@@ -90,11 +119,27 @@ const manifests = PUBLISHABLE_PACKAGES.map((pkg) => ({
   ...readManifest(pkg.dir),
 }));
 
-// Verify @pgcanon/kernel stays private.
-const kernelManifest = readManifest("packages/kernel");
-if (kernelManifest.data.private !== true) {
-  console.error('Error: packages/kernel/package.json must keep "private": true.');
-  process.exit(1);
+// Verify non-publishable workspace packages remain strictly private.
+for (const dir of PRIVATE_WORKSPACE_PACKAGES) {
+  const path = resolve(dir, "package.json");
+  if (!existsSync(path)) continue;
+  const manifest = readManifest(dir);
+  if (manifest.data.private !== true) {
+    console.error(`Error: ${dir}/package.json must keep "private": true.`);
+    process.exit(1);
+  }
+}
+
+// Verify every publishable package is explicitly public in BOTH --check and bump paths.
+for (const m of manifests) {
+  if (m.data.private === true) {
+    console.error(`Error: publishable package ${m.name} still has "private": true.`);
+    process.exit(1);
+  }
+  if (m.data.publishConfig?.access !== "public") {
+    console.error(`Error: publishable package ${m.name} must set publishConfig.access = "public".`);
+    process.exit(1);
+  }
 }
 
 if (values.check) {
@@ -104,12 +149,6 @@ if (values.check) {
       `Error: publishable packages are out of lockstep: ${manifests.map((m) => `${m.name}@${m.data.version}`).join(", ")}`,
     );
     process.exit(1);
-  }
-  for (const m of manifests) {
-    if (m.data.private === true) {
-      console.error(`Error: publishable package ${m.name} still has "private": true.`);
-      process.exit(1);
-    }
   }
   console.log(`Lockstep version OK: ${[...versions][0]} across ${manifests.map((m) => m.name).join(", ")}`);
 } else if (targetVersion !== undefined) {
@@ -122,6 +161,22 @@ if (values.check) {
 
 const releaseVersion = targetVersion ?? manifests[0].data.version;
 
+// Verify CHANGELOG.md has an entry heading for the target release version.
+const changelogPath = resolve("CHANGELOG.md");
+if (!existsSync(changelogPath)) {
+  console.error("Error: CHANGELOG.md is missing.");
+  process.exit(1);
+}
+const changelogText = readFileSync(changelogPath, "utf8");
+const headingRe = new RegExp(`^## \\[${escapeRegExp(releaseVersion)}\\](?:\\s+-\\s+\\d{4}-\\d{2}-\\d{2})?\\s*$`, "m");
+if (!headingRe.test(changelogText)) {
+  console.error(
+    `Error: CHANGELOG.md does not contain a "## [${releaseVersion}] - YYYY-MM-DD" release heading.`,
+  );
+  process.exit(1);
+}
+
+run("pnpm", ["exec", "tsc", "-b", "--clean"]);
 run("pnpm", ["build"]);
 run("pnpm", ["typecheck"]);
 run("pnpm", ["lint"]);
@@ -138,8 +193,14 @@ if (targetVersion !== undefined && values.commit) {
   }
 }
 
-console.log(`\nRelease v${releaseVersion} verification passed!`);
-console.log("Next manual step (after `npm login` and claiming @pgcanon + pgcanon):");
+if (values["skip-tests"]) {
+  console.log(
+    `\nRelease v${releaseVersion} partial checks finished (WARNING: live PG 18 tests were SKIPPED via --skip-tests).`,
+  );
+} else {
+  console.log(`\nRelease v${releaseVersion} full verification passed!`);
+}
 console.log(
-  `  pnpm -r ${PUBLISH_FILTER_ARGS.join(" ")} publish`,
+  "Next manual steps (after verifying `npm whoami`, @pgcanon org access, and public GitHub repo visibility):",
 );
+console.log(`  pnpm -r ${PUBLISH_FILTER_ARGS.join(" ")} publish`);
