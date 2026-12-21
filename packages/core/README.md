@@ -2,7 +2,7 @@
 
 Shared leaf package for the `pgcanon` PostgreSQL 18+ toolkit (`@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`).
 
-Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (with `pg` `>=8.11.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
+Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (with `pg` `>=8.13.0 <9` as a peer dependency; ESM-native, loadable from CommonJS on Node `>=22.12` via `require(esm)` or dynamic `import()`).
 
 ## Install
 

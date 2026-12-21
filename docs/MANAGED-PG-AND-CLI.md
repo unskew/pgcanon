@@ -25,7 +25,9 @@ Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` user
 
 ### `pgcanon diff` *(Primary Verification Architecture, ADR-002)*
 
-Diffs the live database's full `pg_catalog` snapshot (`introspectCatalogRaw` + `diffCatalogSnapshots` via `verifyAgainstReference`) directly against a freshly migrated PostgreSQL 18 reference database — checking tables (including `pg_get_partkeydef` partition keys), child partitions (including `pg_get_expr(relpartbound)` bounds), columns (incl. `pg_get_expr` defaults, generated kind, identity, collation), constraints, indexes, `pg_get_triggerdef` triggers, `pg_get_viewdef` views/matviews, deparsed RLS policies + `pg_depend` proof function dependencies, schema/table/column/PUBLIC grants, roles/memberships, database-level settings, schema-scoped default ACLs, and **`pg_get_functiondef` SHA-256 digests** (with `prosrc` fallback) — optionally paired with a compact `SemanticOverlay` (`--overlay`, re-validated via `defineOverlay`).
+Diffs the live database's full `pg_catalog` snapshot (`introspectCatalogRaw` + `diffCatalogSnapshots` via `verifyAgainstReference`) directly against a freshly migrated PostgreSQL 18 reference database — checking tables (including `relpersistence` and `pg_get_partkeydef` partition keys), child partitions & sub-partitions (including `relkind`, `pg_get_partkeydef`, `relpersistence`, and `pg_get_expr(relpartbound)` bounds), user-defined PostgreSQL enums (`pg_enum` labels and `enumsortorder`), columns (incl. `pg_get_expr` defaults, generated kind, identity, collation, and `exact`-mode column order), constraints (including partition-local constraints), indexes (including partition-local indexes), `pg_get_triggerdef` triggers, non-`_RETURN` table rewrite rules (`pg_rewrite`), `pg_get_viewdef` views (incl. write privileges) & matviews, deparsed RLS policies + `pg_depend` proof function dependencies, schema/table/column/`PUBLIC`/database-`TEMPORARY` grants, roles/memberships, database-level settings, schema-scoped default ACLs, and **`pg_get_functiondef` SHA-256 digests** (with `prosrc` fallback) — optionally paired with a compact `SemanticOverlay` (`--overlay`, re-validated via `defineOverlay`).
+
+> **Catalog verification surface (`0.1.0`):** Supported objects are schemas, tables, partitions/sub-partitions, user-defined `ENUM` types (`pg_enum`), columns, constraints, indexes, triggers, table rewrite rules, views, materialized views, RLS policies, functions/procedures, roles, role memberships, database/role settings, default ACLs, parameter ACLs, and schema/table/column/database-`TEMPORARY` privileges. Standalone sequences, domains, composite types, and foreign tables are outside the `0.1.0` catalog-diff contract.
 
 ```bash
 # Compare live DB against an already-migrated reference DB URL
@@ -48,7 +50,7 @@ pnpm exec pgcanon diff \
 Flags:
 - `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
 - `--ref-url <DATABASE_URL>` — Pre-migrated PG 18 reference database URL *(mutually exclusive with `--migrations` + `--admin-url`; recommended for Prisma, Flyway, golang-migrate, or dbmate migration layouts)*.
-- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral PG 18 reference database from flat ordered `.sql` files before diffing and tear it down in `finally` (accepts URI or libpq `key=value` connection strings and `PGCANON_ADMIN_URL` env var; supports Drizzle Kit `--> statement-breakpoint` markers and splits top-level statements via `lexSqlSegments` when statement-leading non-transactional DDL such as `CREATE/DROP INDEX CONCURRENTLY`, `REINDEX [(CONCURRENTLY)]`, `VACUUM`, or `-- pgcanon: non-transactional` appears; fails closed on unsupported layouts such as `*.down.sql`, Flyway `V<n>__`, nested `migration.sql` directories, or `-- migrate:down` markers). Fails closed (`PGCANON_SAME_CLUSTER_REFERENCE` / `PGCANON_UNVERIFIED_CLUSTER_ISOLATION`) unless both connections report distinct `pg_control_system().system_identifier` values. Both live and reference/admin servers must run PostgreSQL 18+ (`server_version_num >= 180000`) before any `CREATE DATABASE` or migration replay executes.
+- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral PG 18 reference database from flat ordered `.sql` files before diffing and tear it down in `finally` (accepts URI or libpq `key=value` connection strings and `PGCANON_ADMIN_URL` env var; supports Drizzle Kit `--> statement-breakpoint` markers and splits top-level statements via `lexSqlSegments` when statement-leading non-transactional DDL such as `CREATE/DROP INDEX CONCURRENTLY`, `ALTER TABLE ... DETACH PARTITION CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`, `REINDEX SCHEMA|DATABASE|SYSTEM`, `VACUUM`, or `-- pgcanon: non-transactional` appears; fails closed on unsupported layouts such as `*.down.sql`, Flyway `V<n>__`, nested `migration.sql` directories, or `-- migrate:down` markers). Fails closed (`PGCANON_SAME_CLUSTER_REFERENCE` / `PGCANON_UNVERIFIED_CLUSTER_ISOLATION`) unless both connections report distinct `pg_control_system().system_identifier` values. Both live and reference/admin servers must run PostgreSQL 18+ (`server_version_num >= 180000`) before any `CREATE DATABASE` or migration replay executes.
 - `--allow-same-cluster` — Explicit opt-in ONLY for disposable local/CI clusters where live and reference share a cluster or cluster isolation cannot be verified (emits a `SAME_CLUSTER_REFERENCE` or `UNVERIFIED_CLUSTER_ISOLATION` warning).
 - `--overlay <path>` / `--overlay-export <name>` — Optional path to a compiled `.js`/`.mjs` module (Node `>=22.12.0`) or native TypeScript `.ts` module (Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`) exporting a `SemanticOverlay` (`defineOverlay(...)`).
 - `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Comma-separated schemas or tables (e.g. `public._prisma_migrations`) to exclude from both catalog diffing and overlay classification (bootstrap secret tables `app._scope_secret` / `app._system_audit_secret` can never be hidden from catalog diffing).
@@ -56,7 +58,7 @@ Flags:
 - `--ignore-owners` — Ignore schema/table/view/function owner differences (e.g. managed DB role names vs local Docker reference DB).
 - `--table-schema <name>` — Override the schema checked for `system_access_log` & `command_receipts` in automatic runtime contract checks (auto-detected from the reference database by default, so `--table-schema app` and `--no-system-tables` managed profiles work out of the box).
 - `--no-runtime-contract` — Skip the automatic `verifyKernelRuntimeContract` check that runs whenever `app._scope_secret` exists on the live database.
-- `--no-pin-role-settings` / `--no-search-bypass-rls` / `--no-migrator-bypass-rls` — Match managed-host runtime contract choices (do not require `ALTER ROLE ... SET` pinning, expect `search_owner` as `NOBYPASSRLS`, or expect `migrator` as `NOBYPASSRLS`).
+- `--no-pin-role-settings` / `--no-search-bypass-rls` / `--no-migrator-bypass-rls` / `--allow-runtime-temp` — Match managed-host runtime contract choices (do not require `ALTER ROLE ... SET` pinning, expect `search_owner` as `NOBYPASSRLS`, expect `migrator` as `NOBYPASSRLS`, or allow `PUBLIC`/`app_web`/`app_worker` database `TEMPORARY` privilege).
 - `-v, --version` — Print `@pgcanon/verify <version>` and exit `0`.
 - `--mode exact|compatible` — Verification strictness (default `exact`).
   - `exact` fails on every structural, security, and metadata drift.
@@ -82,14 +84,16 @@ pnpm exec pgcanon bootstrap \
   --members-table public.tenant_members \
   --out sql/0003_entries_and_system.sql
 
-# Managed PG profile (tables in `app`, do not touch `public`, no BYPASSRLS on search_owner)
+# Managed PG profile when admin can create roles with BYPASSRLS for migrator (tables in `app`, do not touch `public`, no BYPASSRLS on search_owner)
 pnpm exec pgcanon bootstrap \
   --table-schema app \
   --no-manage-public \
   --no-search-bypass-rls \
   --out sql/0001_bootstrap.sql
 
-# Terraform / IAM pre-provisioned roles without ALTER ROLE ... SET
+# Restricted managed PG / Terraform / IAM profile when admin CANNOT grant BYPASSRLS (even to `migrator`):
+# Pre-provision `migrator` as LOGIN NOBYPASSRLS (plus the other 7 roles), pass `--no-create-roles` here,
+# and pass `--no-migrator-bypass-rls --no-search-bypass-rls` (and `--no-pin-role-settings` if omitted) to `pgcanon diff`:
 pnpm exec pgcanon bootstrap \
   --table-schema app \
   --no-manage-public \
@@ -98,7 +102,7 @@ pnpm exec pgcanon bootstrap \
   --out sql/0001_bootstrap.sql
 ```
 
-Flags: `--schema` (must be `app`; `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>`, `--actors-table <schema.table>`, `--users-table <schema.table>` (emits `invariant_owner`-owned `app.enter_user(uuid)`), `--members-table <schema.table>` (emits `invariant_owner`-owned `app.enter_tenant_user(uuid, uuid, text[])` plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner`/`audit_writer`), `--emit-passwords` (opt in to embedding password env vars in `CREATE ROLE`; off by default), `--rotate-passwords` (fails closed unless at least one password env var is set; cannot combine with `--no-create-roles`), `--no-system-tables`, `--no-manage-public`, `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
+Flags: `--schema` (must be `app`; `--table-schema` IS configurable for `system_access_log` and `command_receipts`), `--table-schema` (default `public`), `--tenants-table <schema.table>` (also emits `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner`/`audit_writer`), `--actors-table <schema.table>` (also emits `GRANT SELECT` and permissive `SELECT` RLS policy for `invariant_owner`), `--users-table <schema.table>` (emits `invariant_owner`-owned `app.enter_user(uuid)`), `--members-table <schema.table>` (emits `invariant_owner`-owned `app.enter_tenant_user(uuid, uuid, text[])` plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner`/`audit_writer`), `--emit-passwords` (opt in to embedding password env vars in `CREATE ROLE`; off by default), `--rotate-passwords` (fails closed unless at least one password env var is set; cannot combine with `--no-create-roles`), `--no-system-tables`, `--no-manage-public`, `--no-manage-temp` (skip revoking database `TEMPORARY` from `PUBLIC`/`app_web`/`app_worker`), `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>`.
 
 Passwords: `pgcanon bootstrap` never embeds hardcoded default passwords and never silently embeds ambient password env vars into output SQL. Supply passwords exclusively via environment variables (`PGCANON_MIGRATOR_PASSWORD`, `PGCANON_APP_WEB_PASSWORD`, `PGCANON_APP_WORKER_PASSWORD`) when opting in via `--emit-passwords` or `--rotate-passwords`.
 
@@ -113,7 +117,7 @@ pnpm exec pgcanon stubs \
   --out sql/0004_rls_stubs.sql
 ```
 
-Flags: `--overlay <path>` (required; `.js` on Node `>=22.12.0` or native `.ts` on Node `>=22.18.0`), `--overlay-export <name>`, `--schema <name>` (default `app`), `--set-role <role>` (default `migrator`), `--no-set-role`, `--lock-timeout <duration>`, `--out <file>`.
+Flags: `--overlay <path>` (required; `.js` on Node `>=22.12.0` or native `.ts` on Node `>=22.18.0`), `--overlay-export <name>`, `--schema <name>` (must be `app`; default `app`), `--set-role <role>` (default `migrator`), `--no-set-role`, `--lock-timeout <duration>`, `--out <file>`.
 
 ---
 
@@ -140,6 +144,7 @@ If you keep domain tables and kernel objects together in `app` (`--table-schema 
 - **No `BYPASSRLS` for `migrator`:** Pre-provision `migrator` as `LOGIN NOBYPASSRLS` with `--no-create-roles`, and pass `--no-migrator-bypass-rls` to `pgcanon diff` (or `allowMigratorBypassRls: false` to `verifyKernelRuntimeContract`).
 - **No `ALTER ROLE ... SET` permission (`--no-pin-role-settings`):** Pass `--no-pin-role-settings` to `bootstrap` and `diff` (or `pinRoleSettings: false` to `verifyKernelRuntimeContract`), and enforce `TimeZone = 'UTC'`, `DateStyle = 'ISO, YMD'`, `IntervalStyle = 'iso_8601'`, `bytea_output = 'hex'`, `standard_conforming_strings = on`, `extra_float_digits = 1`, and statement/lock/transaction/idle-in-tx timeouts via your parameter group, IaC role config, or connection startup parameters.
 - **Role membership required by `bootstrap`:** Even as a non-superuser managed-host admin (`--no-create-roles`), the bootstrap admin role needs membership in all 6 owner roles (`migrator`, `invariant_owner`, `audit_writer`, `retention_owner`, `purge_owner`, and `search_owner`) so it can `SET ROLE`, transfer ownership, and execute `ALTER DEFAULT PRIVILEGES FOR ROLE` for each owner role (bootstrap automatically grants/revokes transient `CREATE ON SCHEMA app` around ownership transfer; zero `app_web`/`app_worker` membership, `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS` is required).
+- **Secret rotation (`app.rotate_scope_secrets()`):** Uses owner-scoped `SECURITY DEFINER` helpers (`app._rotate_web_scope_secret()` owned by `invariant_owner` and `app._rotate_system_audit_secret()` owned by `audit_writer`, granted exclusively to `migrator`) so non-superuser `migrator` can rotate secrets on managed hosts. Run secret rotation during a maintenance window, as active transactions re-evaluate `web_scope_proven()` / `system_entry_proven()` against the newly rotated secret on their next statement.
 
 ---
 

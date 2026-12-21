@@ -2,7 +2,7 @@
 
 **Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, proof-verified role/RLS/audit scopes (blocking GUC tampering and forged TypeScript scope objects), operation-owned transactions, lossless scalar wire codecs, idempotency receipts, deterministic lock planning, and lease-fenced queues.
 
-Requires **PostgreSQL 18+** (`server_version_num >= 180000`) and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0` or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` works on all `>=22.12.0`).
+Requires **PostgreSQL 18+** (`server_version_num >= 180000`), **`pg >=8.13.0 <9`**, and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0` or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` works on all `>=22.12.0`).
 
 ## Packages (`0.1.0`)
 
@@ -35,47 +35,56 @@ import {
 } from "@pgcanon/pgtest";
 
 const cluster = await ensurePg18Cluster();
-const template = await prepareTemplateDatabase({
-  adminUrl: cluster.adminUrl,
-  templateName: "pgc_lock_demo_tpl",
-  migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
-});
-const clone = await cloneTemplateDatabase(template, "pgc_lock_demo_run");
-// Use max >= 3 (or a separate observer driver) so waitUntilBlockedBy has a free connection while c1 and c2 are leased.
-const driver = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 4 });
 try {
-  await driver.query("INSERT INTO items (id) VALUES (1)");
-  const [c1, c2] = [await driver.connect(), await driver.connect()];
+  const template = await prepareTemplateDatabase({
+    adminUrl: cluster.adminUrl,
+    templateName: "pgc_lock_demo_tpl",
+    migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
+  });
   try {
-    const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
-    await c1.query("BEGIN");
-    await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-    const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-    await waitUntilBlockedBy({
-      observer: driver,
-      blockedPid: pid2,
-      expectedBlockerPid: pid1,
-      racingPromise: racer,
-    });
-    const locks = await inspectActiveLocks(driver, [pid1, pid2]);
-    await c1.query("COMMIT");
-    await racer;
-    void locks;
+    const clone = await cloneTemplateDatabase(template, "pgc_lock_demo_run");
+    try {
+      // Use max >= 3 (or a separate observer driver) so waitUntilBlockedBy has a free connection while c1 and c2 are leased.
+      const driver = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 4 });
+      try {
+        await driver.query("INSERT INTO items (id) VALUES (1)");
+        const [c1, c2] = [await driver.connect(), await driver.connect()];
+        try {
+          const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
+          await c1.query("BEGIN");
+          await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+          const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+          await waitUntilBlockedBy({
+            observer: driver,
+            blockedPid: pid2,
+            expectedBlockerPid: pid1,
+            racingPromise: racer,
+          });
+          const locks = await inspectActiveLocks(driver, [pid1, pid2]);
+          await c1.query("COMMIT");
+          await racer;
+          void locks;
+        } finally {
+          c1.release();
+          c2.release();
+        }
+      } finally {
+        await driver.close();
+      }
+    } finally {
+      await clone.drop();
+    }
   } finally {
-    c1.release();
-    c2.release();
+    await template.drop();
   }
 } finally {
-  await driver.close();
-  await clone.drop();
-  await template.drop();
   await cluster.stop();
 }
 ```
 
 ### 2. `@pgcanon/verify` — Reference-DB Catalog Oracle + Compact `SemanticOverlay`
 
-Diff a live PostgreSQL 18 database's catalog (tables, partitions, columns + defaults, constraints, indexes, triggers, views/matviews, deparsed RLS policies, schema/table/column/`PUBLIC` grants, roles, DB-level settings, default ACLs, and normalized `pg_get_functiondef` digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
+Diff a live PostgreSQL 18 database's catalog (tables, partitions & sub-partitions, user-defined enum types, columns + defaults + physical order, constraints, indexes, triggers, rewrite rules, views/matviews, deparsed RLS policies + `pg_depend` proof dependencies, schema/table/column/`PUBLIC`/database-`TEMPORARY` grants, roles, DB-level settings, default ACLs, and normalized `pg_get_functiondef` digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
 
 ```ts
 import { createPgDriver, defineOverlay, verifyAgainstReference } from "@pgcanon/verify";

@@ -663,6 +663,29 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
         const _badExcess: number = excessLock.rows[0].n;
         void _badExcess;
       }
+      // Astra M-03: conditional returning ({ label } | undefined) distributes across union instead of collapsing to key-only!
+      const wantLabel = fromId.length > 0;
+      const [unionReturningLock] = await runner.acquireLocks(tx, [
+        {
+          kind: "rows",
+          table: "wallets",
+          keys: [{ id: fromId }],
+          keyCodecs: { id: codecs.uuid },
+          returning: wantLabel ? { label: codecs.text } : undefined,
+        },
+      ]);
+      const _unionRow = unionReturningLock.rows[0];
+      if (_unionRow !== undefined) {
+        // @ts-expect-error — id is NOT guaranteed when returning may be { label }!
+        const _badUnnarrowedId: string = _unionRow.id;
+        // @ts-expect-error — label is NOT guaranteed when returning may be undefined!
+        const _badUnnarrowedLabel: string = _unionRow.label;
+        void [_badUnnarrowedId, _badUnnarrowedLabel];
+        if (!("id" in _unionRow)) {
+          const _lbl: string = _unionRow.label;
+          void _lbl;
+        }
+      }
       const client: pg.PoolClient = tx.pgClient;
       const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
       return rows.rows.length;

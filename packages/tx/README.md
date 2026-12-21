@@ -1,6 +1,6 @@
 # `@pgcanon/tx`
 
-Standalone PostgreSQL 18+ custody and transaction execution envelope. Depends only on `@pgcanon/core` (plus peer `pg` `>=8.11.0 <9`) — zero ORM dependencies and zero query-builder AST baggage. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
+Standalone PostgreSQL 18+ custody and transaction execution envelope. Depends only on `@pgcanon/core` (plus peer `pg` `>=8.13.0 <9`) — zero ORM dependencies and zero query-builder AST baggage. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
 
 ## Install
 

@@ -1138,6 +1138,9 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
             if (attempt === 0 && sql === "COMMIT") {
               throw new Error("Query read timeout");
             }
+            if (attempt === 1 && sql.includes("dup_probe")) {
+              throw makePgErr("23505", "dup", { constraint: "dup_c" });
+            }
             return { rows: [], rowCount: 0, command: "SELECT" };
           },
         }),
@@ -1175,10 +1178,10 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         idempotency: () => ({ key: "k-c", canonicalInput: { x: 1 } }),
         output: outputShape({ ok: codecs.boolean }),
       },
-      async () => {
+      async (tx) => {
         constraintAttempt += 1;
         if (constraintAttempt === 2) {
-          throw makePgErr("23505", "dup", { constraint: "dup_c" });
+          await tx.query("INSERT INTO dup_probe VALUES (1)");
         }
         return { ok: true };
       },
