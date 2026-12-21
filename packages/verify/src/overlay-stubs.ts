@@ -324,6 +324,12 @@ export function emitOverlayPolicyStubs(
   options?: OverlayPolicyStubsOptions,
 ): string {
   const helperSchema = assertSqlIdentifier(options?.schema ?? CANONICAL_APP_SCHEMA, "stubs.schema");
+  if (helperSchema !== CANONICAL_APP_SCHEMA) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
+      `Unsupported helper schema ${JSON.stringify(helperSchema)}: pgcanon 0.1.x runtime scope helpers and verifiers require helper schema "${CANONICAL_APP_SCHEMA}".`,
+    );
+  }
   const hs = quoteIdent(helperSchema);
   const setRole =
     options?.setRole === false

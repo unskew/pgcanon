@@ -123,6 +123,21 @@ GRANT USAGE ON SCHEMA app TO
   search_owner;
 GRANT CREATE ON SCHEMA app TO migrator;
 
+-- Revoke database-level TEMPORARY privilege so pooled connections cannot create
+-- session-scoped pg_temp tables that shadow real tables across tenant transactions.
+DO $$
+BEGIN
+  EXECUTE pg_catalog.format(
+    'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web, app_worker',
+    pg_catalog.current_database()
+  );
+  EXECUTE pg_catalog.format(
+    'GRANT TEMPORARY ON DATABASE %I TO migrator',
+    pg_catalog.current_database()
+  );
+END
+$$;
+
 -- Never grant default EXECUTE on functions to PUBLIC for any schema-owning role.
 ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES FOR ROLE invariant_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
@@ -222,10 +237,12 @@ AS $$
   SELECT CASE
     WHEN p_ts IS NULL THEN NULL::pg_catalog.text
     WHEN pg_catalog.isfinite(p_ts)
+      AND p_ts >= '0001-01-01 00:00:00+00'::pg_catalog.timestamptz
+      AND p_ts < '10000-01-01 00:00:00+00'::pg_catalog.timestamptz
       THEN pg_catalog.to_char(p_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
     ELSE CAST(
       CAST(
-        pg_catalog.concat('pgcanon: non-finite timestamptz rejected by canonical PgInstant codec: ', p_ts)
+        pg_catalog.concat('pgcanon: out-of-range or non-finite timestamptz rejected by canonical PgInstant codec: ', p_ts)
         AS pg_catalog.timestamptz
       ) AS pg_catalog.text
     )

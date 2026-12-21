@@ -46,8 +46,26 @@ export interface CatalogPartitionInfo {
   readonly hasPublicColumnGrants?: boolean | undefined;
   /** Deparsed partition bound (`pg_get_expr(c.relpartbound, c.oid)`), or null. */
   readonly partitionBound?: string | null | undefined;
+  /** True when this child partition is itself a partitioned table (`relkind = 'p'`). */
+  readonly isPartitioned?: boolean | undefined;
+  /** Deparsed partition key (`pg_get_partkeydef(c.oid)`) for sub-partitioned children, or null. */
+  readonly partitionKey?: string | null | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
+}
+
+export interface CatalogEnumInfo {
+  readonly schema: string;
+  readonly name: string;
+  /** Ordered PostgreSQL enum labels sorted by `pg_enum.enumsortorder`. */
+  readonly labels: readonly string[];
+}
+
+export interface CatalogDatabaseTempPrivs {
+  /** Whether `PUBLIC` holds `TEMPORARY` privilege on the introspected database. */
+  readonly publicHasTemp: boolean;
+  /** Effective `TEMPORARY` privilege per tracked runtime role on the introspected database. */
+  readonly byRole: Readonly<Record<string, boolean>>;
 }
 
 export interface CatalogViewInfo {
@@ -249,6 +267,8 @@ export interface CatalogSnapshot {
   readonly triggers: readonly CatalogTriggerInfo[];
   /** Non-`_RETURN` rewrite rules on tables/partitions (`pg_catalog.pg_rewrite`). */
   readonly rules?: readonly CatalogRuleInfo[] | undefined;
+  /** User-defined PostgreSQL enum types (`pg_type.typtype = 'e'`) and their ordered labels. */
+  readonly enums?: readonly CatalogEnumInfo[] | undefined;
   readonly roles: readonly CatalogRoleInfo[];
   readonly runtimeMemberships: readonly CatalogRoleMembershipInfo[];
   readonly trackedMemberships?: readonly CatalogRoleMembershipInfo[] | undefined;
@@ -256,6 +276,8 @@ export interface CatalogSnapshot {
   readonly defaultAcls: readonly CatalogDefaultAclInfo[];
   readonly parameterAcls: readonly { readonly name: string; readonly acl: string }[];
   readonly databaseSettings?: Readonly<Record<string, string>> | undefined;
+  /** Database-level `TEMPORARY` privileges for `PUBLIC` and tracked runtime roles. */
+  readonly databaseTempPrivs?: CatalogDatabaseTempPrivs | undefined;
   readonly privileges: CatalogPrivilegeMatrix;
 }
 

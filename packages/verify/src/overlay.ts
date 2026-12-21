@@ -19,6 +19,7 @@ import {
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
+  type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
   type CatalogPolicyInfo,
@@ -56,6 +57,36 @@ const DML_COMMANDS: readonly Exclude<PolicyCommand, "ALL">[] = [
   "UPDATE",
   "DELETE",
 ];
+const WRITE_DML_COMMANDS: readonly Exclude<PolicyCommand, "ALL">[] = ["INSERT", "UPDATE", "DELETE"];
+const INTEGER_PG_TYPES = new Set(["bigint", "integer", "smallint", "int8", "int4", "int2"]);
+
+/**
+ * Data-driven scope -> role -> required `pg_depend` proof function matrix shared
+ * across all scoped table kinds (`tenant`, `principal`, `sink`, `system`,
+ * non-public `global`, and `world`).
+ */
+function requiredCeilingProofForScope(
+  scope: OverlayTableSpec["scope"],
+  role: string,
+  hasWebProofFn: boolean,
+  hasSystemProofFn: boolean,
+): string | undefined {
+  if (role === "app_web") {
+    return hasWebProofFn ? "app.web_scope_proven" : undefined;
+  }
+  if (role === "app_worker") {
+    if (!hasSystemProofFn) return undefined;
+    if (
+      scope.kind === "tenant" ||
+      scope.kind === "principal" ||
+      (scope.kind === "global" && !scope.public)
+    ) {
+      return "app.system_entry_proven";
+    }
+    return undefined;
+  }
+  return undefined;
+}
 
 function qTableKey(key: string): string {
   const dot = key.indexOf(".");
@@ -597,6 +628,16 @@ export function verifyOverlay(
     list.push(fn);
     functionsByName.set(key, list);
   }
+  const columnsByTable = new Map<string, Map<string, CatalogColumnInfo>>();
+  for (const col of snapshot.columns) {
+    const key = qualifiedName(col.schema, col.table);
+    let colMap = columnsByTable.get(key);
+    if (colMap === undefined) {
+      colMap = new Map();
+      columnsByTable.set(key, colMap);
+    }
+    colMap.set(col.name, col);
+  }
 
   for (const live of snapshot.tables) {
     const key = qualifiedName(live.schema, live.name);
@@ -773,6 +814,72 @@ export function verifyOverlay(
     const policyDeniesCmd = (p: CatalogPolicyInfo, cmd: Exclude<PolicyCommand, "ALL">): boolean =>
       cmd === "INSERT" ? isLiteralFalse(p.withCheck) : isLiteralFalse(p.qual);
 
+    const checkRuntimeScopeCeilings = (
+      label: string,
+      requireAnyRestrictive: boolean,
+      commandsFilter?: ReadonlySet<Exclude<PolicyCommand, "ALL">>,
+    ): void => {
+      const hasRestrictive = pols.some((p) => !p.permissive);
+      if (requireAnyRestrictive && !hasRestrictive) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "MISSING_SCOPE_CEILING",
+          object: `table:${key}`,
+          message: `${label} ${key} is missing an AS RESTRICTIVE scope ceiling policy`,
+          remediationSql: `-- Add an AS RESTRICTIVE scope ceiling policy keyed on app.scope_kind() on ${qt}`,
+        });
+        return;
+      }
+      for (const role of snapshot.runtimeRoles) {
+        const allCmds = roleGrantedDmlCommands(snapshot, key, role);
+        const cmds =
+          commandsFilter !== undefined ? allCmds.filter((c) => commandsFilter.has(c)) : allCmds;
+        for (const cmd of cmds) {
+          const covering = pols.filter(
+            (p) =>
+              !p.permissive &&
+              (p.roles.includes(role) || p.roles.includes("public")) &&
+              (p.command === "ALL" || p.command === cmd),
+          );
+          if (covering.length === 0) {
+            diagnostics.push({
+              severity: "error",
+              category: "security",
+              code: "MISSING_SCOPE_CEILING",
+              object: `table:${key}:${role}:${cmd}`,
+              message: `${label} ${key} lacks an AS RESTRICTIVE scope ceiling policy covering role "${role}" for ${cmd}`,
+              remediationSql: `-- Add an AS RESTRICTIVE FOR ${cmd} policy TO ${quoteIdent(role)} keyed on app.scope_kind() on ${qt}`,
+            });
+          } else if (covering.every((p) => p.referencedFunctions !== undefined)) {
+            const requiredProof = requiredCeilingProofForScope(
+              tblSpec.scope,
+              role,
+              hasWebProofFn,
+              hasSystemProofFn,
+            );
+            if (
+              requiredProof !== undefined &&
+              !covering.some(
+                (p) =>
+                  policyDeniesCmd(p, cmd) ||
+                  (p.referencedFunctions?.includes(requiredProof) ?? false),
+              )
+            ) {
+              diagnostics.push({
+                severity: "error",
+                category: "security",
+                code: "UNPROVEN_SCOPE_CEILING",
+                object: `table:${key}:${role}:${cmd}`,
+                message: `${label} ${key} AS RESTRICTIVE ceiling for role "${role}" (${cmd}) does not depend on ${requiredProof}() in pg_depend`,
+                remediationSql: `-- Require (SELECT ${requiredProof}()) in the AS RESTRICTIVE ceiling for ${quoteIdent(role)} on ${qt}`,
+              });
+            }
+          }
+        }
+      }
+    };
+
     if (tblSpec.scope.kind === "tenant") {
       checkedForceRls = true;
       checkedPermissive = true;
@@ -801,62 +908,7 @@ export function verifyOverlay(
           remediationSql: `-- Add at least one permissive access-path policy on ${qt}`,
         });
       }
-      if (!hasRestrictive) {
-        diagnostics.push({
-          severity: "error",
-          category: "security",
-          code: "MISSING_SCOPE_CEILING",
-          object: `table:${key}`,
-          message: `Tenant table ${key} is missing an AS RESTRICTIVE scope ceiling policy`,
-          remediationSql: `-- Add an AS RESTRICTIVE scope ceiling policy keyed on app.scope_kind() on ${qt}`,
-        });
-      } else {
-        for (const role of snapshot.runtimeRoles) {
-          const cmds = roleGrantedDmlCommands(snapshot, key, role);
-          for (const cmd of cmds) {
-            const covering = pols.filter(
-              (p) =>
-                !p.permissive &&
-                (p.roles.includes(role) || p.roles.includes("public")) &&
-                (p.command === "ALL" || p.command === cmd),
-            );
-            if (covering.length === 0) {
-              diagnostics.push({
-                severity: "error",
-                category: "security",
-                code: "MISSING_SCOPE_CEILING",
-                object: `table:${key}:${role}:${cmd}`,
-                message: `Tenant table ${key} lacks an AS RESTRICTIVE scope ceiling policy covering role "${role}" for ${cmd}`,
-                remediationSql: `-- Add an AS RESTRICTIVE FOR ${cmd} policy TO ${quoteIdent(role)} keyed on app.scope_kind() on ${qt}`,
-              });
-            } else if (covering.every((p) => p.referencedFunctions !== undefined)) {
-              const requiredProof =
-                role === "app_web" && hasWebProofFn
-                  ? "app.web_scope_proven"
-                  : role === "app_worker" && hasSystemProofFn
-                    ? "app.system_entry_proven"
-                    : undefined;
-              if (
-                requiredProof !== undefined &&
-                !covering.some(
-                  (p) =>
-                    policyDeniesCmd(p, cmd) ||
-                    (p.referencedFunctions?.includes(requiredProof) ?? false),
-                )
-              ) {
-                diagnostics.push({
-                  severity: "error",
-                  category: "security",
-                  code: "UNPROVEN_SCOPE_CEILING",
-                  object: `table:${key}:${role}:${cmd}`,
-                  message: `Tenant table ${key} AS RESTRICTIVE ceiling for role "${role}" (${cmd}) does not depend on ${requiredProof}() in pg_depend`,
-                  remediationSql: `-- Require (SELECT ${requiredProof}()) in the AS RESTRICTIVE ceiling for ${quoteIdent(role)} on ${qt}`,
-                });
-              }
-            }
-          }
-        }
-      }
+      checkRuntimeScopeCeilings("Tenant table", true);
       const tenantKey = tblSpec.scope.tenantKey ?? "tenant_id";
       if (tblSpec.companionOf === undefined) {
         const pk = cons.find((c) => c.type === "p");
@@ -907,10 +959,12 @@ export function verifyOverlay(
       tblSpec.scope.kind === "principal" ||
       tblSpec.scope.kind === "system" ||
       tblSpec.scope.kind === "sink" ||
-      (tblSpec.scope.kind === "global" && !tblSpec.scope.public)
+      (tblSpec.scope.kind === "global" && !tblSpec.scope.public) ||
+      (tblSpec.scope.kind === "world" && tblSpec.scope.readPolicy === "custom")
     ) {
       checkedForceRls = true;
       checkedPermissive = true;
+      checkedRestrictive = true;
       if (!live.rlsEnabled || !live.rlsForced) {
         diagnostics.push({
           severity: "error",
@@ -940,6 +994,7 @@ export function verifyOverlay(
           remediationSql: `-- Add at least one permissive access-path policy on ${qt}`,
         });
       }
+      checkRuntimeScopeCeilings(`Scoped table (${tblSpec.scope.kind})`, false);
       if (tblSpec.scope.kind === "sink") {
         for (const role of snapshot.runtimeRoles) {
           if (role === "app_worker") continue;
@@ -978,6 +1033,8 @@ export function verifyOverlay(
           }
         }
       }
+    } else if (tblSpec.scope.kind === "world" && tblSpec.scope.readPolicy === "public") {
+      checkRuntimeScopeCeilings("Public world table", false, new Set(WRITE_DML_COMMANDS));
     }
 
     if (tblSpec.companionOf !== undefined) {
@@ -1119,9 +1176,70 @@ export function verifyOverlay(
       }
     }
 
+    const tableCols = columnsByTable.get(key);
+    const checkOverlayColumnExists = (
+      colName: string,
+      roleLabel: string,
+      opts?: { readonly requireNotNull?: boolean; readonly requireInteger?: boolean },
+    ): void => {
+      if (tableCols === undefined || tableCols.size === 0) return;
+      const colInfo = tableCols.get(colName);
+      if (colInfo === undefined) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_OVERLAY_COLUMN",
+          object: `column:${key}.${colName}`,
+          message: `Overlay ${roleLabel} column ${key}.${colName} does not exist in catalog`,
+          remediationSql: `-- Fix overlay declaration or add column ${quoteIdent(colName)} to ${qt}`,
+        });
+        return;
+      }
+      if (opts?.requireNotNull === true && !colInfo.notNull) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_QUEUE_COLUMN",
+          object: `column:${key}.${colName}`,
+          message: `Queue ${roleLabel} column ${key}.${colName} must be NOT NULL`,
+          remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} SET NOT NULL;`,
+        });
+      }
+      if (opts?.requireInteger === true && !INTEGER_PG_TYPES.has(colInfo.pgType.toLowerCase())) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_QUEUE_COLUMN",
+          object: `column:${key}.${colName}`,
+          message: `Queue ${roleLabel} column ${key}.${colName} must have an integer/bigint type (found "${colInfo.pgType}")`,
+          remediationSql: `-- Change ${qt}.${quoteIdent(colName)} to bigint (or integer) matching queue lease/CAS semantics`,
+        });
+      }
+    };
+
+    if (
+      tblSpec.lifecycle?.kind === "appendOnlyWithRetention" &&
+      tblSpec.lifecycle.ageColumn !== undefined
+    ) {
+      checkOverlayColumnExists(tblSpec.lifecycle.ageColumn, "appendOnlyWithRetention.ageColumn");
+    }
+    if (
+      tblSpec.lifecycle?.kind === "softArchivable" &&
+      tblSpec.lifecycle.archivedAtColumn !== undefined
+    ) {
+      checkOverlayColumnExists(
+        tblSpec.lifecycle.archivedAtColumn,
+        "softArchivable.archivedAtColumn",
+      );
+    }
+
     if (tblSpec.lifecycle?.kind === "queue") {
       if (tblSpec.lifecycle.mode === "coalescing" && tblSpec.lifecycle.revColumn !== undefined) {
         const revCol = tblSpec.lifecycle.revColumn;
+        checkOverlayColumnExists(revCol, "queue.revColumn", {
+          requireNotNull: true,
+          requireInteger: true,
+        });
         for (const role of snapshot.runtimeRoles) {
           const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
           const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
@@ -1137,10 +1255,22 @@ export function verifyOverlay(
           }
         }
       }
+      if (tblSpec.lifecycle.leaseEpochColumn !== undefined) {
+        checkOverlayColumnExists(tblSpec.lifecycle.leaseEpochColumn, "queue.leaseEpochColumn", {
+          requireNotNull: true,
+          requireInteger: true,
+        });
+      }
+      if (tblSpec.lifecycle.ageColumn !== undefined) {
+        checkOverlayColumnExists(tblSpec.lifecycle.ageColumn, "queue.ageColumn");
+      }
       if (
         tblSpec.lifecycle.mutableDeliveryColumns !== undefined &&
         tblSpec.lifecycle.mutableDeliveryColumns.length > 0
       ) {
+        for (const col of tblSpec.lifecycle.mutableDeliveryColumns) {
+          checkOverlayColumnExists(col, "queue.mutableDeliveryColumns");
+        }
         const allowedUpdateCols = new Set(tblSpec.lifecycle.mutableDeliveryColumns);
         for (const role of snapshot.runtimeRoles) {
           const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];

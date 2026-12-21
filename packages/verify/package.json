@@ -77,6 +77,6 @@
   },
   "dependencies": {
     "@pgcanon/core": "workspace:^",
-    "pg": ">=8.11.0 <9"
+    "pg": ">=8.13.0 <9"
   }
 }

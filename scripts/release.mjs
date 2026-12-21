@@ -48,7 +48,8 @@ function capture(cmd, args) {
 
 function readManifest(dir) {
   const path = resolve(dir, "package.json");
-  return { path, data: JSON.parse(readFileSync(path, "utf8")) };
+  const raw = readFileSync(path, "utf8");
+  return { path, raw, data: JSON.parse(raw) };
 }
 
 function escapeRegExp(str) {
@@ -147,6 +148,8 @@ for (const m of manifests) {
   }
 }
 
+const releaseVersion = targetVersion ?? manifests[0].data.version;
+
 if (values.check) {
   const versions = new Set(manifests.map((m) => m.data.version));
   if (versions.size !== 1) {
@@ -156,17 +159,10 @@ if (values.check) {
     process.exit(1);
   }
   console.log(`Lockstep version OK: ${[...versions][0]} across ${manifests.map((m) => m.name).join(", ")}`);
-} else if (targetVersion !== undefined) {
-  for (const m of manifests) {
-    m.data.version = targetVersion;
-    writeFileSync(m.path, `${JSON.stringify(m.data, null, 2)}\n`, "utf8");
-    console.log(`Updated ${m.name} -> ${targetVersion}`);
-  }
 }
 
-const releaseVersion = targetVersion ?? manifests[0].data.version;
-
-// Verify CHANGELOG.md has an entry heading for the target release version.
+// Validate CHANGELOG.md BEFORE writing any manifest changes so preflight failures
+// never leave a dirty working tree behind.
 const changelogPath = resolve("CHANGELOG.md");
 if (!existsSync(changelogPath)) {
   console.error("Error: CHANGELOG.md is missing.");
@@ -181,14 +177,34 @@ if (!headingRe.test(changelogText)) {
   process.exit(1);
 }
 
-run("pnpm", ["exec", "tsc", "-b", "--clean"]);
-run("pnpm", ["build"]);
-run("pnpm", ["typecheck"]);
-run("pnpm", ["lint"]);
-if (!values["skip-tests"]) {
-  run("pnpm", ["test"]);
+let mutatedManifests = false;
+if (targetVersion !== undefined) {
+  for (const m of manifests) {
+    m.data.version = targetVersion;
+    writeFileSync(m.path, `${JSON.stringify(m.data, null, 2)}\n`, "utf8");
+    console.log(`Updated ${m.name} -> ${targetVersion}`);
+  }
+  mutatedManifests = true;
 }
-run("pnpm", ["-r", ...PUBLISH_FILTER_ARGS, "publish", "--dry-run", "--no-git-checks"]);
+
+try {
+  run("pnpm", ["exec", "tsc", "-b", "--clean"]);
+  run("pnpm", ["build"]);
+  run("pnpm", ["typecheck"]);
+  run("pnpm", ["lint"]);
+  if (!values["skip-tests"]) {
+    run("pnpm", ["test"]);
+  }
+  run("pnpm", ["-r", ...PUBLISH_FILTER_ARGS, "publish", "--dry-run", "--no-git-checks"]);
+} catch (err) {
+  if (mutatedManifests) {
+    for (const m of manifests) {
+      writeFileSync(m.path, m.raw, "utf8");
+    }
+    console.error("\nRelease gate failed; restored original package.json manifests.");
+  }
+  throw err;
+}
 
 if (targetVersion !== undefined && values.commit) {
   run("git", ["add", ...manifests.map((m) => resolve(m.dir, "package.json"))]);

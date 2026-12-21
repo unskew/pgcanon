@@ -10,6 +10,7 @@ import type { PgConnection } from "@pgcanon/core";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
+  type CatalogEnumInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
@@ -38,6 +39,7 @@ export interface CatalogObjectsPart {
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
   readonly rules: readonly CatalogRuleInfo[];
+  readonly enums: readonly CatalogEnumInfo[];
 }
 
 /** SQL predicate over a `pg_namespace` alias selecting user (non-system) schemas. */
@@ -178,7 +180,8 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname`,
   );
 
-  // 2. Child partitions (any role in `runtimeRoles` holding direct grants is a leak)
+  // 2. Child table partitions (relkind IN ('r','p') excludes attached partition indexes;
+  //    captures relkind + pg_get_partkeydef so sub-partitioned children cannot drift silently)
   const partitionsRes = await conn.query<{
     readonly nspname: string;
     readonly relname: string;
@@ -190,6 +193,8 @@ export async function introspectSchemaObjects(
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
     readonly partition_bound: string | null;
+    readonly relkind: string;
+    readonly partition_key: string | null;
     readonly persistence: string;
   }>(
     `SELECT n.nspname,
@@ -211,6 +216,8 @@ export async function introspectSchemaObjects(
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
+            c.relkind::text AS relkind,
+            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
             c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -218,6 +225,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
       WHERE ${userNs}
+        AND c.relkind IN ('r', 'p')
         AND c.relispartition
         AND c.relpersistence <> 't'
         AND ${notExtensionMember("c")}
@@ -570,6 +578,35 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, rw.rulename`,
   );
 
+  // 10. User-defined PostgreSQL enum types and their ordered labels (`pg_enum.enumsortorder`)
+  const enumsRes = await conn.query<{
+    readonly nspname: string;
+    readonly typname: string;
+    readonly labels: string | null;
+  }>(
+    `SELECT n.nspname,
+            t.typname,
+            COALESCE(
+              (
+                SELECT pg_catalog.array_agg(e.enumlabel ORDER BY e.enumsortorder)::text
+                  FROM pg_catalog.pg_enum e
+                 WHERE e.enumtypid = t.oid
+              ),
+              '{}'
+            ) AS labels
+       FROM pg_catalog.pg_type t
+       JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+      WHERE ${userNs}
+        AND t.typtype = 'e'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend d
+           WHERE d.classid = 'pg_catalog.pg_type'::regclass
+             AND d.objid = t.oid
+             AND d.deptype = 'e'
+        )
+      ORDER BY n.nspname, t.typname`,
+  );
+
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
     schemaDetails: schemasRes.rows.map((s) => ({
@@ -603,6 +640,8 @@ export async function introspectSchemaObjects(
       hasPublicGrants: parsePgBool(p.has_public_grants),
       hasPublicColumnGrants: parsePgBool(p.has_public_col_grants),
       partitionBound: p.partition_bound,
+      isPartitioned: p.relkind === "p",
+      partitionKey: p.partition_key,
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
     })),
     views: viewsRes.rows.map((v) => ({
@@ -704,6 +743,11 @@ export async function introspectSchemaObjects(
       instead: parsePgBool(rw.is_instead),
       enabled: rw.ev_enabled,
       definition: rw.ruledef,
+    })),
+    enums: enumsRes.rows.map((e) => ({
+      schema: e.nspname,
+      name: e.typname,
+      labels: parsePgTextArray(e.labels),
     })),
   };
 }

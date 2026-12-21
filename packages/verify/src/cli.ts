@@ -101,6 +101,7 @@ Options:
   --rotate-passwords        Update passwords on existing LOGIN roles (requires password env var(s) and role creation enabled)
   --no-system-tables        Omit system_access_log and command_receipts
   --no-manage-public        Do not alter/revoke/grant on schema public
+  --no-manage-temp          Do not revoke TEMPORARY on current database from PUBLIC/app_web/app_worker
   --no-create-roles         Omit CREATE ROLE / ALTER ROLE WITH blocks
   --no-pin-role-settings    Omit ALTER ROLE ... SET session/timeout defaults
   --no-search-bypass-rls    Provision search_owner as NOLOGIN NOBYPASSRLS
@@ -129,6 +130,7 @@ Options:
   --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
   --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
   --no-migrator-bypass-rls  Expect migrator as NOBYPASSRLS in runtime contract checks
+  --allow-runtime-temp      Allow PUBLIC/app_web/app_worker TEMPORARY database privilege in runtime contract checks
   --allow-same-cluster      Allow --migrations on the same/unverified PG cluster (dev/CI only; emits warning)
   --mode <exact|compatible> Verification mode (default: exact)
   --json                    Emit structured JSON report
@@ -142,7 +144,7 @@ trigger SQL directly from a SemanticOverlay (not a schema migration generator).
 Options:
   --overlay <path>          Required JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
-  --schema <name>           Kernel helper schema (default: app)
+  --schema <name>           Kernel helper schema (must be "app"; default: app)
   --set-role <role>         Role for SET ROLE wrapper (default: migrator)
   --no-set-role             Omit SET ROLE / RESET ROLE wrapper
   --lock-timeout <dur>      Optional SET LOCAL lock_timeout (e.g. 2s)
@@ -405,6 +407,7 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
       "rotate-passwords": { type: "boolean", default: false },
       "system-tables": { type: "boolean", default: true },
       "manage-public": { type: "boolean", default: true },
+      "manage-temp": { type: "boolean", default: true },
       "create-roles": { type: "boolean", default: true },
       "pin-role-settings": { type: "boolean", default: true },
       "search-bypass-rls": { type: "boolean", default: true },
@@ -458,16 +461,23 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     rotatePasswords: values["rotate-passwords"],
     includeSystemTables: values["system-tables"],
     managePublicSchema: values["manage-public"],
+    manageDatabaseTempAcl: values["manage-temp"],
     createRoles: values["create-roles"],
     pinRoleSettings: values["pin-role-settings"],
     allowSearchOwnerBypassRls: values["search-bypass-rls"],
   });
-  if (values["users-table"] !== undefined || values["members-table"] !== undefined) {
+  if (
+    values["users-table"] !== undefined ||
+    values["members-table"] !== undefined ||
+    values["tenants-table"] !== undefined ||
+    values["actors-table"] !== undefined
+  ) {
     sql = `${sql}\n${emitTenantEntrySql({
       ...(values.schema !== undefined ? { schema: values.schema } : {}),
       ...(values["users-table"] !== undefined ? { usersTable: values["users-table"] } : {}),
       ...(values["members-table"] !== undefined ? { membersTable: values["members-table"] } : {}),
       ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
+      ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
     })}`;
   }
   await emitOutput(io, sql, values.out);
@@ -497,6 +507,11 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
   }
   rejectPositionals("stubs", positionals);
 
+  if (values.schema !== undefined && values.schema !== "app") {
+    throw new Error(
+      `Unsupported --schema ${JSON.stringify(values.schema)}: the runtime kernel and verifiers currently target helper schema "app". Omit --schema or pass --schema app.`,
+    );
+  }
   const overlayPath = values.overlay;
   if (overlayPath === undefined || overlayPath.trim() === "") {
     throw new Error("Missing required --overlay <path> for `pgcanon stubs`.");
@@ -538,6 +553,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "pin-role-settings": { type: "boolean", default: true },
       "search-bypass-rls": { type: "boolean", default: true },
       "migrator-bypass-rls": { type: "boolean", default: true },
+      "allow-runtime-temp": { type: "boolean", default: false },
       "allow-same-cluster": { type: "boolean", default: false },
       mode: { type: "string", default: "exact" },
       json: { type: "boolean", default: false },
@@ -630,7 +646,8 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       values["table-schema"] !== undefined ||
       !values["pin-role-settings"] ||
       !values["search-bypass-rls"] ||
-      !values["migrator-bypass-rls"];
+      !values["migrator-bypass-rls"] ||
+      values["allow-runtime-temp"];
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
@@ -644,6 +661,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
               pinRoleSettings: values["pin-role-settings"],
               allowSearchOwnerBypassRls: values["search-bypass-rls"],
               allowMigratorBypassRls: values["migrator-bypass-rls"],
+              allowRuntimeTempTables: values["allow-runtime-temp"],
             }
           : "auto"
         : false,

@@ -126,60 +126,48 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
     );
   }
 
-  const workDir = await mkdtemp(join(tmpdir(), "pgcanon-pgbouncer-"));
-  const port = await reserveLoopbackPort();
-  const userlistPath = join(workDir, "userlist.txt");
-  const iniPath = join(workDir, "pgbouncer.ini");
-  const logPath = join(workDir, "pgbouncer.log");
-
-  const ini = [
-    "[databases]",
-    `${safeDatabase} = host=${safeTargetHost} port=${options.targetPort} dbname=${safeDatabase}`,
-    "",
-    "[pgbouncer]",
-    "listen_addr = 127.0.0.1",
-    `listen_port = ${port}`,
-    `unix_socket_dir = ${workDir}`,
-    "auth_type = plain",
-    `auth_file = ${userlistPath}`,
-    "pool_mode = transaction",
-    `default_pool_size = ${options.defaultPoolSize ?? 4}`,
-    "max_client_conn = 50",
-    "ignore_startup_parameters = extra_float_digits,application_name",
-    `logfile = ${logPath}`,
-    "pidfile = ",
-    "",
-  ].join("\n");
-
-  await writeFile(userlistPath, `${userlist}\n`, "utf8");
-  await writeFile(iniPath, ini, "utf8");
-
+  let workDir: string | undefined;
   let proc: ChildProcess | undefined;
+  let spawnError: Error | undefined;
   let stopped = false;
+  const getSpawnError = (): Error | undefined => spawnError;
+  const throwIfSpawnFailed = (): void => {
+    const err = getSpawnError();
+    if (err !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_PGBOUNCER_SPAWN_FAILED",
+        `Failed to spawn PgBouncer (${bin}): ${err.message}`,
+        { cause: err },
+      );
+    }
+  };
 
   const stop = async (): Promise<void> => {
     if (stopped) {
       return;
     }
     stopped = true;
-    if (proc !== undefined && proc.exitCode === null) {
+    if (proc !== undefined && proc.exitCode === null && getSpawnError() === undefined) {
       proc.kill("SIGTERM");
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           proc?.kill("SIGKILL");
           resolve();
         }, 3_000);
-        proc?.once("exit", () => {
+        const done = (): void => {
           clearTimeout(timer);
           resolve();
-        });
+        };
+        proc?.once("exit", done);
+        proc?.once("error", done);
       });
     }
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    if (workDir !== undefined) {
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
   };
 
   try {
-    proc = spawn(bin, [iniPath], { stdio: "ignore" });
     const firstUser = options.users[0];
     if (firstUser === undefined) {
       throw new PgCanonInvariantError(
@@ -187,6 +175,41 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
         "At least one user is required",
       );
     }
+
+    workDir = await mkdtemp(join(tmpdir(), "pgcanon-pgbouncer-"));
+    const port = await reserveLoopbackPort();
+    const userlistPath = join(workDir, "userlist.txt");
+    const iniPath = join(workDir, "pgbouncer.ini");
+    const logPath = join(workDir, "pgbouncer.log");
+
+    const ini = [
+      "[databases]",
+      `${safeDatabase} = host=${safeTargetHost} port=${options.targetPort} dbname=${safeDatabase}`,
+      "",
+      "[pgbouncer]",
+      "listen_addr = 127.0.0.1",
+      `listen_port = ${port}`,
+      `unix_socket_dir = ${workDir}`,
+      "auth_type = plain",
+      `auth_file = ${userlistPath}`,
+      "pool_mode = transaction",
+      `default_pool_size = ${options.defaultPoolSize ?? 4}`,
+      "max_client_conn = 50",
+      "ignore_startup_parameters = extra_float_digits,application_name",
+      `logfile = ${logPath}`,
+      "pidfile = ",
+      "",
+    ].join("\n");
+
+    await writeFile(userlistPath, `${userlist}\n`, "utf8");
+    await writeFile(iniPath, ini, "utf8");
+
+    proc = spawn(bin, [iniPath], { stdio: "ignore" });
+    // Always attach an error listener synchronously so EACCES/ENOENT/ENOEXEC
+    // spawn errors never terminate the Node test runner as unhandled EventEmitter errors.
+    proc.once("error", (err) => {
+      spawnError = err;
+    });
 
     const urlFor = (role: string, password: string): string =>
       `postgres://${encodeURIComponent(role)}:${encodeURIComponent(password)}@127.0.0.1:${port}/${encodeURIComponent(options.database)}`;
@@ -198,6 +221,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
     let lastError: unknown;
 
     while (Date.now() < deadline) {
+      throwIfSpawnFailed();
       if (proc.exitCode !== null) {
         throw new PgCanonInvariantError(
           "PGCANON_PGBOUNCER_EXITED",
@@ -215,11 +239,14 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
         break;
       } catch (err) {
         lastError = err;
+        throwIfSpawnFailed();
         await new Promise<void>((r) => setTimeout(r, 40));
       } finally {
         await probeDriver.close().catch(() => {});
       }
     }
+
+    throwIfSpawnFailed();
 
     if (!ready) {
       throw new PgCanonInvariantError(

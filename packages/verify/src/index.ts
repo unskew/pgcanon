@@ -82,7 +82,9 @@ export { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-
 export type {
   CatalogColumnInfo,
   CatalogConstraintInfo,
+  CatalogDatabaseTempPrivs,
   CatalogDefaultAclInfo,
+  CatalogEnumInfo,
   CatalogFunctionInfo,
   CatalogIndexInfo,
   CatalogMatviewInfo,

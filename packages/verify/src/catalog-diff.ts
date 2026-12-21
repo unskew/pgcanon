@@ -15,6 +15,7 @@ import {
 } from "@pgcanon/core";
 import {
   type CatalogConstraintInfo,
+  type CatalogEnumInfo,
   type CatalogFunctionInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
@@ -141,6 +142,15 @@ function buildDiffReport(mode: VerifyMode, diagnostics: VerifyDiagnostic[]): Cat
   };
 }
 
+/**
+ * Collision-free structured identity key for internal catalog comparison maps
+ * so dotted PostgreSQL identifiers (e.g. `public.a` column `"b.c"` vs
+ * `public."a.b"` column `c`) never collapse onto the same map entry.
+ */
+function tupleKey(...parts: readonly string[]): string {
+  return JSON.stringify(parts);
+}
+
 function fnKey(fn: CatalogFunctionInfo): string {
   return `${fn.schema}.${fn.name}(${fn.identityArgs})`;
 }
@@ -261,29 +271,30 @@ function compareTables(
 ): string[] {
   const matched: string[] = [];
 
-  for (const [key, ref] of refTables) {
-    const live = liveTables.get(key);
+  for (const [tKey, ref] of refTables) {
+    const live = liveTables.get(tKey);
+    const displayKey = qualifiedName(ref.schema, ref.name);
     const qt = qTable(ref.schema, ref.name);
     if (live === undefined) {
       out.push({
         severity: "error",
         category: "integrity",
         code: "MISSING_TABLE",
-        object: `table:${key}`,
-        message: `Table ${key} exists in reference catalog but is missing in live database`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} exists in reference catalog but is missing in live database`,
         remediationSql: `-- Apply the migration creating table ${qt}`,
       });
       continue;
     }
-    matched.push(key);
+    matched.push(tKey);
 
     if (!ignoreOwners && live.owner !== ref.owner) {
       out.push({
         severity: "error",
         category: "security",
         code: "TABLE_OWNER_DRIFT",
-        object: `table:${key}`,
-        message: `Table ${key} owner drifted (live="${live.owner}", reference="${ref.owner}")`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} owner drifted (live="${live.owner}", reference="${ref.owner}")`,
         remediationSql: `ALTER TABLE ${qt} OWNER TO ${quoteIdent(ref.owner)};`,
       });
     }
@@ -292,8 +303,8 @@ function compareTables(
         severity: "error",
         category: "security",
         code: "RLS_DISABLED",
-        object: `table:${key}`,
-        message: `Table ${key} has ROW LEVEL SECURITY disabled (reference has RLS enabled)`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} has ROW LEVEL SECURITY disabled (reference has RLS enabled)`,
         remediationSql: `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY;`,
       });
     }
@@ -302,8 +313,8 @@ function compareTables(
         severity: "error",
         category: "security",
         code: "MISSING_FORCE_RLS",
-        object: `table:${key}`,
-        message: `Table ${key} is missing FORCE ROW LEVEL SECURITY (reference has rlsForced=true)`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} is missing FORCE ROW LEVEL SECURITY (reference has rlsForced=true)`,
         remediationSql: `ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY;`,
       });
     }
@@ -312,8 +323,8 @@ function compareTables(
         severity: "error",
         category: "security",
         code: "PUBLIC_TABLE_GRANT",
-        object: `table:${key}:public`,
-        message: `Table ${key} grants direct privileges to PUBLIC (reference has none)`,
+        object: `table:${displayKey}:public`,
+        message: `Table ${displayKey} grants direct privileges to PUBLIC (reference has none)`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`,
       });
     }
@@ -322,8 +333,8 @@ function compareTables(
         severity: "error",
         category: "security",
         code: "PUBLIC_COLUMN_GRANT",
-        object: `table:${key}:public`,
-        message: `Table ${key} grants direct column-level privileges to PUBLIC (reference has none)`,
+        object: `table:${displayKey}:public`,
+        message: `Table ${displayKey} grants direct column-level privileges to PUBLIC (reference has none)`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
@@ -337,8 +348,8 @@ function compareTables(
         severity: "error",
         category: "integrity",
         code: "TABLE_PERSISTENCE_DRIFT",
-        object: `table:${key}`,
-        message: `Table ${key} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
         remediationSql: `ALTER TABLE ${qt} SET ${targetVerb};`,
       });
     }
@@ -347,8 +358,8 @@ function compareTables(
         severity: "error",
         category: "integrity",
         code: "TABLE_PARTITION_MISMATCH",
-        object: `table:${key}`,
-        message: `Table ${key} partitioning mismatch (live=${live.isPartitioned}, reference=${ref.isPartitioned})`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} partitioning mismatch (live=${live.isPartitioned}, reference=${ref.isPartitioned})`,
         remediationSql: `-- Align partitioning of ${qt} with the reference migration`,
       });
     } else if (
@@ -362,8 +373,8 @@ function compareTables(
         severity: "error",
         category: "integrity",
         code: "TABLE_PARTITION_KEY_DRIFT",
-        object: `table:${key}`,
-        message: `Partitioned table ${key} partition key drifted (live=${JSON.stringify(live.partitionKey)}, reference=${JSON.stringify(ref.partitionKey)})`,
+        object: `table:${displayKey}`,
+        message: `Partitioned table ${displayKey} partition key drifted (live=${JSON.stringify(live.partitionKey)}, reference=${JSON.stringify(ref.partitionKey)})`,
         remediationSql: `-- Align PARTITION BY clause of ${qt} with the reference migration`,
       });
     }
@@ -372,8 +383,8 @@ function compareTables(
         severity: extraSeverity,
         category: "integrity",
         code: "TABLE_COMMENT_DRIFT",
-        object: `table:${key}`,
-        message: `Table ${key} comment drifted (live=${JSON.stringify(live.comment)}, reference=${JSON.stringify(ref.comment)})`,
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} comment drifted (live=${JSON.stringify(live.comment)}, reference=${JSON.stringify(ref.comment)})`,
         remediationSql:
           ref.comment === null
             ? `COMMENT ON TABLE ${qt} IS NULL;`
@@ -382,8 +393,9 @@ function compareTables(
     }
   }
 
-  for (const [key, tbl] of liveTables) {
-    if (!refTables.has(key)) {
+  for (const [tKey, tbl] of liveTables) {
+    if (!refTables.has(tKey)) {
+      const displayKey = qualifiedName(tbl.schema, tbl.name);
       const unprotected =
         !tbl.rlsEnabled ||
         !tbl.rlsForced ||
@@ -394,10 +406,10 @@ function compareTables(
         severity: unprotected ? "error" : extraSeverity,
         category: "security",
         code: unprotected ? "EXTRA_UNPROTECTED_TABLE" : "EXTRA_TABLE",
-        object: `table:${key}`,
+        object: `table:${displayKey}`,
         message: unprotected
-          ? `Extra unprotected table ${key} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true})`
-          : `Extra table ${key} exists in live database but not in reference catalog`,
+          ? `Extra unprotected table ${displayKey} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true})`
+          : `Extra table ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: unprotected
           ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`
           : `-- Confirm whether ${qt} belongs in migrations or lock it down / drop it`,
@@ -419,37 +431,38 @@ function comparePartitions(
   const liveMap = new Map<string, CatalogPartitionInfo>();
   for (const p of livePartitions) {
     if (isIgnored(p.schema, p.name) || isIgnored(p.parentSchema, p.parentName)) continue;
-    liveMap.set(qualifiedName(p.schema, p.name), p);
+    liveMap.set(tupleKey(p.schema, p.name), p);
   }
   const refMap = new Map<string, CatalogPartitionInfo>();
   for (const p of refPartitions) {
     if (isIgnored(p.schema, p.name) || isIgnored(p.parentSchema, p.parentName)) continue;
-    refMap.set(qualifiedName(p.schema, p.name), p);
+    refMap.set(tupleKey(p.schema, p.name), p);
   }
 
-  for (const [key, ref] of refMap) {
-    const live = liveMap.get(key);
+  for (const [pKey, ref] of refMap) {
+    const live = liveMap.get(pKey);
+    const displayKey = qualifiedName(ref.schema, ref.name);
     const qt = qTable(ref.schema, ref.name);
     if (live === undefined) {
       out.push({
         severity: "error",
         category: "integrity",
         code: "MISSING_PARTITION",
-        object: `partition:${key}`,
-        message: `Partition ${key} of ${qualifiedName(ref.parentSchema, ref.parentName)} is missing in live database`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} of ${qualifiedName(ref.parentSchema, ref.parentName)} is missing in live database`,
         remediationSql: `-- Recreate partition ${qt} from reference migrations`,
       });
       continue;
     }
-    matched.push(key);
+    matched.push(pKey);
 
     if (live.parentSchema !== ref.parentSchema || live.parentName !== ref.parentName) {
       out.push({
         severity: "error",
         category: "integrity",
         code: "PARTITION_PARENT_DRIFT",
-        object: `partition:${key}`,
-        message: `Partition ${key} parent drifted (live=${qualifiedName(live.parentSchema, live.parentName)}, reference=${qualifiedName(ref.parentSchema, ref.parentName)})`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} parent drifted (live=${qualifiedName(live.parentSchema, live.parentName)}, reference=${qualifiedName(ref.parentSchema, ref.parentName)})`,
         remediationSql: `-- Re-attach partition ${qt} to ${qTable(ref.parentSchema, ref.parentName)}`,
       });
     }
@@ -463,9 +476,38 @@ function comparePartitions(
         severity: "error",
         category: "integrity",
         code: "PARTITION_PERSISTENCE_DRIFT",
-        object: `partition:${key}`,
-        message: `Partition ${key} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
         remediationSql: `ALTER TABLE ${qt} SET ${targetVerb};`,
+      });
+    }
+    if (
+      live.isPartitioned !== undefined &&
+      ref.isPartitioned !== undefined &&
+      live.isPartitioned !== ref.isPartitioned
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_SUBPARTITION_MISMATCH",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} sub-partitioning mismatch (live isPartitioned=${live.isPartitioned}, reference isPartitioned=${ref.isPartitioned})`,
+        remediationSql: `-- Align sub-partitioning of ${qt} with the reference migration`,
+      });
+    } else if (
+      live.isPartitioned === true &&
+      ref.isPartitioned === true &&
+      live.partitionKey !== undefined &&
+      ref.partitionKey !== undefined &&
+      live.partitionKey !== ref.partitionKey
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_KEY_DRIFT",
+        object: `partition:${displayKey}`,
+        message: `Sub-partitioned partition ${displayKey} partition key drifted (live=${JSON.stringify(live.partitionKey)}, reference=${JSON.stringify(ref.partitionKey)})`,
+        remediationSql: `-- Align PARTITION BY clause of ${qt} with the reference migration`,
       });
     }
     if (
@@ -477,8 +519,8 @@ function comparePartitions(
         severity: "error",
         category: "integrity",
         code: "PARTITION_BOUND_DRIFT",
-        object: `partition:${key}`,
-        message: `Partition ${key} bound drifted (live=${JSON.stringify(live.partitionBound)}, reference=${JSON.stringify(ref.partitionBound)})`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} bound drifted (live=${JSON.stringify(live.partitionBound)}, reference=${JSON.stringify(ref.partitionBound)})`,
         remediationSql: `-- Re-attach partition ${qt} on ${qTable(ref.parentSchema, ref.parentName)} with ${ref.partitionBound ?? "reference partition bound"}`,
       });
     }
@@ -487,8 +529,8 @@ function comparePartitions(
         severity: "error",
         category: "security",
         code: "PARTITION_RLS_REGRESSION",
-        object: `partition:${key}`,
-        message: `Partition ${key} RLS regressed (live enabled=${live.rlsEnabled}/forced=${live.rlsForced}, reference enabled=${ref.rlsEnabled}/forced=${ref.rlsForced})`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} RLS regressed (live enabled=${live.rlsEnabled}/forced=${live.rlsForced}, reference enabled=${ref.rlsEnabled}/forced=${ref.rlsForced})`,
         remediationSql: `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY;`,
       });
     }
@@ -497,8 +539,8 @@ function comparePartitions(
         severity: "error",
         category: "security",
         code: "PUBLIC_TABLE_GRANT",
-        object: `partition:${key}:public`,
-        message: `Partition ${key} grants direct privileges to PUBLIC (reference has none)`,
+        object: `partition:${displayKey}:public`,
+        message: `Partition ${displayKey} grants direct privileges to PUBLIC (reference has none)`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`,
       });
     }
@@ -507,8 +549,8 @@ function comparePartitions(
         severity: "error",
         category: "security",
         code: "PUBLIC_COLUMN_GRANT",
-        object: `partition:${key}:public`,
-        message: `Partition ${key} grants direct column-level privileges to PUBLIC (reference has none)`,
+        object: `partition:${displayKey}:public`,
+        message: `Partition ${displayKey} grants direct column-level privileges to PUBLIC (reference has none)`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
@@ -519,15 +561,16 @@ function comparePartitions(
         severity: "error",
         category: "security",
         code: "PARTITION_DIRECT_GRANT_ESCALATION",
-        object: `partition:${key}`,
-        message: `Partition ${key} grants direct app privileges not in reference: [${escalated.join(", ")}]`,
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} grants direct app privileges not in reference: [${escalated.join(", ")}]`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${escalated.map(quoteIdent).join(", ")};`,
       });
     }
   }
 
-  for (const [key, part] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [pKey, part] of liveMap) {
+    if (!refMap.has(pKey)) {
+      const displayKey = qualifiedName(part.schema, part.name);
       const unprotected =
         !part.rlsEnabled ||
         !part.rlsForced ||
@@ -538,10 +581,10 @@ function comparePartitions(
         severity: unprotected ? "error" : extraSeverity,
         category: unprotected ? "security" : "integrity",
         code: unprotected ? "EXTRA_UNPROTECTED_PARTITION" : "EXTRA_PARTITION",
-        object: `partition:${key}`,
+        object: `partition:${displayKey}`,
         message: unprotected
-          ? `Extra unprotected partition ${key} exists in live database (rlsEnabled=${part.rlsEnabled}, rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(", ")}], hasPublicGrants=${part.hasPublicGrants === true})`
-          : `Extra partition ${key} exists in live database but not in reference catalog`,
+          ? `Extra unprotected partition ${displayKey} exists in live database (rlsEnabled=${part.rlsEnabled}, rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(", ")}], hasPublicGrants=${part.hasPublicGrants === true})`
+          : `Extra partition ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: unprotected
           ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`
           : `-- Verify partition ${qt} matches retention/migration policy`,
@@ -561,37 +604,38 @@ function compareColumns(
   out: VerifyDiagnostic[],
 ): ReadonlySet<string> {
   const liveMap = new Map<string, (typeof live.columns)[number]>();
-  const liveOrderByTable = new Map<string, string[]>();
+  const liveOrderByTable = new Map<string, { readonly display: string; readonly cols: string[] }>();
   for (const c of live.columns) {
-    const tk = qualifiedName(c.schema, c.table);
+    const tk = tupleKey(c.schema, c.table);
     if (matchedTables.has(tk)) {
-      liveMap.set(`${tk}.${c.name}`, c);
-      let list = liveOrderByTable.get(tk);
-      if (list === undefined) {
-        list = [];
-        liveOrderByTable.set(tk, list);
+      liveMap.set(tupleKey(c.schema, c.table, c.name), c);
+      let entry = liveOrderByTable.get(tk);
+      if (entry === undefined) {
+        entry = { display: qualifiedName(c.schema, c.table), cols: [] };
+        liveOrderByTable.set(tk, entry);
       }
-      list.push(c.name);
+      entry.cols.push(c.name);
     }
   }
   const refMap = new Map<string, (typeof ref.columns)[number]>();
-  const refOrderByTable = new Map<string, string[]>();
+  const refOrderByTable = new Map<string, { readonly display: string; readonly cols: string[] }>();
   for (const c of ref.columns) {
-    const tk = qualifiedName(c.schema, c.table);
+    const tk = tupleKey(c.schema, c.table);
     if (matchedTables.has(tk)) {
-      refMap.set(`${tk}.${c.name}`, c);
-      let list = refOrderByTable.get(tk);
-      if (list === undefined) {
-        list = [];
-        refOrderByTable.set(tk, list);
+      refMap.set(tupleKey(c.schema, c.table, c.name), c);
+      let entry = refOrderByTable.get(tk);
+      if (entry === undefined) {
+        entry = { display: qualifiedName(c.schema, c.table), cols: [] };
+        refOrderByTable.set(tk, entry);
       }
-      list.push(c.name);
+      entry.cols.push(c.name);
     }
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
-    const tk = qualifiedName(r.schema, r.table);
+  for (const [cKey, r] of refMap) {
+    const l = liveMap.get(cKey);
+    const tkDisplay = qualifiedName(r.schema, r.table);
+    const colDisplay = `${tkDisplay}.${r.name}`;
     const qt = qTable(r.schema, r.table);
     const qc = quoteIdent(r.name);
     if (l === undefined) {
@@ -599,8 +643,8 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "MISSING_COLUMN",
-        object: `column:${key}`,
-        message: `Column ${key} (${r.pgType}) exists in reference catalog but is missing in live database`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} (${r.pgType}) exists in reference catalog but is missing in live database`,
         remediationSql: `-- Add missing column ${qc} (${r.pgType}) to ${qt}`,
       });
       continue;
@@ -610,8 +654,8 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_TYPE_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} type drifted (live="${l.pgType}", reference="${r.pgType}")`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} type drifted (live="${l.pgType}", reference="${r.pgType}")`,
         remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${qc} TYPE ${r.pgType};`,
       });
     }
@@ -620,8 +664,8 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_NOT_NULL_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} NOT NULL drifted (live=${l.notNull}, reference=${r.notNull})`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} NOT NULL drifted (live=${l.notNull}, reference=${r.notNull})`,
         remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${qc} ${r.notNull ? "SET" : "DROP"} NOT NULL;`,
       });
     }
@@ -631,8 +675,8 @@ function compareColumns(
           severity: "error",
           category: "integrity",
           code: "COLUMN_DEFAULT_DRIFT",
-          object: `column:${key}`,
-          message: `Column ${key} DEFAULT expression drifted (live=${JSON.stringify(l.defaultExpr)}, reference=${JSON.stringify(r.defaultExpr)})`,
+          object: `column:${colDisplay}`,
+          message: `Column ${colDisplay} DEFAULT expression drifted (live=${JSON.stringify(l.defaultExpr)}, reference=${JSON.stringify(r.defaultExpr)})`,
           remediationSql:
             r.defaultExpr !== null
               ? `-- Restore DEFAULT (${r.defaultExpr}) on ${qt}.${qc} from reference migrations`
@@ -644,8 +688,8 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_DEFAULT_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} DEFAULT presence drifted (live=${l.hasDefault}, reference=${r.hasDefault})`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} DEFAULT presence drifted (live=${l.hasDefault}, reference=${r.hasDefault})`,
         remediationSql: r.hasDefault
           ? `-- Restore DEFAULT on ${qt}.${qc} from reference migrations`
           : `ALTER TABLE ${qt} ALTER COLUMN ${qc} DROP DEFAULT;`,
@@ -657,8 +701,8 @@ function compareColumns(
           severity: "error",
           category: "integrity",
           code: "COLUMN_GENERATED_DRIFT",
-          object: `column:${key}`,
-          message: `Column ${key} generated kind drifted (live=${JSON.stringify(l.generatedKind)}, reference=${JSON.stringify(r.generatedKind)})`,
+          object: `column:${colDisplay}`,
+          message: `Column ${colDisplay} generated kind drifted (live=${JSON.stringify(l.generatedKind)}, reference=${JSON.stringify(r.generatedKind)})`,
           remediationSql: `-- Align generated expression for ${qt}.${qc} with reference migrations`,
         });
       }
@@ -667,9 +711,9 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_GENERATED_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} generated flag drifted (live=${l.generated}, reference=${r.generated})`,
-        remediationSql: `-- Align generated expression for ${tk}.${r.name} with reference migrations`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} generated flag drifted (live=${l.generated}, reference=${r.generated})`,
+        remediationSql: `-- Align generated expression for ${colDisplay} with reference migrations`,
       });
     }
     if (l.identity !== undefined && r.identity !== undefined && l.identity !== r.identity) {
@@ -677,8 +721,8 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_IDENTITY_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} identity kind drifted (live=${JSON.stringify(l.identity)}, reference=${JSON.stringify(r.identity)})`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} identity kind drifted (live=${JSON.stringify(l.identity)}, reference=${JSON.stringify(r.identity)})`,
         remediationSql: `-- Align IDENTITY property for ${qt}.${qc} with reference migrations`,
       });
     }
@@ -691,29 +735,30 @@ function compareColumns(
         severity: "error",
         category: "integrity",
         code: "COLUMN_COLLATION_DRIFT",
-        object: `column:${key}`,
-        message: `Column ${key} collation drifted (live=${JSON.stringify(l.collation)}, reference=${JSON.stringify(r.collation)})`,
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} collation drifted (live=${JSON.stringify(l.collation)}, reference=${JSON.stringify(r.collation)})`,
         remediationSql: `-- Align collation on ${qt}.${qc} with reference migrations`,
       });
     }
   }
 
   const safeExtraColumns = new Set<string>();
-  for (const [key, col] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [cKey, col] of liveMap) {
+    if (!refMap.has(cKey)) {
+      const colDisplay = `${qualifiedName(col.schema, col.table)}.${col.name}`;
       const writeBreaking =
         col.notNull && !col.hasDefault && !col.generated && (col.identity ?? "") === "";
       if (!writeBreaking) {
-        safeExtraColumns.add(key);
+        safeExtraColumns.add(cKey);
       }
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_COLUMN" : "EXTRA_COLUMN",
-        object: `column:${key}`,
+        object: `column:${colDisplay}`,
         message: writeBreaking
-          ? `Extra column ${key} is NOT NULL with no DEFAULT/identity/generation expression and will break existing INSERTs`
-          : `Extra column ${key} exists in live database but not in reference catalog`,
+          ? `Extra column ${colDisplay} is NOT NULL with no DEFAULT/identity/generation expression and will break existing INSERTs`
+          : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
           ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a DEFAULT / drop column`
           : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
@@ -723,21 +768,24 @@ function compareColumns(
 
   if (mode === "exact") {
     for (const tk of [...matchedTables].sort()) {
-      const refOrder = refOrderByTable.get(tk) ?? [];
-      const liveOrder = liveOrderByTable.get(tk) ?? [];
+      const refEntry = refOrderByTable.get(tk);
+      const liveEntry = liveOrderByTable.get(tk);
+      const refOrder = refEntry?.cols ?? [];
+      const liveOrder = liveEntry?.cols ?? [];
       if (
         refOrder.length === liveOrder.length &&
         refOrder.length > 1 &&
         sameStringSet(liveOrder, refOrder) &&
         !sameStringArray(liveOrder, refOrder)
       ) {
+        const display = refEntry?.display ?? liveEntry?.display ?? tk;
         out.push({
           severity: "error",
           category: "integrity",
           code: "COLUMN_ORDER_DRIFT",
-          object: `table:${tk}`,
-          message: `Table ${tk} visible column order drifted (live=[${liveOrder.join(", ")}], reference=[${refOrder.join(", ")}])`,
-          remediationSql: `-- Align physical column order of ${tk} with reference migrations`,
+          object: `table:${display}`,
+          message: `Table ${display} visible column order drifted (live=[${liveOrder.join(", ")}], reference=[${refOrder.join(", ")}])`,
+          remediationSql: `-- Align physical column order of ${display} with reference migrations`,
         });
       }
     }
@@ -757,26 +805,27 @@ function compareConstraints(
 ): void {
   const liveMap = new Map<string, CatalogConstraintInfo>();
   for (const c of live.constraints) {
-    const tk = qualifiedName(c.schema, c.table);
-    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${c.name}`, c);
+    const tk = tupleKey(c.schema, c.table);
+    if (matchedRelations.has(tk)) liveMap.set(tupleKey(c.schema, c.table, c.name), c);
   }
   const refMap = new Map<string, CatalogConstraintInfo>();
   for (const c of ref.constraints) {
-    const tk = qualifiedName(c.schema, c.table);
-    if (matchedRelations.has(tk)) refMap.set(`${tk}.${c.name}`, c);
+    const tk = tupleKey(c.schema, c.table);
+    if (matchedRelations.has(tk)) refMap.set(tupleKey(c.schema, c.table, c.name), c);
   }
 
-  for (const [key, l] of liveMap) {
+  for (const [cKey, l] of liveMap) {
+    const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
     const qt = qTable(l.schema, l.table);
     const qcon = quoteIdent(l.name);
-    const inRef = refMap.has(key);
+    const inRef = refMap.has(cKey);
     if (!l.enforced) {
       out.push({
         severity: inRef || mode === "exact" ? "error" : extraSeverity,
         category: "security",
         code: "CONSTRAINT_NOT_ENFORCED",
-        object: `constraint:${key}`,
-        message: `Constraint ${key} is NOT ENFORCED (PG 18 conenforced=false)`,
+        object: `constraint:${displayKey}`,
+        message: `Constraint ${displayKey} is NOT ENFORCED (PG 18 conenforced=false)`,
         remediationSql: `ALTER TABLE ${qt} ALTER CONSTRAINT ${qcon} ENFORCED;`,
       });
     }
@@ -785,15 +834,16 @@ function compareConstraints(
         severity: inRef || mode === "exact" ? "error" : extraSeverity,
         category: "integrity",
         code: "CONSTRAINT_NOT_VALID",
-        object: `constraint:${key}`,
-        message: `Constraint ${key} is NOT VALID (convalidated=false)`,
+        object: `constraint:${displayKey}`,
+        message: `Constraint ${displayKey} is NOT VALID (convalidated=false)`,
         remediationSql: `ALTER TABLE ${qt} VALIDATE CONSTRAINT ${qcon};`,
       });
     }
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
+  for (const [cKey, r] of refMap) {
+    const l = liveMap.get(cKey);
+    const displayKey = `${qualifiedName(r.schema, r.table)}.${r.name}`;
     const qt = qTable(r.schema, r.table);
     const qcon = quoteIdent(r.name);
     if (l === undefined) {
@@ -801,8 +851,8 @@ function compareConstraints(
         severity: "error",
         category: "integrity",
         code: "MISSING_CONSTRAINT",
-        object: `constraint:${key}`,
-        message: `Constraint ${key} (${r.definition}) is missing or renamed in live database`,
+        object: `constraint:${displayKey}`,
+        message: `Constraint ${displayKey} (${r.definition}) is missing or renamed in live database`,
         remediationSql: `-- Restore constraint ${qcon} on ${qt}: ${r.definition}`,
       });
       continue;
@@ -822,17 +872,17 @@ function compareConstraints(
         severity: "error",
         category: "integrity",
         code: "CONSTRAINT_DRIFT",
-        object: `constraint:${key}`,
-        message: `Constraint ${key} drifted (live="${l.definition}", reference="${r.definition}")`,
+        object: `constraint:${displayKey}`,
+        message: `Constraint ${displayKey} drifted (live="${l.definition}", reference="${r.definition}")`,
         remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${qcon}, ADD CONSTRAINT ${qcon} ${r.definition};`,
       });
     }
   }
 
-  for (const [key, l] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [cKey, l] of liveMap) {
+    if (!refMap.has(cKey)) {
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const qt = qTable(l.schema, l.table);
-      const tk = qualifiedName(l.schema, l.table);
       // In PG 18, `ADD COLUMN c ... NOT NULL DEFAULT ...` creates a first-class `contype = 'n'`
       // constraint. Tolerate that constraint in `compatible` mode when its target column is a
       // safe additive extra column (has a DEFAULT, identity, or generated expression).
@@ -841,16 +891,16 @@ function compareConstraints(
         l.type === "n" &&
         l.columns.length === 1 &&
         l.columns[0] !== undefined &&
-        safeExtraColumns.has(`${tk}.${l.columns[0]}`);
+        safeExtraColumns.has(tupleKey(l.schema, l.table, l.columns[0]));
       const writeBreaking = l.enforced && !isSafeExtraColNotNull;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_CONSTRAINT" : "EXTRA_CONSTRAINT",
-        object: `constraint:${key}`,
+        object: `constraint:${displayKey}`,
         message: writeBreaking
-          ? `Extra enforced constraint ${key} (${l.definition}) exists in live database and may reject existing writes`
-          : `Extra constraint ${key} (${l.definition}) exists in live database but not in reference catalog`,
+          ? `Extra enforced constraint ${displayKey} (${l.definition}) exists in live database and may reject existing writes`
+          : `Extra constraint ${displayKey} (${l.definition}) exists in live database but not in reference catalog`,
         remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
       });
     }
@@ -873,39 +923,41 @@ function compareIndexes(
 ): void {
   const liveMap = new Map<string, CatalogIndexInfo>();
   for (const idx of live.indexes) {
-    const tk = qualifiedName(idx.schema, idx.table);
-    if (matchedTables.has(tk)) liveMap.set(`${tk}.${idx.name}`, idx);
+    const tk = tupleKey(idx.schema, idx.table);
+    if (matchedTables.has(tk)) liveMap.set(tupleKey(idx.schema, idx.table, idx.name), idx);
   }
   const refMap = new Map<string, CatalogIndexInfo>();
   for (const idx of ref.indexes) {
-    const tk = qualifiedName(idx.schema, idx.table);
-    if (matchedTables.has(tk)) refMap.set(`${tk}.${idx.name}`, idx);
+    const tk = tupleKey(idx.schema, idx.table);
+    if (matchedTables.has(tk)) refMap.set(tupleKey(idx.schema, idx.table, idx.name), idx);
   }
 
-  for (const [key, l] of liveMap) {
+  for (const [iKey, l] of liveMap) {
     if (!l.valid || !l.ready) {
-      const refIdx = refMap.get(key);
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
+      const refIdx = refMap.get(iKey);
       const isUnique = l.unique || refIdx?.unique === true;
       out.push({
         severity: isUnique ? "error" : extraSeverity,
         category: "integrity",
         code: "INVALID_INDEX",
-        object: `index:${key}`,
-        message: `Index ${key} is invalid or not ready (indisvalid=${l.valid}, indisready=${l.ready})`,
+        object: `index:${displayKey}`,
+        message: `Index ${displayKey} is invalid or not ready (indisvalid=${l.valid}, indisready=${l.ready})`,
         remediationSql: indexDropRemediation(l),
       });
     }
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
+  for (const [iKey, r] of refMap) {
+    const l = liveMap.get(iKey);
+    const displayKey = `${qualifiedName(r.schema, r.table)}.${r.name}`;
     if (l === undefined) {
       out.push({
         severity: "error",
         category: "integrity",
         code: "MISSING_INDEX",
-        object: `index:${key}`,
-        message: `Index ${key} exists in reference catalog but is missing in live database`,
+        object: `index:${displayKey}`,
+        message: `Index ${displayKey} exists in reference catalog but is missing in live database`,
         remediationSql: `${r.definition};`,
       });
       continue;
@@ -921,24 +973,25 @@ function compareIndexes(
         severity: "error",
         category: "integrity",
         code: "INDEX_DRIFT",
-        object: `index:${key}`,
-        message: `Index ${key} drifted (live="${l.definition}", reference="${r.definition}")`,
+        object: `index:${displayKey}`,
+        message: `Index ${displayKey} drifted (live="${l.definition}", reference="${r.definition}")`,
         remediationSql: indexDropRemediation(l, ` ${r.definition};`),
       });
     }
   }
 
-  for (const [key, l] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [iKey, l] of liveMap) {
+    if (!refMap.has(iKey)) {
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const writeBreaking = l.unique;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_UNIQUE_INDEX" : "EXTRA_INDEX",
-        object: `index:${key}`,
+        object: `index:${displayKey}`,
         message: writeBreaking
-          ? `Extra unique index ${key} exists in live database and may reject existing writes`
-          : `Extra index ${key} exists in live database but not in reference catalog`,
+          ? `Extra unique index ${displayKey} exists in live database and may reject existing writes`
+          : `Extra index ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: indexDropRemediation(l),
       });
     }
@@ -954,17 +1007,18 @@ function compareTriggers(
 ): void {
   const liveMap = new Map<string, CatalogTriggerInfo>();
   for (const t of live.triggers) {
-    const tk = qualifiedName(t.schema, t.table);
-    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${t.name}`, t);
+    const tk = tupleKey(t.schema, t.table);
+    if (matchedRelations.has(tk)) liveMap.set(tupleKey(t.schema, t.table, t.name), t);
   }
   const refMap = new Map<string, CatalogTriggerInfo>();
   for (const t of ref.triggers) {
-    const tk = qualifiedName(t.schema, t.table);
-    if (matchedRelations.has(tk)) refMap.set(`${tk}.${t.name}`, t);
+    const tk = tupleKey(t.schema, t.table);
+    if (matchedRelations.has(tk)) refMap.set(tupleKey(t.schema, t.table, t.name), t);
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
+  for (const [trKey, r] of refMap) {
+    const l = liveMap.get(trKey);
+    const displayKey = `${qualifiedName(r.schema, r.table)}.${r.name}`;
     const qt = qTable(r.schema, r.table);
     const qtrg = quoteIdent(r.name);
     if (l === undefined) {
@@ -972,8 +1026,8 @@ function compareTriggers(
         severity: "error",
         category: "security",
         code: "MISSING_TRIGGER",
-        object: `trigger:${key}`,
-        message: `Trigger ${key} exists in reference catalog but is missing in live database`,
+        object: `trigger:${displayKey}`,
+        message: `Trigger ${displayKey} exists in reference catalog but is missing in live database`,
         remediationSql: `-- Restore trigger ${qtrg} on ${qt} calling ${r.functionName}()`,
       });
       continue;
@@ -983,8 +1037,8 @@ function compareTriggers(
         severity: "error",
         category: "security",
         code: "TRIGGER_ENABLED_DRIFT",
-        object: `trigger:${key}`,
-        message: `Trigger ${key} tgenabled drifted (live="${l.enabled}", reference="${r.enabled}")`,
+        object: `trigger:${displayKey}`,
+        message: `Trigger ${displayKey} tgenabled drifted (live="${l.enabled}", reference="${r.enabled}")`,
         remediationSql: `ALTER TABLE ${qt} ${triggerEnableClause(r.enabled)} TRIGGER ${qtrg};`,
       });
     }
@@ -1009,24 +1063,25 @@ function compareTriggers(
         severity: "error",
         category: "security",
         code: "TRIGGER_DEFINITION_DRIFT",
-        object: `trigger:${key}`,
-        message: `Trigger ${key} definition drifted from reference (${detail})`,
+        object: `trigger:${displayKey}`,
+        message: `Trigger ${displayKey} definition drifted from reference (${detail})`,
         remediationSql: `-- Recreate trigger ${qtrg} on ${qt} from reference migrations`,
       });
     }
   }
 
-  for (const [key, l] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [trKey, l] of liveMap) {
+    if (!refMap.has(trKey)) {
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const writeBreaking = l.enabled !== "D";
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "security",
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_TRIGGER" : "EXTRA_TRIGGER",
-        object: `trigger:${key}`,
+        object: `trigger:${displayKey}`,
         message: writeBreaking
-          ? `Extra enabled trigger ${key} exists in live database and alters write behavior`
-          : `Extra trigger ${key} exists in live database but not in reference catalog`,
+          ? `Extra enabled trigger ${displayKey} exists in live database and alters write behavior`
+          : `Extra trigger ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: `DROP TRIGGER ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
       });
     }
@@ -1041,17 +1096,18 @@ function comparePolicies(
 ): void {
   const liveMap = new Map<string, CatalogPolicyInfo>();
   for (const p of live.policies) {
-    const tk = qualifiedName(p.schema, p.table);
-    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${p.name}`, p);
+    const tk = tupleKey(p.schema, p.table);
+    if (matchedRelations.has(tk)) liveMap.set(tupleKey(p.schema, p.table, p.name), p);
   }
   const refMap = new Map<string, CatalogPolicyInfo>();
   for (const p of ref.policies) {
-    const tk = qualifiedName(p.schema, p.table);
-    if (matchedRelations.has(tk)) refMap.set(`${tk}.${p.name}`, p);
+    const tk = tupleKey(p.schema, p.table);
+    if (matchedRelations.has(tk)) refMap.set(tupleKey(p.schema, p.table, p.name), p);
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
+  for (const [pKey, r] of refMap) {
+    const l = liveMap.get(pKey);
+    const displayKey = `${qualifiedName(r.schema, r.table)}.${r.name}`;
     const qt = qTable(r.schema, r.table);
     const qpol = quoteIdent(r.name);
     if (l === undefined) {
@@ -1059,8 +1115,8 @@ function comparePolicies(
         severity: "error",
         category: "security",
         code: "MISSING_POLICY",
-        object: `policy:${key}`,
-        message: `Policy ${key} exists in reference catalog but is missing in live database`,
+        object: `policy:${displayKey}`,
+        message: `Policy ${displayKey} exists in reference catalog but is missing in live database`,
         remediationSql: `-- Recreate policy ${qpol} on ${qt} from reference migrations`,
       });
       continue;
@@ -1076,22 +1132,89 @@ function comparePolicies(
         severity: "error",
         category: "security",
         code: "POLICY_DRIFT",
-        object: `policy:${key}`,
-        message: `Policy ${key} drifted from reference (live=${l.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${l.command} roles=[${l.roles.join(",")}] USING ${l.qual ?? "<none>"} WITH CHECK ${l.withCheck ?? "<none>"}; reference=${r.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${r.command} roles=[${r.roles.join(",")}] USING ${r.qual ?? "<none>"} WITH CHECK ${r.withCheck ?? "<none>"})`,
+        object: `policy:${displayKey}`,
+        message: `Policy ${displayKey} drifted from reference (live=${l.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${l.command} roles=[${l.roles.join(",")}] USING ${l.qual ?? "<none>"} WITH CHECK ${l.withCheck ?? "<none>"}; reference=${r.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${r.command} roles=[${r.roles.join(",")}] USING ${r.qual ?? "<none>"} WITH CHECK ${r.withCheck ?? "<none>"})`,
         remediationSql: `-- Align policy ${qpol} on ${qt} with reference migrations`,
       });
     }
   }
 
-  for (const [key, l] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [pKey, l] of liveMap) {
+    if (!refMap.has(pKey)) {
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       out.push({
         severity: "error",
         category: "security",
         code: "EXTRA_POLICY",
-        object: `policy:${key}`,
-        message: `Extra policy ${key} exists in live database but not in reference catalog (permissive policies OR together and can bypass RLS)`,
+        object: `policy:${displayKey}`,
+        message: `Extra policy ${displayKey} exists in live database but not in reference catalog (permissive policies OR together and can bypass RLS)`,
         remediationSql: `DROP POLICY ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
+      });
+    }
+  }
+}
+
+function compareEnums(
+  live: CatalogSnapshot,
+  ref: CatalogSnapshot,
+  ignoreSchemas: ReadonlySet<string>,
+  mode: VerifyMode,
+  extraSeverity: VerifySeverity,
+  out: VerifyDiagnostic[],
+): void {
+  if (live.enums === undefined && ref.enums === undefined) return;
+  const liveMap = new Map<string, CatalogEnumInfo>();
+  for (const e of live.enums ?? []) {
+    if (!ignoreSchemas.has(e.schema)) liveMap.set(tupleKey(e.schema, e.name), e);
+  }
+  const refMap = new Map<string, CatalogEnumInfo>();
+  for (const e of ref.enums ?? []) {
+    if (!ignoreSchemas.has(e.schema)) refMap.set(tupleKey(e.schema, e.name), e);
+  }
+
+  for (const [eKey, r] of refMap) {
+    const l = liveMap.get(eKey);
+    const displayKey = qualifiedName(r.schema, r.name);
+    const qe = qTable(r.schema, r.name);
+    if (l === undefined) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "MISSING_ENUM",
+        object: `enum:${displayKey}`,
+        message: `Enum type ${displayKey} (${r.labels.join(", ")}) exists in reference catalog but is missing in live database`,
+        remediationSql: `CREATE TYPE ${qe} AS ENUM (${r.labels.map(sqlStringLiteral).join(", ")});`,
+      });
+      continue;
+    }
+    if (!sameStringArray(l.labels, r.labels)) {
+      const strictlyAppendedInCompatible =
+        mode === "compatible" &&
+        l.labels.length > r.labels.length &&
+        r.labels.every((lbl, idx) => l.labels[idx] === lbl);
+      out.push({
+        severity: strictlyAppendedInCompatible ? "warning" : "error",
+        category: "integrity",
+        code: strictlyAppendedInCompatible ? "EXTRA_ENUM_VALUES" : "ENUM_LABELS_DRIFT",
+        object: `enum:${displayKey}`,
+        message: strictlyAppendedInCompatible
+          ? `Enum type ${displayKey} has extra trailing labels in live database (live=[${l.labels.join(", ")}], reference=[${r.labels.join(", ")}])`
+          : `Enum type ${displayKey} labels or sort order drifted (live=[${l.labels.join(", ")}], reference=[${r.labels.join(", ")}])`,
+        remediationSql: `-- Align enum ${qe} labels and sort order with reference migrations`,
+      });
+    }
+  }
+
+  for (const [eKey, l] of liveMap) {
+    if (!refMap.has(eKey)) {
+      const displayKey = qualifiedName(l.schema, l.name);
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "EXTRA_ENUM",
+        object: `enum:${displayKey}`,
+        message: `Extra enum type ${displayKey} exists in live database but not in reference catalog`,
+        remediationSql: `DROP TYPE ${qTable(l.schema, l.name)};`,
       });
     }
   }
@@ -1108,15 +1231,16 @@ function compareFunctions(
 ): void {
   const liveMap = new Map<string, CatalogFunctionInfo>();
   for (const f of live.functions) {
-    if (!ignoreSchemas.has(f.schema)) liveMap.set(fnKey(f), f);
+    if (!ignoreSchemas.has(f.schema)) liveMap.set(tupleKey(f.schema, f.name, f.identityArgs), f);
   }
   const refMap = new Map<string, CatalogFunctionInfo>();
   for (const f of ref.functions) {
-    if (!ignoreSchemas.has(f.schema)) refMap.set(fnKey(f), f);
+    if (!ignoreSchemas.has(f.schema)) refMap.set(tupleKey(f.schema, f.name, f.identityArgs), f);
   }
 
-  for (const [sig, r] of refMap) {
-    const l = liveMap.get(sig);
+  for (const [fKey, r] of refMap) {
+    const l = liveMap.get(fKey);
+    const sig = fnKey(r);
     const kindWord = fnWord(r);
     const qsig = qFnSig(r);
     if (l === undefined) {
@@ -1257,8 +1381,9 @@ function compareFunctions(
     }
   }
 
-  for (const [sig, fn] of liveMap) {
-    if (!refMap.has(sig)) {
+  for (const [fKey, fn] of liveMap) {
+    if (!refMap.has(fKey)) {
+      const sig = fnKey(fn);
       const securityBearing =
         fn.securityDefiner || fn.publicExecute || Object.values(fn.executeByRole).some(Boolean);
       const kindWord = fnWord(fn);
@@ -1287,15 +1412,16 @@ function compareViewsAndMatviews(
 ): void {
   const liveViews = new Map<string, CatalogViewInfo>();
   for (const v of live.views) {
-    if (!isIgnored(v.schema, v.name)) liveViews.set(qualifiedName(v.schema, v.name), v);
+    if (!isIgnored(v.schema, v.name)) liveViews.set(tupleKey(v.schema, v.name), v);
   }
   const refViews = new Map<string, CatalogViewInfo>();
   for (const v of ref.views) {
-    if (!isIgnored(v.schema, v.name)) refViews.set(qualifiedName(v.schema, v.name), v);
+    if (!isIgnored(v.schema, v.name)) refViews.set(tupleKey(v.schema, v.name), v);
   }
 
-  for (const [key, r] of refViews) {
-    const l = liveViews.get(key);
+  for (const [vKey, r] of refViews) {
+    const l = liveViews.get(vKey);
+    const key = qualifiedName(r.schema, r.name);
     const qv = qTable(r.schema, r.name);
     if (l === undefined) {
       out.push({
@@ -1393,8 +1519,9 @@ function compareViewsAndMatviews(
       }
     }
   }
-  for (const [key, v] of liveViews) {
-    if (!refViews.has(key)) {
+  for (const [vKey, v] of liveViews) {
+    if (!refViews.has(vKey)) {
+      const key = qualifiedName(v.schema, v.name);
       const hasSecurityInvoker = v.reloptions.some(
         (o) => o.toLowerCase() === "security_invoker=true",
       );
@@ -1416,15 +1543,16 @@ function compareViewsAndMatviews(
 
   const liveMvs = new Map<string, CatalogMatviewInfo>();
   for (const m of live.matviews) {
-    if (!isIgnored(m.schema, m.name)) liveMvs.set(qualifiedName(m.schema, m.name), m);
+    if (!isIgnored(m.schema, m.name)) liveMvs.set(tupleKey(m.schema, m.name), m);
   }
   const refMvs = new Map<string, CatalogMatviewInfo>();
   for (const m of ref.matviews) {
-    if (!isIgnored(m.schema, m.name)) refMvs.set(qualifiedName(m.schema, m.name), m);
+    if (!isIgnored(m.schema, m.name)) refMvs.set(tupleKey(m.schema, m.name), m);
   }
 
-  for (const [key, r] of refMvs) {
-    const l = liveMvs.get(key);
+  for (const [mKey, r] of refMvs) {
+    const l = liveMvs.get(mKey);
+    const key = qualifiedName(r.schema, r.name);
     const qm = qTable(r.schema, r.name);
     if (l === undefined) {
       out.push({
@@ -1503,8 +1631,9 @@ function compareViewsAndMatviews(
       });
     }
   }
-  for (const [key, m] of liveMvs) {
-    if (!refMvs.has(key)) {
+  for (const [mKey, m] of liveMvs) {
+    if (!refMvs.has(mKey)) {
+      const key = qualifiedName(m.schema, m.name);
       const securityBearing =
         m.hasPublicGrants === true || Object.values(m.selectByRole ?? {}).some(Boolean);
       out.push({
@@ -1555,25 +1684,26 @@ function compareRules(
   if (live.rules === undefined && ref.rules === undefined) return;
   const liveMap = new Map<string, NonNullable<CatalogSnapshot["rules"]>[number]>();
   for (const rw of live.rules ?? []) {
-    const tk = qualifiedName(rw.schema, rw.table);
-    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${rw.name}`, rw);
+    const tk = tupleKey(rw.schema, rw.table);
+    if (matchedRelations.has(tk)) liveMap.set(tupleKey(rw.schema, rw.table, rw.name), rw);
   }
   const refMap = new Map<string, NonNullable<CatalogSnapshot["rules"]>[number]>();
   for (const rw of ref.rules ?? []) {
-    const tk = qualifiedName(rw.schema, rw.table);
-    if (matchedRelations.has(tk)) refMap.set(`${tk}.${rw.name}`, rw);
+    const tk = tupleKey(rw.schema, rw.table);
+    if (matchedRelations.has(tk)) refMap.set(tupleKey(rw.schema, rw.table, rw.name), rw);
   }
 
-  for (const [key, r] of refMap) {
-    const l = liveMap.get(key);
+  for (const [rKey, r] of refMap) {
+    const l = liveMap.get(rKey);
+    const displayKey = `${qualifiedName(r.schema, r.table)}.${r.name}`;
     const qt = qTable(r.schema, r.table);
     if (l === undefined) {
       out.push({
         severity: "error",
         category: "security",
         code: "MISSING_RULE",
-        object: `rule:${key}`,
-        message: `Rewrite rule ${key} exists in reference catalog but is missing in live database`,
+        object: `rule:${displayKey}`,
+        message: `Rewrite rule ${displayKey} exists in reference catalog but is missing in live database`,
         remediationSql: `-- Restore rule ${quoteIdent(r.name)} on ${qt}: ${r.definition}`,
       });
       continue;
@@ -1588,21 +1718,22 @@ function compareRules(
         severity: "error",
         category: "security",
         code: "RULE_DRIFT",
-        object: `rule:${key}`,
-        message: `Rewrite rule ${key} drifted from reference (live enabled=${l.enabled}, reference enabled=${r.enabled})`,
+        object: `rule:${displayKey}`,
+        message: `Rewrite rule ${displayKey} drifted from reference (live enabled=${l.enabled}, reference enabled=${r.enabled})`,
         remediationSql: `-- Align rule ${quoteIdent(r.name)} on ${qt} with reference migrations`,
       });
     }
   }
 
-  for (const [key, l] of liveMap) {
-    if (!refMap.has(key)) {
+  for (const [rKey, l] of liveMap) {
+    if (!refMap.has(rKey)) {
+      const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       out.push({
         severity: "error",
         category: "security",
         code: "EXTRA_RULE",
-        object: `rule:${key}`,
-        message: `Unexpected rewrite rule ${key} exists in live database (rules execute with table-owner privileges)`,
+        object: `rule:${displayKey}`,
+        message: `Unexpected rewrite rule ${displayKey} exists in live database (rules execute with table-owner privileges)`,
         remediationSql: `DROP RULE ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
       });
     }
@@ -1705,22 +1836,70 @@ function compareRolesAndAcls(
     }
   }
 
+  if (live.databaseTempPrivs !== undefined && ref.databaseTempPrivs !== undefined) {
+    if (!ref.databaseTempPrivs.publicHasTemp && live.databaseTempPrivs.publicHasTemp) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "DATABASE_PUBLIC_TEMP_GRANT",
+        object: "database:temp:public",
+        message:
+          "Database grants TEMPORARY privilege to PUBLIC (reference has revoked it; pg_temp tables can shadow real tables across pooled connections)",
+        remediationSql:
+          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', pg_catalog.current_database()); END $$;",
+      });
+    }
+    const tempRoles = new Set([
+      ...Object.keys(live.databaseTempPrivs.byRole),
+      ...Object.keys(ref.databaseTempPrivs.byRole),
+    ]);
+    for (const role of [...tempRoles].sort()) {
+      const liveHas = live.databaseTempPrivs.byRole[role] === true;
+      const refHas = ref.databaseTempPrivs.byRole[role] === true;
+      if (liveHas && !refHas) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "DATABASE_TEMP_PRIVILEGE_ESCALATION",
+          object: `database:temp:${role}`,
+          message: `Runtime role "${role}" holds TEMPORARY privilege on database not present in reference catalog`,
+          remediationSql: `DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM %I', pg_catalog.current_database(), ${sqlStringLiteral(role)}); END $$;`,
+        });
+      } else if (
+        !liveHas &&
+        refHas &&
+        !ref.databaseTempPrivs.publicHasTemp &&
+        liveRoles.has(role)
+      ) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_DATABASE_TEMP_PRIVILEGE",
+          object: `database:temp:${role}`,
+          message: `Role "${role}" is missing explicit reference TEMPORARY privilege on database`,
+          remediationSql: `DO $$ BEGIN EXECUTE pg_catalog.format('GRANT TEMPORARY ON DATABASE %I TO %I', pg_catalog.current_database(), ${sqlStringLiteral(role)}); END $$;`,
+        });
+      }
+    }
+  }
+
   const liveMemberList = live.trackedMemberships ?? live.runtimeMemberships;
   const refMemberList = ref.trackedMemberships ?? ref.runtimeMemberships;
   const liveMembers = new Map<string, CatalogRoleMembershipInfo>(
-    liveMemberList.map((m) => [`${m.member}->${m.granted}`, m]),
+    liveMemberList.map((m) => [tupleKey(m.member, m.granted), m]),
   );
   const refMembers = new Map<string, CatalogRoleMembershipInfo>(
-    refMemberList.map((m) => [`${m.member}->${m.granted}`, m]),
+    refMemberList.map((m) => [tupleKey(m.member, m.granted), m]),
   );
-  for (const [key, m] of liveMembers) {
-    const r = refMembers.get(key);
+  for (const [mKey, m] of liveMembers) {
+    const displayKey = `${m.member}->${m.granted}`;
+    const r = refMembers.get(mKey);
     if (r === undefined) {
       out.push({
         severity: "error",
         category: "security",
         code: "EXTRA_ROLE_MEMBERSHIP",
-        object: `role:${key}`,
+        object: `role:${displayKey}`,
         message: `Role "${m.member}" holds unexpected membership in "${m.granted}"`,
         remediationSql: `REVOKE ${quoteIdent(m.granted)} FROM ${quoteIdent(m.member)};`,
       });
@@ -1739,31 +1918,35 @@ function compareRolesAndAcls(
         severity: "error",
         category: "security",
         code: "ROLE_MEMBERSHIP_OPTION_DRIFT",
-        object: `role:${key}`,
-        message: `Role membership ${key} options drifted (live admin=${m.adminOption}/inherit=${m.inheritOption}/set=${m.setOption}, reference admin=${r.adminOption}/inherit=${r.inheritOption}/set=${r.setOption})`,
+        object: `role:${displayKey}`,
+        message: `Role membership ${displayKey} options drifted (live admin=${m.adminOption}/inherit=${m.inheritOption}/set=${m.setOption}, reference admin=${r.adminOption}/inherit=${r.inheritOption}/set=${r.setOption})`,
         remediationSql: `-- Align GRANT ${quoteIdent(r.granted)} TO ${quoteIdent(r.member)} WITH ADMIN/INHERIT/SET options`,
       });
     }
   }
-  for (const [key, m] of refMembers) {
-    if (!liveMembers.has(key)) {
+  for (const [mKey, m] of refMembers) {
+    if (!liveMembers.has(mKey)) {
+      const displayKey = `${m.member}->${m.granted}`;
       out.push({
         severity: "error",
         category: "security",
         code: "MISSING_ROLE_MEMBERSHIP",
-        object: `role:${key}`,
+        object: `role:${displayKey}`,
         message: `Role "${m.member}" is missing reference membership in "${m.granted}"`,
         remediationSql: `GRANT ${quoteIdent(m.granted)} TO ${quoteIdent(m.member)};`,
       });
     }
   }
 
-  const defAclKey = (d: (typeof live.defaultAcls)[number]): string =>
+  const defAclTupleKey = (d: (typeof live.defaultAcls)[number]): string =>
+    tupleKey(d.role, d.schema ?? "", d.objType, d.schema == null ? "global" : "schema");
+  const defAclDisplay = (d: (typeof live.defaultAcls)[number]): string =>
     `${d.role}:${d.schema ?? "*"}:${d.objType}`;
-  const liveDefAcls = new Map(live.defaultAcls.map((d) => [defAclKey(d), d]));
-  const refDefAcls = new Map(ref.defaultAcls.map((d) => [defAclKey(d), d]));
-  for (const [key, r] of refDefAcls) {
-    const l = liveDefAcls.get(key);
+  const liveDefAcls = new Map(live.defaultAcls.map((d) => [defAclTupleKey(d), d]));
+  const refDefAcls = new Map(ref.defaultAcls.map((d) => [defAclTupleKey(d), d]));
+  for (const [dKey, r] of refDefAcls) {
+    const displayKey = defAclDisplay(r);
+    const l = liveDefAcls.get(dKey);
     if (
       l === undefined ||
       l.grantsPublicExecute !== r.grantsPublicExecute ||
@@ -1775,24 +1958,25 @@ function compareRolesAndAcls(
         severity: "error",
         category: "security",
         code: "DEFAULT_ACL_DRIFT",
-        object: `default_acl:${key}`,
-        message: `Default ACL ${key} drifted (live=${l === undefined ? "<missing>" : `${l.acl} pubExec=${l.grantsPublicExecute}`}, reference=${r.acl} pubExec=${r.grantsPublicExecute})`,
+        object: `default_acl:${displayKey}`,
+        message: `Default ACL ${displayKey} drifted (live=${l === undefined ? "<missing>" : `${l.acl} pubExec=${l.grantsPublicExecute}`}, reference=${r.acl} pubExec=${r.grantsPublicExecute})`,
         remediationSql:
           r.objType === "f" && !r.grantsPublicExecute
             ? `ALTER DEFAULT PRIVILEGES FOR ROLE ${quoteIdent(r.role)} ${inSchema}REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;`
-            : `-- Align pg_default_acl entry ${key} with reference migrations`,
+            : `-- Align pg_default_acl entry ${displayKey} with reference migrations`,
       });
     }
   }
-  for (const [key, l] of liveDefAcls) {
-    if (!refDefAcls.has(key)) {
+  for (const [dKey, l] of liveDefAcls) {
+    if (!refDefAcls.has(dKey)) {
+      const displayKey = defAclDisplay(l);
       out.push({
         severity: "error",
         category: "security",
         code: "DEFAULT_ACL_DRIFT",
-        object: `default_acl:${key}`,
-        message: `Extra default ACL ${key} (${l.acl}, pubExec=${l.grantsPublicExecute}) exists in live database`,
-        remediationSql: `-- Remove unexpected pg_default_acl entry ${key}`,
+        object: `default_acl:${displayKey}`,
+        message: `Extra default ACL ${displayKey} (${l.acl}, pubExec=${l.grantsPublicExecute}) exists in live database`,
+        remediationSql: `-- Remove unexpected pg_default_acl entry ${displayKey}`,
       });
     }
   }
@@ -1830,24 +2014,16 @@ function comparePrivileges(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
+  refTables: ReadonlyMap<string, CatalogTableInfo>,
+  liveTables: ReadonlyMap<string, CatalogTableInfo>,
   ignoreSchemas: ReadonlySet<string>,
   mode: VerifyMode,
   out: VerifyDiagnostic[],
 ): void {
   const liveRoleNames = new Set(live.roles.map((r) => r.name));
-  const refTableOwners = new Map(ref.tables.map((t) => [qualifiedName(t.schema, t.name), t.owner]));
-  const liveTableOwners = new Map(
-    live.tables.map((t) => [qualifiedName(t.schema, t.name), t.owner]),
-  );
-  const tableCoords = new Map(
-    [...ref.tables, ...live.tables].map((t) => [
-      qualifiedName(t.schema, t.name),
-      { schema: t.schema, name: t.name },
-    ]),
-  );
   const refColsByTable = new Map<string, Set<string>>();
   for (const c of ref.columns) {
-    const tk = qualifiedName(c.schema, c.table);
+    const tk = tupleKey(c.schema, c.table);
     let set = refColsByTable.get(tk);
     if (set === undefined) {
       set = new Set();
@@ -1857,7 +2033,7 @@ function comparePrivileges(
   }
   const liveColsByTable = new Map<string, Set<string>>();
   for (const c of live.columns) {
-    const tk = qualifiedName(c.schema, c.table);
+    const tk = tupleKey(c.schema, c.table);
     let set = liveColsByTable.get(tk);
     if (set === undefined) {
       set = new Set();
@@ -1902,24 +2078,21 @@ function comparePrivileges(
     }
   }
 
-  const allTableKeys = new Set([
-    ...Object.keys(ref.privileges.tablePrivs),
-    ...Object.keys(live.privileges.tablePrivs),
-    ...Object.keys(ref.privileges.columnPrivs),
-    ...Object.keys(live.privileges.columnPrivs),
-  ]);
-  for (const tk of [...allTableKeys].sort()) {
-    if (!matchedTables.has(tk)) continue;
-    const coords = tableCoords.get(tk);
-    const qt = coords !== undefined ? qTable(coords.schema, coords.name) : tk;
+  const sortedMatched = [...matchedTables].sort();
+  for (const tKey of sortedMatched) {
+    const refTbl = refTables.get(tKey);
+    const liveTbl = liveTables.get(tKey);
+    if (refTbl === undefined || liveTbl === undefined) continue;
+    const tk = qualifiedName(refTbl.schema, refTbl.name);
+    const qt = qTable(refTbl.schema, refTbl.name);
     const refByRole = ref.privileges.tablePrivs[tk] ?? {};
     const liveByRole = live.privileges.tablePrivs[tk] ?? {};
     const liveColByRole = live.privileges.columnPrivs[tk] ?? {};
     const refColByRole = ref.privileges.columnPrivs[tk] ?? {};
-    const refOwner = refTableOwners.get(tk);
-    const liveOwner = liveTableOwners.get(tk);
-    const refCols = refColsByTable.get(tk) ?? new Set<string>();
-    const liveCols = liveColsByTable.get(tk) ?? new Set<string>();
+    const refOwner = refTbl.owner;
+    const liveOwner = liveTbl.owner;
+    const refCols = refColsByTable.get(tKey) ?? new Set<string>();
+    const liveCols = liveColsByTable.get(tKey) ?? new Set<string>();
 
     const roles = new Set([
       ...Object.keys(refByRole),
@@ -2025,15 +2198,16 @@ export function diffCatalogSnapshots(
 
   const liveTables = new Map<string, CatalogTableInfo>();
   for (const t of live.tables) {
-    if (!isIgnored(t.schema, t.name)) liveTables.set(qualifiedName(t.schema, t.name), t);
+    if (!isIgnored(t.schema, t.name)) liveTables.set(tupleKey(t.schema, t.name), t);
   }
   const refTables = new Map<string, CatalogTableInfo>();
   for (const t of reference.tables) {
-    if (!isIgnored(t.schema, t.name)) refTables.set(qualifiedName(t.schema, t.name), t);
+    if (!isIgnored(t.schema, t.name)) refTables.set(tupleKey(t.schema, t.name), t);
   }
 
   const diagnostics: VerifyDiagnostic[] = [];
   compareSchemas(live, reference, ignoreSchemas, extraSeverity, ignoreOwners, diagnostics);
+  compareEnums(live, reference, ignoreSchemas, mode, extraSeverity, diagnostics);
   const matched = new Set(
     compareTables(liveTables, refTables, extraSeverity, checkComments, ignoreOwners, diagnostics),
   );
@@ -2078,7 +2252,16 @@ export function diffCatalogSnapshots(
   );
   compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   compareRolesAndAcls(live, reference, checkRoleSettings, diagnostics);
-  comparePrivileges(live, reference, matched, ignoreSchemas, mode, diagnostics);
+  comparePrivileges(
+    live,
+    reference,
+    matched,
+    refTables,
+    liveTables,
+    ignoreSchemas,
+    mode,
+    diagnostics,
+  );
 
   return buildDiffReport(mode, diagnostics);
 }

@@ -28,7 +28,9 @@ import {
 export type {
   CatalogColumnInfo,
   CatalogConstraintInfo,
+  CatalogDatabaseTempPrivs,
   CatalogDefaultAclInfo,
+  CatalogEnumInfo,
   CatalogFunctionInfo,
   CatalogIndexInfo,
   CatalogMatviewInfo,
@@ -170,6 +172,28 @@ export async function runIntrospectionOnConn(
         AND s.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())`,
   );
   const databaseSettings = parseRoleSettings(dbSettingsRes.rows[0]?.db_settings ?? null);
+
+  const dbTempPrivRes = await conn.query<{
+    readonly public_temp: string;
+    readonly temp_roles: string | null;
+  }>(
+    `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_database_privilege(rr, pg_catalog.current_database(), 'TEMP')
+            ) AS temp_roles`,
+    [existingRuntime],
+  );
+  const tempRoleSet = new Set(parsePgTextArray(dbTempPrivRes.rows[0]?.temp_roles ?? null));
+  const tempByRole: Record<string, boolean> = {};
+  for (const role of existingRuntime) {
+    tempByRole[role] = tempRoleSet.has(role);
+  }
+  const databaseTempPrivs = {
+    publicHasTemp: parsePgBool(dbTempPrivRes.rows[0]?.public_temp ?? "f"),
+    byRole: tempByRole,
+  };
 
   const membershipsRes = await conn.query<{
     readonly member: string;
@@ -414,6 +438,7 @@ export async function runIntrospectionOnConn(
     runtimeMemberships,
     trackedMemberships,
     databaseSettings,
+    databaseTempPrivs,
     functions: functionsRes.rows.map((f) => {
       const execRoles = new Set(parsePgTextArray(f.exec_roles));
       const executeByRole: Record<string, boolean> = {};

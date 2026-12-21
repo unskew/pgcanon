@@ -11,6 +11,7 @@
 
 import {
   assertSqlIdentifier,
+  CANONICAL_APP_SCHEMA,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
@@ -48,6 +49,8 @@ export interface KernelBootstrapOptions {
   readonly allowSearchOwnerBypassRls?: boolean;
   /** Manage ownership, `PUBLIC` revokes, and `migrator` `CREATE` on schema `public` (default `true`). */
   readonly managePublicSchema?: boolean;
+  /** Revoke database-level `TEMPORARY` privilege from `PUBLIC`, `app_web`, and `app_worker` (default `true`). */
+  readonly manageDatabaseTempAcl?: boolean;
   /** Emit `CREATE ROLE` / `ALTER ROLE ... WITH ...` blocks (default `true`; `false` for pre-provisioned roles). */
   readonly createRoles?: boolean;
   /** Emit `ALTER ROLE ... SET` session and timeout pinning (default `true`). */
@@ -63,6 +66,8 @@ export interface VerifyKernelContractOptions {
   readonly allowMigratorBypassRls?: boolean;
   /** Require role-level `ALTER ROLE ... SET` pinning on login roles (default `true`). */
   readonly pinRoleSettings?: boolean;
+  /** Allow `PUBLIC`, `app_web`, or `app_worker` to hold database-level `TEMPORARY` privilege (default `false`). */
+  readonly allowRuntimeTempTables?: boolean;
 }
 
 export interface TenantEntrySqlOptions {
@@ -82,6 +87,8 @@ export interface TenantEntrySqlOptions {
   readonly memberRoleColumn?: string | undefined;
   /** Optional schema-qualified tenants table (e.g. `"public.tenants"`) to emit `audit_writer`/`invariant_owner` SELECT grants & policies. */
   readonly tenantsTable?: string | undefined;
+  /** Optional schema-qualified actors table (e.g. `"public.world_actors"`) to emit `invariant_owner` SELECT grant & policy for `enter_actor(uuid)`. */
+  readonly actorsTable?: string | undefined;
 }
 
 export interface VerifyKernelContractReport {
@@ -92,6 +99,17 @@ export interface VerifyKernelContractReport {
 const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const SYSTEM_PIN_CLASS_ID = 1885823793; // 0x70676331 ('pgc1')
 const WEB_PIN_CLASS_ID = 1885823794; // 0x70676332 ('pgc2')
+
+function assertCanonicalHelperSchema(schema: string | undefined, label: string): string {
+  const s = assertSqlIdentifier(schema ?? CANONICAL_APP_SCHEMA, label);
+  if (s !== CANONICAL_APP_SCHEMA) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
+      `Unsupported helper schema ${JSON.stringify(s)} for ${label}: pgcanon 0.1.x runtime scope helpers and verifiers require helper schema "${CANONICAL_APP_SCHEMA}". Use tableSchema for application/system tables.`,
+    );
+  }
+  return s;
+}
 
 function sqlLit(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -386,6 +404,7 @@ function emitSchemasAndDefaultPrivilegesSql(
   s: string,
   ts: string,
   managePublicSchema: boolean,
+  manageDatabaseTempAcl: boolean,
 ): string {
   const allRoles =
     "migrator, app_web, app_worker, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner";
@@ -401,11 +420,31 @@ function emitSchemasAndDefaultPrivilegesSql(
     "purge_owner",
     "search_owner",
   ];
+  const tempAclBlock = manageDatabaseTempAcl
+    ? [
+        "",
+        "-- Prevent pooled runtime connections from creating session-scoped pg_temp tables",
+        "-- that shadow real relations across tenant transactions (migrator retains TEMP for DDL backfills).",
+        "DO $$",
+        "BEGIN",
+        "  EXECUTE pg_catalog.format(",
+        "    'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web, app_worker',",
+        "    pg_catalog.current_database()",
+        "  );",
+        "  EXECUTE pg_catalog.format(",
+        "    'GRANT TEMPORARY ON DATABASE %I TO migrator',",
+        "    pg_catalog.current_database()",
+        "  );",
+        "END",
+        "$$;",
+      ]
+    : ["", "-- Skipping database TEMPORARY ACL revocation (manageDatabaseTempAcl=false)."];
   return [
     "-- ---------------------------------------------------------------------------",
-    "-- 2. Schema Hygiene & Default Function EXECUTE Lockdown",
+    "-- 2. Schema Hygiene, Database TEMP Lockdown & Default Function EXECUTE Lockdown",
     "-- ---------------------------------------------------------------------------",
     ...schemaBlocks,
+    ...tempAclBlock,
     "",
     ...fnOwners.map(
       (owner) =>
@@ -454,7 +493,8 @@ function emitCoreHelpersSql(s: string): string {
     accessor("system_audit_id", "uuid", "app.system_audit_id", "::uuid"),
     "",
     // Inlinable single-expression SQL function (no SET clause, no STRICT, STABLE):
-    // preserves SQLSTATE 22007 on ±infinity via an invalid timestamptz coercion.
+    // preserves SQLSTATE 22007 on ±infinity and out-of-domain dates (BC or >= year 10000)
+    // via an invalid timestamptz coercion so BC dates can never fold into AD years.
     `CREATE OR REPLACE FUNCTION ${s}.canonical_instant(p_ts timestamptz)`,
     "RETURNS text",
     "LANGUAGE sql",
@@ -463,10 +503,12 @@ function emitCoreHelpersSql(s: string): string {
     "  SELECT CASE",
     "    WHEN p_ts IS NULL THEN NULL::pg_catalog.text",
     "    WHEN pg_catalog.isfinite(p_ts)",
+    "      AND p_ts >= '0001-01-01 00:00:00+00'::pg_catalog.timestamptz",
+    "      AND p_ts < '10000-01-01 00:00:00+00'::pg_catalog.timestamptz",
     "      THEN pg_catalog.to_char(p_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
     "    ELSE CAST(",
     "      CAST(",
-    "        pg_catalog.concat('pgcanon: non-finite timestamptz rejected by canonical PgInstant codec: ', p_ts)",
+    "        pg_catalog.concat('pgcanon: out-of-range or non-finite timestamptz rejected by canonical PgInstant codec: ', p_ts)",
     "        AS pg_catalog.timestamptz",
     "      ) AS pg_catalog.text",
     "    )",
@@ -586,14 +628,54 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
     ");",
     seedSecretIfMissingSql(s, "_system_audit_secret", "audit_writer"),
     "",
+    replaceOwnedFunctionSql(
+      s,
+      "_rotate_web_scope_secret",
+      "",
+      "invariant_owner",
+      [
+        `CREATE OR REPLACE FUNCTION ${s}._rotate_web_scope_secret()`,
+        "RETURNS void",
+        "LANGUAGE plpgsql",
+        "SECURITY DEFINER",
+        `SET search_path = pg_catalog, ${s}, pg_temp`,
+        "AS $$",
+        "BEGIN",
+        `  UPDATE ${s}._scope_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
+        "END;",
+        "$$;",
+      ].join("\n"),
+    ),
+    "",
+    replaceOwnedFunctionSql(
+      s,
+      "_rotate_system_audit_secret",
+      "",
+      "audit_writer",
+      [
+        `CREATE OR REPLACE FUNCTION ${s}._rotate_system_audit_secret()`,
+        "RETURNS void",
+        "LANGUAGE plpgsql",
+        "SECURITY DEFINER",
+        `SET search_path = pg_catalog, ${s}, pg_temp`,
+        "AS $$",
+        "BEGIN",
+        `  UPDATE ${s}._system_audit_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
+        "END;",
+        "$$;",
+      ].join("\n"),
+    ),
+    "",
+    "-- Rotates both signing secrets via owner-scoped SECURITY DEFINER helpers (usable by non-superuser migrator).",
+    "-- NOTE: Run during a maintenance window; in-flight transactions see the rotated secret on their next statement.",
     `CREATE OR REPLACE FUNCTION ${s}.rotate_scope_secrets()`,
     "RETURNS void",
     "LANGUAGE plpgsql",
     `SET search_path = pg_catalog, ${s}, pg_temp`,
     "AS $$",
     "BEGIN",
-    `  UPDATE ${s}._scope_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
-    `  UPDATE ${s}._system_audit_secret SET secret = ${randomSecretExpr()} WHERE id = 1;`,
+    `  PERFORM ${s}._rotate_web_scope_secret();`,
+    `  PERFORM ${s}._rotate_system_audit_secret();`,
     "END;",
     "$$;",
     `REVOKE ALL ON FUNCTION ${s}.rotate_scope_secrets() FROM PUBLIC;`,
@@ -1410,15 +1492,19 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
     `REVOKE ALL ON TABLE ${s}._scope_secret FROM PUBLIC;`,
     `REVOKE ALL ON TABLE ${s}._system_audit_secret FROM PUBLIC;`,
     "",
+    `ALTER FUNCTION ${s}._rotate_web_scope_secret() OWNER TO invariant_owner;`,
     `ALTER FUNCTION ${s}._web_scope_mac() OWNER TO invariant_owner;`,
     `ALTER FUNCTION ${s}.web_scope_proven() OWNER TO invariant_owner;`,
     `ALTER FUNCTION ${s}.enter_guest() OWNER TO invariant_owner;`,
     `ALTER FUNCTION ${s}.enter_actor(uuid) OWNER TO invariant_owner;`,
+    `ALTER FUNCTION ${s}._rotate_system_audit_secret() OWNER TO audit_writer;`,
     `ALTER FUNCTION ${s}._system_audit_mac(text, uuid, uuid, text) OWNER TO audit_writer;`,
     `ALTER FUNCTION ${s}.system_entry_proven() OWNER TO audit_writer;`,
     `ALTER FUNCTION ${s}.issue_system_audit(uuid, text, text) OWNER TO audit_writer;`,
     `ALTER FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) OWNER TO audit_writer;`,
     "",
+    `REVOKE ALL ON FUNCTION ${s}._rotate_web_scope_secret() FROM PUBLIC;`,
+    `REVOKE ALL ON FUNCTION ${s}._rotate_system_audit_secret() FROM PUBLIC;`,
     `REVOKE ALL ON FUNCTION ${s}._web_scope_mac() FROM PUBLIC;`,
     `REVOKE ALL ON FUNCTION ${s}.web_scope_pinned() FROM PUBLIC;`,
     `REVOKE ALL ON FUNCTION ${s}.web_scope_proven() FROM PUBLIC;`,
@@ -1431,6 +1517,8 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
     `REVOKE ALL ON FUNCTION ${s}.issue_system_audit(uuid, text, text) FROM PUBLIC;`,
     `REVOKE ALL ON FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) FROM PUBLIC;`,
     "",
+    `GRANT EXECUTE ON FUNCTION ${s}._rotate_web_scope_secret() TO migrator;`,
+    `GRANT EXECUTE ON FUNCTION ${s}._rotate_system_audit_secret() TO migrator;`,
     `GRANT EXECUTE ON FUNCTION ${s}.web_scope_proven() TO app_web, search_owner;`,
     `GRANT EXECUTE ON FUNCTION ${s}.web_scope_pinned() TO app_worker, audit_writer, invariant_owner;`,
     `GRANT EXECUTE ON FUNCTION ${s}.enter_guest() TO app_web;`,
@@ -1454,11 +1542,12 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
  * applying domain migrations.
  */
 export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string {
-  const s = assertSqlIdentifier(options?.schema ?? "app", "bootstrap.schema");
+  const s = assertCanonicalHelperSchema(options?.schema, "bootstrap.schema");
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "bootstrap.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
   const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
   const managePublicSchema = options?.managePublicSchema ?? true;
+  const manageDatabaseTempAcl = options?.manageDatabaseTempAcl ?? true;
   const createRoles = options?.createRoles ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
   const rotatePasswords = options?.rotatePasswords ?? false;
@@ -1519,7 +1608,7 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
       rotatePasswords,
     ),
     "",
-    emitSchemasAndDefaultPrivilegesSql(s, ts, managePublicSchema),
+    emitSchemasAndDefaultPrivilegesSql(s, ts, managePublicSchema, manageDatabaseTempAcl),
     "",
     emitCoreHelpersSql(s),
     "",
@@ -1544,7 +1633,7 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
  * `SELECT` grants and permissive RLS policies required under `FORCE ROW LEVEL SECURITY`.
  */
 export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
-  const s = assertSqlIdentifier(options.schema ?? "app", "tenantEntry.schema");
+  const s = assertCanonicalHelperSchema(options.schema, "tenantEntry.schema");
   const usersTable =
     options.usersTable !== undefined
       ? assertQualifiedTable(options.usersTable, "tenantEntry.usersTable")
@@ -1557,10 +1646,19 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     options.tenantsTable !== undefined
       ? assertQualifiedTable(options.tenantsTable, "tenantEntry.tenantsTable")
       : undefined;
-  if (usersTable === undefined && membersTable === undefined && tenantsTable === undefined) {
+  const actorsTable =
+    options.actorsTable !== undefined
+      ? assertQualifiedTable(options.actorsTable, "tenantEntry.actorsTable")
+      : undefined;
+  if (
+    usersTable === undefined &&
+    membersTable === undefined &&
+    tenantsTable === undefined &&
+    actorsTable === undefined
+  ) {
     throw new PgCanonInvariantError(
       "PGCANON_EMPTY_TENANT_ENTRY_SPEC",
-      "emitTenantEntrySql requires at least one of usersTable, membersTable, or tenantsTable",
+      "emitTenantEntrySql requires at least one of usersTable, membersTable, tenantsTable, or actorsTable",
     );
   }
   const userIdCol = assertSqlIdentifier(options.userIdColumn ?? "id", "tenantEntry.userIdColumn");
@@ -1605,6 +1703,20 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
         tName,
         `${tName}_audit_select`,
         "AS PERMISSIVE FOR SELECT TO audit_writer USING (true)",
+      ),
+      "",
+    );
+  }
+
+  if (actorsTable !== undefined) {
+    const [aSchema, aName] = splitQualified(actorsTable);
+    parts.push(
+      `GRANT SELECT ON TABLE ${actorsTable} TO invariant_owner;`,
+      createPolicyIfNotExistsSql(
+        aSchema,
+        aName,
+        `${aName}_invariant_select`,
+        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
       ),
       "",
     );
@@ -1815,12 +1927,13 @@ export async function verifyKernelRuntimeContract(
   driverOrConn: PgDriver | PgConnection,
   options?: VerifyKernelContractOptions,
 ): Promise<VerifyKernelContractReport> {
-  const s = assertSqlIdentifier(options?.schema ?? "app", "contract.schema");
+  const s = assertCanonicalHelperSchema(options?.schema, "contract.schema");
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
   const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
   const allowMigratorBypassRls = options?.allowMigratorBypassRls ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
+  const allowRuntimeTempTables = options?.allowRuntimeTempTables ?? false;
 
   const diagnostics: VerifyDiagnostic[] = [];
   const push = (
@@ -1867,7 +1980,8 @@ export async function verifyKernelRuntimeContract(
       readonly rolsuper: string;
       readonly rolcreaterole: string;
       readonly rolreplication: string;
-      readonly rolconfig: string | null;
+      readonly role_config: string | null;
+      readonly db_config: string | null;
     }>(
       `SELECT r.rolname,
               r.rolcanlogin::text AS rolcanlogin,
@@ -1875,10 +1989,14 @@ export async function verifyKernelRuntimeContract(
               r.rolsuper::text AS rolsuper,
               r.rolcreaterole::text AS rolcreaterole,
               r.rolreplication::text AS rolreplication,
-              dr.setconfig::text AS rolconfig
+              s0.setconfig::text AS role_config,
+              s1.setconfig::text AS db_config
          FROM pg_catalog.pg_roles r
-         LEFT JOIN pg_catalog.pg_db_role_setting dr
-           ON dr.setrole = r.oid AND dr.setdatabase = 0
+         LEFT JOIN pg_catalog.pg_db_role_setting s0
+           ON s0.setrole = r.oid AND s0.setdatabase = 0
+         LEFT JOIN pg_catalog.pg_db_role_setting s1
+           ON s1.setrole = r.oid
+          AND s1.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
         WHERE r.rolname = ANY($1::text[])`,
       [expectedRoles.map((r) => r.name)],
     );
@@ -1914,11 +2032,17 @@ export async function verifyKernelRuntimeContract(
         );
       }
       if (want.pinned) {
-        const cfg = parseRoleConfig(have.rolconfig);
+        // Per-database ALTER ROLE ... IN DATABASE ... SET overrides cluster-wide settings.
+        const cfg: Readonly<Record<string, string>> = {
+          ...parseRoleConfig(have.role_config),
+          ...parseRoleConfig(have.db_config),
+        };
         for (const [k, v] of [
           ["timezone", "utc"],
           ["datestyle", "iso, ymd"],
           ["intervalstyle", "iso_8601"],
+          ["bytea_output", "hex"],
+          ["standard_conforming_strings", "on"],
         ] as const) {
           if ((cfg[k] ?? "").toLowerCase() !== v) {
             push(
@@ -1929,6 +2053,47 @@ export async function verifyKernelRuntimeContract(
             );
           }
         }
+      }
+    }
+
+    if (!allowRuntimeTempTables) {
+      const tempPrivRes = await conn.query<{
+        readonly public_temp: string;
+        readonly web_temp: string;
+        readonly worker_temp: string;
+      }>(
+        `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
+                CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_web')
+                  THEN pg_catalog.has_database_privilege('app_web', pg_catalog.current_database(), 'TEMP')::text
+                  ELSE 'false' END AS web_temp,
+                CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_worker')
+                  THEN pg_catalog.has_database_privilege('app_worker', pg_catalog.current_database(), 'TEMP')::text
+                  ELSE 'false' END AS worker_temp`,
+      );
+      const tRow = tempPrivRes.rows[0];
+      if (parsePgBool(tRow?.public_temp ?? "f")) {
+        push(
+          "KERNEL_DATABASE_TEMP_GRANT",
+          "database:temp:public",
+          "Database grants TEMPORARY privilege to PUBLIC; pooled connections can create pg_temp tables that shadow real tables across tenant transactions",
+          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', pg_catalog.current_database()); END $$;",
+        );
+      }
+      if (parsePgBool(tRow?.web_temp ?? "f")) {
+        push(
+          "KERNEL_DATABASE_TEMP_GRANT",
+          "database:temp:app_web",
+          "Runtime role app_web holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled tenant transactions",
+          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web', pg_catalog.current_database()); END $$;",
+        );
+      }
+      if (parsePgBool(tRow?.worker_temp ?? "f")) {
+        push(
+          "KERNEL_DATABASE_TEMP_GRANT",
+          "database:temp:app_worker",
+          "Runtime role app_worker holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled transactions",
+          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_worker', pg_catalog.current_database()); END $$;",
+        );
       }
     }
 
@@ -1983,26 +2148,50 @@ export async function verifyKernelRuntimeContract(
       );
     }
 
+    const existingTrackedNames = [...liveRoles.keys()];
     const secretsRes = await conn.query<{
       readonly relname: string;
       readonly owner: string;
       readonly public_priv: string;
-      readonly web_priv: string;
-      readonly worker_priv: string;
+      readonly exposed_roles: string | null;
     }>(
       `SELECT c.relname,
               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
-              EXISTS (
-                SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
-                 WHERE a.grantee = 0
+              (
+                EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+                   WHERE a.grantee = 0
+                )
+                OR EXISTS (
+                  SELECT 1
+                    FROM pg_catalog.pg_attribute pa
+                   WHERE pa.attrelid = c.oid
+                     AND pa.attnum > 0
+                     AND NOT pa.attisdropped
+                     AND pa.attacl IS NOT NULL
+                     AND EXISTS (
+                       SELECT 1 FROM pg_catalog.aclexplode(pa.attacl) ac WHERE ac.grantee = 0
+                     )
+                )
               )::text AS public_priv,
-              pg_catalog.has_table_privilege('app_web', c.oid, 'SELECT,INSERT,UPDATE,DELETE')::text AS web_priv,
-              pg_catalog.has_table_privilege('app_worker', c.oid, 'SELECT,INSERT,UPDATE,DELETE')::text AS worker_priv
+              (
+                SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                  FROM unnest($3::text[]) AS rr
+                 WHERE rr <> pg_catalog.pg_get_userbyid(c.relowner)
+                   AND (
+                     pg_catalog.has_table_privilege(
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+                     )
+                     OR pg_catalog.has_any_column_privilege(
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
+                     )
+                   )
+              ) AS exposed_roles
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1::text
           AND c.relname = ANY($2::text[])`,
-      [s, ["_scope_secret", "_system_audit_secret"]],
+      [s, ["_scope_secret", "_system_audit_secret"], existingTrackedNames],
     );
     const liveSecrets = new Map(secretsRes.rows.map((r) => [r.relname, r]));
     for (const [tbl, expectedOwner] of [
@@ -2019,14 +2208,13 @@ export async function verifyKernelRuntimeContract(
         );
       } else {
         const pubPriv = parsePgBool(row.public_priv);
-        const webPriv = parsePgBool(row.web_priv);
-        const workerPriv = parsePgBool(row.worker_priv);
-        if (row.owner !== expectedOwner || pubPriv || webPriv || workerPriv) {
+        const exposedRoles = parsePgTextArray(row.exposed_roles);
+        if (row.owner !== expectedOwner || pubPriv || exposedRoles.length > 0) {
           push(
             "KERNEL_SECRET_TABLE_EXPOSED",
             `table:${s}.${tbl}`,
-            `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, web=${webPriv}, worker=${workerPriv})`,
-            `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC, app_web, app_worker;`,
+            `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
+            `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.join(", ")}` : ""};`,
           );
         }
       }
@@ -2147,6 +2335,24 @@ export async function verifyKernelRuntimeContract(
         owner: "migrator",
         securityDefiner: false,
         checkSearchPath: false,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "_rotate_web_scope_secret",
+        argTypes: "",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: false,
+        appWorkerExec: false,
+      },
+      {
+        name: "_rotate_system_audit_secret",
+        argTypes: "",
+        owner: "audit_writer",
+        securityDefiner: true,
+        checkSearchPath: true,
         appWebExec: false,
         appWorkerExec: false,
       },
@@ -2300,6 +2506,31 @@ export async function verifyKernelRuntimeContract(
       [s],
     );
     const liveFns = new Map(fnRes.rows.map((f) => [`${f.proname}(${f.identity_args})`, f]));
+    // Validate optional tenant/user entrypoints whenever present on the live database.
+    for (const optionalEntry of [
+      {
+        name: "enter_user",
+        argTypes: "uuid",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: true,
+        appWorkerExec: false,
+      },
+      {
+        name: "enter_tenant_user",
+        argTypes: "uuid, uuid, text[]",
+        owner: "invariant_owner",
+        securityDefiner: true,
+        checkSearchPath: true,
+        appWebExec: true,
+        appWorkerExec: false,
+      },
+    ] satisfies ExpectedBootstrapFunction[]) {
+      if (liveFns.has(`${optionalEntry.name}(${optionalEntry.argTypes})`)) {
+        expectedFns.push(optionalEntry);
+      }
+    }
     for (const want of expectedFns) {
       const sig = `${want.name}(${want.argTypes})`;
       const have = liveFns.get(sig);

@@ -168,35 +168,36 @@ export async function prepareTemplateDatabase(
 
   await verifyPg18Server(options.adminUrl);
 
-  const adminDriver = createPgDriver({ connectionString: options.adminUrl, max: 1 });
   let created = false;
   let templateOid: string | undefined;
-  try {
-    const existing = await adminDriver.query<{ readonly exists: string }>(
-      "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
-      [templateName],
-    );
-    if (existing.rows.length > 0) {
-      if (options.replaceExisting !== true) {
-        throw new PgCanonInvariantError(
-          "PGCANON_TEMPLATE_EXISTS",
-          `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
-        );
-      }
-      await dropDatabaseForce(options.adminUrl, templateName);
-    }
-    await adminDriver.query(`CREATE DATABASE "${templateName}"`);
-    created = true;
-    const oidRes = await adminDriver.query<{ readonly oid: string }>(
-      "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-      [templateName],
-    );
-    templateOid = oidRes.rows[0]?.oid;
-  } finally {
-    await adminDriver.close();
-  }
 
   try {
+    const adminDriver = createPgDriver({ connectionString: options.adminUrl, max: 1 });
+    try {
+      const existing = await adminDriver.query<{ readonly exists: string }>(
+        "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
+        [templateName],
+      );
+      if (existing.rows.length > 0) {
+        if (options.replaceExisting !== true) {
+          throw new PgCanonInvariantError(
+            "PGCANON_TEMPLATE_EXISTS",
+            `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
+          );
+        }
+        await dropDatabaseForce(options.adminUrl, templateName);
+      }
+      await adminDriver.query(`CREATE DATABASE "${templateName}"`);
+      created = true;
+      const oidRes = await adminDriver.query<{ readonly oid: string }>(
+        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+        [templateName],
+      );
+      templateOid = oidRes.rows[0]?.oid;
+    } finally {
+      await adminDriver.close();
+    }
+
     for (const step of options.migrations) {
       const runAs = step.runAs ?? "admin";
       const stepUrl =
@@ -265,11 +266,12 @@ export async function prepareTemplateDatabase(
       }
     }
 
-    await terminateDatabaseConnections(options.adminUrl, templateName);
+    await terminateDatabaseConnections(options.adminUrl, templateName, templateOid);
   } catch (error) {
     if (created) {
       try {
-        await dropDatabaseForce(options.adminUrl, templateName);
+        const oidForDrop = templateOid ?? (await readDatabaseOid(options.adminUrl, templateName));
+        await dropDatabaseForce(options.adminUrl, templateName, oidForDrop);
       } catch (cleanupErr) {
         throw new PgCanonInvariantError(
           "PGCANON_TEMPLATE_CLEANUP_FAILED",
@@ -341,11 +343,64 @@ export async function cloneTemplateDatabase(
       );
       cloneOid = oidRes.rows[0]?.oid;
 
-      // Database-level ACLs are per-database and must be enforced on every clone when declared.
+      // Database-level ACLs are per-database and are NOT copied by `CREATE DATABASE ... TEMPLATE`.
+      // Enforce explicit `connectRoles` when declared; otherwise replicate the template database's
+      // explicit `pg_database.datacl` (e.g. `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC`) onto
+      // the clone so cloned test/reference databases match template security invariants verbatim.
       if (connectRoles.length > 0) {
         await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
         const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
         await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
+      } else {
+        const aclRes = await conn.query<{
+          readonly has_explicit_acl: string;
+          readonly no_acl_row: string;
+          readonly is_public: string;
+          readonly is_owner: string;
+          readonly grantee_name: string | null;
+          readonly privilege_type: string | null;
+          readonly is_grantable: string | null;
+        }>(
+          `SELECT
+             (d.datacl IS NOT NULL) AS has_explicit_acl,
+             (a.grantee IS NULL) AS no_acl_row,
+             (a.grantee = 0) AS is_public,
+             (a.grantee = d.datdba) AS is_owner,
+             CASE WHEN a.grantee = 0 THEN NULL ELSE r.rolname END AS grantee_name,
+             a.privilege_type,
+             a.is_grantable
+           FROM pg_catalog.pg_database d
+           LEFT JOIN LATERAL pg_catalog.aclexplode(d.datacl) AS a ON true
+           LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee AND a.grantee <> 0
+           WHERE d.datname = $1::text
+           ORDER BY a.grantee NULLS FIRST, a.privilege_type`,
+          [safeTemplate],
+        );
+        const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
+        if (hasExplicitAcl) {
+          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+          for (const row of aclRes.rows) {
+            if (row.no_acl_row === "t" || row.is_owner === "t") continue;
+            if (
+              row.privilege_type !== "CONNECT" &&
+              row.privilege_type !== "TEMPORARY" &&
+              row.privilege_type !== "CREATE"
+            ) {
+              continue;
+            }
+            const target =
+              row.is_public === "t"
+                ? "PUBLIC"
+                : row.grantee_name !== null
+                  ? `"${row.grantee_name.replace(/"/g, '""')}"`
+                  : undefined;
+            if (target === undefined) continue;
+            const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
+            await conn.query(
+              `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
+            );
+          }
+        }
       }
     } finally {
       conn.release();
