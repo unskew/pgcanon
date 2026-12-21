@@ -156,6 +156,29 @@ export function asUser(userId: string): UserScope {
   });
 }
 
+function assertCanonicalRoleName(value: string): string {
+  if (typeof value !== "string") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "role" must be a non-empty string`,
+    );
+  }
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "role" must be a non-empty string`,
+    );
+  }
+  if (trimmed !== value) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "role" must not contain leading or trailing whitespace: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 function createTenantScope<TRoles extends readonly string[] | undefined>(
   tenantId: string,
   userId: string,
@@ -174,9 +197,10 @@ function createTenantScope<TRoles extends readonly string[] | undefined>(
           "requireRole(...) requires at least one role name",
         );
       }
-      const frozenRoles = Object.freeze(
-        roles.map((r) => assertNonEmpty(r, "role")),
-      ) as unknown as TNext;
+      for (const role of roles) {
+        assertCanonicalRoleName(role);
+      }
+      const frozenRoles = Object.freeze([...roles]) as unknown as TNext;
       return createTenantScope(tenantId, userId, frozenRoles);
     },
   });

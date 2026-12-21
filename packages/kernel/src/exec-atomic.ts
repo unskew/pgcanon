@@ -31,6 +31,7 @@ import {
   prepareScopedTransaction,
   type SystemAuditTicket,
   securityBreachToThrow,
+  serializeReceiptOutcome,
 } from "@pgcanon/tx";
 import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
@@ -525,9 +526,20 @@ export async function atomic(
       }
 
       let receiptId: string | undefined;
+      let appliedValues = values;
       if (receiptDesc !== undefined && fingerprint !== undefined) {
         const wire = values.map((v, i) => steps[i]?.[0].output.toWire(v as never));
-        receiptId = await insertCommandReceipt(conn, receiptDesc, fingerprint, wire, onBody);
+        const serializedOutcome = serializeReceiptOutcome(wire);
+        const parsedWire = JSON.parse(serializedOutcome) as readonly unknown[];
+        appliedValues = parsedWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
+        receiptId = await insertCommandReceipt(
+          conn,
+          receiptDesc,
+          fingerprint,
+          wire,
+          onBody,
+          serializedOutcome,
+        );
       }
 
       commitSent = true;
@@ -538,7 +550,7 @@ export async function atomic(
       commitUncertain = false;
       return {
         status: "applied",
-        value: values,
+        value: appliedValues,
         ...(receiptId !== undefined ? { receiptId } : {}),
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };

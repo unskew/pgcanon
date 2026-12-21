@@ -1171,9 +1171,15 @@ export async function completeCoalescingItem(
     updatedAtColumn: updatedAtCol,
   });
 
-  const doneStatus = options.doneStatus ?? "done";
-  const pendingStatus = options.pendingStatus ?? "pending";
-  const processingStatus = options.processingStatus ?? "processing";
+  const doneStatus = assertNonEmptyQueueStatus(options.doneStatus ?? "done", "doneStatus");
+  const pendingStatus = assertNonEmptyQueueStatus(
+    options.pendingStatus ?? "pending",
+    "pendingStatus",
+  );
+  const processingStatus = assertNonEmptyQueueStatus(
+    options.processingStatus ?? "processing",
+    "processingStatus",
+  );
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
@@ -1302,6 +1308,16 @@ export async function completeCoalescingItem(
   return { ...res, metrics };
 }
 
+function assertNonEmptyQueueStatus(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_STATUS",
+      `Queue ${label} must be a non-empty string, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 export interface CompleteQueueOptions {
   readonly table: string;
   readonly scope: AnyScope;
@@ -1388,9 +1404,12 @@ export async function completeQueueItem(
     );
   }
 
-  const doneStatus = options.doneStatus ?? "delivered";
-  const failedStatus = options.failedStatus ?? "failed";
-  const pendingStatus = options.pendingStatus ?? "pending";
+  const doneStatus = assertNonEmptyQueueStatus(options.doneStatus ?? "delivered", "doneStatus");
+  const failedStatus = assertNonEmptyQueueStatus(options.failedStatus ?? "failed", "failedStatus");
+  const pendingStatus = assertNonEmptyQueueStatus(
+    options.pendingStatus ?? "pending",
+    "pendingStatus",
+  );
   if (
     (options.status === undefined && options.outcome === undefined) ||
     (options.status !== undefined && options.outcome !== undefined)
@@ -1400,20 +1419,35 @@ export async function completeQueueItem(
       "completeQueueItem requires exactly one of `status` or `outcome`",
     );
   }
-  const nextStatus =
-    options.outcome !== undefined
-      ? options.outcome === "delivered"
+  let nextStatus: string;
+  if (options.outcome !== undefined) {
+    switch (options.outcome) {
+      case "delivered":
+        nextStatus = doneStatus;
+        break;
+      case "failed":
+        nextStatus = failedStatus;
+        break;
+      case "retry":
+        nextStatus = pendingStatus;
+        break;
+      default:
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_QUEUE_OUTCOME",
+          `Invalid queue completion outcome ${JSON.stringify(options.outcome)}; expected "delivered", "failed", or "retry"`,
+        );
+    }
+  } else {
+    const rawStatus = assertNonEmptyQueueStatus(options.status, "status");
+    nextStatus =
+      rawStatus === "delivered"
         ? doneStatus
-        : options.outcome === "failed"
+        : rawStatus === "failed"
           ? failedStatus
-          : pendingStatus
-      : options.status === "delivered"
-        ? doneStatus
-        : options.status === "failed"
-          ? failedStatus
-          : options.status === "pending"
+          : rawStatus === "pending"
             ? pendingStatus
-            : (options.status ?? doneStatus);
+            : rawStatus;
+  }
   const isDone = nextStatus === doneStatus;
 
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
@@ -1546,7 +1580,10 @@ export async function completeQueueItem(
       `retryDelaySeconds must be a finite non-negative number, got ${String(options.retryDelaySeconds)}`,
     );
   }
-  const processingStatus = options.processingStatus ?? "processing";
+  const processingStatus = assertNonEmptyQueueStatus(
+    options.processingStatus ?? "processing",
+    "processingStatus",
+  );
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));

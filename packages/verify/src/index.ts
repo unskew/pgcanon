@@ -109,6 +109,7 @@ export type {
   TriggerEvent,
 } from "./catalog-types.js";
 export {
+  assertVerifyMode,
   decodeTriggerType,
   mapPgPolicyCmd,
   parsePgBool,

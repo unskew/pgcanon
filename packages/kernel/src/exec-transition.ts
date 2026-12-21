@@ -35,6 +35,7 @@ import {
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
+  serializeReceiptOutcome,
 } from "@pgcanon/tx";
 import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
@@ -564,13 +565,18 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       }
 
       let receiptId: string | undefined;
+      let appliedValue = bodyOutcome.value;
       if (receiptDesc !== undefined && fingerprint !== undefined) {
+        const wireOutcome = transition.output.toWire(bodyOutcome.value as never);
+        const serializedOutcome = serializeReceiptOutcome(wireOutcome);
+        appliedValue = transition.output.fromWire(JSON.parse(serializedOutcome)) as TValue;
         receiptId = await insertCommandReceipt(
           conn,
           receiptDesc,
           fingerprint,
-          transition.output.toWire(bodyOutcome.value as never),
+          wireOutcome,
           onBody,
+          serializedOutcome,
         );
       }
 
@@ -602,7 +608,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       return {
         status: "applied",
-        value: bodyOutcome.value,
+        value: appliedValue,
         ...(receiptId !== undefined ? { receiptId } : {}),
         ...(commitLsn !== undefined ? { commitLsn } : {}),
         metrics: { envelopeRoundTrips, bodyRoundTrips },

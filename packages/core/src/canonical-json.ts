@@ -200,6 +200,13 @@ function canonicalJsonStringifyInner(
         const keys = Object.keys(record).sort(compareCodePoints);
         const parts: string[] = [];
         for (const key of keys) {
+          const desc = Object.getOwnPropertyDescriptor(record, key);
+          if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+            throw new PgCanonInvariantError(
+              "PGCANON_UNSUPPORTED_CANONICAL_TYPE",
+              `Accessor property "${key}" at ${path} is forbidden in canonical JSON`,
+            );
+          }
           const prop = record[key];
           if (prop === undefined) {
             continue;

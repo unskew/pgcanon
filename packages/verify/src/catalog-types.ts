@@ -8,7 +8,7 @@
  * in every privilege matrix so multi-schema catalogs never collide.
  */
 
-import type { PolicyCommand } from "@pgcanon/core";
+import { PgCanonInvariantError, type PolicyCommand, type VerifyMode } from "@pgcanon/core";
 
 export interface CatalogSchemaInfo {
   readonly name: string;
@@ -79,6 +79,8 @@ export interface CatalogExtensionInfo {
   readonly version: string;
   readonly schema: string;
   readonly owner: string;
+  /** True when `pg_extension.extowner = 10` (the cluster's built-in bootstrap superuser OID). */
+  readonly ownerIsBootstrapSuperuser?: boolean | undefined;
   /** Sorted canonical `type:identity` member strings from `pg_identify_object` for `deptype = 'e'`. */
   readonly members: readonly string[];
 }
@@ -147,6 +149,14 @@ export interface CatalogColumnInfo {
   readonly defaultExpr?: string | null | undefined;
   readonly generatedKind?: "" | "s" | "v" | undefined;
   readonly identity?: "" | "a" | "d" | undefined;
+  /** True when the column type is a domain or wraps a domain (e.g. domain[] or nested domain). */
+  readonly isDomain?: boolean | undefined;
+  /** True when the column's direct type (not merely array element) is a PostgreSQL domain. */
+  readonly isDirectDomain?: boolean | undefined;
+  /** True when any domain in the column's type chain declares a `DEFAULT` (`typdefault IS NOT NULL`). */
+  readonly domainHasDefault?: boolean | undefined;
+  /** True when any domain in the column's type chain declares `NOT NULL` or `CHECK` constraints. */
+  readonly domainHasConstraints?: boolean | undefined;
   /** Declarative options of the owned identity sequence (`pg_sequence`, excluding mutable `last_value`). */
   readonly identitySequence?: CatalogIdentitySequenceInfo | null | undefined;
   readonly collation?: string | null | undefined;
@@ -183,6 +193,12 @@ export interface CatalogConstraintInfo {
   readonly definition: string;
   /** `pg_constraint.conislocal` (`false` when strictly inherited from a partitioned parent). */
   readonly isLocal?: boolean | undefined;
+  /** Schema of parent constraint (`pg_constraint.conparentid`) when cloned for a partition. */
+  readonly parentSchema?: string | null | undefined;
+  /** Relation name of parent constraint (`pg_constraint.conparentid`) when cloned for a partition. */
+  readonly parentTable?: string | null | undefined;
+  /** Constraint name of parent constraint (`pg_constraint.conparentid`) when cloned for a partition. */
+  readonly parentName?: string | null | undefined;
 }
 
 export interface CatalogIndexInfo {
@@ -238,6 +254,13 @@ export interface CatalogConstraintTriggerInfo {
   readonly constraintSchema: string;
   readonly constraintTable: string;
   readonly constraintName: string;
+  /** Parent constraint coordinates (`conparentid`) when the constraint is a partition-cloned FK. */
+  readonly parentConstraintSchema?: string | null | undefined;
+  readonly parentConstraintTable?: string | null | undefined;
+  readonly parentConstraintName?: string | null | undefined;
+  /** Referenced relation coordinates (`confrelid`) for FK constraint triggers. */
+  readonly refSchema?: string | null | undefined;
+  readonly refTable?: string | null | undefined;
   readonly enabled: string;
   readonly timing: "BEFORE" | "AFTER" | "INSTEAD OF";
   readonly level: "ROW" | "STATEMENT";
@@ -450,4 +473,22 @@ export function decodeTriggerType(tgtype: number): {
   if ((tgtype & 32) !== 0) events.push("TRUNCATE");
   const timing = (tgtype & 64) !== 0 ? "INSTEAD OF" : (tgtype & 2) !== 0 ? "BEFORE" : "AFTER";
   return { timing, level: (tgtype & 1) !== 0 ? "ROW" : "STATEMENT", events };
+}
+
+/**
+ * Runtime fail-closed validator for verification modes (`"exact"` | `"compatible"`).
+ * Uses `defaultMode` only when `mode === undefined`; rejects any other value so typos
+ * or misconfigured JS callers never silently downgrade an exact gate.
+ */
+export function assertVerifyMode(mode: unknown, defaultMode?: VerifyMode): VerifyMode {
+  if (mode === undefined && defaultMode !== undefined) {
+    return defaultMode;
+  }
+  if (mode === "exact" || mode === "compatible") {
+    return mode;
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_VERIFY_MODE",
+    `Invalid verification mode ${JSON.stringify(mode)}; expected "exact" or "compatible"`,
+  );
 }

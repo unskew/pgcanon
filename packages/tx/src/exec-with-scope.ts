@@ -47,6 +47,7 @@ import {
   insertCommandReceipt,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
+  serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
   applyLocalApplicationName,
@@ -1175,8 +1176,8 @@ export async function withScope<
       if (isPreview) {
         let previewValue = value;
         if (options.output !== undefined) {
-          const wireValue = options.output.toWire(value);
-          previewValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
+          const serializedOutcome = serializeReceiptOutcome(options.output.toWire(value));
+          previewValue = options.output.fromWire(JSON.parse(serializedOutcome));
         }
         const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
         traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
@@ -1196,15 +1197,24 @@ export async function withScope<
       let appliedValue = value;
       if (receiptDesc !== undefined && fingerprint !== undefined && options.output !== undefined) {
         const wireValue = options.output.toWire(value);
-        // Validate JSON wire round-trip BEFORE committing and return the exact same
-        // canonical decoded value on initial execution as on receipt replay.
-        appliedValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
+        // Serialize ONCE into an immutable JSON string, decode initial return value from that
+        // exact string, and bind the same string to the receipt insert so initial and replayed
+        // outputs are guaranteed identical even for custom output codecs.
+        const serializedOutcome = serializeReceiptOutcome(wireValue);
+        appliedValue = options.output.fromWire(JSON.parse(serializedOutcome));
         insertingReceipt = true;
-        await insertCommandReceipt(trackedConn, receiptDesc, fingerprint, wireValue, onBody);
+        await insertCommandReceipt(
+          trackedConn,
+          receiptDesc,
+          fingerprint,
+          wireValue,
+          onBody,
+          serializedOutcome,
+        );
         insertingReceipt = false;
       } else if (options.output !== undefined) {
-        const wireValue = options.output.toWire(value);
-        appliedValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
+        const serializedOutcome = serializeReceiptOutcome(options.output.toWire(value));
+        appliedValue = options.output.fromWire(JSON.parse(serializedOutcome));
       }
 
       traceEnvelope(`${options.operation}.commit`, "COMMIT", []);

@@ -30,7 +30,7 @@ import {
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
 import { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
-import type { CatalogSnapshot } from "./catalog-types.js";
+import { assertVerifyMode, type CatalogSnapshot } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 
 export interface ReferenceMigrationStep {
@@ -587,7 +587,7 @@ export async function verifyAgainstReference(
   reference: ReferenceSource,
   options?: VerifyAgainstReferenceOptions,
 ): Promise<VerifyAgainstReferenceReport> {
-  const mode: VerifyMode = options?.mode ?? "exact";
+  const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const allowSameCluster = options?.allowSameCluster ?? false;
   const defaultSchema = options?.defaultSchema ?? options?.overlay?.spec.defaultSchema ?? "public";
   const trackedRoles = options?.trackedRoles ?? options?.overlay?.spec.trackedRoles;

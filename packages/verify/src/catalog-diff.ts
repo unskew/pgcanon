@@ -13,6 +13,7 @@ import {
   type VerifySeverity,
 } from "@pgcanon/core";
 import {
+  assertVerifyMode,
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogConstraintTriggerInfo,
@@ -846,7 +847,10 @@ const PG_INT4_MAX = 2_147_483_647n;
 const PG_INT8_MIN = -9_223_372_036_854_775_808n;
 const PG_INT8_MAX = 9_223_372_036_854_775_807n;
 const PG_OID_MAX = 4_294_967_295n;
+const PG_FLOAT4_MIN_NORMAL = 1.1754943508222875e-38;
 const PG_FLOAT4_MAX = 3.4028234663852886e38;
+const PG_FLOAT8_MIN_NORMAL = 2.2250738585072014e-308;
+const PG_ZERO_NUM_LITERAL_RE = /^[+-]?(?:0+(?:\.0*)?|\.0+)$/;
 
 function fitsNumericLiteralInType(literal: string, rawType: string): boolean {
   const norm = normalizePgTypeForDefaultCheck(rawType);
@@ -872,11 +876,22 @@ function fitsNumericLiteralInType(literal: string, rawType: string): boolean {
     return v >= 0n && v <= PG_OID_MAX;
   }
   if (norm === "real") {
+    if (PG_ZERO_NUM_LITERAL_RE.test(literal)) return true;
     const n = Number(literal);
-    return Number.isFinite(n) && Math.abs(n) <= PG_FLOAT4_MAX;
+    const abs = Math.abs(n);
+    const f32 = Math.fround(n);
+    return (
+      Number.isFinite(n) &&
+      abs >= PG_FLOAT4_MIN_NORMAL &&
+      abs <= PG_FLOAT4_MAX &&
+      f32 !== 0 &&
+      Number.isFinite(f32)
+    );
   }
   if (norm === "double precision") {
-    return Number.isFinite(Number(literal));
+    if (PG_ZERO_NUM_LITERAL_RE.test(literal)) return true;
+    const n = Number(literal);
+    return Number.isFinite(n) && Math.abs(n) >= PG_FLOAT8_MIN_NORMAL;
   }
   if (norm === "numeric") {
     return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(literal);
@@ -984,6 +999,20 @@ function isProvablyNonNullDefaultExpr(
         castNorm === "character varying" ||
         castNorm === "character" ||
         castNorm === "bpchar"
+      );
+    }
+    // PostgreSQL deparses negative numeric literals (e.g. `DEFAULT -3.14` on `double precision`
+    // or `DEFAULT -5` on `smallint`) as quoted numeric casts (`'-3.14'::numeric`, `'-5'::integer`).
+    // Validate both the cast type and target column type through exact numeric range/underflow bounds.
+    if (
+      castNorm !== undefined &&
+      /^(?:smallint|integer|bigint|oid|real|double precision|numeric(?:\(\d+(?:,\d+)?\))?)$/.test(
+        castNorm,
+      ) &&
+      /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(strVal)
+    ) {
+      return (
+        fitsNumericLiteralInType(strVal, castNorm) && fitsNumericLiteralInType(strVal, targetNorm)
       );
     }
     // For non-string targets (uuid, date, timestamptz, jsonb, enums, etc.), require an explicit
@@ -1246,8 +1275,18 @@ function compareColumns(
         !isGenerated &&
         !isIdentity &&
         !hasProvablySafeNullableDefault;
+      // PostgreSQL evaluates domain defaults (when the column omits its own default)
+      // and domain NOT NULL / CHECK constraints (including NOT VALID ones) on every INSERT.
+      const hasUnsafeDomain =
+        (col.isDirectDomain === true &&
+          (col.domainHasConstraints === true ||
+            (!col.hasDefault && col.domainHasDefault === true))) ||
+        (col.isDomain === true &&
+          col.domainHasConstraints === true &&
+          (col.notNull || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr))));
       const writeBreaking =
         isGenerated ||
+        hasUnsafeDomain ||
         (col.notNull && !hasProvablyNonNullDefault && !isIdentity) ||
         hasUnsafeNullableDefault;
       if (!writeBreaking) {
@@ -1261,12 +1300,14 @@ function compareColumns(
         message: writeBreaking
           ? isGenerated
             ? `Extra generated column ${colDisplay} (${col.generatedKind === "v" ? "virtual" : "stored"}) evaluates an expression not in reference and may fail existing writes or reads`
-            : hasUnsafeNullableDefault
-              ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
-              : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
+            : hasUnsafeDomain
+              ? `Extra column ${colDisplay} uses domain type ${col.pgType} with domain-level DEFAULT or constraints evaluated on INSERTs and may break existing writes`
+              : hasUnsafeNullableDefault
+                ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
+                : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
-          ? isGenerated || hasUnsafeNullableDefault
+          ? isGenerated || hasUnsafeDomain || hasUnsafeNullableDefault
             ? `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)}; -- or deploy in exact mode after updating reference migrations`
             : `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a constant DEFAULT / drop column`
           : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
@@ -1302,24 +1343,124 @@ function compareColumns(
   return safeExtraColumns;
 }
 
+interface ConstraintRootCoord {
+  readonly schema: string;
+  readonly table: string;
+  readonly name: string;
+}
+
+function buildConstraintRootResolver(constraints: readonly CatalogConstraintInfo[]): {
+  readonly byExactKey: ReadonlyMap<string, CatalogConstraintInfo>;
+  readonly resolveRoot: (
+    schema: string,
+    table: string,
+    name: string,
+    parentSchema: string | null | undefined,
+    parentTable: string | null | undefined,
+    parentName: string | null | undefined,
+  ) => ConstraintRootCoord | undefined;
+} {
+  const byExactKey = new Map<string, CatalogConstraintInfo>();
+  for (const c of constraints) {
+    byExactKey.set(tupleKey(c.schema, c.table, c.name), c);
+  }
+  const resolveRoot = (
+    schema: string,
+    table: string,
+    name: string,
+    parentSchema: string | null | undefined,
+    parentTable: string | null | undefined,
+    parentName: string | null | undefined,
+  ): ConstraintRootCoord | undefined => {
+    if (
+      parentSchema === null ||
+      parentSchema === undefined ||
+      parentTable === null ||
+      parentTable === undefined ||
+      parentName === null ||
+      parentName === undefined
+    ) {
+      return undefined;
+    }
+    let cur: ConstraintRootCoord = { schema: parentSchema, table: parentTable, name: parentName };
+    const seen = new Set<string>([tupleKey(schema, table, name)]);
+    while (true) {
+      const ck = tupleKey(cur.schema, cur.table, cur.name);
+      if (seen.has(ck)) return cur;
+      seen.add(ck);
+      const node = byExactKey.get(ck);
+      if (
+        node === undefined ||
+        node.parentSchema === null ||
+        node.parentSchema === undefined ||
+        node.parentTable === null ||
+        node.parentTable === undefined ||
+        node.parentName === null ||
+        node.parentName === undefined
+      ) {
+        return cur;
+      }
+      cur = { schema: node.parentSchema, table: node.parentTable, name: node.parentName };
+    }
+  };
+  return { byExactKey, resolveRoot };
+}
+
+function logicalConstraintKey(
+  c: CatalogConstraintInfo,
+  resolveRoot: ReturnType<typeof buildConstraintRootResolver>["resolveRoot"],
+): string {
+  if (c.type === "f" && c.refSchema !== null && c.refTable !== null) {
+    const root = resolveRoot(
+      c.schema,
+      c.table,
+      c.name,
+      c.parentSchema,
+      c.parentTable,
+      c.parentName,
+    );
+    if (root !== undefined) {
+      return tupleKey(
+        "cloned_fk",
+        c.schema,
+        c.table,
+        root.schema,
+        root.table,
+        root.name,
+        c.refSchema,
+        c.refTable,
+      );
+    }
+  }
+  return tupleKey(c.schema, c.table, c.name);
+}
+
 function compareConstraints(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedRelations: ReadonlySet<string>,
+  extraPartKeys: ReadonlySet<string>,
   safeExtraColumns: ReadonlySet<string>,
   mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
+  const liveRoots = buildConstraintRootResolver(live.constraints);
+  const refRoots = buildConstraintRootResolver(ref.constraints);
+
   const liveMap = new Map<string, CatalogConstraintInfo>();
   for (const c of live.constraints) {
     const tk = tupleKey(c.schema, c.table);
-    if (matchedRelations.has(tk)) liveMap.set(tupleKey(c.schema, c.table, c.name), c);
+    if (matchedRelations.has(tk)) {
+      liveMap.set(logicalConstraintKey(c, liveRoots.resolveRoot), c);
+    }
   }
   const refMap = new Map<string, CatalogConstraintInfo>();
   for (const c of ref.constraints) {
     const tk = tupleKey(c.schema, c.table);
-    if (matchedRelations.has(tk)) refMap.set(tupleKey(c.schema, c.table, c.name), c);
+    if (matchedRelations.has(tk)) {
+      refMap.set(logicalConstraintKey(c, refRoots.resolveRoot), c);
+    }
   }
 
   for (const [cKey, l] of liveMap) {
@@ -1432,7 +1573,45 @@ function compareConstraints(
         l.columns.length === 1 &&
         l.columns[0] !== undefined &&
         isSafeExtraColumnOrInherited(l.schema, l.table, l.columns[0]);
-      const writeBreaking = l.enforced && !isSafeExtraColNotNull;
+      // When a matched partitioned table referenced by an existing FK gains an extra live-only
+      // partition, PostgreSQL automatically clones that FK onto the referencing table pointing at
+      // the new partition (`conparentid -> parent FK`). Treat faithful clones as part of the
+      // extra partition rather than an incompatible hand-written constraint.
+      let isAcceptedPartitionClonedFk = false;
+      if (
+        mode === "compatible" &&
+        l.type === "f" &&
+        l.enforced &&
+        l.validated &&
+        l.refSchema !== null &&
+        l.refTable !== null &&
+        extraPartKeys.has(tupleKey(l.refSchema, l.refTable))
+      ) {
+        const root = liveRoots.resolveRoot(
+          l.schema,
+          l.table,
+          l.name,
+          l.parentSchema,
+          l.parentTable,
+          l.parentName,
+        );
+        if (root !== undefined) {
+          const refRoot = refRoots.byExactKey.get(tupleKey(root.schema, root.table, root.name));
+          if (
+            refRoot !== undefined &&
+            refRoot.type === "f" &&
+            refRoot.enforced &&
+            sameStringArray(l.columns, refRoot.columns) &&
+            sameStringArray(l.refColumns, refRoot.refColumns) &&
+            l.deleteAction === refRoot.deleteAction &&
+            l.deferrable === refRoot.deferrable &&
+            l.initDeferred === refRoot.initDeferred
+          ) {
+            isAcceptedPartitionClonedFk = true;
+          }
+        }
+      }
+      const writeBreaking = l.enforced && !isSafeExtraColNotNull && !isAcceptedPartitionClonedFk;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
@@ -1444,6 +1623,31 @@ function compareConstraints(
         remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
       });
     }
+  }
+
+  // Incoming foreign-key edge check: a live-only extra table referencing a matched relation
+  // (or an extra partition of one) restricts DELETE/UPDATE/TRUNCATE (in PG 18 even a NOT ENFORCED
+  // FK still blocks TRUNCATE on the referenced table) or adds cascade side effects on existing
+  // application tables, even when the referencing table itself is RLS-locked.
+  for (const l of live.constraints) {
+    if (l.type !== "f" || l.refSchema === null || l.refTable === null) continue;
+    const ownerKey = tupleKey(l.schema, l.table);
+    if (matchedRelations.has(ownerKey) || extraPartKeys.has(ownerKey)) continue;
+    const targetKey = tupleKey(l.refSchema, l.refTable);
+    if (!matchedRelations.has(targetKey) && !extraPartKeys.has(targetKey)) continue;
+    const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
+    const targetDisplay = qualifiedName(l.refSchema, l.refTable);
+    const qt = qTable(l.schema, l.table);
+    out.push({
+      severity: "error",
+      category: "integrity",
+      code: "INCOMPATIBLE_EXTRA_CONSTRAINT",
+      object: `constraint:${displayKey}`,
+      message: l.enforced
+        ? `Live-only table ${qualifiedName(l.schema, l.table)} declares incoming enforced foreign key ${l.name} (${l.definition}) referencing matched relation ${targetDisplay}, which can block DELETE/UPDATE/TRUNCATE or trigger cascades on existing writes`
+        : `Live-only table ${qualifiedName(l.schema, l.table)} declares incoming NOT ENFORCED foreign key ${l.name} (${l.definition}) referencing matched relation ${targetDisplay}, which still blocks TRUNCATE on ${targetDisplay}`,
+      remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
+    });
   }
 }
 
@@ -1895,6 +2099,7 @@ function compareExtraPartitionsOfMatchedRoots(
   live: CatalogSnapshot,
   reference: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
+  refTables: ReadonlyMap<string, CatalogTableInfo>,
   livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
   refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
   mode: VerifyMode,
@@ -2149,7 +2354,32 @@ function compareExtraPartitionsOfMatchedRoots(
     const pDisplay = qualifiedName(part.schema, part.name);
     const qt = qTable(part.schema, part.name);
 
-    // 0. Live-only sub-partitioned intermediate nodes must use simple column keys
+    // 0a. Live-only partitions descending from a matched durable (LOGGED) relation must
+    //     preserve permanent persistence so writes routed into them remain crash-safe/replicated.
+    if (part.isForeign !== true && part.persistence === "u") {
+      const matchedAncKey = findMatchedAncestorKey(part);
+      const refAnc =
+        matchedAncKey !== undefined
+          ? (refTables.get(matchedAncKey) ?? refPartitions.get(matchedAncKey))
+          : undefined;
+      const expectedPersistence = refAnc?.persistence ?? "p";
+      if (expectedPersistence === "p") {
+        const ancDisplay =
+          refAnc !== undefined
+            ? qualifiedName(refAnc.schema, refAnc.name)
+            : qualifiedName(part.parentSchema, part.parentName);
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "PARTITION_PERSISTENCE_DRIFT",
+          object: `partition:${pDisplay}`,
+          message: `Extra partition ${pDisplay} descending from durable relation ${ancDisplay} is UNLOGGED (relpersistence='u'); routed writes would not survive crashes or replicate`,
+          remediationSql: `ALTER TABLE ${qt} SET LOGGED;`,
+        });
+      }
+    }
+
+    // 0b. Live-only sub-partitioned intermediate nodes must use simple column keys
     //    and have complete routing (complete HASH residue coverage, or a complete
     //    DEFAULT leaf for RANGE/LIST) so parent-routed writes cannot fail.
     if (part.isPartitioned === true) {
@@ -3272,29 +3502,46 @@ function compareConstraintTriggers(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedRelations: ReadonlySet<string>,
-  livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
-  refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
-  matchedTables: ReadonlySet<string>,
+  extraPartKeys: ReadonlySet<string>,
+  mode: VerifyMode,
   out: VerifyDiagnostic[],
 ): void {
   if (live.constraintTriggers === undefined || ref.constraintTriggers === undefined) return;
 
-  const extraPartKeys = new Set<string>();
-  for (const [pKey, part] of livePartitions) {
-    if (refPartitions.has(pKey)) continue;
-    let curParentKey = tupleKey(part.parentSchema, part.parentName);
-    const seen = new Set<string>([pKey]);
-    while (!seen.has(curParentKey)) {
-      seen.add(curParentKey);
-      if (matchedTables.has(curParentKey) || refPartitions.has(curParentKey)) {
-        extraPartKeys.add(pKey);
-        break;
-      }
-      const parentPart = livePartitions.get(curParentKey);
-      if (parentPart === undefined) break;
-      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
+  const liveRoots = buildConstraintRootResolver(live.constraints);
+  const refRoots = buildConstraintRootResolver(ref.constraints);
+
+  const triggerGroupKey = (
+    t: CatalogConstraintTriggerInfo,
+    roots: ReturnType<typeof buildConstraintRootResolver>,
+  ): { readonly key: string; readonly clonedRoot?: ConstraintRootCoord | undefined } => {
+    const root = roots.resolveRoot(
+      t.constraintSchema,
+      t.constraintTable,
+      t.constraintName,
+      t.parentConstraintSchema,
+      t.parentConstraintTable,
+      t.parentConstraintName,
+    );
+    if (root !== undefined && t.refSchema != null && t.refTable != null) {
+      return {
+        key: tupleKey(
+          "cloned_fk_trig",
+          t.schema,
+          t.table,
+          root.schema,
+          root.table,
+          root.name,
+          t.refSchema,
+          t.refTable,
+        ),
+        clonedRoot: root,
+      };
     }
-  }
+    return {
+      key: tupleKey(t.schema, t.table, t.constraintSchema, t.constraintTable, t.constraintName),
+    };
+  };
 
   const liveMatched = new Map<
     string,
@@ -3309,7 +3556,7 @@ function compareConstraintTriggers(
     const trigRelKey = tupleKey(t.schema, t.table);
     const conRelKey = tupleKey(t.constraintSchema, t.constraintTable);
     if (!matchedRelations.has(trigRelKey) || !matchedRelations.has(conRelKey)) continue;
-    const gk = tupleKey(t.schema, t.table, t.constraintSchema, t.constraintTable, t.constraintName);
+    const { key: gk } = triggerGroupKey(t, refRoots);
     const entry = refMatched.get(gk) ?? { sample: t, sigs: [] };
     entry.sigs.push(constraintTriggerSignature(t));
     refMatched.set(gk, entry);
@@ -3318,20 +3565,29 @@ function compareConstraintTriggers(
   for (const t of live.constraintTriggers) {
     const trigRelKey = tupleKey(t.schema, t.table);
     const conRelKey = tupleKey(t.constraintSchema, t.constraintTable);
-    if (matchedRelations.has(trigRelKey) && matchedRelations.has(conRelKey)) {
-      const gk = tupleKey(
-        t.schema,
-        t.table,
-        t.constraintSchema,
-        t.constraintTable,
-        t.constraintName,
-      );
+    const refRelKey =
+      t.refSchema != null && t.refTable != null ? tupleKey(t.refSchema, t.refTable) : undefined;
+    const { key: gk, clonedRoot } = triggerGroupKey(t, liveRoots);
+
+    const isCompatibleClonedExtraPartTrigger =
+      mode === "compatible" &&
+      clonedRoot !== undefined &&
+      refRelKey !== undefined &&
+      extraPartKeys.has(refRelKey) &&
+      refRoots.byExactKey.has(tupleKey(clonedRoot.schema, clonedRoot.table, clonedRoot.name));
+
+    if (
+      matchedRelations.has(trigRelKey) &&
+      matchedRelations.has(conRelKey) &&
+      !isCompatibleClonedExtraPartTrigger
+    ) {
       const entry = liveMatched.get(gk) ?? { sample: t, sigs: [] };
       entry.sigs.push(constraintTriggerSignature(t));
       liveMatched.set(gk, entry);
       continue;
     }
     const touchesExtraPart =
+      isCompatibleClonedExtraPartTrigger ||
       (extraPartKeys.has(trigRelKey) &&
         (extraPartKeys.has(conRelKey) || matchedRelations.has(conRelKey))) ||
       (extraPartKeys.has(conRelKey) && matchedRelations.has(trigRelKey));
@@ -3409,7 +3665,9 @@ function compareExtensions(
         remediationSql: `-- Align extension ${quoteIdent(name)} version/schema with reference migrations`,
       });
     }
-    if (!ignoreOwners && l.owner !== r.owner) {
+    const bothBootstrapSuperuser =
+      l.ownerIsBootstrapSuperuser === true && r.ownerIsBootstrapSuperuser === true;
+    if (!ignoreOwners && !bothBootstrapSuperuser && l.owner !== r.owner) {
       out.push({
         severity: "error",
         category: "security",
@@ -3504,65 +3762,120 @@ function compareRolesAndAcls(
       });
     }
     if (checkRoleSettings) {
-      const ls = normalizeRoleSettings(l.settings);
-      const rs = normalizeRoleSettings(r.settings);
-      const lGlobal =
-        l.globalSettings !== undefined ? normalizeRoleSettings(l.globalSettings) : undefined;
-      const lDb =
-        l.databaseSettings !== undefined ? normalizeRoleSettings(l.databaseSettings) : undefined;
-      const rDb =
-        r.databaseSettings !== undefined ? normalizeRoleSettings(r.databaseSettings) : undefined;
-      const hasProvenance = lGlobal !== undefined || lDb !== undefined;
-      const keys = new Set([...Object.keys(ls), ...Object.keys(rs)]);
-      for (const k of [...keys].sort()) {
-        if (ls[k] !== rs[k]) {
-          const qk = quoteIdent(k);
-          const refVal = rs[k];
-          let remediationSql: string;
-          let scopeNote = "";
-          if (hasProvenance) {
-            const hasLiveDbOverride = lDb?.[k] !== undefined;
-            const hasRefDbOverride = rDb?.[k] !== undefined;
-            if (hasLiveDbOverride || hasRefDbOverride) {
-              scopeNote =
-                live.currentDatabase !== undefined
-                  ? ` (per-database setting on "${live.currentDatabase}")`
-                  : " (per-database role setting)";
-              if (live.currentDatabase !== undefined) {
-                const qDb = quoteIdent(live.currentDatabase);
-                if (hasRefDbOverride && refVal !== undefined) {
-                  remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} SET ${qk} = ${sqlStringLiteral(refVal)};`;
-                } else if (hasLiveDbOverride && lGlobal?.[k] === refVal) {
-                  remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk};`;
-                } else {
-                  const globalFix =
-                    refVal !== undefined
-                      ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
-                      : `ALTER ROLE ${qr} RESET ${qk};`;
-                  remediationSql = hasLiveDbOverride
-                    ? `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk}; ${globalFix}`
-                    : globalFix;
-                }
-              } else {
-                remediationSql = `-- Update or reset the per-database setting ${qk} for role ${qr} (ALTER ROLE ${qr} IN DATABASE <db> RESET ${qk})`;
-              }
-            } else {
-              remediationSql =
+      const hasFullProvenance =
+        l.globalSettings !== undefined &&
+        l.databaseSettings !== undefined &&
+        r.globalSettings !== undefined &&
+        r.databaseSettings !== undefined;
+      if (hasFullProvenance) {
+        const lGlobal = normalizeRoleSettings(l.globalSettings);
+        const rGlobal = normalizeRoleSettings(r.globalSettings);
+        for (const k of [...new Set([...Object.keys(lGlobal), ...Object.keys(rGlobal)])].sort()) {
+          if (lGlobal[k] !== rGlobal[k]) {
+            const qk = quoteIdent(k);
+            const refVal = rGlobal[k];
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "ROLE_SETTINGS_DRIFT",
+              object: `role:${name}.${k}`,
+              message: `Role "${name}" global setting "${k}" drifted (live=${JSON.stringify(lGlobal[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})`,
+              remediationSql:
                 refVal !== undefined
                   ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
-                  : `ALTER ROLE ${qr} RESET ${qk};`;
-            }
-          } else {
-            remediationSql = `-- Align effective setting ${qk} for role ${qr} (check both ALTER ROLE ${qr} SET and ALTER ROLE ${qr} IN DATABASE <db> SET; expected ${refVal !== undefined ? sqlStringLiteral(refVal) : "unset"})`;
+                  : `ALTER ROLE ${qr} RESET ${qk};`,
+            });
           }
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "ROLE_SETTINGS_DRIFT",
-            object: `role:${name}.${k}`,
-            message: `Role "${name}" setting "${k}" drifted (live=${JSON.stringify(ls[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})${scopeNote}`,
-            remediationSql,
-          });
+        }
+        const lDb = normalizeRoleSettings(l.databaseSettings);
+        const rDb = normalizeRoleSettings(r.databaseSettings);
+        for (const k of [...new Set([...Object.keys(lDb), ...Object.keys(rDb)])].sort()) {
+          if (lDb[k] !== rDb[k]) {
+            const qk = quoteIdent(k);
+            const refVal = rDb[k];
+            const scopeNote =
+              live.currentDatabase !== undefined
+                ? ` (per-database setting on "${live.currentDatabase}")`
+                : " (per-database role setting)";
+            const remediationSql =
+              live.currentDatabase !== undefined
+                ? refVal !== undefined
+                  ? `ALTER ROLE ${qr} IN DATABASE ${quoteIdent(live.currentDatabase)} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  : `ALTER ROLE ${qr} IN DATABASE ${quoteIdent(live.currentDatabase)} RESET ${qk};`
+                : refVal !== undefined
+                  ? `-- Update per-database setting ${qk} for role ${qr}: ALTER ROLE ${qr} IN DATABASE <db> SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  : `-- Reset per-database setting ${qk} for role ${qr}: ALTER ROLE ${qr} IN DATABASE <db> RESET ${qk};`;
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "ROLE_SETTINGS_DRIFT",
+              object: `role:${name}.${k}`,
+              message: `Role "${name}" per-database setting "${k}" drifted (live=${JSON.stringify(lDb[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})${scopeNote}`,
+              remediationSql,
+            });
+          }
+        }
+      } else {
+        const ls = normalizeRoleSettings(l.settings);
+        const rs = normalizeRoleSettings(r.settings);
+        const lGlobal =
+          l.globalSettings !== undefined ? normalizeRoleSettings(l.globalSettings) : undefined;
+        const lDb =
+          l.databaseSettings !== undefined ? normalizeRoleSettings(l.databaseSettings) : undefined;
+        const rDb =
+          r.databaseSettings !== undefined ? normalizeRoleSettings(r.databaseSettings) : undefined;
+        const hasPartialProvenance = lGlobal !== undefined || lDb !== undefined;
+        const keys = new Set([...Object.keys(ls), ...Object.keys(rs)]);
+        for (const k of [...keys].sort()) {
+          if (ls[k] !== rs[k]) {
+            const qk = quoteIdent(k);
+            const refVal = rs[k];
+            let remediationSql: string;
+            let scopeNote = "";
+            if (hasPartialProvenance) {
+              const hasLiveDbOverride = lDb?.[k] !== undefined;
+              const hasRefDbOverride = rDb?.[k] !== undefined;
+              if (hasLiveDbOverride || hasRefDbOverride) {
+                scopeNote =
+                  live.currentDatabase !== undefined
+                    ? ` (per-database setting on "${live.currentDatabase}")`
+                    : " (per-database role setting)";
+                if (live.currentDatabase !== undefined) {
+                  const qDb = quoteIdent(live.currentDatabase);
+                  if (hasRefDbOverride && refVal !== undefined) {
+                    remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} SET ${qk} = ${sqlStringLiteral(refVal)};`;
+                  } else if (hasLiveDbOverride && lGlobal?.[k] === refVal) {
+                    remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk};`;
+                  } else {
+                    const globalFix =
+                      refVal !== undefined
+                        ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                        : `ALTER ROLE ${qr} RESET ${qk};`;
+                    remediationSql = hasLiveDbOverride
+                      ? `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk}; ${globalFix}`
+                      : globalFix;
+                  }
+                } else {
+                  remediationSql = `-- Update or reset the per-database setting ${qk} for role ${qr} (ALTER ROLE ${qr} IN DATABASE <db> RESET ${qk})`;
+                }
+              } else {
+                remediationSql =
+                  refVal !== undefined
+                    ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                    : `ALTER ROLE ${qr} RESET ${qk};`;
+              }
+            } else {
+              remediationSql = `-- Align effective setting ${qk} for role ${qr} (check both ALTER ROLE ${qr} SET and ALTER ROLE ${qr} IN DATABASE <db> SET; expected ${refVal !== undefined ? sqlStringLiteral(refVal) : "unset"})`;
+            }
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "ROLE_SETTINGS_DRIFT",
+              object: `role:${name}.${k}`,
+              message: `Role "${name}" setting "${k}" drifted (live=${JSON.stringify(ls[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})${scopeNote}`,
+              remediationSql,
+            });
+          }
         }
       }
     }
@@ -4050,7 +4363,7 @@ export function diffCatalogSnapshots(
   reference: CatalogSnapshot,
   options?: CatalogDiffOptions,
 ): CatalogDiffReport {
-  const mode: VerifyMode = options?.mode ?? "exact";
+  const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const extraSeverity: VerifySeverity = mode === "exact" ? "error" : "warning";
   const defaultSchema = options?.defaultSchema ?? "public";
   const protectedTables = new Set<string>([
@@ -4152,6 +4465,22 @@ export function diffCatalogSnapshots(
     refMap: refPartitions,
   } = comparePartitions(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
+  const extraPartKeys = new Set<string>();
+  for (const [pKey, part] of livePartitions) {
+    if (refPartitions.has(pKey)) continue;
+    let curParentKey = tupleKey(part.parentSchema, part.parentName);
+    const seen = new Set<string>([pKey]);
+    while (!seen.has(curParentKey)) {
+      seen.add(curParentKey);
+      if (matched.has(curParentKey) || refPartitions.has(curParentKey)) {
+        extraPartKeys.add(pKey);
+        break;
+      }
+      const parentPart = livePartitions.get(curParentKey);
+      if (parentPart === undefined) break;
+      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
+    }
+  }
   const { matchedViews, matchedMatviews, liveViews, refViews, liveMvs, refMvs } =
     compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedIndexOwners = new Set([...matchedRelations, ...matchedMatviews]);
@@ -4169,6 +4498,7 @@ export function diffCatalogSnapshots(
     live,
     reference,
     matchedRelations,
+    extraPartKeys,
     safeExtraColumns,
     mode,
     extraSeverity,
@@ -4176,15 +4506,7 @@ export function diffCatalogSnapshots(
   );
   compareIndexes(live, reference, matchedIndexOwners, extraSeverity, diagnostics);
   compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
-  compareConstraintTriggers(
-    live,
-    reference,
-    matchedRelations,
-    livePartitions,
-    refPartitions,
-    matched,
-    diagnostics,
-  );
+  compareConstraintTriggers(live, reference, matchedRelations, extraPartKeys, mode, diagnostics);
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
   compareInheritanceChildren(live, reference, matched, liveTables, isIgnored, diagnostics);
@@ -4192,6 +4514,7 @@ export function diffCatalogSnapshots(
     live,
     reference,
     matched,
+    refTables,
     livePartitions,
     refPartitions,
     mode,

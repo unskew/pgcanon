@@ -17,6 +17,65 @@ import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 
+/**
+ * PostgreSQL `GUC_LIST_QUOTE` parameters whose `pg_db_role_setting.setconfig` values
+ * are already stored in pre-quoted SQL list syntax (matching `pg_dump` `dumputils.c`).
+ */
+const PG_GUC_LIST_QUOTE_PARAMS = new Set([
+  "local_preload_libraries",
+  "search_path",
+  "session_preload_libraries",
+  "shared_preload_libraries",
+  "temp_tablespaces",
+]);
+
+function quoteGucName(paramName: string): string {
+  return paramName
+    .split(".")
+    .map((segment) => `"${segment.replaceAll('"', '""')}"`)
+    .join(".");
+}
+
+function formatGucSetValue(paramName: string, rawValue: string): string {
+  if (rawValue.length > 0 && PG_GUC_LIST_QUOTE_PARAMS.has(paramName.toLowerCase())) {
+    return rawValue;
+  }
+  return `'${rawValue.replaceAll("'", "''")}'`;
+}
+
+async function queryDbRoleSettings(
+  conn: PgLeasedConnection,
+  dbName: string,
+): Promise<
+  readonly {
+    readonly roleOid: string;
+    readonly roleName: string | null;
+    readonly entry: string;
+  }[]
+> {
+  const res = await conn.query<{
+    readonly role_oid: string;
+    readonly role_name: string | null;
+    readonly entry: string;
+  }>(
+    `SELECT s.setrole::text AS role_oid,
+            CASE WHEN s.setrole = 0 THEN NULL ELSE r.rolname END AS role_name,
+            u.entry
+       FROM pg_catalog.pg_db_role_setting s
+       JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase
+       LEFT JOIN pg_catalog.pg_roles r ON r.oid = s.setrole AND s.setrole <> 0
+       CROSS JOIN LATERAL unnest(s.setconfig) WITH ORDINALITY AS u(entry, ord)
+      WHERE d.datname = $1::text
+      ORDER BY s.setrole, u.ord`,
+    [dbName],
+  );
+  return res.rows.map((row) => ({
+    roleOid: row.role_oid,
+    roleName: row.role_name,
+    entry: row.entry,
+  }));
+}
+
 export function assertPgIdentifier(ident: string, label: string): string {
   if (!VALID_PG_IDENT.test(ident)) {
     throw new PgCanonInvariantError(
@@ -555,6 +614,52 @@ export async function cloneTemplateDatabase(
                 `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
               );
             }
+          }
+        }
+
+        // Database-wide and per-database role settings (`pg_db_role_setting`) are also NOT
+        // copied by `CREATE DATABASE ... TEMPLATE`. Replicate every setting from the template
+        // onto the clone and verify exact catalog parity before returning the clone handle.
+        const templateSettings = await queryDbRoleSettings(conn, safeTemplate);
+        if (templateSettings.length > 0) {
+          for (const row of templateSettings) {
+            const eqIdx = row.entry.indexOf("=");
+            if (eqIdx <= 0) {
+              throw new PgCanonInvariantError(
+                "PGCANON_CLONE_SETTINGS_FAILED",
+                `Malformed pg_db_role_setting entry ${JSON.stringify(row.entry)} on template "${safeTemplate}"`,
+              );
+            }
+            const paramName = row.entry.slice(0, eqIdx);
+            const rawValue = row.entry.slice(eqIdx + 1);
+            const qParam = quoteGucName(paramName);
+            const sqlVal = formatGucSetValue(paramName, rawValue);
+            if (row.roleOid === "0") {
+              await conn.query(`ALTER DATABASE "${safeClone}" SET ${qParam} TO ${sqlVal}`);
+            } else {
+              if (row.roleName === null) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_CLONE_SETTINGS_FAILED",
+                  `Template "${safeTemplate}" contains pg_db_role_setting entry ${JSON.stringify(row.entry)} for unknown role OID ${row.roleOid}`,
+                );
+              }
+              const qRole = `"${row.roleName.replaceAll('"', '""')}"`;
+              await conn.query(
+                `ALTER ROLE ${qRole} IN DATABASE "${safeClone}" SET ${qParam} TO ${sqlVal}`,
+              );
+            }
+          }
+          const cloneSettings = await queryDbRoleSettings(conn, safeClone);
+          const expectedPairs = templateSettings.map((s) => `${s.roleOid}:${s.entry}`).sort();
+          const actualPairs = cloneSettings.map((s) => `${s.roleOid}:${s.entry}`).sort();
+          const matchedSettings =
+            expectedPairs.length === actualPairs.length &&
+            expectedPairs.every((v, i) => v === actualPairs[i]);
+          if (!matchedSettings) {
+            throw new PgCanonInvariantError(
+              "PGCANON_CLONE_SETTINGS_MISMATCH",
+              `Cloned database "${safeClone}" pg_db_role_setting diverged from template "${safeTemplate}" (expected=[${expectedPairs.join(", ")}], actual=[${actualPairs.join(", ")}])`,
+            );
           }
         }
       } catch (error) {

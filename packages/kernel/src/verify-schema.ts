@@ -11,7 +11,7 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
-import { qualifiedName } from "@pgcanon/verify";
+import { assertVerifyMode, qualifiedName } from "@pgcanon/verify";
 import type {
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,
@@ -555,6 +555,7 @@ export async function verifySchema(
   graph: Graph,
   options: VerifySchemaOptions,
 ): Promise<VerifySchemaReport> {
+  const mode = assertVerifyMode(options.mode);
   validateGraph(graph);
 
   let snapshot: CatalogSnapshot;
@@ -597,8 +598,8 @@ export async function verifySchema(
       : (deparsed?.indexPredicates ?? []);
 
   const diagnostics: VerifyDiagnostic[] = [];
-  checkUndeclaredTables(snapshot, graph, options.mode, diagnostics);
-  checkDeclaredTablesAndColumns(snapshot, graph, options.mode, diagnostics);
+  checkUndeclaredTables(snapshot, graph, mode, diagnostics);
+  checkDeclaredTablesAndColumns(snapshot, graph, mode, diagnostics);
   checkPolicies(snapshot, graph, expectedPolicies, deparsed, diagnostics);
   checkPartitionsMatviewsViews(snapshot, graph, diagnostics);
   checkRolesAndPrivileges(snapshot, graph, diagnostics);
@@ -606,7 +607,7 @@ export async function verifySchema(
   checkConstraintsTriggersIndexes(
     snapshot,
     graph,
-    options.mode,
+    mode,
     deparsedChecks,
     diagnostics,
     deparsedIndexPredicates,
@@ -615,13 +616,13 @@ export async function verifySchema(
   const errors = diagnostics.filter((d) => d.severity === "error");
   const warnings = diagnostics.filter((d) => d.severity === "warning");
   const ok =
-    options.mode === "exact"
+    mode === "exact"
       ? errors.length === 0
       : errors.every((d) => COMPATIBLE_TOLERATED_ERROR_CODES.has(d.code));
 
   return {
     ok,
-    mode: options.mode,
+    mode,
     diagnostics,
     errors,
     warnings,

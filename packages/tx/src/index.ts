@@ -133,6 +133,7 @@ export {
   lockAndLookupReceipt,
   mintUuidV7,
   receiptAdvisoryKey,
+  serializeReceiptOutcome,
 } from "./exec-receipts.js";
 export type {
   PreparedScopeEntryStatement,

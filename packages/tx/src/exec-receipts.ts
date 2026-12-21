@@ -175,13 +175,30 @@ export async function lockAndLookupReceipt<TValue>(
   };
 }
 
+/**
+ * Serializes a codec wire outcome exactly once into an immutable JSON string so
+ * initial execution and receipt persistence decode/store byte-for-byte identical data.
+ */
+export function serializeReceiptOutcome(wireOutcome: unknown): string {
+  const json = JSON.stringify(wireOutcome);
+  if (json === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNDEFINED_WIRE_OUTPUT",
+      "Output codec toWire() produced undefined, which cannot be serialized as JSON for receipts or canonical output",
+    );
+  }
+  return json;
+}
+
 export async function insertCommandReceipt(
   conn: PgConnection,
   desc: KernelReceiptDescriptor,
   fingerprint: string,
   wireOutcome: unknown,
   onBodyQuery: () => void,
+  preSerializedJson?: string,
 ): Promise<string> {
+  const outcomeJson = preSerializedJson ?? serializeReceiptOutcome(wireOutcome);
   onBodyQuery();
   const res = await conn.query<{ readonly id: string }>(
     `/* pgcanon:op=receipt.insert */
@@ -217,7 +234,7 @@ export async function insertCommandReceipt(
       fingerprint,
       CANONICAL_FINGERPRINT_VERSION,
       desc.outcomeSchemaVersion ?? 1,
-      JSON.stringify(wireOutcome),
+      outcomeJson,
     ],
   );
   const id = res.rows[0]?.id;

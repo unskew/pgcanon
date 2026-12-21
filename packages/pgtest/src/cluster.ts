@@ -361,7 +361,7 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
         {
           cause: bootError,
           remediation:
-            "Inspect the ephemeral cluster log or set PGCANON_PG18_URL to an existing PostgreSQL 18+ cluster.",
+            "Inspect the ephemeral cluster log or set PGCANON_TEST_ADMIN_URL to an existing PostgreSQL 18+ cluster.",
         },
       );
     }

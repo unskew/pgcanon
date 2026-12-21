@@ -24,6 +24,7 @@ import {
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
+  assertVerifyMode,
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
@@ -231,6 +232,163 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
   }
 }
 
+function assertNonEmptyInvariantField(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.trim() !== value) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OVERLAY_INVARIANT",
+      `Overlay invariant field "${field}" must be a non-empty string without leading/trailing whitespace, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function validateOverlayInvariant(
+  inv: unknown,
+  index: number,
+  defaultSchema: string,
+  tables: ReadonlyMap<string, OverlayTableSpec> | undefined,
+): void {
+  if (typeof inv !== "object" || inv === null) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OVERLAY_INVARIANT",
+      `Overlay invariant[${index}] must be an object`,
+    );
+  }
+  const kind = (inv as { readonly kind?: unknown }).kind;
+  if (kind === "counterOnAnchor") {
+    const c = inv as {
+      readonly name?: unknown;
+      readonly anchorTable?: unknown;
+      readonly counterColumn?: unknown;
+      readonly sourceTable?: unknown;
+      readonly triggerName?: unknown;
+      readonly constraintName?: unknown;
+    };
+    const name = assertNonEmptyInvariantField(c.name, `invariants[${index}].name`);
+    assertNonEmptyInvariantField(c.counterColumn, `invariants[${name}].counterColumn`);
+    assertNonEmptyInvariantField(c.triggerName, `invariants[${name}].triggerName`);
+    assertNonEmptyInvariantField(c.constraintName, `invariants[${name}].constraintName`);
+    const anchorKey = resolveOverlayTableKey(
+      assertNonEmptyInvariantField(c.anchorTable, `invariants[${name}].anchorTable`),
+      defaultSchema,
+      `invariants[${name}].anchorTable`,
+    );
+    const sourceKey = resolveOverlayTableKey(
+      assertNonEmptyInvariantField(c.sourceTable, `invariants[${name}].sourceTable`),
+      defaultSchema,
+      `invariants[${name}].sourceTable`,
+    );
+    if (tables !== undefined && tables.size > 0 && !tables.has(anchorKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Overlay counter-on-anchor invariant "${name}" references undeclared anchorTable "${anchorKey}"`,
+      );
+    }
+    if (tables !== undefined && tables.size > 0 && !tables.has(sourceKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Overlay counter-on-anchor invariant "${name}" references undeclared sourceTable "${sourceKey}"`,
+      );
+    }
+    return;
+  }
+  if (kind === "states") {
+    const s = inv as {
+      readonly table?: unknown;
+      readonly column?: unknown;
+      readonly constraintName?: unknown;
+      readonly triggerName?: unknown;
+    };
+    const tableRaw = assertNonEmptyInvariantField(s.table, `invariants[${index}].table`);
+    const targetKey = resolveOverlayTableKey(tableRaw, defaultSchema, "invariants.states.table");
+    if (tables !== undefined && tables.size > 0 && !tables.has(targetKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Overlay state-machine invariant references undeclared table "${targetKey}"`,
+      );
+    }
+    assertNonEmptyInvariantField(s.column, `invariants.states[${targetKey}].column`);
+    assertNonEmptyInvariantField(
+      s.constraintName,
+      `invariants.states[${targetKey}].constraintName`,
+    );
+    assertNonEmptyInvariantField(s.triggerName, `invariants.states[${targetKey}].triggerName`);
+    return;
+  }
+  if (kind === "setInvariant") {
+    const si = inv as {
+      readonly name?: unknown;
+      readonly table?: unknown;
+      readonly triggerName?: unknown;
+      readonly constraintNames?: unknown;
+      readonly deferred?: unknown;
+    };
+    const name = assertNonEmptyInvariantField(si.name, `invariants[${index}].name`);
+    const tableRaw = assertNonEmptyInvariantField(si.table, `invariants[${name}].table`);
+    const targetKey = resolveOverlayTableKey(tableRaw, defaultSchema, `invariants[${name}].table`);
+    if (tables !== undefined && tables.size > 0 && !tables.has(targetKey)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Overlay set-invariant "${name}" references undeclared table "${targetKey}"`,
+      );
+    }
+    if (typeof si.triggerName !== "string" || si.triggerName.trim() !== si.triggerName) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_INVARIANT",
+        `Overlay set-invariant "${name}" triggerName must be a string without leading/trailing whitespace`,
+      );
+    }
+    if (!Array.isArray(si.constraintNames)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_INVARIANT",
+        `Overlay set-invariant "${name}" constraintNames must be an array of non-empty strings`,
+      );
+    }
+    for (let j = 0; j < si.constraintNames.length; j += 1) {
+      assertNonEmptyInvariantField(
+        si.constraintNames[j],
+        `invariants[${name}].constraintNames[${j}]`,
+      );
+    }
+    if (si.deferred === true && si.triggerName.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_INVARIANT",
+        `Overlay deferred set-invariant "${name}" requires a non-empty triggerName`,
+      );
+    }
+    if (si.triggerName.length === 0 && si.constraintNames.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_INVARIANT",
+        `Overlay set-invariant "${name}" must declare a non-empty triggerName or at least one constraintName`,
+      );
+    }
+    return;
+  }
+  if (kind === "footprint") {
+    const fp = inv as {
+      readonly name?: unknown;
+      readonly anchor?: unknown;
+      readonly covers?: unknown;
+    };
+    const name = assertNonEmptyInvariantField(fp.name, `invariants[${index}].name`);
+    assertNonEmptyInvariantField(fp.anchor, `invariants[${name}].anchor`);
+    if (!Array.isArray(fp.covers) || fp.covers.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_INVARIANT",
+        `Overlay footprint invariant "${name}" must cover at least one table`,
+      );
+    }
+    for (let j = 0; j < fp.covers.length; j += 1) {
+      assertNonEmptyInvariantField(fp.covers[j], `invariants[${name}].covers[${j}]`);
+    }
+    return;
+  }
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_OVERLAY_INVARIANT",
+    `Unsupported overlay invariant kind ${JSON.stringify(kind)} at invariants[${index}]`,
+  );
+}
+
 /** Validates and freezes a compact `SemanticOverlay` descriptor. */
 export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   const defaultSchema = spec.defaultSchema ?? "public";
@@ -374,28 +532,8 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     }
   }
 
-  for (const inv of spec.invariants ?? []) {
-    if (inv.kind === "states") {
-      const targetKey = resolveOverlayTableKey(inv.table, defaultSchema, "invariants.states.table");
-      if (tables.size > 0 && !tables.has(targetKey)) {
-        throw new PgCanonInvariantError(
-          "PGCANON_UNKNOWN_TABLE",
-          `Overlay state-machine invariant references undeclared table "${targetKey}"`,
-        );
-      }
-    } else if (inv.kind === "setInvariant") {
-      const targetKey = resolveOverlayTableKey(
-        inv.table,
-        defaultSchema,
-        `invariants[${inv.name}].table`,
-      );
-      if (tables.size > 0 && !tables.has(targetKey)) {
-        throw new PgCanonInvariantError(
-          "PGCANON_UNKNOWN_TABLE",
-          `Overlay set-invariant "${inv.name}" references undeclared table "${targetKey}"`,
-        );
-      }
-    }
+  for (let i = 0; i < (spec.invariants ?? []).length; i += 1) {
+    validateOverlayInvariant(spec.invariants?.[i], i, defaultSchema, tables);
   }
   validateOverlayLockOrder(spec, tables);
 
@@ -629,7 +767,7 @@ export function verifyOverlay(
     readonly ignoreTables?: readonly string[] | undefined;
   },
 ): CatalogDiffReport {
-  const mode: VerifyMode = options?.mode ?? "exact";
+  const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const diagnostics: VerifyDiagnostic[] = [];
 
@@ -1573,7 +1711,23 @@ export function verifyOverlay(
     }
   }
 
-  for (const inv of overlay.spec.invariants ?? []) {
+  for (let invIdx = 0; invIdx < (overlay.spec.invariants ?? []).length; invIdx += 1) {
+    const inv = overlay.spec.invariants?.[invIdx];
+    if (inv === undefined) continue;
+    try {
+      validateOverlayInvariant(inv, invIdx, defaultSchema, undefined);
+    } catch (err) {
+      diagnostics.push({
+        severity: "error",
+        category: "integrity",
+        code: "INVALID_OVERLAY_INVARIANT",
+        object: `invariant:${invIdx}`,
+        message: err instanceof Error ? err.message : String(err),
+        remediationSql:
+          "-- Supply complete, non-empty enforcement identifiers in SemanticOverlay.invariants",
+      });
+      continue;
+    }
     if (inv.kind === "counterOnAnchor") {
       const anchorKey = resolveTableKey(inv.anchorTable, overlay);
       const sourceKey = resolveTableKey(inv.sourceTable, overlay);
@@ -1597,7 +1751,7 @@ export function verifyOverlay(
           remediationSql: `-- Verify sourceTable "${inv.sourceTable}" exists in catalog`,
         });
       }
-      if (inv.counterColumn.length > 0 && liveTables.has(anchorKey)) {
+      if (liveTables.has(anchorKey)) {
         const anchorCols = columnsByTable.get(anchorKey);
         if (anchorCols === undefined || !anchorCols.has(inv.counterColumn)) {
           diagnostics.push({
@@ -1610,34 +1764,28 @@ export function verifyOverlay(
           });
         }
       }
-      if (inv.constraintName.length > 0) {
-        checkInvariantConstraint(
-          inv.constraintName,
-          anchorKey,
-          [sourceKey],
-          constraintsByTable,
-          triggersByTable,
-          "Counter-on-anchor",
-          diagnostics,
-        );
-      }
-      if (inv.triggerName.length > 0) {
-        checkInvariantTrigger(inv.triggerName, sourceKey, triggersByTable, diagnostics);
-      }
-      if (inv.counterColumn.length > 0) {
-        for (const role of snapshot.runtimeRoles) {
-          const tblPriv = snapshot.privileges.tablePrivs[anchorKey]?.[role];
-          const colPriv = snapshot.privileges.columnPrivs[anchorKey]?.[role];
-          if (tblPriv?.["UPDATE"] === true || (colPriv?.UPDATE ?? []).includes(inv.counterColumn)) {
-            diagnostics.push({
-              severity: "error",
-              category: "security",
-              code: "COUNTER_COLUMN_MUTABLE",
-              object: `column:${anchorKey}.${inv.counterColumn}:${role}`,
-              message: `Counter-on-anchor column ${anchorKey}.${inv.counterColumn} is updatable by runtime role "${role}"`,
-              remediationSql: `REVOKE UPDATE (${quoteIdent(inv.counterColumn)}) ON TABLE ${qTableKey(anchorKey)} FROM ${quoteIdent(role)};`,
-            });
-          }
+      checkInvariantConstraint(
+        inv.constraintName,
+        anchorKey,
+        [sourceKey],
+        constraintsByTable,
+        triggersByTable,
+        "Counter-on-anchor",
+        diagnostics,
+      );
+      checkInvariantTrigger(inv.triggerName, sourceKey, triggersByTable, diagnostics);
+      for (const role of snapshot.runtimeRoles) {
+        const tblPriv = snapshot.privileges.tablePrivs[anchorKey]?.[role];
+        const colPriv = snapshot.privileges.columnPrivs[anchorKey]?.[role];
+        if (tblPriv?.["UPDATE"] === true || (colPriv?.UPDATE ?? []).includes(inv.counterColumn)) {
+          diagnostics.push({
+            severity: "error",
+            category: "security",
+            code: "COUNTER_COLUMN_MUTABLE",
+            object: `column:${anchorKey}.${inv.counterColumn}:${role}`,
+            message: `Counter-on-anchor column ${anchorKey}.${inv.counterColumn} is updatable by runtime role "${role}"`,
+            remediationSql: `REVOKE UPDATE (${quoteIdent(inv.counterColumn)}) ON TABLE ${qTableKey(anchorKey)} FROM ${quoteIdent(role)};`,
+          });
         }
       }
     } else if (inv.kind === "states") {
@@ -1651,7 +1799,7 @@ export function verifyOverlay(
           message: `State-machine invariant on "${inv.table}" references missing table ${tableKey}`,
           remediationSql: `-- Verify table "${inv.table}" exists in catalog`,
         });
-      } else if (inv.column.length > 0) {
+      } else {
         const stateCols = columnsByTable.get(tableKey);
         if (stateCols === undefined || !stateCols.has(inv.column)) {
           diagnostics.push({
@@ -1664,21 +1812,17 @@ export function verifyOverlay(
           });
         }
       }
-      if (inv.constraintName.length > 0) {
-        checkInvariantConstraint(
-          inv.constraintName,
-          tableKey,
-          [],
-          constraintsByTable,
-          triggersByTable,
-          "State-machine",
-          diagnostics,
-          { triggerName: inv.triggerName, functionsByName },
-        );
-      }
-      if (inv.triggerName.length > 0) {
-        checkInvariantTrigger(inv.triggerName, tableKey, triggersByTable, diagnostics);
-      }
+      checkInvariantConstraint(
+        inv.constraintName,
+        tableKey,
+        [],
+        constraintsByTable,
+        triggersByTable,
+        "State-machine",
+        diagnostics,
+        { triggerName: inv.triggerName, functionsByName },
+      );
+      checkInvariantTrigger(inv.triggerName, tableKey, triggersByTable, diagnostics);
     } else if (inv.kind === "setInvariant") {
       const tableKey = resolveTableKey(inv.table, overlay);
       if (!liveTables.has(tableKey)) {
@@ -1692,18 +1836,16 @@ export function verifyOverlay(
         });
       }
       for (const constraintName of inv.constraintNames) {
-        if (constraintName.length > 0) {
-          checkInvariantConstraint(
-            constraintName,
-            tableKey,
-            [],
-            constraintsByTable,
-            triggersByTable,
-            "Set-invariant",
-            diagnostics,
-            { triggerName: inv.triggerName, functionsByName },
-          );
-        }
+        checkInvariantConstraint(
+          constraintName,
+          tableKey,
+          [],
+          constraintsByTable,
+          triggersByTable,
+          "Set-invariant",
+          diagnostics,
+          { triggerName: inv.triggerName, functionsByName },
+        );
       }
       if (inv.triggerName.length > 0) {
         checkInvariantTrigger(
@@ -1714,6 +1856,8 @@ export function verifyOverlay(
           inv.deferred,
         );
       }
+    } else if (inv.kind === "footprint") {
+      // Footprint invariants are enforced by the Transition compiler (not catalog DDL).
     }
   }
 

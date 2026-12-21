@@ -444,7 +444,16 @@ function assertStrictJsonValue(
             `Non-plain JSON object (${ctorName}) is forbidden for ${label}; serialize explicitly before storing in jsonb/receipts`,
           );
         }
-        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        const record = value as Record<string, unknown>;
+        for (const k of Object.keys(record)) {
+          const desc = Object.getOwnPropertyDescriptor(record, k);
+          if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+            throw new PgCanonInvariantError(
+              code,
+              `Accessor property "${k}" is forbidden in JSON for ${label}; materialize plain data values before storing in jsonb/receipts`,
+            );
+          }
+          const v = record[k];
           if (v === undefined) {
             throw new PgCanonInvariantError(
               code,

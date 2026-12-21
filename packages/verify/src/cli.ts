@@ -134,7 +134,7 @@ Options:
   --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
   --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
   --allow-member <r1,r2>    Non-runtime admin roles allowed to hold memberships in tracked owner roles (e.g. managed-host admin role)
-  --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)
+  --ignore-owners           Ignore schema/table/view/function/extension owner differences (e.g. managed DB vs local Docker; OID-10 bootstrap superuser extension owners already match across clusters)
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
   --system-tables           Explicitly require kernel system tables (system_access_log & command_receipts) in runtime contract checks
   --no-system-tables        Explicitly disable kernel system-table contract checks (for --no-system-tables bootstrap profiles)
@@ -719,6 +719,11 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     }
 
     const explicitSystemTables = values["system-tables"];
+    if (explicitSystemTables !== undefined && !values["runtime-contract"]) {
+      throw new Error(
+        "Contradictory flags: --system-tables / --no-system-tables cannot be combined with --no-runtime-contract.",
+      );
+    }
     const hasCustomContractFlags =
       values["table-schema"] !== undefined ||
       explicitSystemTables !== undefined ||
@@ -727,6 +732,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       !values["migrator-bypass-rls"] ||
       values["allow-runtime-temp"] ||
       allowedRoleMembers !== undefined;
+    const contractWhen = explicitSystemTables === true ? ("always" as const) : ("auto" as const);
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
@@ -734,7 +740,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       checkRuntimeContract: values["runtime-contract"]
         ? hasCustomContractFlags
           ? {
-              when: "auto" as const,
+              when: contractWhen,
               ...(values["table-schema"] !== undefined
                 ? { tableSchema: values["table-schema"] }
                 : {}),

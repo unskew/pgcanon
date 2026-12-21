@@ -669,17 +669,63 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           try {
             client.release(shouldDestroy);
           } catch (releaseErr) {
+            // In pg-pool, `this.emit('release', err, client)` fires AFTER the one-shot
+            // release guard flips to true and BEFORE `_remove(client)` / `_idle.push(...)`.
+            // If an application `'release'` listener throws synchronously, pg-pool strands
+            // the client in `_clients` forever (permanently consuming pool capacity and
+            // blocking `pool.end()`). Always dispose the abandoned client and reclaim its
+            // slot immediately, while preserving the caller's established transaction result.
+            const raw = client as unknown as {
+              readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
+              readonly end?: (cb?: () => void) => unknown;
+            };
+            const poolInternal = pool as unknown as {
+              readonly _clients?: readonly unknown[];
+              readonly _remove?: (c: unknown, cb?: () => void) => void;
+              readonly _pulseQueue?: () => void;
+            };
             if (shouldDestroy) {
-              // If an application pool `'release'` listener threw before pg-pool could
-              // remove/destroy a poisoned client, abort the raw socket directly so the
-              // tainted session cannot linger.
-              const raw = client as unknown as {
-                readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
-              };
+              try {
+                raw.connection?.stream?.destroy?.();
+              } catch {
+                // Best-effort immediate abort for tainted sessions.
+              }
+            }
+            let reclaimedViaPool = false;
+            if (
+              typeof poolInternal._remove === "function" &&
+              Array.isArray(poolInternal._clients) &&
+              poolInternal._clients.includes(client)
+            ) {
+              reclaimedViaPool = true;
+              try {
+                poolInternal._remove(client, () => {
+                  try {
+                    poolInternal._pulseQueue?.();
+                  } catch {
+                    // Best-effort waiter wakeup.
+                  }
+                });
+                // `_remove` removes `client` from `_clients` synchronously before `client.end()`,
+                // so pulsing immediately lets queued checkouts allocate a replacement right away.
+                poolInternal._pulseQueue?.();
+              } catch {
+                reclaimedViaPool = false;
+              }
+            }
+            if (!reclaimedViaPool) {
               try {
                 raw.connection?.stream?.destroy?.();
               } catch {
                 // Best-effort abort.
+              }
+              try {
+                const endResult = raw.end?.();
+                if (endResult instanceof Promise) {
+                  void endResult.catch(() => {});
+                }
+              } catch {
+                // Best-effort close.
               }
             }
             throw releaseErr;
@@ -762,10 +808,22 @@ export function safeReleaseConnection(
   try {
     conn.release(destroy);
   } catch (releaseError) {
+    if (onReleaseError !== undefined) {
+      try {
+        onReleaseError(releaseError);
+      } catch {
+        // Never allow cleanup diagnostic callbacks to mask an established outcome.
+      }
+      return;
+    }
     try {
-      onReleaseError?.(releaseError);
+      const detail = releaseError instanceof Error ? releaseError.message : String(releaseError);
+      process.emitWarning(
+        `Connection release failed after transaction completion (connection was disposed to preserve pool health): ${detail}`,
+        { code: "PGCANON_RELEASE_ERROR" },
+      );
     } catch {
-      // Never allow cleanup diagnostic callbacks to mask an established outcome.
+      // Never allow cleanup diagnostics to mask an established outcome.
     }
   }
 }

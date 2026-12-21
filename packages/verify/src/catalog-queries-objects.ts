@@ -417,7 +417,7 @@ export async function introspectSchemaObjects(
     [runtimeRoles],
   );
 
-  // 4. Columns
+  // 4. Columns (includes domain chain & owned identity sequence metadata)
   const colsRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -429,6 +429,10 @@ export async function introspectSchemaObjects(
     readonly attidentity: string;
     readonly default_expr: string | null;
     readonly collation_name: string | null;
+    readonly is_domain: string | null;
+    readonly is_direct_domain: string | null;
+    readonly domain_has_default: string | null;
+    readonly domain_has_constraints: string | null;
     readonly seq_type: string | null;
     readonly seq_start: string | null;
     readonly seq_increment: string | null;
@@ -451,6 +455,10 @@ export async function introspectSchemaObjects(
               WHEN a.attcollation = 0 THEN NULL
               ELSE pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(coll.collname)
             END AS collation_name,
+            dom.is_domain,
+            dom.is_direct_domain,
+            dom.domain_has_default,
+            dom.domain_has_constraints,
             idseq.seq_type,
             idseq.seq_start,
             idseq.seq_increment,
@@ -465,6 +473,50 @@ export async function introspectSchemaObjects(
        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
        LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
+       LEFT JOIN LATERAL (
+         WITH RECURSIVE dom_chain(typid, depth, is_elem) AS (
+           SELECT a.atttypid, 0, false
+           UNION ALL
+           SELECT CASE
+                    WHEN t.typtype = 'd' THEN t.typbasetype
+                    WHEN t.typelem <> 0
+                     AND t.typsubscript = 'pg_catalog.array_subscript_handler'::regproc
+                      THEN t.typelem
+                    ELSE 0::oid
+                  END,
+                  dc.depth + 1,
+                  dc.is_elem OR (t.typtype <> 'd' AND t.typelem <> 0)
+             FROM dom_chain dc
+             JOIN pg_catalog.pg_type t ON t.oid = dc.typid
+            WHERE dc.depth < 32
+              AND (
+                t.typtype = 'd'
+                OR (
+                  t.typelem <> 0
+                  AND t.typsubscript = 'pg_catalog.array_subscript_handler'::regproc
+                )
+              )
+         )
+         SELECT COALESCE(bool_or(t.typtype = 'd'), false)::text AS is_domain,
+                COALESCE(bool_or(t.typtype = 'd' AND NOT dc.is_elem), false)::text AS is_direct_domain,
+                COALESCE(bool_or(t.typtype = 'd' AND t.typdefault IS NOT NULL), false)::text AS domain_has_default,
+                COALESCE(
+                  bool_or(
+                    t.typtype = 'd'
+                    AND (
+                      t.typnotnull
+                      OR EXISTS (
+                        SELECT 1
+                          FROM pg_catalog.pg_constraint dc_con
+                         WHERE dc_con.contypid = t.oid
+                      )
+                    )
+                  ),
+                  false
+                )::text AS domain_has_constraints
+           FROM dom_chain dc
+           JOIN pg_catalog.pg_type t ON t.oid = dc.typid
+       ) dom ON true
        LEFT JOIN LATERAL (
          SELECT pg_catalog.format_type(seq.seqtypid, NULL) AS seq_type,
                 seq.seqstart::text AS seq_start,
@@ -539,7 +591,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, p.polname`,
   );
 
-  // 6. Constraints (PG 18 conenforced + contype = 'n' included)
+  // 6. Constraints (PG 18 conenforced + contype = 'n' + conparentid lineage included)
   const constraintsRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -556,6 +608,9 @@ export async function introspectSchemaObjects(
     readonly ref_cols: string | null;
     readonly condef: string;
     readonly conislocal: string;
+    readonly parent_schema: string | null;
+    readonly parent_table: string | null;
+    readonly parent_name: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -579,12 +634,18 @@ export async function introspectSchemaObjects(
                 JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
             ) AS ref_cols,
             pg_catalog.pg_get_constraintdef(con.oid) AS condef,
-            con.conislocal::text AS conislocal
+            con.conislocal::text AS conislocal,
+            pn.nspname AS parent_schema,
+            pc.relname AS parent_table,
+            pcon.conname AS parent_name
        FROM pg_catalog.pg_constraint con
        JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
        LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+       LEFT JOIN pg_catalog.pg_constraint pcon ON pcon.oid = con.conparentid AND con.conparentid <> 0
+       LEFT JOIN pg_catalog.pg_class pc ON pc.oid = pcon.conrelid
+       LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
@@ -777,6 +838,11 @@ export async function introspectSchemaObjects(
     readonly constraint_schema: string;
     readonly constraint_table: string;
     readonly constraint_name: string;
+    readonly parent_constraint_schema: string | null;
+    readonly parent_constraint_table: string | null;
+    readonly parent_constraint_name: string | null;
+    readonly ref_schema: string | null;
+    readonly ref_table: string | null;
     readonly tgenabled: string;
     readonly tgtype: string;
     readonly tgdeferrable: string;
@@ -788,6 +854,11 @@ export async function introspectSchemaObjects(
             cn.nspname AS constraint_schema,
             cc.relname AS constraint_table,
             con.conname AS constraint_name,
+            pn.nspname AS parent_constraint_schema,
+            pc.relname AS parent_constraint_table,
+            pcon.conname AS parent_constraint_name,
+            rn.nspname AS ref_schema,
+            rc.relname AS ref_table,
             t.tgenabled::text AS tgenabled,
             t.tgtype::int4::text AS tgtype,
             t.tgdeferrable::text AS tgdeferrable,
@@ -799,6 +870,11 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_constraint con ON con.oid = t.tgconstraint
        JOIN pg_catalog.pg_class cc ON cc.oid = con.conrelid
        JOIN pg_catalog.pg_namespace cn ON cn.oid = cc.relnamespace
+       LEFT JOIN pg_catalog.pg_constraint pcon ON pcon.oid = con.conparentid AND con.conparentid <> 0
+       LEFT JOIN pg_catalog.pg_class pc ON pc.oid = pcon.conrelid
+       LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
+       LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
+       LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
        JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
        JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
       WHERE (${userNs} OR ${userSchemaPredicate("cn")})
@@ -817,12 +893,14 @@ export async function introspectSchemaObjects(
     readonly extversion: string;
     readonly extschema: string;
     readonly owner: string;
+    readonly owner_is_bootstrap_superuser: string;
     readonly members: string | null;
   }>(
     `SELECT e.extname,
             e.extversion,
             n.nspname AS extschema,
             r.rolname AS owner,
+            (e.extowner = 10)::text AS owner_is_bootstrap_superuser,
             (
               SELECT pg_catalog.array_agg(
                 id.type || ':' || id.identity
@@ -927,6 +1005,10 @@ export async function introspectSchemaObjects(
       defaultExpr: c.default_expr,
       generatedKind: mapGeneratedKind(c.attgenerated),
       identity: mapIdentityKind(c.attidentity),
+      isDomain: parsePgBool(c.is_domain ?? false),
+      isDirectDomain: parsePgBool(c.is_direct_domain ?? false),
+      domainHasDefault: parsePgBool(c.domain_has_default ?? false),
+      domainHasConstraints: parsePgBool(c.domain_has_constraints ?? false),
       identitySequence:
         c.seq_type !== null &&
         c.seq_start !== null &&
@@ -975,6 +1057,9 @@ export async function introspectSchemaObjects(
       refColumns: parsePgTextArray(c.ref_cols),
       definition: c.condef,
       isLocal: parsePgBool(c.conislocal),
+      parentSchema: c.parent_schema,
+      parentTable: c.parent_table,
+      parentName: c.parent_name,
     })),
     indexes: indexesRes.rows.map((i) => ({
       schema: i.nspname,
@@ -1020,6 +1105,11 @@ export async function introspectSchemaObjects(
         constraintSchema: t.constraint_schema,
         constraintTable: t.constraint_table,
         constraintName: t.constraint_name,
+        parentConstraintSchema: t.parent_constraint_schema,
+        parentConstraintTable: t.parent_constraint_table,
+        parentConstraintName: t.parent_constraint_name,
+        refSchema: t.ref_schema,
+        refTable: t.ref_table,
         enabled: t.tgenabled,
         timing: decoded.timing,
         level: decoded.level,
@@ -1048,6 +1138,7 @@ export async function introspectSchemaObjects(
       version: e.extversion,
       schema: e.extschema,
       owner: e.owner,
+      ownerIsBootstrapSuperuser: parsePgBool(e.owner_is_bootstrap_superuser),
       members: parsePgTextArray(e.members),
     })),
   };
