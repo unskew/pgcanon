@@ -523,6 +523,7 @@ function comparePartitions(
   refSnap: CatalogSnapshot,
   isIgnored: (schema: string, name: string) => boolean,
   extraSeverity: VerifySeverity,
+  ignoreOwners: boolean,
   out: VerifyDiagnostic[],
 ): {
   readonly matched: readonly string[];
@@ -557,6 +558,22 @@ function comparePartitions(
       continue;
     }
     matched.push(pKey);
+
+    if (
+      !ignoreOwners &&
+      live.owner !== undefined &&
+      ref.owner !== undefined &&
+      live.owner !== ref.owner
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "PARTITION_OWNER_DRIFT",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} owner drifted (live="${live.owner}", reference="${ref.owner}")`,
+        remediationSql: `ALTER TABLE ${qt} OWNER TO ${quoteIdent(ref.owner)};`,
+      });
+    }
 
     if (live.parentSchema !== ref.parentSchema || live.parentName !== ref.parentName) {
       out.push({
@@ -2668,7 +2685,7 @@ export function diffCatalogSnapshots(
     matched: matchedPartitions,
     liveMap: livePartitions,
     refMap: refPartitions,
-  } = comparePartitions(live, reference, isIgnored, extraSeverity, diagnostics);
+  } = comparePartitions(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
   const { matchedViews, matchedMatviews, liveViews, refViews, liveMvs, refMvs } =
     compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);

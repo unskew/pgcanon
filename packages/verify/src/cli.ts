@@ -7,7 +7,7 @@
  * config, runtime, or legacy-command redirect error).
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -272,6 +272,7 @@ async function emitOutput(
   io: ResolvedCliIo,
   content: string,
   outFile: string | undefined,
+  fileMode?: number,
 ): Promise<void> {
   if (outFile === undefined) {
     io.stdout(content);
@@ -279,7 +280,13 @@ async function emitOutput(
   }
   const absPath = resolve(io.cwd, outFile);
   await mkdir(dirname(absPath), { recursive: true });
-  await writeFile(absPath, content, "utf8");
+  await writeFile(absPath, content, {
+    encoding: "utf8",
+    ...(fileMode !== undefined ? { mode: fileMode } : {}),
+  });
+  if (fileMode !== undefined) {
+    await chmod(absPath, fileMode).catch(() => {});
+  }
 }
 
 function requireDatabaseUrl(
@@ -481,7 +488,7 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
       ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
     })}`;
   }
-  await emitOutput(io, sql, values.out);
+  await emitOutput(io, sql, values.out, shouldEmbedPasswords ? 0o600 : undefined);
   return EXIT_OK;
 }
 
@@ -601,8 +608,22 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   }
   const migratorPassword = io.env["PGCANON_MIGRATOR_PASSWORD"];
 
+  if (values.overlay !== undefined && values.overlay.trim() === "") {
+    throw new Error("Invalid empty --overlay path; pass a valid module path or omit --overlay.");
+  }
+  if (values["overlay-export"] !== undefined && values.overlay === undefined) {
+    throw new Error("--overlay-export requires --overlay <path>.");
+  }
+  if (values["overlay-export"] !== undefined && values["overlay-export"].trim() === "") {
+    throw new Error("Invalid empty --overlay-export name.");
+  }
+  if (normalizedRefUrl !== undefined && liveUrl.trim() === normalizedRefUrl.trim()) {
+    throw new Error(
+      "Refusing to diff identical --url and --ref-url targets; point --ref-url at a separate freshly migrated reference database.",
+    );
+  }
   const overlay =
-    values.overlay !== undefined && values.overlay.trim() !== ""
+    values.overlay !== undefined
       ? await loadOverlayFromModule(io.cwd, values.overlay, values["overlay-export"])
       : undefined;
 
@@ -659,6 +680,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       checkRuntimeContract: values["runtime-contract"]
         ? hasCustomContractFlags
           ? {
+              when: "auto" as const,
               ...(values["table-schema"] !== undefined
                 ? { tableSchema: values["table-schema"] }
                 : {}),

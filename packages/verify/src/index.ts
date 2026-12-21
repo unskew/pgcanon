@@ -121,5 +121,6 @@ export type {
   ReferenceSource,
   VerifyAgainstReferenceOptions,
   VerifyAgainstReferenceReport,
+  VerifyRuntimeContractOption,
 } from "./verify-reference.js";
 export { loadSqlMigrationsFromDir, verifyAgainstReference } from "./verify-reference.js";

@@ -128,13 +128,130 @@ function assertCanonicalHelperSchema(schema: string | undefined, label: string):
 const LOWER_UNQUOTED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const UNQUOTED_KERNEL_SCHEMAS = new Set(["public", "app"]);
 const DEFAULT_ENTRY_COLUMNS = new Set(["id", "tenant_id", "user_id", "role"]);
+/** PostgreSQL 18 reserved / type-function reserved keywords that must be double-quoted as identifiers. */
+const PG_RESERVED_KEYWORDS = new Set([
+  "all",
+  "analyse",
+  "analyze",
+  "and",
+  "any",
+  "array",
+  "as",
+  "asc",
+  "asymmetric",
+  "authorization",
+  "binary",
+  "both",
+  "case",
+  "cast",
+  "check",
+  "collate",
+  "collation",
+  "column",
+  "concurrently",
+  "constraint",
+  "create",
+  "cross",
+  "current_catalog",
+  "current_date",
+  "current_role",
+  "current_schema",
+  "current_time",
+  "current_timestamp",
+  "current_user",
+  "default",
+  "deferrable",
+  "desc",
+  "distinct",
+  "do",
+  "else",
+  "end",
+  "except",
+  "false",
+  "fetch",
+  "for",
+  "foreign",
+  "freeze",
+  "from",
+  "full",
+  "grant",
+  "group",
+  "having",
+  "ilike",
+  "in",
+  "initially",
+  "inner",
+  "intersect",
+  "into",
+  "is",
+  "isnull",
+  "join",
+  "lateral",
+  "leading",
+  "left",
+  "like",
+  "limit",
+  "localtime",
+  "localtimestamp",
+  "natural",
+  "not",
+  "notnull",
+  "null",
+  "offset",
+  "on",
+  "only",
+  "or",
+  "order",
+  "outer",
+  "overlaps",
+  "placing",
+  "primary",
+  "references",
+  "returning",
+  "right",
+  "select",
+  "session_user",
+  "similar",
+  "some",
+  "symmetric",
+  "system_user",
+  "table",
+  "tablesample",
+  "then",
+  "to",
+  "trailing",
+  "true",
+  "union",
+  "unique",
+  "user",
+  "using",
+  "variadic",
+  "verbose",
+  "when",
+  "where",
+  "window",
+  "with",
+]);
 
 function sqlSchemaIdent(ident: string): string {
   return UNQUOTED_KERNEL_SCHEMAS.has(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
 }
 
 function sqlIdent(ident: string): string {
-  return LOWER_UNQUOTED_IDENT_RE.test(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
+  return LOWER_UNQUOTED_IDENT_RE.test(ident) && !PG_RESERVED_KEYWORDS.has(ident)
+    ? ident
+    : `"${ident.replaceAll('"', '""')}"`;
+}
+
+function sqlTableIdent(ident: string): string {
+  return sqlIdent(ident);
+}
+
+function sqlQualifiedTable(fq: string): string {
+  const dot = fq.indexOf(".");
+  const schema = fq.slice(0, dot);
+  const table = fq.slice(dot + 1);
+  return `${sqlSchemaIdent(schema)}.${sqlTableIdent(table)}`;
 }
 
 function sqlEntryColIdent(ident: string): string {
@@ -237,7 +354,7 @@ function createPolicyIfNotExistsSql(
     "DO $$",
     "BEGIN",
     `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = ${sqlLit(schema)} AND tablename = ${sqlLit(table)} AND policyname = ${sqlLit(name)}) THEN`,
-    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlSchemaIdent(schema)}.${sqlIdent(table)} ${policyBody};`,
+    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlSchemaIdent(schema)}.${sqlTableIdent(table)} ${policyBody};`,
     "  END IF;",
     "END",
     "$$;",
@@ -314,6 +431,11 @@ function seedSecretIfMissingSql(s: string, table: string, owner: string): string
     `ALTER TABLE ${s}.${table} OWNER TO ${owner};`,
     `SET ROLE ${owner};`,
     `REVOKE ALL ON TABLE ${s}.${table} FROM PUBLIC;`,
+    // Defense in depth: non-forced RLS with zero policies lets the owning role and
+    // its SECURITY DEFINER helpers read/rotate secrets normally while denying all
+    // rows to non-owner roles including pg_read_all_data / pg_write_all_data holders.
+    `ALTER TABLE ${s}.${table} ENABLE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${s}.${table} NO FORCE ROW LEVEL SECURITY;`,
     `INSERT INTO ${s}.${table} (id, secret) VALUES (1, ${randomSecretExpr()}) ON CONFLICT (id) DO NOTHING;`,
     "RESET ROLE;",
     "SET ROLE migrator;",
@@ -1123,13 +1245,14 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
 
 function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
   const qts = sqlSchemaIdent(ts);
+  const qTenantsTable = tenantsTable !== undefined ? sqlQualifiedTable(tenantsTable) : undefined;
   const tenantFk =
-    tenantsTable !== undefined
-      ? `\n    CONSTRAINT system_access_log_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
+    qTenantsTable !== undefined
+      ? `\n    CONSTRAINT system_access_log_tenant_fk REFERENCES ${qTenantsTable} (id) ON DELETE RESTRICT,`
       : ",";
   const receiptFk =
-    tenantsTable !== undefined
-      ? `\n    CONSTRAINT command_receipts_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
+    qTenantsTable !== undefined
+      ? `\n    CONSTRAINT command_receipts_tenant_fk REFERENCES ${qTenantsTable} (id) ON DELETE RESTRICT,`
       : ",";
 
   return [
@@ -1483,18 +1606,20 @@ function emitEntryFunctionsSql(
   tenantsTable?: string,
   actorsTable?: string,
 ): string {
+  const qActorsTable = actorsTable !== undefined ? sqlQualifiedTable(actorsTable) : undefined;
   const actorExistsCheck =
-    actorsTable !== undefined
+    qActorsTable !== undefined
       ? [
-          `  IF NOT EXISTS (SELECT 1 FROM ${actorsTable} a WHERE a.id = p_actor_id) THEN`,
+          `  IF NOT EXISTS (SELECT 1 FROM ${qActorsTable} a WHERE a.id = p_actor_id) THEN`,
           "    RAISE EXCEPTION 'Actor not found' USING ERRCODE = 'P0002';",
           "  END IF;",
         ].join("\n")
       : "";
 
+  const qTenantsTable = tenantsTable !== undefined ? sqlQualifiedTable(tenantsTable) : undefined;
   const tenantExistsCheck =
-    tenantsTable !== undefined
-      ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${tenantsTable} t WHERE t.id = p_tenant_id) THEN`
+    qTenantsTable !== undefined
+      ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${qTenantsTable} t WHERE t.id = p_tenant_id) THEN`
       : "  IF p_tenant_id IS NULL THEN";
 
   const qts = sqlSchemaIdent(ts);
@@ -1956,8 +2081,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
 
   if (tenantsTable !== undefined) {
     const [tSchema, tName] = splitQualified(tenantsTable);
+    const qTenants = sqlQualifiedTable(tenantsTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${tenantsTable} TO invariant_owner, audit_writer;`,
+      `GRANT SELECT ON TABLE ${qTenants} TO invariant_owner, audit_writer;`,
       createPolicyIfNotExistsSql(
         tSchema,
         tName,
@@ -1976,8 +2102,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
 
   if (actorsTable !== undefined) {
     const [aSchema, aName] = splitQualified(actorsTable);
+    const qActors = sqlQualifiedTable(actorsTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${actorsTable} TO invariant_owner;`,
+      `GRANT SELECT ON TABLE ${qActors} TO invariant_owner;`,
       createPolicyIfNotExistsSql(
         aSchema,
         aName,
@@ -1990,8 +2117,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
 
   if (usersTable !== undefined) {
     const [uSchema, uName] = splitQualified(usersTable);
+    const qUsers = sqlQualifiedTable(usersTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${usersTable} TO invariant_owner;`,
+      `GRANT SELECT ON TABLE ${qUsers} TO invariant_owner;`,
       createPolicyIfNotExistsSql(
         uSchema,
         uName,
@@ -2019,7 +2147,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  IF p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'User id must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
-          `  IF NOT EXISTS (SELECT 1 FROM ${usersTable} u WHERE u.${userIdColSql} = p_user_id) THEN`,
+          `  IF NOT EXISTS (SELECT 1 FROM ${qUsers} u WHERE u.${userIdColSql} = p_user_id) THEN`,
           "    RAISE EXCEPTION 'User not found' USING ERRCODE = 'P0002';",
           "  END IF;",
           `  PERFORM pg_catalog.pg_advisory_xact_lock_shared(${WEB_PIN_CLASS_ID}, pg_catalog.pg_backend_pid());`,
@@ -2046,8 +2174,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
 
   if (membersTable !== undefined) {
     const [mSchema, mName] = splitQualified(membersTable);
+    const qMembers = sqlQualifiedTable(membersTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${membersTable} TO invariant_owner;`,
+      `GRANT SELECT ON TABLE ${qMembers} TO invariant_owner;`,
       createPolicyIfNotExistsSql(
         mSchema,
         mName,
@@ -2083,7 +2212,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  END IF;",
           `  SELECT tm.${memberRoleColSql}`,
           "    INTO v_role",
-          `    FROM ${membersTable} tm`,
+          `    FROM ${qMembers} tm`,
           `   WHERE tm.${memberTenantColSql} = p_tenant_id`,
           `     AND tm.${memberUserColSql} = p_user_id;`,
           "  IF NOT FOUND THEN",
@@ -2184,13 +2313,117 @@ function safeSearchPath(rawConfig: string | null, schema: string): boolean {
   return true;
 }
 
-function isConstantBoolPolicyExpr(expr: string | null, expected: "true" | "false"): boolean {
-  if (expr === null) return false;
-  let s = expr.trim().toLowerCase();
+function stripOuterPolicyParens(raw: string): string {
+  let s = raw.trim();
   while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let inQuote = false;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (inQuote) {
+        if (ch === "'") {
+          if (s[i + 1] === "'") i += 1;
+          else inQuote = false;
+        }
+        continue;
+      }
+      if (ch === "'") inQuote = true;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsWhole || depth !== 0) break;
     s = s.slice(1, -1).trim();
   }
-  return s === expected;
+  return s;
+}
+
+function isConstantBoolPolicyExpr(expr: string | null, expected: "true" | "false"): boolean {
+  if (expr === null) return false;
+  return stripOuterPolicyParens(expr).toLowerCase() === expected;
+}
+
+function splitTopLevelLogical(expr: string): {
+  readonly hasTopLevelOr: boolean;
+  readonly conjuncts: readonly string[];
+} {
+  const conjuncts: string[] = [];
+  let hasTopLevelOr = false;
+  let depth = 0;
+  let inQuote = false;
+  let start = 0;
+  const isWordChar = (ch: string | undefined): boolean =>
+    ch !== undefined && /[a-z0-9_$]/i.test(ch);
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (inQuote) {
+      if (ch === "'") {
+        if (expr[i + 1] === "'") i += 1;
+        else inQuote = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inQuote = true;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      const slice = expr.slice(i);
+      if (/^OR\b/i.test(slice) && !isWordChar(expr[i - 1])) {
+        hasTopLevelOr = true;
+      } else if (/^AND\b/i.test(slice) && !isWordChar(expr[i - 1])) {
+        conjuncts.push(expr.slice(start, i).trim());
+        i += 2;
+        start = i + 1;
+      }
+    }
+  }
+  conjuncts.push(expr.slice(start).trim());
+  return { hasTopLevelOr, conjuncts };
+}
+
+function isBareProofCall(term: string, expectedProofFn: string): boolean {
+  const unwrapped = stripOuterPolicyParens(term);
+  const fnEsc = expectedProofFn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fnRe = new RegExp(
+    `^(?:SELECT\\s+)?(?:pg_catalog\\.)?${fnEsc}\\(\\s*\\)(?:\\s+AS\\s+[a-z_][a-z0-9_]*)?$`,
+    "i",
+  );
+  if (fnRe.test(unwrapped)) return true;
+  if (/^SELECT\s+/i.test(unwrapped)) {
+    return fnRe.test(stripOuterPolicyParens(unwrapped.slice("SELECT".length)));
+  }
+  return false;
+}
+
+function hasConjunctiveProofPredicate(expr: string | null, expectedProofFn: string): boolean {
+  if (expr === null) return false;
+  const unwrapped = stripOuterPolicyParens(expr);
+  if (unwrapped.toLowerCase() === "false") return true;
+  if (unwrapped.toLowerCase() === "true") return false;
+  // Support canonical `CASE ... WHEN ... THEN <branch> ELSE false END` (single WHEN, ELSE false)
+  const caseMatch = /^CASE\b[\s\S]*?\bWHEN\b[\s\S]*?\bTHEN\b([\s\S]+)\bELSE\s+false\s+END$/i.exec(
+    unwrapped,
+  );
+  if (caseMatch !== null && caseMatch[1] !== undefined) {
+    // Reject multiple WHEN branches that might bypass the proof in another branch.
+    const whenCount = (unwrapped.match(/\bWHEN\b/gi) ?? []).length;
+    if (whenCount === 1) {
+      return hasConjunctiveProofPredicate(caseMatch[1], expectedProofFn);
+    }
+    return false;
+  }
+  const { hasTopLevelOr, conjuncts } = splitTopLevelLogical(unwrapped);
+  if (hasTopLevelOr) return false;
+  return conjuncts.some((term) => isBareProofCall(term, expectedProofFn));
 }
 
 function isSoundSystemRestrictiveCeiling(
@@ -2215,14 +2448,16 @@ function isSoundSystemRestrictiveCeiling(
   if (pol.referencedFunctions.some((fn) => weakPinnedFns.has(fn))) return false;
   if (!pol.referencedFunctions.includes(expectedProofFn)) return false;
 
-  if (pol.cmd !== "a" && isConstantBoolPolicyExpr(pol.qual, "true")) return false;
-  if (
-    (pol.cmd === "*" || pol.cmd === "a" || pol.cmd === "w") &&
-    isConstantBoolPolicyExpr(pol.withCheck, "true")
-  ) {
-    return false;
+  if (pol.cmd === "a") {
+    return hasConjunctiveProofPredicate(pol.withCheck, expectedProofFn);
   }
-  return true;
+  if (pol.cmd === "r" || pol.cmd === "d") {
+    return hasConjunctiveProofPredicate(pol.qual, expectedProofFn);
+  }
+  return (
+    hasConjunctiveProofPredicate(pol.qual, expectedProofFn) &&
+    hasConjunctiveProofPredicate(pol.withCheck ?? pol.qual, expectedProofFn)
+  );
 }
 
 /**
@@ -2431,27 +2666,34 @@ export async function verifyKernelRuntimeContract(
         );
       }
 
+      // Runtime roles (app_web / app_worker) can NEVER be allowlisted, and allowlisting
+      // a managed admin role never exempts roles that inherit from it transitively.
+      const effectiveAllowedMembers = new Set(
+        [...allowedRoleMembers].filter((r) => r !== "app_web" && r !== "app_worker"),
+      );
       const secretOwnerMembersRes = await conn.query<{
         readonly member: string;
         readonly granted: string;
       }>(
-        `SELECT m.rolname AS member, g.rolname AS granted
-         FROM pg_catalog.pg_auth_members am
-         JOIN pg_catalog.pg_roles m ON m.oid = am.member
-         JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
-        WHERE g.rolname IN ('invariant_owner', 'audit_writer')
-        ORDER BY m.rolname, g.rolname`,
+        `SELECT r.rolname AS member, g.rolname AS granted
+         FROM pg_catalog.pg_roles r
+         JOIN pg_catalog.pg_roles g
+           ON g.rolname IN ('invariant_owner', 'audit_writer')
+        WHERE NOT r.rolsuper
+          AND r.rolname !~ '^pg_'
+          AND r.oid <> g.oid
+          AND (
+            pg_catalog.pg_has_role(r.oid, g.oid, 'USAGE')
+            OR pg_catalog.pg_has_role(r.oid, g.oid, 'SET')
+          )
+        ORDER BY r.rolname, g.rolname`,
       );
       for (const row of secretOwnerMembersRes.rows) {
-        if (
-          row.member === "app_web" ||
-          row.member === "app_worker" ||
-          !allowedRoleMembers.has(row.member)
-        ) {
+        if (!effectiveAllowedMembers.has(row.member)) {
           push(
             "KERNEL_SECRET_OWNER_MEMBERSHIP",
             `role_membership:${row.member}->${row.granted}`,
-            `Role "${row.member}" holds membership in secret-owner role "${row.granted}" (can read signing secrets and forge scope proofs)`,
+            `Role "${row.member}" holds direct or transitive membership in secret-owner role "${row.granted}" (can read signing secrets and forge scope proofs)`,
             `REVOKE ${sqlIdent(row.granted)} FROM ${sqlIdent(row.member)};`,
           );
         }
@@ -2490,15 +2732,20 @@ export async function verifyKernelRuntimeContract(
         );
       }
 
-      const existingTrackedNames = [...liveRoles.keys()];
       const secretsRes = await conn.query<{
         readonly relname: string;
         readonly owner: string;
+        readonly relrowsecurity: string;
+        readonly relforcerowsecurity: string;
+        readonly policy_count: string;
         readonly public_priv: string;
         readonly exposed_roles: string | null;
       }>(
         `SELECT c.relname,
               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
+              c.relrowsecurity::text AS relrowsecurity,
+              c.relforcerowsecurity::text AS relforcerowsecurity,
+              (SELECT count(*)::text FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid) AS policy_count,
               (
                 EXISTS (
                   SELECT 1
@@ -2524,45 +2771,25 @@ export async function verifyKernelRuntimeContract(
                 )
               )::text AS public_priv,
               (
-                SELECT pg_catalog.array_agg(DISTINCT rr ORDER BY rr)::text
-                  FROM (
-                    SELECT rr
-                      FROM unnest($3::text[]) AS rr
-                     WHERE rr <> pg_catalog.pg_get_userbyid(c.relowner)
-                       AND (
-                         pg_catalog.has_table_privilege(
-                           rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
-                         )
-                         OR pg_catalog.has_any_column_privilege(
-                           rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
-                         )
-                       )
-                    UNION
-                    SELECT pg_catalog.pg_get_userbyid(a.grantee) AS rr
-                      FROM pg_catalog.aclexplode(
-                        CASE WHEN pg_catalog.array_ndims(c.relacl) = 1 THEN c.relacl ELSE NULL::aclitem[] END
-                      ) a
-                     WHERE a.grantee <> 0
-                       AND a.grantee <> c.relowner
-                    UNION
-                    SELECT pg_catalog.pg_get_userbyid(ac.grantee) AS rr
-                      FROM pg_catalog.pg_attribute pa
-                      CROSS JOIN LATERAL pg_catalog.aclexplode(
-                        CASE WHEN pg_catalog.array_ndims(pa.attacl) = 1 THEN pa.attacl ELSE NULL::aclitem[] END
-                      ) ac
-                     WHERE pa.attrelid = c.oid
-                       AND pa.attnum > 0
-                       AND NOT pa.attisdropped
-                       AND pa.attacl IS NOT NULL
-                       AND ac.grantee <> 0
-                       AND ac.grantee <> c.relowner
-                  ) all_exposed
+                SELECT pg_catalog.array_agg(DISTINCT r.rolname ORDER BY r.rolname)::text
+                  FROM pg_catalog.pg_roles r
+                 WHERE NOT r.rolsuper
+                   AND r.rolname !~ '^pg_'
+                   AND r.oid <> c.relowner
+                   AND (
+                     pg_catalog.has_table_privilege(
+                       r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                     )
+                     OR pg_catalog.has_any_column_privilege(
+                       r.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
+                     )
+                   )
               ) AS exposed_roles
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1::text
           AND c.relname = ANY($2::text[])`,
-        [s, ["_scope_secret", "_system_audit_secret"], existingTrackedNames],
+        [s, ["_scope_secret", "_system_audit_secret"]],
       );
       const liveSecrets = new Map(secretsRes.rows.map((r) => [r.relname, r]));
       for (const [tbl, expectedOwner] of [
@@ -2579,13 +2806,26 @@ export async function verifyKernelRuntimeContract(
           );
         } else {
           const pubPriv = parsePgBool(row.public_priv);
-          const exposedRoles = parsePgTextArray(row.exposed_roles);
+          const rlsEnabled = parsePgBool(row.relrowsecurity);
+          const rlsForced = parsePgBool(row.relforcerowsecurity);
+          const policyCount = Number.parseInt(row.policy_count, 10);
+          const exposedRoles = parsePgTextArray(row.exposed_roles).filter(
+            (role) => !effectiveAllowedMembers.has(role),
+          );
           if (row.owner !== expectedOwner || pubPriv || exposedRoles.length > 0) {
             push(
               "KERNEL_SECRET_TABLE_EXPOSED",
               `table:${s}.${tbl}`,
               `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
               `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.map(sqlIdent).join(", ")}` : ""};`,
+            );
+          }
+          if (!rlsEnabled || rlsForced || policyCount !== 0) {
+            push(
+              "KERNEL_SECRET_TABLE_RLS",
+              `table:${s}.${tbl}`,
+              `Secret table ${s}.${tbl} must have non-forced RLS enabled with zero policies (rlsEnabled=${rlsEnabled}, rlsForced=${rlsForced}, policyCount=${policyCount}) so pg_read_all_data/pg_write_all_data holders see zero rows`,
+              `ALTER TABLE ${s}.${tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${s}.${tbl} NO FORCE ROW LEVEL SECURITY;`,
             );
           }
         }

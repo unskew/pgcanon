@@ -54,6 +54,14 @@ export type ReferenceSource =
       readonly connectRoles?: readonly string[] | undefined;
     };
 
+export type VerifyRuntimeContractOption =
+  | boolean
+  | "auto"
+  | (VerifyKernelContractOptions & {
+      /** `"always"` (default for options objects) or `"auto"` (run only when `app._scope_secret` exists). */
+      readonly when?: "always" | "auto" | undefined;
+    });
+
 export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   readonly overlay?: SemanticOverlay | undefined;
   readonly trackedRoles?: readonly string[] | undefined;
@@ -61,11 +69,12 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   /** Allows replaying migrations onto the same (or unverified) PG cluster as `live` (emits a security warning). */
   readonly allowSameCluster?: boolean | undefined;
   /**
-   * When `true` (or an options object), also verifies the live kernel bootstrap
-   * runtime contract (`verifyKernelRuntimeContract`). When `"auto"`, runs
-   * automatically if `app._scope_secret` exists in the live snapshot.
+   * When `true` (or an options object with `when !== "auto"`), verifies the live
+   * kernel bootstrap runtime contract (`verifyKernelRuntimeContract`). When `"auto"`
+   * (or an options object with `when: "auto"`), runs only if `app._scope_secret`
+   * exists in the live snapshot.
    */
-  readonly checkRuntimeContract?: boolean | "auto" | VerifyKernelContractOptions | undefined;
+  readonly checkRuntimeContract?: VerifyRuntimeContractOption | undefined;
   /**
    * Explicit opt-in permitting introspection on an already-open caller `PgConnection`
    * transaction with isolation weaker than `REPEATABLE READ` (default `false`).
@@ -509,17 +518,28 @@ export async function verifyAgainstReference(
   const refSnap =
     reference.kind === "driver"
       ? await (async () => {
+          if (liveDriverOrConn === reference.driver) {
+            throw new PgCanonInvariantError(
+              "PGCANON_SAME_DATABASE_REFERENCE",
+              "Refusing to diff a database driver/connection against itself; comparing a database to itself always reports zero drift.",
+              {
+                remediation:
+                  "Point --ref-url / reference.driver at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+              },
+            );
+          }
           await assertPg18Server(reference.driver);
           const [liveCluster, refCluster] = await Promise.all([
             readClusterIdentity(liveDriverOrConn),
             readClusterIdentity(reference.driver),
           ]);
-          if (compareClusters(liveCluster, refCluster) === "same") {
-            if (
-              liveCluster.dbName !== undefined &&
-              refCluster.dbName !== undefined &&
-              liveCluster.dbName === refCluster.dbName
-            ) {
+          const clusterCmp = compareClusters(liveCluster, refCluster);
+          const sameDbName =
+            liveCluster.dbName !== undefined &&
+            refCluster.dbName !== undefined &&
+            liveCluster.dbName === refCluster.dbName;
+          if (clusterCmp === "same") {
+            if (sameDbName) {
               throw new PgCanonInvariantError(
                 "PGCANON_SAME_DATABASE_REFERENCE",
                 `Refusing to diff database "${liveCluster.dbName}" against itself on the same PostgreSQL cluster; comparing a database to itself always reports zero drift.`,
@@ -530,6 +550,18 @@ export async function verifyAgainstReference(
               );
             }
             clusterWarning = "same";
+          } else if (clusterCmp === "unknown") {
+            if (sameDbName && !allowSameCluster) {
+              throw new PgCanonInvariantError(
+                "PGCANON_UNVERIFIED_CLUSTER_ISOLATION",
+                `Refusing to diff two connections targeting database name "${liveCluster.dbName}" while cluster isolation cannot be verified (they may resolve to the exact same database).`,
+                {
+                  remediation:
+                    "Grant pg_control_system() visibility or connect over distinguishable clusters; pass allowSameCluster: true (--allow-same-cluster) only when you have independently confirmed distinct clusters.",
+                },
+              );
+            }
+            clusterWarning = "unknown";
           }
           return introspectCatalogRaw(reference.driver, introspectOpts);
         })()
@@ -552,14 +584,25 @@ export async function verifyAgainstReference(
     ...new Set([...(options?.ignoreSchemas ?? []), ...(options?.overlay?.ignoreSchemas ?? [])]),
   ].filter((s) => s !== "app");
 
-  // Never allow CLI or overlay ignoreTables to silence catalog diffing on bootstrap secret tables,
-  // declared receipt tables, or kernel system tables (`command_receipts` / `system_access_log`).
+  // Build one unified protected-table set combining bootstrap secrets, caller-supplied
+  // protectedTables, explicitly declared overlay tables, receipt/system tables, and
+  // any descendant partitions so ignoreSchemas / ignoreTables can never hide them.
+  const normalizeIgnore = (raw: string): string =>
+    raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
   const hasBootstrapSecrets =
     liveSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret") ||
     refSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret");
-  const protectedTables = new Set<string>(BOOTSTRAP_SECRET_TABLES);
-  if (options?.overlay?.spec.receipts !== undefined) {
-    protectedTables.add(resolveReceiptStoreSpec(options.overlay.spec.receipts).table);
+  const protectedTables = new Set<string>([
+    ...BOOTSTRAP_SECRET_TABLES,
+    ...(options?.protectedTables ?? []).map(normalizeIgnore),
+  ]);
+  if (options?.overlay !== undefined) {
+    for (const tableKey of options.overlay.tables.keys()) {
+      protectedTables.add(tableKey);
+    }
+    if (options.overlay.spec.receipts !== undefined) {
+      protectedTables.add(resolveReceiptStoreSpec(options.overlay.spec.receipts).table);
+    }
   }
   if (hasBootstrapSecrets) {
     for (const tbl of [...refSnap.tables, ...liveSnap.tables]) {
@@ -568,8 +611,18 @@ export async function verifyAgainstReference(
       }
     }
   }
-  const normalizeIgnore = (raw: string): string =>
-    raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
+  let addedPartition = true;
+  while (addedPartition) {
+    addedPartition = false;
+    for (const part of [...refSnap.partitions, ...liveSnap.partitions]) {
+      const parentKey = `${part.parentSchema}.${part.parentName}`;
+      const partKey = `${part.schema}.${part.name}`;
+      if (protectedTables.has(parentKey) && !protectedTables.has(partKey)) {
+        protectedTables.add(partKey);
+        addedPartition = true;
+      }
+    }
+  }
   const mergedCatalogIgnoreTables = [
     ...new Set([
       ...(options?.ignoreTables ?? []).map(normalizeIgnore),
@@ -628,9 +681,11 @@ export async function verifyAgainstReference(
       code: "UNVERIFIED_CLUSTER_ISOLATION",
       object: "cluster:system_identifier",
       message:
-        "Reference migrations ran with allowSameCluster=true while cluster identity probes were unavailable; isolation between live and reference clusters was not verified",
+        reference.kind === "driver"
+          ? "Reference database cluster identity could not be verified against the live cluster (pg_control_system() unavailable); cluster-wide drift detection cannot be confirmed"
+          : "Reference migrations ran with allowSameCluster=true while cluster identity probes were unavailable; isolation between live and reference clusters was not verified",
       remediationSql:
-        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster or use --ref-url",
+        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster or verify pg_control_system() access",
     });
   }
 
@@ -651,13 +706,20 @@ export async function verifyAgainstReference(
     (t) => t.schema === "app" && t.name === "_scope_secret",
   );
   const contractOpt = options?.checkRuntimeContract;
+  const contractWhen =
+    typeof contractOpt === "object" && contractOpt !== null
+      ? (contractOpt.when ?? "always")
+      : contractOpt === "auto"
+        ? "auto"
+        : contractOpt === true
+          ? "always"
+          : "never";
   const shouldRunContract =
-    contractOpt === true ||
-    (typeof contractOpt === "object" && contractOpt !== null) ||
-    (contractOpt === "auto" && liveHasBootstrapSecrets);
+    contractWhen === "always" || (contractWhen === "auto" && liveHasBootstrapSecrets);
   if (shouldRunContract) {
     const explicitContract =
       typeof contractOpt === "object" && contractOpt !== null ? contractOpt : {};
+    const { when: _when, ...contractOpts } = explicitContract;
     // Derive tableSchema & includeSystemTables from the reference catalog when not explicitly
     // specified so managed-host `--table-schema app` or `--no-system-tables` profiles work cleanly
     // without failing open if a live table was dropped.
@@ -665,22 +727,27 @@ export async function verifyAgainstReference(
       (t) => t.name === "command_receipts" || t.name === "system_access_log",
     );
     const derivedTableSchema =
-      explicitContract.tableSchema ??
+      contractOpts.tableSchema ??
       refSystemTable?.schema ??
       (options?.overlay?.spec.receipts?.table?.includes(".")
         ? options.overlay.spec.receipts.table.split(".")[0]
         : undefined) ??
       "public";
     const derivedIncludeSystemTables =
-      explicitContract.includeSystemTables ?? refSystemTable !== undefined;
+      contractOpts.includeSystemTables ?? refSystemTable !== undefined;
     const contractAllowedMembers = [
-      ...new Set([...(explicitContract.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
+      ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
     ];
+    const effectiveAllowNonRepeatable =
+      contractOpts.allowNonRepeatableSnapshot ?? options?.allowNonRepeatableSnapshot;
     const contractReport = await verifyKernelRuntimeContract(liveDriverOrConn, {
-      ...explicitContract,
+      ...contractOpts,
       tableSchema: derivedTableSchema,
       includeSystemTables: derivedIncludeSystemTables,
       ...(contractAllowedMembers.length > 0 ? { allowedRoleMembers: contractAllowedMembers } : {}),
+      ...(effectiveAllowNonRepeatable !== undefined
+        ? { allowNonRepeatableSnapshot: effectiveAllowNonRepeatable }
+        : {}),
     });
     extraDiagnostics.push(...contractReport.diagnostics);
   }

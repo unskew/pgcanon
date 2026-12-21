@@ -217,14 +217,15 @@ export async function runIntrospectionOnConn(
   }>(
     `SELECT m.rolname AS member,
             r.rolname AS granted,
-            am.admin_option::text AS admin_option,
-            am.inherit_option::text AS inherit_option,
-            am.set_option::text AS set_option
+            pg_catalog.bool_or(am.admin_option)::text AS admin_option,
+            pg_catalog.bool_or(am.inherit_option)::text AS inherit_option,
+            pg_catalog.bool_or(am.set_option)::text AS set_option
        FROM pg_catalog.pg_auth_members am
        JOIN pg_catalog.pg_roles m ON m.oid = am.member
        JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
       WHERE m.rolname = ANY($1::text[])
          OR r.rolname = ANY($1::text[])
+      GROUP BY m.rolname, r.rolname
       ORDER BY m.rolname, r.rolname`,
     [existingTracked],
   );
