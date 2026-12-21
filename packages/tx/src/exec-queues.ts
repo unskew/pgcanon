@@ -38,6 +38,7 @@ import {
   type SemanticOverlay,
   safeReleaseConnection,
   type TableLifecycle,
+  validateCoalescingAttemptedRevCompatibility,
   validateQueueColumnRoleDisjointness,
 } from "@pgcanon/core";
 import {
@@ -281,6 +282,21 @@ function validateResolvedQueueRoles(
       "PGCANON_UNKNOWN_COLUMN",
       true,
     );
+  }
+  if (roles.revColumn !== undefined && roles.attemptedRevColumn !== undefined) {
+    const revDef = Object.hasOwn(columns, roles.revColumn) ? columns[roles.revColumn] : undefined;
+    const attemptedDef = Object.hasOwn(columns, roles.attemptedRevColumn)
+      ? columns[roles.attemptedRevColumn]
+      : undefined;
+    if (revDef !== undefined && attemptedDef !== undefined) {
+      validateCoalescingAttemptedRevCompatibility(
+        tableLabel,
+        roles.revColumn,
+        revDef.codec.pgType,
+        roles.attemptedRevColumn,
+        attemptedDef.codec.pgType,
+      );
+    }
   }
 }
 
@@ -975,19 +991,40 @@ export async function claimQueueBatch(
   const orderCols = (options.orderByColumns ?? [availCol, ...pkCols]).map((c) =>
     assertSqlIdentifier(c, "orderCol"),
   );
+  const onTrace = options.onTrace;
+  const onReleaseError = options.onReleaseError;
   if (options.selectColumns !== undefined && options.selectColumns.length === 0) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_OPTIONS",
       `claimQueueBatch("${tbl.name}") selectColumns must not be empty`,
     );
   }
-  const selectCols = options.selectColumns ?? Object.keys(tbl.columns);
-  if (selectCols.length === 0) {
+  const rawSelectCols =
+    options.selectColumns !== undefined ? [...options.selectColumns] : Object.keys(tbl.columns);
+  if (rawSelectCols.length === 0) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_OPTIONS",
       `claimQueueBatch("${tbl.name}") requires at least one selectable column`,
     );
   }
+  const resolvedSelectCols = Object.freeze(
+    rawSelectCols.map((c) => {
+      const colDef = Object.hasOwn(tbl.columns, c) ? tbl.columns[c] : undefined;
+      if (colDef === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_COLUMN",
+          `Unknown column "${tbl.name}.${c}"`,
+        );
+      }
+      const quoted = quoteDoubleIdent(assertSqlIdentifier(c, "retCol"));
+      return Object.freeze({
+        name: c,
+        quoted,
+        codec: colDef.codec,
+        isNullable: colDef.isNullable === true,
+      });
+    }),
+  );
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
@@ -1006,17 +1043,9 @@ export async function claimQueueBatch(
   const qPkCols = pkCols.map((c) => quoteDoubleIdent(c));
   const qOrderCols = orderCols.map((c) => quoteDoubleIdent(c));
 
-  const returningParts = selectCols.map((c) => {
-    const colDef = tbl.columns[c];
-    if (colDef === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNKNOWN_COLUMN",
-        `Unknown column "${tbl.name}.${c}"`,
-      );
-    }
-    const ident = quoteDoubleIdent(assertSqlIdentifier(c, "retCol"));
-    return `${colDef.codec.sqlExpr(`t.${ident}`)} AS ${quoteDoubleIdent(c)}`;
-  });
+  const returningParts = resolvedSelectCols.map(
+    (col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`,
+  );
 
   const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
@@ -1098,35 +1127,30 @@ export async function claimQueueBatch(
     sql,
     params.params,
     params.redactedParams,
-    options.onTrace,
+    onTrace,
     (res) =>
       res.rows.map((raw) => {
         const decoded: Record<string, unknown> = {};
-        for (const c of selectCols) {
-          const colDef = tbl.columns[c];
-          const v = raw[c];
-          if (v === null || v === undefined || colDef === undefined) {
-            if (
-              enforceDescriptorNullability &&
-              colDef !== undefined &&
-              colDef.isNullable !== true
-            ) {
+        for (const col of resolvedSelectCols) {
+          const v = raw[col.name];
+          if (v === null || v === undefined) {
+            if (enforceDescriptorNullability && !col.isNullable) {
               throw new PgCanonInvariantError(
                 "PGCANON_QUEUE_NULL_COLUMN",
-                `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
+                `Queue column "${tbl.schema}.${tbl.name}.${col.name}" returned SQL NULL but was not declared with nullableField(...)`,
                 {
-                  remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
+                  remediation: `Wrap "${col.name}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
                 },
               );
             }
-            decoded[c] = null;
+            decoded[col.name] = null;
           } else {
-            decoded[c] = colDef.codec.decode(v);
+            decoded[col.name] = col.codec.decode(v);
           }
         }
         return decoded;
       }),
-    options.onReleaseError,
+    onReleaseError,
   );
   return { items, metrics };
 }
@@ -1297,12 +1321,20 @@ export async function completeCoalescingItem(
     }
   }
 
+  const attemptedRevCol =
+    tbl.attemptedRevColumn !== undefined
+      ? assertSqlIdentifier(tbl.attemptedRevColumn, "attemptedRevCol")
+      : tbl.columns["attempted_rev"] !== undefined
+        ? "attempted_rev"
+        : undefined;
+
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
     leaseEpochColumn: leaseEpochCol,
     revColumn: revCol,
+    attemptedRevColumn: attemptedRevCol,
     updatedAtColumn: updatedAtCol,
   });
 

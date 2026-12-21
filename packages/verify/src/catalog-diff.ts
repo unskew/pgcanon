@@ -457,8 +457,12 @@ function compareTables(
       ref.replicaIdentity !== undefined &&
       live.replicaIdentity !== ref.replicaIdentity
     ) {
+      // PostgreSQL ignores `relreplident` on partitioned roots (`relkind = 'p'`) at
+      // runtime and applies each leaf partition's own setting; keep exact mode strict
+      // while treating partitioned-root drift as a warning in compatible mode.
+      const isPartitionedRoot = live.isPartitioned && ref.isPartitioned;
       out.push({
-        severity: "error",
+        severity: isPartitionedRoot ? extraSeverity : "error",
         category: "integrity",
         code: "REPLICA_IDENTITY_DRIFT",
         object: `table:${displayKey}`,
@@ -670,8 +674,9 @@ function comparePartitions(
       ref.replicaIdentity !== undefined &&
       live.replicaIdentity !== ref.replicaIdentity
     ) {
+      const isSubpartitionedNode = live.isPartitioned === true && ref.isPartitioned === true;
       out.push({
-        severity: "error",
+        severity: isSubpartitionedNode ? extraSeverity : "error",
         category: "integrity",
         code: "PARTITION_REPLICA_IDENTITY_DRIFT",
         object: `partition:${displayKey}`,
@@ -1144,11 +1149,50 @@ function isProvablyNullDefaultExpr(defaultExpr: string | null | undefined): bool
   return PROVABLY_NULL_DEFAULT_RE.test(normalized);
 }
 
+function formatColumnStorage(storage: "p" | "e" | "x" | "m"): string {
+  switch (storage) {
+    case "p":
+      return "PLAIN";
+    case "e":
+      return "EXTERNAL";
+    case "x":
+      return "EXTENDED";
+    case "m":
+      return "MAIN";
+  }
+}
+
+function formatColumnCompression(compression: "" | "p" | "l"): string {
+  switch (compression) {
+    case "":
+      return "DEFAULT";
+    case "p":
+      return "pglz";
+    case "l":
+      return "lz4";
+  }
+}
+
+/**
+ * Returns `true` when `liveStorage` supports at least the same TOAST/compression
+ * write capacity as `refStorage` (`PLAIN` < `MAIN`/`EXTERNAL` < `EXTENDED`).
+ */
+function isColumnStorageAtLeastAsPermissive(
+  liveStorage: "p" | "e" | "x" | "m",
+  refStorage: "p" | "e" | "x" | "m",
+): boolean {
+  if (liveStorage === refStorage) return true;
+  if (refStorage === "p") return true;
+  if (liveStorage === "x") return true;
+  return false;
+}
+
 function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
   if (col.identity !== "a" && col.identity !== "d") return false;
   const seq = col.identitySequence;
   if (seq === undefined || seq === null) return false;
   if (seq.persistence !== "p") return false;
+  if (seq.readable === false) return false;
   try {
     const start = BigInt(seq.start);
     const inc = BigInt(seq.increment);
@@ -1158,10 +1202,37 @@ function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
     if (seq.cycle) {
       return (max - min) / (inc > 0n ? inc : -inc) + 1n >= 1n;
     }
-    const remaining = inc > 0n ? (max - start) / inc + 1n : (start - min) / -inc + 1n;
-    const minCapacity =
-      normalizePgTypeForDefaultCheck(seq.dataType) === "smallint" ? 32_767n : 1_000_000n;
-    return remaining >= minCapacity;
+    // `smallint` identity sequences have at most 65,535 values total and are never
+    // considered high-capacity for uncoordinated expand-phase writes.
+    if (normalizePgTypeForDefaultCheck(seq.dataType) === "smallint") {
+      return false;
+    }
+    let remaining: bigint;
+    if (seq.lastValue !== undefined && seq.lastValue !== null) {
+      const last = BigInt(seq.lastValue);
+      if (seq.isCalled === false) {
+        remaining =
+          inc > 0n
+            ? last > max
+              ? 0n
+              : (max - last) / inc + 1n
+            : last < min
+              ? 0n
+              : (last - min) / -inc + 1n;
+      } else {
+        remaining =
+          inc > 0n
+            ? last >= max
+              ? 0n
+              : (max - last) / inc
+            : last <= min
+              ? 0n
+              : (last - min) / -inc;
+      }
+    } else {
+      remaining = inc > 0n ? (max - start) / inc + 1n : (start - min) / -inc + 1n;
+    }
+    return remaining >= 1_000_000n;
   } catch {
     return false;
   }
@@ -1193,6 +1264,28 @@ const FIXED_INDEX_COLUMN_BYTES: Readonly<Record<string, number>> = {
   box: 32,
 };
 
+const UNBOUNDED_PG_BUILTIN_NAMES = new Set<string>([
+  "text",
+  "bytea",
+  "json",
+  "jsonb",
+  "xml",
+  "varchar",
+  "character varying",
+  "character",
+  "bpchar",
+  "char",
+  "numeric",
+  "decimal",
+  "bit",
+  "bit varying",
+  "varbit",
+  "tsvector",
+  "tsquery",
+  "path",
+  "polygon",
+]);
+
 const MAX_PROVABLY_BOUNDED_INDEX_BYTES = 2000;
 
 function boundedColumnMaxBytes(
@@ -1200,6 +1293,42 @@ function boundedColumnMaxBytes(
   enumTypes: ReadonlySet<string>,
 ): number | undefined {
   if (col.isDomain === true) return undefined;
+  // Prefer catalog-authoritative `pg_type` metadata whenever present so user-defined
+  // type names (e.g. `public."Text"`) can NEVER collide with built-in PostgreSQL types.
+  if (col.typeKind !== undefined) {
+    if (col.typeKind === "e") return 4;
+    if (col.typeKind !== "b") return undefined;
+    if (col.typeSchema !== "pg_catalog") return undefined;
+    if (col.typeLen !== undefined && Number.isInteger(col.typeLen) && col.typeLen > 0) {
+      return col.typeLen;
+    }
+    if (col.typeName === "inet" || col.typeName === "cidr") return 24;
+    if (
+      (col.typeName === "varchar" || col.typeName === "bpchar") &&
+      col.typeMod !== undefined &&
+      col.typeMod > 4
+    ) {
+      const maxLen = col.typeMod - 4;
+      if (maxLen > 0 && maxLen <= 255) return maxLen * 4 + 4;
+      return undefined;
+    }
+    if (col.typeName === "numeric" && col.typeMod !== undefined && col.typeMod > 4) {
+      const precision = ((col.typeMod - 4) >> 16) & 0xffff;
+      if (precision > 0 && precision <= 100) return Math.ceil(precision / 2) + 8;
+      return undefined;
+    }
+    if (
+      (col.typeName === "bit" || col.typeName === "varbit") &&
+      col.typeMod !== undefined &&
+      col.typeMod > 0 &&
+      col.typeMod <= 2048
+    ) {
+      return Math.ceil(col.typeMod / 8) + 8;
+    }
+    return undefined;
+  }
+
+  // Fallback for synthetic unit-test snapshots lacking direct `pg_type` metadata.
   const norm = normalizePgTypeForDefaultCheck(col.pgType);
   if (norm.endsWith("[]")) return undefined;
   const fixed = FIXED_INDEX_COLUMN_BYTES[norm];
@@ -1223,9 +1352,10 @@ function boundedColumnMaxBytes(
     }
     return undefined;
   }
-  // User-defined PostgreSQL enums are stored on disk as fixed 4-byte OIDs.
-  const rawLower = col.pgType.trim().toLowerCase().replaceAll('"', "");
-  if (enumTypes.has(rawLower) || enumTypes.has(norm)) {
+  // Never match bare built-in type names against synthetic enum inventories, and
+  // match rendered `format_type` enum spellings case-sensitively with quotes intact.
+  const trimmed = col.pgType.trim();
+  if (!UNBOUNDED_PG_BUILTIN_NAMES.has(norm) && enumTypes.has(trimmed)) {
     return 4;
   }
   return undefined;
@@ -1445,6 +1575,31 @@ function compareColumns(
         object: `column:${colDisplay}`,
         message: `Column ${colDisplay} collation drifted (live=${JSON.stringify(l.collation)}, reference=${JSON.stringify(r.collation)})`,
         remediationSql: `-- Align collation on ${qt}.${qc} with reference migrations`,
+      });
+    }
+    if (l.storage !== undefined && r.storage !== undefined && l.storage !== r.storage) {
+      const relaxedOnly = isColumnStorageAtLeastAsPermissive(l.storage, r.storage);
+      out.push({
+        severity: relaxedOnly ? extraSeverity : "error",
+        category: "integrity",
+        code: "COLUMN_STORAGE_DRIFT",
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} TOAST storage drifted (live=${formatColumnStorage(l.storage)}, reference=${formatColumnStorage(r.storage)})`,
+        remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${qc} SET STORAGE ${formatColumnStorage(r.storage)};`,
+      });
+    }
+    if (
+      l.compression !== undefined &&
+      r.compression !== undefined &&
+      l.compression !== r.compression
+    ) {
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "COLUMN_COMPRESSION_DRIFT",
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} TOAST compression drifted (live=${formatColumnCompression(l.compression)}, reference=${formatColumnCompression(r.compression)})`,
+        remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${qc} SET COMPRESSION ${formatColumnCompression(r.compression)};`,
       });
     }
   }
@@ -1932,10 +2087,7 @@ function compareIndexes(
     if (!l.valid || !l.ready) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const refIdx = refMap.get(iKey);
-      const bounded =
-        refIdx === undefined
-          ? isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes)
-          : { safe: true };
+      const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
       const writeBreaking =
         l.unique ||
         refIdx?.unique === true ||
@@ -2647,6 +2799,27 @@ function compareExtraPartitionsOfMatchedRoots(
     return undefined;
   };
 
+  const refLeafReplicaIdentitiesByAncestor = new Map<string, Set<"d" | "n" | "f" | "i">>();
+  for (const [rpKey, rp] of refPartitions) {
+    if (rp.isForeign === true || rp.isPartitioned === true || rp.replicaIdentity === undefined) {
+      continue;
+    }
+    let curParentKey = tupleKey(rp.parentSchema, rp.parentName);
+    const seenAnc = new Set<string>([rpKey]);
+    while (!seenAnc.has(curParentKey)) {
+      seenAnc.add(curParentKey);
+      let set = refLeafReplicaIdentitiesByAncestor.get(curParentKey);
+      if (set === undefined) {
+        set = new Set();
+        refLeafReplicaIdentitiesByAncestor.set(curParentKey, set);
+      }
+      set.add(rp.replicaIdentity);
+      const parentRefPart = refPartitions.get(curParentKey);
+      if (parentRefPart === undefined) break;
+      curParentKey = tupleKey(parentRefPart.parentSchema, parentRefPart.parentName);
+    }
+  }
+
   for (const part of extraParts) {
     const pKey = tupleKey(part.schema, part.name);
     const parentKey = tupleKey(part.parentSchema, part.parentName);
@@ -2654,8 +2827,9 @@ function compareExtraPartitionsOfMatchedRoots(
     const qt = qTable(part.schema, part.name);
 
     // 0a. Live-only partitions descending from a matched durable (LOGGED) relation must
-    //     preserve permanent persistence and replica identity so routed writes remain durable
-    //     and logically replicable.
+    //     preserve permanent persistence, and extra leaf partitions must preserve a
+    //     valid REPLICA IDENTITY matching their reference sibling leaves (PostgreSQL
+    //     never propagates partitioned-root `relreplident` down to leaf partitions).
     if (part.isForeign !== true) {
       const matchedAncKey = findMatchedAncestorKey(part);
       const refAnc =
@@ -2679,19 +2853,58 @@ function compareExtraPartitionsOfMatchedRoots(
           });
         }
       }
-      if (
-        part.replicaIdentity !== undefined &&
-        refAnc?.replicaIdentity !== undefined &&
-        part.replicaIdentity !== refAnc.replicaIdentity
-      ) {
-        out.push({
-          severity: "error",
-          category: "integrity",
-          code: "PARTITION_REPLICA_IDENTITY_DRIFT",
-          object: `partition:${pDisplay}`,
-          message: `Extra partition ${pDisplay} REPLICA IDENTITY (${formatReplicaIdentityLabel(part.replicaIdentity)}) differs from matched ancestor (${formatReplicaIdentityLabel(refAnc.replicaIdentity)})`,
-          remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(refAnc.replicaIdentity)};`,
-        });
+      if (part.isPartitioned !== true && part.replicaIdentity !== undefined) {
+        const hasValidReplicaIdx = (idxsByRel.get(pKey) ?? []).some(
+          (idx) => idx.isReplicaIdentity === true && idx.valid && idx.ready,
+        );
+        const hasPk = (consByRel.get(pKey) ?? []).some((c) => c.type === "p");
+        const siblingModes =
+          matchedAncKey !== undefined
+            ? refLeafReplicaIdentitiesByAncestor.get(matchedAncKey)
+            : undefined;
+        if (part.replicaIdentity === "i" && !hasValidReplicaIdx) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+            object: `partition:${pDisplay}`,
+            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY USING INDEX but has no valid replica-identity index`,
+            remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY FULL;`,
+          });
+        } else if (siblingModes !== undefined && siblingModes.size > 0) {
+          if (!siblingModes.has(part.replicaIdentity)) {
+            const targetMode: "d" | "n" | "f" | "i" = siblingModes.has("f")
+              ? "f"
+              : ([...siblingModes][0] ?? "d");
+            const expectedDesc = [...siblingModes].map(formatReplicaIdentityLabel).join(" | ");
+            out.push({
+              severity: "error",
+              category: "integrity",
+              code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+              object: `partition:${pDisplay}`,
+              message: `Extra leaf partition ${pDisplay} REPLICA IDENTITY (${formatReplicaIdentityLabel(part.replicaIdentity)}) differs from reference sibling leaf partitions (${expectedDesc})`,
+              remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(targetMode)};`,
+            });
+          }
+        } else if (part.replicaIdentity === "n" && refAnc?.replicaIdentity !== "n") {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+            object: `partition:${pDisplay}`,
+            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY NOTHING while reference ancestor has no leaf partitions permitting NOTHING`,
+            remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${hasPk ? "DEFAULT" : "FULL"};`,
+          });
+        } else if (part.replicaIdentity === "d" && !hasPk && refAnc?.replicaIdentity === "f") {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+            object: `partition:${pDisplay}`,
+            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY DEFAULT without a PRIMARY KEY while reference ancestor specifies FULL`,
+            remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY FULL;`,
+          });
+        }
       }
     }
 
@@ -2828,6 +3041,35 @@ function compareExtraPartitionsOfMatchedRoots(
             object: `column:${colDisplay}`,
             message: `Extra partition ${pDisplay} column "${colName}" collation (${JSON.stringify(col.collation)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.collation)})`,
             remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} collation with parent`,
+          });
+        }
+        if (
+          col.storage !== undefined &&
+          pCol.storage !== undefined &&
+          col.storage !== pCol.storage
+        ) {
+          const relaxedOnly = isColumnStorageAtLeastAsPermissive(col.storage, pCol.storage);
+          out.push({
+            severity: relaxedOnly ? extraSeverity : "error",
+            category: "integrity",
+            code: "COLUMN_STORAGE_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" TOAST storage (${formatColumnStorage(col.storage)}) differs from parent ${parentDisplay} (${formatColumnStorage(pCol.storage)})`,
+            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} SET STORAGE ${formatColumnStorage(pCol.storage)};`,
+          });
+        }
+        if (
+          col.compression !== undefined &&
+          pCol.compression !== undefined &&
+          col.compression !== pCol.compression
+        ) {
+          out.push({
+            severity: extraSeverity,
+            category: "integrity",
+            code: "COLUMN_COMPRESSION_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" TOAST compression (${formatColumnCompression(col.compression)}) differs from parent ${parentDisplay} (${formatColumnCompression(pCol.compression)})`,
+            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} SET COMPRESSION ${formatColumnCompression(pCol.compression)};`,
           });
         }
       }
@@ -4818,7 +5060,7 @@ export function diffCatalogSnapshots(
   const matchedTriggerAndRuleOwners = new Set([...matchedRelations, ...matchedViews]);
 
   const liveColsByRel = new Map<string, Map<string, CatalogColumnInfo>>();
-  for (const c of live.columns) {
+  const registerLiveColumn = (c: CatalogColumnInfo): void => {
     const rk = tupleKey(c.schema, c.table);
     let map = liveColsByRel.get(rk);
     if (map === undefined) {
@@ -4826,12 +5068,26 @@ export function diffCatalogSnapshots(
       liveColsByRel.set(rk, map);
     }
     map.set(c.name, c);
+  };
+  for (const c of live.columns) {
+    registerLiveColumn(c);
   }
+  for (const mv of live.matviews ?? []) {
+    for (const c of mv.columns ?? []) {
+      registerLiveColumn(c);
+    }
+  }
+  // Exact PostgreSQL `format_type`-rendered enum names (case-sensitive, preserving
+  // quoting) used ONLY as a fallback for synthetic unit-test snapshots that omit
+  // catalog-authoritative `CatalogColumnInfo.typeKind`.
   const liveEnumTypes = new Set<string>();
   for (const e of live.enums ?? []) {
-    liveEnumTypes.add(`${e.schema.toLowerCase()}.${e.name.toLowerCase()}`);
+    liveEnumTypes.add(`${quoteIdent(e.schema)}.${quoteIdent(e.name)}`);
     if (e.schema === "public") {
-      liveEnumTypes.add(e.name.toLowerCase());
+      const qName = quoteIdent(e.name);
+      if (!UNBOUNDED_PG_BUILTIN_NAMES.has(qName.toLowerCase())) {
+        liveEnumTypes.add(qName);
+      }
     }
   }
 

@@ -19,6 +19,7 @@ import {
   type SemanticOverlaySpec,
   type VerifyDiagnostic,
   type VerifyMode,
+  validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
 } from "@pgcanon/core";
@@ -1581,6 +1582,30 @@ export function verifyOverlay(
             requireInteger: true,
           },
         );
+        if (resolvedQueueRoles.revColumn !== undefined) {
+          const revColInfo = tableCols?.get(resolvedQueueRoles.revColumn);
+          const attemptedColInfo = tableCols?.get(resolvedQueueRoles.attemptedRevColumn);
+          if (revColInfo !== undefined && attemptedColInfo !== undefined) {
+            try {
+              validateCoalescingAttemptedRevCompatibility(
+                key,
+                resolvedQueueRoles.revColumn,
+                revColInfo.pgType,
+                resolvedQueueRoles.attemptedRevColumn,
+                attemptedColInfo.pgType,
+              );
+            } catch (err) {
+              diagnostics.push({
+                severity: "error",
+                category: "integrity",
+                code: "INVALID_QUEUE_COLUMN",
+                object: `column:${key}.${resolvedQueueRoles.attemptedRevColumn}`,
+                message: err instanceof Error ? err.message : String(err),
+                remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(resolvedQueueRoles.attemptedRevColumn)} TYPE ${revColInfo.pgType};`,
+              });
+            }
+          }
+        }
       }
       if (resolvedQueueRoles.attemptsColumn !== undefined) {
         checkOverlayColumnExists(resolvedQueueRoles.attemptsColumn, "queue.attemptsColumn", {

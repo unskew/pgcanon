@@ -393,7 +393,7 @@ const numericCodec = registerCodec<PgNumeric, PgNumeric>({
   fromWire: (w) => assertFiniteNumeric(expectString(w, "PGCANON_WIRE_NUMERIC", "wire.PgNumeric")),
 });
 
-function assertStrictJsonValue(
+function materializeStrictJsonValue(
   value: unknown,
   code: string,
   label: string,
@@ -422,16 +422,31 @@ function assertStrictJsonValue(
       ancestors.add(value);
       try {
         if (Array.isArray(value)) {
-          for (let idx = 0; idx < value.length; idx += 1) {
-            if (!Object.hasOwn(value, idx)) {
+          if (Object.getPrototypeOf(value) !== Array.prototype) {
+            throw new PgCanonInvariantError(
+              code,
+              `Array subclass is forbidden for ${label}; materialize a plain array before storing in jsonb/receipts`,
+            );
+          }
+          const len = value.length;
+          const out: unknown[] = new Array<unknown>(len);
+          for (let idx = 0; idx < len; idx += 1) {
+            const desc = Object.getOwnPropertyDescriptor(value, idx);
+            if (desc === undefined) {
               throw new PgCanonInvariantError(
                 code,
                 `Sparse array hole at ${label}[${idx}] is not valid JSON`,
               );
             }
-            assertStrictJsonValue(value[idx], code, `${label}[${idx}]`, ancestors);
+            if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
+              throw new PgCanonInvariantError(
+                code,
+                `Accessor property at ${label}[${idx}] is forbidden in JSON; materialize plain data values before storing in jsonb/receipts`,
+              );
+            }
+            out[idx] = materializeStrictJsonValue(desc.value, code, `${label}[${idx}]`, ancestors);
           }
-          return value;
+          return out;
         }
         const proto: unknown = Object.getPrototypeOf(value);
         if (proto !== Object.prototype && proto !== null) {
@@ -445,24 +460,31 @@ function assertStrictJsonValue(
           );
         }
         const record = value as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
         for (const k of Object.keys(record)) {
           const desc = Object.getOwnPropertyDescriptor(record, k);
-          if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+          if (desc === undefined) continue;
+          if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
             throw new PgCanonInvariantError(
               code,
               `Accessor property "${k}" is forbidden in JSON for ${label}; materialize plain data values before storing in jsonb/receipts`,
             );
           }
-          const v = record[k];
+          const v = desc.value;
           if (v === undefined) {
             throw new PgCanonInvariantError(
               code,
               `Undefined property "${k}" is not valid JSON for ${label}; omit the key or pass null`,
             );
           }
-          assertStrictJsonValue(v, code, `${label}.${k}`, ancestors);
+          Object.defineProperty(out, k, {
+            value: materializeStrictJsonValue(v, code, `${label}.${k}`, ancestors),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
-        return value;
+        return out;
       } finally {
         ancestors.delete(value);
       }
@@ -481,15 +503,15 @@ const jsonbCodec = registerCodec<unknown, unknown>({
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => c,
   decode: (raw) =>
-    assertStrictJsonValue(
+    materializeStrictJsonValue(
       JSON.parse(expectString(raw, "PGCANON_INVALID_JSONB", "jsonb")) as unknown,
       "PGCANON_INVALID_JSONB",
       "jsonb",
     ),
-  decodeJson: (raw) => assertStrictJsonValue(raw, "PGCANON_JSON_JSONB", "jsonb"),
-  encode: (v) => JSON.stringify(assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb")),
-  toWire: (v) => assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb"),
-  fromWire: (w) => assertStrictJsonValue(w, "PGCANON_WIRE_JSONB", "wire.jsonb"),
+  decodeJson: (raw) => materializeStrictJsonValue(raw, "PGCANON_JSON_JSONB", "jsonb"),
+  encode: (v) => JSON.stringify(materializeStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb")),
+  toWire: (v) => materializeStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb"),
+  fromWire: (w) => materializeStrictJsonValue(w, "PGCANON_WIRE_JSONB", "wire.jsonb"),
 });
 
 const xid8Codec = registerCodec<string, string>({

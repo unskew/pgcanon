@@ -136,6 +136,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
   let proc: ChildProcess | undefined;
   let spawnError: Error | undefined;
   let stopped = false;
+  let inFlightStop: Promise<void> | undefined;
   const getSpawnError = (): Error | undefined => spawnError;
   const throwIfSpawnFailed = (): void => {
     const err = getSpawnError();
@@ -148,29 +149,75 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
     }
   };
 
+  const waitForProcessTermination = async (child: ChildProcess): Promise<void> => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    const waitExit = (timeoutMs: number): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve(true);
+          return;
+        }
+        const timer = setTimeout(() => {
+          child.off("exit", onDone);
+          child.off("close", onDone);
+          child.off("error", onDone);
+          resolve(false);
+        }, timeoutMs);
+        const onDone = (): void => {
+          clearTimeout(timer);
+          child.off("exit", onDone);
+          child.off("close", onDone);
+          child.off("error", onDone);
+          resolve(true);
+        };
+        child.once("exit", onDone);
+        child.once("close", onDone);
+        child.once("error", onDone);
+      });
+
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Ignore ESRCH if process already exited between checks.
+    }
+    if (await waitExit(3_000)) {
+      return;
+    }
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Ignore ESRCH if process exited concurrently with timeout.
+    }
+    if (await waitExit(3_000)) {
+      return;
+    }
+    throw new PgCanonInvariantError(
+      "PGCANON_PGBOUNCER_STOP_FAILED",
+      `PgBouncer process (pid ${String(child.pid ?? "unknown")}) did not terminate after SIGTERM and SIGKILL`,
+    );
+  };
+
   const stop = async (): Promise<void> => {
     if (stopped) {
       return;
     }
-    stopped = true;
-    if (proc !== undefined && proc.exitCode === null && getSpawnError() === undefined) {
-      proc.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          proc?.kill("SIGKILL");
-          resolve();
-        }, 3_000);
-        const done = (): void => {
-          clearTimeout(timer);
-          resolve();
-        };
-        proc?.once("exit", done);
-        proc?.once("error", done);
-      });
+    if (inFlightStop !== undefined) {
+      return inFlightStop;
     }
-    if (workDir !== undefined) {
-      await rm(workDir, { recursive: true, force: true }).catch(() => {});
-    }
+    inFlightStop = (async () => {
+      if (proc !== undefined && getSpawnError() === undefined) {
+        await waitForProcessTermination(proc);
+      }
+      if (workDir !== undefined) {
+        await rm(workDir, { recursive: true, force: true });
+      }
+      stopped = true;
+    })().finally(() => {
+      inFlightStop = undefined;
+    });
+    return inFlightStop;
   };
 
   try {
@@ -331,7 +378,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       stop,
     };
   } catch (error) {
-    await stop();
+    await stop().catch(() => {});
     throw error;
   }
 }

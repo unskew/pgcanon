@@ -536,7 +536,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     });
     expect(compiled.params).toHaveLength(2);
     expect(compiled.sql).toContain("unnest($1::integer[], $2::text[])");
-    expect(compiled.sql).toContain('::text[] AS "tags"');
+    expect(compiled.sql).toContain('t."tags" = _u."tags"::text[]');
 
     // 8. Astra L2: emitKernelBootstrapSql rejects rotatePasswords: true with createRoles: false
     await expectInvariant(

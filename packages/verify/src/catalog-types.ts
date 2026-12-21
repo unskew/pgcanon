@@ -98,6 +98,16 @@ export interface CatalogIdentitySequenceInfo {
   readonly cache: string;
   readonly cycle: boolean;
   readonly persistence: "p" | "u";
+  /**
+   * Live sequence `last_value` read directly from the owned sequence relation.
+   * Excluded from structural equality on matched columns; used only in
+   * `compatible` mode to compute remaining capacity for extra IDENTITY columns.
+   */
+  readonly lastValue?: string | null | undefined;
+  /** Live sequence `is_called` flag paired with `lastValue` (`false` after `RESTART WITH`). */
+  readonly isCalled?: boolean | undefined;
+  /** False when the introspecting role lacks `SELECT` privilege on the owned identity sequence. */
+  readonly readable?: boolean | undefined;
 }
 
 export interface CatalogEnumInfo {
@@ -139,6 +149,8 @@ export interface CatalogMatviewInfo {
   readonly populated?: boolean | undefined;
   /** Schema-qualified base tables reached directly or transitively through views/matviews. */
   readonly referencedTables: readonly string[];
+  /** Introspected columns (`pg_attribute` on `relkind = 'm'`) used for index boundedness verification. */
+  readonly columns?: readonly CatalogColumnInfo[] | undefined;
 }
 
 export interface CatalogColumnInfo {
@@ -153,6 +165,20 @@ export interface CatalogColumnInfo {
   readonly defaultExpr?: string | null | undefined;
   readonly generatedKind?: "" | "s" | "v" | undefined;
   readonly identity?: "" | "a" | "d" | undefined;
+  /** Column TOAST storage strategy from `pg_attribute.attstorage` (`"p"` PLAIN, `"e"` EXTERNAL, `"x"` EXTENDED, `"m"` MAIN). */
+  readonly storage?: "p" | "e" | "x" | "m" | undefined;
+  /** Column TOAST compression method from `pg_attribute.attcompression` (`""` default, `"p"` pglz, `"l"` lz4). */
+  readonly compression?: "" | "p" | "l" | undefined;
+  /** Direct `pg_type.typtype` for `pg_attribute.atttypid` (`"b"` base, `"e"` enum, `"d"` domain, `"c"` composite, `"r"` range, `"m"` multirange). */
+  readonly typeKind?: string | undefined;
+  /** Direct `pg_type.typlen` (positive fixed byte width, or `-1` varlena / `-2` cstring). */
+  readonly typeLen?: number | undefined;
+  /** Schema (`pg_namespace.nspname`) of `pg_attribute.atttypid`. */
+  readonly typeSchema?: string | undefined;
+  /** Internal `pg_type.typname` of `pg_attribute.atttypid`. */
+  readonly typeName?: string | undefined;
+  /** `pg_attribute.atttypmod` (`-1` when unconstrained). */
+  readonly typeMod?: number | undefined;
   /** True when the column type is a domain or wraps a domain (e.g. domain[] or nested domain). */
   readonly isDomain?: boolean | undefined;
   /** True when the column's direct type (not merely array element) is a PostgreSQL domain. */
@@ -161,7 +187,7 @@ export interface CatalogColumnInfo {
   readonly domainHasDefault?: boolean | undefined;
   /** True when any domain in the column's type chain declares `NOT NULL` or `CHECK` constraints. */
   readonly domainHasConstraints?: boolean | undefined;
-  /** Declarative options of the owned identity sequence (`pg_sequence`, excluding mutable `last_value`). */
+  /** Declarative options of the owned identity sequence (`pg_sequence`, plus live remaining-capacity state). */
   readonly identitySequence?: CatalogIdentitySequenceInfo | null | undefined;
   readonly collation?: string | null | undefined;
 }

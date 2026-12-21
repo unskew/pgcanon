@@ -34,13 +34,20 @@ export interface PgQueryResult<TRow = Record<string, unknown>> {
 export interface PgRawQueryConfig {
   readonly text: string;
   readonly values?: readonly unknown[] | undefined;
+  /**
+   * Optional PostgreSQL prepared statement name. Ignored whenever
+   * `singleStatement` is `true` (including all guarded `withScope` / `tx.pgClient`
+   * queries), which always executes as an unnamed Extended Query Protocol
+   * statement for PgBouncer transaction-pooling compatibility.
+   */
   readonly name?: string | undefined;
   readonly rowMode?: "array" | undefined;
   readonly types?: pg.CustomTypesConfig | undefined;
   /**
    * When `true`, forces PostgreSQL Extended Query Protocol (`queryMode: "extended"`,
-   * unnamed Parse/Bind/Execute/Sync) so PostgreSQL's own parser rejects
-   * multi-statement SQL strings with SQLSTATE `42601` before executing anything.
+   * unnamed Parse/Bind/Execute/Sync — ignoring any `name`) so PostgreSQL's own
+   * parser rejects multi-statement SQL strings with SQLSTATE `42601` before
+   * executing anything and pooled connections remain PgBouncer-safe.
    */
   readonly singleStatement?: boolean | undefined;
 }
@@ -594,7 +601,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           assertNoUndefinedParams(effectiveParams, config.text);
           const queryConfig: ExtendedPgQueryConfig = {
             text: config.text,
-            ...(config.name !== undefined ? { name: config.name } : {}),
+            ...(config.name !== undefined && config.singleStatement !== true
+              ? { name: config.name }
+              : {}),
             ...(config.rowMode !== undefined ? { rowMode: config.rowMode } : {}),
             ...(config.types !== undefined ? { types: config.types } : {}),
             ...(config.singleStatement === true ? { queryMode: "extended" as const } : {}),

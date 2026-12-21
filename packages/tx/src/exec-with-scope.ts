@@ -675,11 +675,13 @@ function createGuardedConnection(
               });
               onBodyQuery();
               try {
-                // Always force single-statement Extended Query Protocol so PostgreSQL's
-                // parser rejects multi-statement smuggling with SQLSTATE 42601.
+                // Always force single-statement unnamed Extended Query Protocol so
+                // PostgreSQL's parser rejects multi-statement smuggling with 42601
+                // and PgBouncer transaction pooling never sees named statements.
+                const { name: _omitName, ...unnamedConfig } = config;
                 return (await rawFn.call(
                   conn,
-                  { ...config, singleStatement: true },
+                  { ...unnamedConfig, singleStatement: true },
                   params,
                 )) as PgRawQueryResult<TRow>;
               } catch (error) {
@@ -839,6 +841,8 @@ export async function withScope<
   const applicationName = options.applicationName;
   const onTrace = options.onTrace;
   const onReleaseError = options.onReleaseError;
+  const onConstraint: Readonly<Record<string, TConstraint>> | undefined =
+    options.onConstraint !== undefined ? Object.freeze({ ...options.onConstraint }) : undefined;
 
   const receiptStore = resolveReceiptStoreSpec(options.receipts);
   const receiptDot = receiptStore.table.indexOf(".");
@@ -1239,6 +1243,7 @@ export async function withScope<
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };
     } catch (error) {
+      const wasCommitDispatched = lease.isCommitDispatched;
       const breach = findInCauseChain(error, (e) =>
         isFromThisConn(e) ? securityBreachToThrow(e) : undefined,
       );
@@ -1254,19 +1259,42 @@ export async function withScope<
         throw breach;
       }
 
-      // Check kernel invariant errors BEFORE connection-loss / PG SQLSTATE inspection
-      // so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors) can never
-      // be masked or retried via its `.cause`. If a prior attempt already dispatched
-      // COMMIT with an unresolved outcome (`commitUncertain`), preserve `CommitUnknown`
-      // and retain the invariant error in `cause` instead of discarding uncertainty.
+      const connectionLost =
+        findInCauseChain(error, (e) =>
+          isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
+        ) === true;
+      const pgError = findInCauseChain(error, (e) =>
+        isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
+      );
+
+      // Check kernel invariant errors BEFORE ordinary connection-loss / PG SQLSTATE
+      // inspection so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors)
+      // can never be masked or retried via its `.cause` — EXCEPT when COMMIT was
+      // already dispatched on this attempt without a definitive PostgreSQL SQLSTATE
+      // abort response (e.g. a custom PgDriver wrapping a lost COMMIT socket error in
+      // PgCanonInvariantError): in that phase the durable outcome is unknown, so we
+      // poison the lease and return CommitUnknown preserving the wrapper in `cause`.
       const invariant = findInCauseChain(error, (e) =>
         isPgCanonInvariantError(e) ? e : undefined,
       );
       if (invariant !== undefined) {
+        if (wasCommitDispatched && pgError === undefined) {
+          lease.markPoisoned();
+          commitUncertain = true;
+          if (connectionLost && isKeyedIdempotent && attempt < maxRetries) {
+            await sleepRetryBackoff(attempt);
+            continue;
+          }
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown", cause: invariant },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
         if (lease.isOpen && trackedConn !== undefined) {
           const activeConn = trackedConn;
           await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
+            rollbackQuietly(activeConn, `${operation}.error_rollback`),
           );
         } else if (lease.phase !== "clean" && lease.phase !== "ended") {
           lease.markPoisoned();
@@ -1296,12 +1324,7 @@ export async function withScope<
         throw error;
       }
 
-      const connectionLost =
-        findInCauseChain(error, (e) =>
-          isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
-        ) === true;
       if (connectionLost) {
-        const wasCommitDispatched = lease.isCommitDispatched;
         lease.markPoisoned();
         if (wasCommitDispatched) {
           commitUncertain = true;
@@ -1328,11 +1351,7 @@ export async function withScope<
         };
       }
 
-      const pgError = findInCauseChain(error, (e) =>
-        isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
-      );
-
-      if (lease.isCommitDispatched) {
+      if (wasCommitDispatched) {
         if (pgError === undefined) {
           commitUncertain = true;
           lease.markPoisoned();
@@ -1358,7 +1377,7 @@ export async function withScope<
         } else {
           const activeConn = trackedConn;
           await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
+            rollbackQuietly(activeConn, `${operation}.error_rollback`),
           );
         }
       } else if (lease.phase !== "clean" && lease.phase !== "ended") {
@@ -1388,7 +1407,7 @@ export async function withScope<
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
-          const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
+          const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
           if (mapped !== undefined) {
             return {
               status: "rejected",
@@ -1419,7 +1438,7 @@ export async function withScope<
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
+        const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
         if (mapped !== undefined) {
           return {
             status: "rejected",

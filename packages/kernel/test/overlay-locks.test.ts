@@ -395,7 +395,7 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
     });
     expect(nonTextCompiled.sql).not.toContain('COLLATE "C"');
     expect(nonTextCompiled.sql).toContain('ORDER BY t."amount" ASC, t."id" ASC, t."seq" ASC');
-    expect(nonTextCompiled.sql).toContain("SELECT DISTINCT");
+    expect(nonTextCompiled.sql).toContain("WHERE EXISTS (");
     expect(nonTextCompiled.sql).toContain("FROM unnest($1::bigint[], $2::uuid[], $3::integer[])");
   });
 

@@ -34,10 +34,12 @@ export {
   CANONICAL_APP_SCHEMA,
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
+  getPgIntegerBitWidth,
   normalizeQueueMode,
   QUEUE_INTEGER_PG_TYPES,
   resolveOverlayTableKey,
   resolveReceiptStoreSpec,
+  validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
 } from "./contracts.js";

@@ -6,7 +6,7 @@
  * excluding extension-owned objects and temp relations.
  */
 
-import type { PgConnection } from "@pgcanon/core";
+import { type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -144,6 +144,17 @@ function parseJsonStringMap(raw: string | null): Readonly<Record<string, string>
     }
   }
   return out;
+}
+
+function mapColumnStorage(raw: string | null | undefined): "p" | "e" | "x" | "m" | undefined {
+  if (raw === "p" || raw === "e" || raw === "x" || raw === "m") return raw;
+  return undefined;
+}
+
+function mapColumnCompression(raw: string | null | undefined): "" | "p" | "l" | undefined {
+  if (raw === "p" || raw === "l") return raw;
+  if (raw === "" || raw === "\0") return "";
+  return undefined;
 }
 
 function mapGeneratedKind(raw: string): "" | "s" | "v" {
@@ -421,16 +432,25 @@ export async function introspectSchemaObjects(
     [runtimeRoles],
   );
 
-  // 4. Columns (includes domain chain & owned identity sequence metadata)
+  // 4. Columns (including materialized views for index boundedness, TOAST storage/compression,
+  //    direct pg_type metadata, domain chains, and owned identity sequence metadata)
   const colsRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
+    readonly relkind: string;
     readonly attname: string;
     readonly pg_type: string;
     readonly attnotnull: string;
     readonly atthasdef: string;
     readonly attgenerated: string;
     readonly attidentity: string;
+    readonly attstorage: string;
+    readonly attcompression: string;
+    readonly type_kind: string;
+    readonly type_len: string;
+    readonly type_schema: string;
+    readonly type_name: string;
+    readonly type_mod: string;
     readonly default_expr: string | null;
     readonly collation_name: string | null;
     readonly is_domain: string | null;
@@ -445,15 +465,26 @@ export async function introspectSchemaObjects(
     readonly seq_cache: string | null;
     readonly seq_cycle: string | null;
     readonly seq_persistence: string | null;
+    readonly seq_schema: string | null;
+    readonly seq_name: string | null;
+    readonly seq_readable: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
+            c.relkind::text AS relkind,
             a.attname,
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type,
             a.attnotnull::text AS attnotnull,
             a.atthasdef::text AS atthasdef,
             a.attgenerated::text AS attgenerated,
             a.attidentity::text AS attidentity,
+            a.attstorage::text AS attstorage,
+            a.attcompression::text AS attcompression,
+            at.typtype::text AS type_kind,
+            at.typlen::int4::text AS type_len,
+            tn.nspname AS type_schema,
+            at.typname AS type_name,
+            a.atttypmod::int4::text AS type_mod,
             pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
             CASE
               WHEN a.attcollation = 0 THEN NULL
@@ -470,10 +501,15 @@ export async function introspectSchemaObjects(
             idseq.seq_max,
             idseq.seq_cache,
             idseq.seq_cycle,
-            idseq.seq_persistence
+            idseq.seq_persistence,
+            idseq.seq_schema,
+            idseq.seq_name,
+            idseq.seq_readable
        FROM pg_catalog.pg_attribute a
        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_type at ON at.oid = a.atttypid
+       JOIN pg_catalog.pg_namespace tn ON tn.oid = at.typnamespace
        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
        LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
@@ -529,10 +565,14 @@ export async function introspectSchemaObjects(
                 seq.seqmax::text AS seq_max,
                 seq.seqcache::text AS seq_cache,
                 seq.seqcycle::text AS seq_cycle,
-                sc.relpersistence::text AS seq_persistence
+                sc.relpersistence::text AS seq_persistence,
+                sn.nspname AS seq_schema,
+                sc.relname AS seq_name,
+                pg_catalog.has_sequence_privilege(seq.seqrelid, 'SELECT')::text AS seq_readable
            FROM pg_catalog.pg_depend dep
            JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = dep.objid
            JOIN pg_catalog.pg_class sc ON sc.oid = seq.seqrelid
+           JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
           WHERE dep.classid = 'pg_catalog.pg_class'::regclass
             AND dep.refclassid = 'pg_catalog.pg_class'::regclass
             AND dep.refobjid = a.attrelid
@@ -541,12 +581,61 @@ export async function introspectSchemaObjects(
           LIMIT 1
        ) idseq ON a.attidentity IN ('a', 'd')
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p')
+        AND c.relkind IN ('r', 'p', 'm')
         AND c.relpersistence <> 't'
         AND a.attnum > 0
         AND NOT a.attisdropped
       ORDER BY n.nspname, c.relname, a.attnum`,
   );
+
+  // 4b. Read live (last_value, is_called) directly from readable permanent owned
+  //     identity sequences so compatible-mode capacity checks catch BOTH row-consumed
+  //     sequences AND `ALTER COLUMN ... RESTART WITH N` (where `pg_sequence_last_value`
+  //     returns NULL while `is_called = false`).
+  const seqTargets: { readonly key: string; readonly schema: string; readonly name: string }[] = [];
+  const seenSeqKeys = new Set<string>();
+  for (const c of colsRes.rows) {
+    if (
+      c.seq_schema !== null &&
+      c.seq_name !== null &&
+      c.seq_persistence === "p" &&
+      parsePgBool(c.seq_readable ?? false)
+    ) {
+      const k = `${c.seq_schema}\0${c.seq_name}`;
+      if (!seenSeqKeys.has(k)) {
+        seenSeqKeys.add(k);
+        seqTargets.push({ key: k, schema: c.seq_schema, name: c.seq_name });
+      }
+    }
+  }
+  const seqStateByKey = new Map<
+    string,
+    { readonly lastValue: string; readonly isCalled: boolean }
+  >();
+  const SEQ_BATCH_SIZE = 100;
+  for (let offset = 0; offset < seqTargets.length; offset += SEQ_BATCH_SIZE) {
+    const batch = seqTargets.slice(offset, offset + SEQ_BATCH_SIZE);
+    const unionSql = batch
+      .map(
+        (t, idx) =>
+          `SELECT ${idx}::int4 AS idx, last_value::text AS last_value, is_called::text AS is_called FROM ${quoteDoubleIdent(t.schema)}.${quoteDoubleIdent(t.name)}`,
+      )
+      .join("\nUNION ALL\n");
+    const seqStateRes = await conn.query<{
+      readonly idx: string;
+      readonly last_value: string;
+      readonly is_called: string;
+    }>(unionSql);
+    for (const row of seqStateRes.rows) {
+      const target = batch[Number.parseInt(row.idx, 10)];
+      if (target !== undefined) {
+        seqStateByKey.set(target.key, {
+          lastValue: row.last_value,
+          isCalled: parsePgBool(row.is_called),
+        });
+      }
+    }
+  }
 
   // 5. Complete RLS policies (deparsed via pg_get_expr)
   const policiesRes = await conn.query<{
@@ -941,6 +1030,71 @@ export async function introspectSchemaObjects(
     return "d";
   };
 
+  const tableColumns: CatalogColumnInfo[] = [];
+  const matviewColumnsByRel = new Map<string, CatalogColumnInfo[]>();
+  for (const c of colsRes.rows) {
+    const seqReadable = c.seq_readable !== null ? parsePgBool(c.seq_readable) : undefined;
+    const seqState =
+      c.seq_schema !== null && c.seq_name !== null
+        ? seqStateByKey.get(`${c.seq_schema}\0${c.seq_name}`)
+        : undefined;
+    const colInfo: CatalogColumnInfo = {
+      schema: c.nspname,
+      table: c.tablename,
+      name: c.attname,
+      pgType: c.pg_type,
+      notNull: parsePgBool(c.attnotnull),
+      hasDefault: parsePgBool(c.atthasdef),
+      generated: c.attgenerated !== "",
+      defaultExpr: c.default_expr,
+      generatedKind: mapGeneratedKind(c.attgenerated),
+      identity: mapIdentityKind(c.attidentity),
+      storage: mapColumnStorage(c.attstorage),
+      compression: mapColumnCompression(c.attcompression),
+      typeKind: c.type_kind,
+      typeLen: Number.parseInt(c.type_len, 10),
+      typeSchema: c.type_schema,
+      typeName: c.type_name,
+      typeMod: Number.parseInt(c.type_mod, 10),
+      isDomain: parsePgBool(c.is_domain ?? false),
+      isDirectDomain: parsePgBool(c.is_direct_domain ?? false),
+      domainHasDefault: parsePgBool(c.domain_has_default ?? false),
+      domainHasConstraints: parsePgBool(c.domain_has_constraints ?? false),
+      identitySequence:
+        c.seq_type !== null &&
+        c.seq_start !== null &&
+        c.seq_increment !== null &&
+        c.seq_min !== null &&
+        c.seq_max !== null &&
+        c.seq_cache !== null &&
+        c.seq_cycle !== null
+          ? {
+              dataType: c.seq_type,
+              start: c.seq_start,
+              increment: c.seq_increment,
+              minValue: c.seq_min,
+              maxValue: c.seq_max,
+              cache: c.seq_cache,
+              cycle: parsePgBool(c.seq_cycle),
+              persistence: c.seq_persistence === "u" ? ("u" as const) : ("p" as const),
+              ...(seqReadable !== undefined ? { readable: seqReadable } : {}),
+              ...(seqState !== undefined
+                ? { lastValue: seqState.lastValue, isCalled: seqState.isCalled }
+                : {}),
+            }
+          : null,
+      collation: c.collation_name,
+    };
+    if (c.relkind === "m") {
+      const mk = `${c.nspname}\0${c.tablename}`;
+      const list = matviewColumnsByRel.get(mk) ?? [];
+      list.push(colInfo);
+      matviewColumnsByRel.set(mk, list);
+    } else {
+      tableColumns.push(colInfo);
+    }
+  }
+
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
     schemaDetails: schemasRes.rows.map((s) => ({
@@ -1013,43 +1167,9 @@ export async function introspectSchemaObjects(
       selectByRole: roleFlagMap(runtimeRoles, m.select_roles),
       populated: parsePgBool(m.relispopulated),
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
+      columns: matviewColumnsByRel.get(`${m.nspname}\0${m.relname}`) ?? [],
     })),
-    columns: colsRes.rows.map((c) => ({
-      schema: c.nspname,
-      table: c.tablename,
-      name: c.attname,
-      pgType: c.pg_type,
-      notNull: parsePgBool(c.attnotnull),
-      hasDefault: parsePgBool(c.atthasdef),
-      generated: c.attgenerated !== "",
-      defaultExpr: c.default_expr,
-      generatedKind: mapGeneratedKind(c.attgenerated),
-      identity: mapIdentityKind(c.attidentity),
-      isDomain: parsePgBool(c.is_domain ?? false),
-      isDirectDomain: parsePgBool(c.is_direct_domain ?? false),
-      domainHasDefault: parsePgBool(c.domain_has_default ?? false),
-      domainHasConstraints: parsePgBool(c.domain_has_constraints ?? false),
-      identitySequence:
-        c.seq_type !== null &&
-        c.seq_start !== null &&
-        c.seq_increment !== null &&
-        c.seq_min !== null &&
-        c.seq_max !== null &&
-        c.seq_cache !== null &&
-        c.seq_cycle !== null
-          ? {
-              dataType: c.seq_type,
-              start: c.seq_start,
-              increment: c.seq_increment,
-              minValue: c.seq_min,
-              maxValue: c.seq_max,
-              cache: c.seq_cache,
-              cycle: parsePgBool(c.seq_cycle),
-              persistence: c.seq_persistence === "u" ? ("u" as const) : ("p" as const),
-            }
-          : null,
-      collation: c.collation_name,
-    })),
+    columns: tableColumns,
     policies: policiesRes.rows.map((p) => ({
       schema: p.nspname,
       table: p.tablename,

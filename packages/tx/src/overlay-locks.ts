@@ -635,9 +635,6 @@ export function compileOverlayLock(
     ];
   } else {
     const aliasCols = keyCols.map((col) => quoteDoubleIdent(col));
-    const onParts = keyCols.map(
-      (col) => `t.${quoteDoubleIdent(col)} = _k.${quoteDoubleIdent(col)}`,
-    );
     // Keep parameter count O(K) even for array-valued keys: scalar key columns
     // bind directly as `$n::type[]`, while array-valued key columns bind canonical
     // PG array literals as `$n::text[]` and cast each row via `_u."col"::type[]`
@@ -660,26 +657,28 @@ export function compileOverlayLock(
         `Lock query on "${qualified}" requires ${params.length} parameters, exceeding PostgreSQL's 65,535 parameter limit`,
       );
     }
-    const distinctCols = keyCols
-      .map((col) => {
-        const qCol = quoteDoubleIdent(col);
-        const rawPgType = resolvedKeyCodecs.get(col)?.pgType ?? "text";
-        if (rawPgType.endsWith("[]")) {
-          const safeType = assertPgTypeName(rawPgType, `keyCodecs.${col}`);
-          return `_u.${qCol}::${safeType} AS ${qCol}`;
-        }
-        return `_u.${qCol}`;
-      })
-      .join(", ");
+    // Use a semijoin (`WHERE EXISTS`) so PostgreSQL evaluates equality under the
+    // target column's own collation (including nondeterministic case-insensitive
+    // collations) and locks/returns each matching physical row at most once.
+    const existsWhereParts = keyCols.map((col) => {
+      const qCol = quoteDoubleIdent(col);
+      const rawPgType = resolvedKeyCodecs.get(col)?.pgType ?? "text";
+      if (rawPgType.endsWith("[]")) {
+        const safeType = assertPgTypeName(rawPgType, `keyCodecs.${col}`);
+        return `t.${qCol} = _u.${qCol}::${safeType}`;
+      }
+      return `t.${qCol} = _u.${qCol}`;
+    });
     const fromKeySetSql = `unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`;
     sqlLines = [
       opComment(op),
       `SELECT ${selectList}`,
       `FROM ${tableRef}`,
-      `INNER JOIN (`,
-      `  SELECT DISTINCT ${distinctCols}`,
+      `WHERE EXISTS (`,
+      `  SELECT 1`,
       `    FROM ${fromKeySetSql}`,
-      `) AS _k ON ${onParts.join(" AND ")}`,
+      `   WHERE ${existsWhereParts.join(" AND ")}`,
+      `)`,
       `ORDER BY ${orderByClause}`,
       `  ${joinedLockClause}`,
     ];
@@ -991,7 +990,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         const guardedExpr =
           reqMembers.length === members.length
             ? expr
-            : `CASE WHEN _rg.${qReqArrCol} && ARRAY[${reqMembers.join(", ")}]::int4[] THEN ${expr} ELSE NULL END`;
+            : `CASE WHEN _m.${qReqArrCol} && ARRAY[${reqMembers.join(", ")}]::int4[] THEN ${expr} ELSE NULL END`;
         return `${guardedExpr} AS ${quoteDoubleIdent(col)}`;
       })
       .join(", ");
@@ -1004,9 +1003,9 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
           : `${expr} ASC`;
       })
       .join(", ");
-    const onParts = first.keyCols.map(
-      (col) => `t.${quoteDoubleIdent(col)} = _rg.${quoteDoubleIdent(col)}`,
-    );
+    const rkMatchSql = first.keyCols
+      .map((col) => `t.${quoteDoubleIdent(col)} = _rk.${quoteDoubleIdent(col)}`)
+      .join(" AND ");
     const uKeySelectCols = first.keyCols
       .map((col) => {
         const qCol = quoteDoubleIdent(col);
@@ -1018,28 +1017,28 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         return `_u.${qCol}`;
       })
       .join(", ");
-    const uKeyGroupCols = first.keyCols
-      .map((col) => {
-        const qCol = quoteDoubleIdent(col);
-        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
-        if (codec.pgType.endsWith("[]")) {
-          const safeType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
-          return `_u.${qCol}::${safeType}`;
-        }
-        return `_u.${qCol}`;
-      })
-      .join(", ");
+    // Match target rows via `WHERE EXISTS` + per-row `LATERAL` membership
+    // aggregation so equality uses target-column collation (including
+    // nondeterministic case-insensitive collations) and every physical row in
+    // `t` is locked and returned at most once across all merged requests.
     const sqlLines = [
       opComment(`acquire_locks.lock.${first.table}`),
-      `WITH _req_groups AS MATERIALIZED (`,
-      `  SELECT ${uKeySelectCols},`,
-      `         pg_catalog.array_agg(DISTINCT _u.${qReqIdxCol} ORDER BY _u.${qReqIdxCol}) AS ${qReqArrCol}`,
+      `WITH _req_keys AS MATERIALIZED (`,
+      `  SELECT ${uKeySelectCols}, _u.${qReqIdxCol}`,
       `    FROM ${mergedFromSql}`,
-      `   GROUP BY ${uKeyGroupCols}`,
       `)`,
-      `SELECT ${selectList}, _rg.${qReqArrCol}::text AS ${qReqIdxsAlias}`,
+      `SELECT ${selectList}, _m.${qReqArrCol}::text AS ${qReqIdxsAlias}`,
       `FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,
-      `INNER JOIN _req_groups _rg ON ${onParts.join(" AND ")}`,
+      `CROSS JOIN LATERAL (`,
+      `  SELECT pg_catalog.array_agg(DISTINCT _rk.${qReqIdxCol} ORDER BY _rk.${qReqIdxCol}) AS ${qReqArrCol}`,
+      `    FROM _req_keys _rk`,
+      `   WHERE ${rkMatchSql}`,
+      `) _m`,
+      `WHERE EXISTS (`,
+      `  SELECT 1`,
+      `    FROM _req_keys _rk`,
+      `   WHERE ${rkMatchSql}`,
+      `)`,
       `ORDER BY ${orderByClause}`,
       `  ${formatLockClause(first.strength, qualified, "t")}`,
     ];

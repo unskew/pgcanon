@@ -243,7 +243,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       keyCodecs: { path: codecs.array(codecs.text) },
     });
     expect(bulkArrLock.sql).toContain('unnest($1::text[]) AS _u("path")');
-    expect(bulkArrLock.sql).toContain('_u."path"::text[] AS "path"');
+    expect(bulkArrLock.sql).toContain('t."path" = _u."path"::text[]');
     expect(bulkArrLock.sql).not.toContain("text[][]");
     expect(bulkArrLock.params).toHaveLength(1);
 

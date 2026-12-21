@@ -160,14 +160,22 @@ function canonicalJsonStringifyInner(
         ancestors.add(value);
         try {
           const items: string[] = [];
-          for (let idx = 0; idx < value.length; idx += 1) {
-            if (!Object.hasOwn(value, idx)) {
+          const len = value.length;
+          for (let idx = 0; idx < len; idx += 1) {
+            const desc = Object.getOwnPropertyDescriptor(value, idx);
+            if (desc === undefined) {
               throw new PgCanonInvariantError(
                 "PGCANON_UNDEFINED_CANONICAL_JSON",
                 `Sparse array hole at ${path}[${idx}] is forbidden in canonical JSON`,
               );
             }
-            items.push(canonicalJsonStringifyInner(value[idx], `${path}[${idx}]`, ancestors));
+            if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
+              throw new PgCanonInvariantError(
+                "PGCANON_UNSUPPORTED_CANONICAL_TYPE",
+                `Accessor property at ${path}[${idx}] is forbidden in canonical JSON`,
+              );
+            }
+            items.push(canonicalJsonStringifyInner(desc.value, `${path}[${idx}]`, ancestors));
           }
           return `[${items.join(",")}]`;
         } finally {
@@ -201,13 +209,14 @@ function canonicalJsonStringifyInner(
         const parts: string[] = [];
         for (const key of keys) {
           const desc = Object.getOwnPropertyDescriptor(record, key);
-          if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+          if (desc === undefined) continue;
+          if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
             throw new PgCanonInvariantError(
               "PGCANON_UNSUPPORTED_CANONICAL_TYPE",
               `Accessor property "${key}" at ${path} is forbidden in canonical JSON`,
             );
           }
-          const prop = record[key];
+          const prop = desc.value;
           if (prop === undefined) {
             continue;
           }

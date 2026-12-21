@@ -29,6 +29,53 @@ export const QUEUE_INTEGER_PG_TYPES: ReadonlySet<string> = new Set([
   "int8",
 ]);
 
+/**
+ * Returns the signed bit width (16, 32, or 64) for a PostgreSQL integer type
+ * name recognized by queue counters, or `undefined` if not a queue integer type.
+ */
+export function getPgIntegerBitWidth(pgType: string): 16 | 32 | 64 | undefined {
+  switch (pgType.trim().toLowerCase()) {
+    case "smallint":
+    case "int2":
+      return 16;
+    case "integer":
+    case "int":
+    case "int4":
+      return 32;
+    case "bigint":
+    case "int8":
+      return 64;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Pure shared validator ensuring a coalescing queue's `attemptedRevColumn` can
+ * represent the full signed integer domain of `revColumn` (`bitWidth(attemptedRev) >= bitWidth(rev)`),
+ * preventing `22003 numeric value out of range` batch failures when `claimQueueBatch`
+ * executes `SET attempted_rev = rev`.
+ */
+export function validateCoalescingAttemptedRevCompatibility(
+  tableLabel: string,
+  revColumn: string,
+  revPgType: string,
+  attemptedRevColumn: string,
+  attemptedRevPgType: string,
+): void {
+  const revBits = getPgIntegerBitWidth(revPgType);
+  const attemptedBits = getPgIntegerBitWidth(attemptedRevPgType);
+  if (revBits === undefined || attemptedBits === undefined) {
+    return;
+  }
+  if (attemptedBits < revBits) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_SPEC",
+      `Queue "${tableLabel}" attemptedRevColumn "${attemptedRevColumn}" (${attemptedRevPgType}, ${attemptedBits}-bit) cannot represent the full domain of revColumn "${revColumn}" (${revPgType}, ${revBits}-bit); widen "${attemptedRevColumn}" to match or exceed "${revColumn}"`,
+    );
+  }
+}
+
 export interface ResolvedReceiptStore {
   readonly table: string;
   readonly uniqueConstraint: string;
