@@ -75,7 +75,7 @@ export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly S
     if (ch === "-" && next === "-") {
       const start = i;
       i += 2;
-      while (i < sql.length && sql[i] !== "\n") i += 1;
+      while (i < sql.length && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
       flushCode();
       out.push({ kind: "comment", text: sql.slice(start, i) });
       continue;

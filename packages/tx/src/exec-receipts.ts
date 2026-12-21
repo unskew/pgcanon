@@ -9,9 +9,10 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   CANONICAL_FINGERPRINT_VERSION,
   canonicalJsonStringify,
-  DEFAULT_RECEIPT_TABLE,
   PgCanonInvariantError,
   type PgConnection,
+  quoteDoubleIdent,
+  resolveReceiptStoreSpec,
 } from "@pgcanon/core";
 
 /** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
@@ -49,17 +50,18 @@ export interface KernelReceiptDescriptor {
   readonly table?: string | undefined;
 }
 
-const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
+const UNQUOTED_RECEIPT_SCHEMAS = new Set(["public", "app"]);
 
-function receiptTable(desc: KernelReceiptDescriptor): string {
-  const table = desc.table ?? DEFAULT_RECEIPT_TABLE;
-  if (!QUALIFIED_TABLE_RE.test(table)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_STORE",
-      `Receipt table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
-    );
-  }
-  return table;
+function receiptTableSql(desc: KernelReceiptDescriptor): string {
+  const { table } = resolveReceiptStoreSpec(
+    desc.table !== undefined ? { table: desc.table } : undefined,
+  );
+  const dot = table.indexOf(".");
+  const schema = table.slice(0, dot);
+  const name = table.slice(dot + 1);
+  const qSchema = UNQUOTED_RECEIPT_SCHEMAS.has(schema) ? schema : quoteDoubleIdent(schema);
+  const qName = name === "command_receipts" ? name : quoteDoubleIdent(name);
+  return `${qSchema}.${qName}`;
 }
 
 export type KernelReceiptLookup<TValue> =
@@ -129,7 +131,7 @@ export async function lockAndLookupReceipt<TValue>(
        fingerprint_version::text AS fingerprint_version,
        outcome_schema_version::text AS outcome_schema_version,
        outcome_json::text AS outcome_json
-     FROM ${receiptTable(desc)}
+     FROM ${receiptTableSql(desc)}
      WHERE tenant_id = $1::uuid
        AND scope_kind = $2::text
        AND principal_key IS NOT DISTINCT FROM $3::text
@@ -183,7 +185,7 @@ export async function insertCommandReceipt(
   onBodyQuery();
   const res = await conn.query<{ readonly id: string }>(
     `/* pgcanon:op=receipt.insert */
-     INSERT INTO ${receiptTable(desc)} (
+     INSERT INTO ${receiptTableSql(desc)} (
        tenant_id,
        scope_kind,
        principal_key,

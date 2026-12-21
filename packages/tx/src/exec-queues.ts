@@ -13,6 +13,7 @@ import {
   type AnyPgCodec,
   type AnyScope,
   assertCanonicalPgInstant,
+  assertPgTypeName,
   assertSqlIdentifier,
   assertValidCodec,
   assertValidScope,
@@ -389,6 +390,24 @@ export function queueFromOverlay<
   });
 }
 
+function resolveStatusBinding(
+  tbl: QueueTableLike,
+  statusCol: string,
+): {
+  readonly pgType: string;
+  readonly encode: (val: string) => unknown;
+} {
+  const colDef = Object.hasOwn(tbl.columns, statusCol) ? tbl.columns[statusCol] : undefined;
+  if (colDef === undefined) {
+    return { pgType: "text", encode: (v) => v };
+  }
+  const pgType = assertPgTypeName(colDef.codec.pgType, `queue.${tbl.name}.${statusCol}`);
+  return {
+    pgType,
+    encode: (v) => colDef.codec.encode(v),
+  };
+}
+
 function assertQueueTable(
   target: QueueTarget,
   tableName: string | undefined,
@@ -702,9 +721,14 @@ export async function claimQueueBatch(
     return `${colDef.codec.sqlExpr(`t.${ident}`)} AS ${quoteDoubleIdent(c)}`;
   });
 
+  const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
-  const pPending = params.add(pendingStatus, "text", false);
-  const pProcessing = params.add(processingStatus, "text", false);
+  const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
+  const pProcessing = params.add(
+    statusBinding.encode(processingStatus),
+    statusBinding.pgType,
+    false,
+  );
   const pMaxAttempts =
     options.maxAttempts !== undefined && attemptsCol !== undefined
       ? params.add(options.maxAttempts, "integer", false)
@@ -950,10 +974,11 @@ export async function completeCoalescingItem(
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
+  const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
   const pClaimedRev = params.add(options.claimedRev.toString(), "bigint", false);
-  const pDone = params.add(doneStatus, "text", false);
-  const pPending = params.add(pendingStatus, "text", false);
+  const pDone = params.add(statusBinding.encode(doneStatus), statusBinding.pgType, false);
+  const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
@@ -968,7 +993,9 @@ export async function completeCoalescingItem(
     const pKey = params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive);
     whereParts.push(`${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${pKey}`);
   }
-  whereParts.push(`${qStatusCol} = ${params.add(processingStatus, "text", false)}`);
+  whereParts.push(
+    `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
+  );
   if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
       `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
@@ -1273,8 +1300,11 @@ export async function completeQueueItem(
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
+  const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
-  const setParts = [`${qStatusCol} = ${params.add(nextStatus, "text", false)}`];
+  const setParts = [
+    `${qStatusCol} = ${params.add(statusBinding.encode(nextStatus), statusBinding.pgType, false)}`,
+  ];
   if (isDone && qDeliveredAtCol !== undefined) {
     setParts.push(`${qDeliveredAtCol} = pg_catalog.now()`);
   }
@@ -1306,7 +1336,9 @@ export async function completeQueueItem(
       `${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive)}`,
     );
   }
-  whereParts.push(`${qStatusCol} = ${params.add(processingStatus, "text", false)}`);
+  whereParts.push(
+    `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
+  );
   if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
       `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,

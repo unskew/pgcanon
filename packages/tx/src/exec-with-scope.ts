@@ -1069,7 +1069,11 @@ export async function withScope<
         | undefined;
       const tx: ScopedTxContext<TGuard> = {
         conn: guard.guarded,
-        pgClient: asPgClient(guard.guarded),
+        pgClient: asPgClient(guard.guarded, {
+          onQueryPromise(promise) {
+            void promise.catch(() => {});
+          },
+        }),
         query<TRow = Record<string, unknown>>(
           sql: string,
           params?: readonly unknown[],

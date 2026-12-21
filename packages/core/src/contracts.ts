@@ -6,7 +6,8 @@
  */
 
 import { PgCanonInvariantError } from "./errors.js";
-import type { ReceiptStoreSpec } from "./shared-types.js";
+import type { OverlayTableSpec, ReceiptStoreSpec, SemanticOverlaySpec } from "./shared-types.js";
+import { assertSqlIdentifier } from "./sql-ident.js";
 
 export const CANONICAL_APP_SCHEMA = "app";
 
@@ -18,18 +19,44 @@ export const BOOTSTRAP_SECRET_TABLES: ReadonlySet<string> = new Set([
 export const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
 export const DEFAULT_RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";
 
-const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
-const PLAIN_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
-
 export interface ResolvedReceiptStore {
   readonly table: string;
   readonly uniqueConstraint: string;
 }
 
+function validateQualifiedReceiptTable(table: unknown): string {
+  if (typeof table !== "string") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_STORE",
+      `Receipt table must be a schema-qualified PostgreSQL identifier, got ${JSON.stringify(table)}`,
+    );
+  }
+  const parts = table.split(".");
+  if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_STORE",
+      `Receipt table must be a schema-qualified PostgreSQL identifier ("schema.table"), got ${JSON.stringify(table)}`,
+    );
+  }
+  try {
+    const schema = assertSqlIdentifier(parts[0], "receiptStore.schema");
+    const name = assertSqlIdentifier(parts[1], "receiptStore.table");
+    return `${schema}.${name}`;
+  } catch (cause) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_STORE",
+      `Receipt table must be a valid schema-qualified PostgreSQL identifier, got ${JSON.stringify(table)}`,
+      { cause },
+    );
+  }
+}
+
 /**
  * Pure shared resolver for `ReceiptStoreSpec` ensuring execution (`withScope`,
  * `createTxRunner`) and verification (`verifyOverlay`) enforce identical
- * default table names, constraint names, and identifier rules.
+ * default table names, constraint names, and identifier rules (including
+ * mixed-case and reserved-keyword schema/table identifiers supported by
+ * `emitKernelBootstrapSql({ tableSchema })`).
  */
 export function resolveReceiptStoreSpec(
   declared: ReceiptStoreSpec | undefined,
@@ -40,19 +67,172 @@ export function resolveReceiptStoreSpec(
       uniqueConstraint: DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
     };
   }
-  const table = declared.table ?? DEFAULT_RECEIPT_TABLE;
-  const uniqueConstraint = declared.uniqueConstraint ?? DEFAULT_RECEIPT_UNIQUE_CONSTRAINT;
-  if (typeof table !== "string" || !QUALIFIED_TABLE_RE.test(table)) {
+  const rawTable = declared.table ?? DEFAULT_RECEIPT_TABLE;
+  const rawConstraint = declared.uniqueConstraint ?? DEFAULT_RECEIPT_UNIQUE_CONSTRAINT;
+  const table = validateQualifiedReceiptTable(rawTable);
+  if (typeof rawConstraint !== "string") {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_RECEIPT_STORE",
-      `Receipt table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
+      `Receipt uniqueConstraint must be a valid PostgreSQL identifier, got ${JSON.stringify(rawConstraint)}`,
     );
   }
-  if (typeof uniqueConstraint !== "string" || !PLAIN_IDENT_RE.test(uniqueConstraint)) {
+  let uniqueConstraint: string;
+  try {
+    uniqueConstraint = assertSqlIdentifier(rawConstraint, "receiptStore.uniqueConstraint");
+  } catch (cause) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_RECEIPT_STORE",
-      `Receipt uniqueConstraint must be a lower-case identifier, got ${JSON.stringify(uniqueConstraint)}`,
+      `Receipt uniqueConstraint must be a valid PostgreSQL identifier, got ${JSON.stringify(rawConstraint)}`,
+      { cause },
     );
   }
   return { table, uniqueConstraint };
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function qualifyOverlayLockTable(rawTable: string, defaultSchema: string): string {
+  if (rawTable.includes(".")) {
+    const parts = rawTable.split(".");
+    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_IDENTIFIER",
+        `Invalid qualified table identifier in overlay lockOrder: ${JSON.stringify(rawTable)}`,
+      );
+    }
+    const schema = assertSqlIdentifier(parts[0], "lockOrder.schema");
+    const table = assertSqlIdentifier(parts[1], "lockOrder.table");
+    return `${schema}.${table}`;
+  }
+  const schema = assertSqlIdentifier(defaultSchema, "lockOrder.schema");
+  const table = assertSqlIdentifier(rawTable, "lockOrder.table");
+  return `${schema}.${table}`;
+}
+
+/**
+ * Validates `SemanticOverlaySpec.lockOrder` and `counterOnAnchor` invariant
+ * ordering edges as a strict DAG and returns deterministic Kahn topological
+ * ranks (breaking ties by locale-independent UTF-16 code units).
+ *
+ * Shared by `defineOverlay` (definition-time validation), `verifyOverlay`, and
+ * `planOverlayLockOrder` (execution-time lock ordering). Throws
+ * `PGCANON_LOCK_ORDER_CYCLE` on explicit `lockOrder` self-loops/cycles and
+ * `PGCANON_LOCK_ORDER_CONFLICT` when `counterOnAnchor` edges contradict
+ * `lockOrder` or form a cycle.
+ */
+export function validateOverlayLockOrder(
+  spec: SemanticOverlaySpec,
+  knownTables?: ReadonlyMap<string, OverlayTableSpec>,
+): ReadonlyMap<string, number> {
+  const defaultSchema = spec.defaultSchema ?? "public";
+  const adj = new Map<string, Set<string>>();
+  const indegree = new Map<string, number>();
+
+  const ensureNode = (name: string): void => {
+    if (!adj.has(name)) {
+      adj.set(name, new Set());
+      indegree.set(name, 0);
+    }
+  };
+
+  if (knownTables !== undefined) {
+    for (const key of knownTables.keys()) {
+      ensureNode(key);
+    }
+  } else {
+    for (const rawKey of Object.keys(spec.tables)) {
+      ensureNode(qualifyOverlayLockTable(rawKey, defaultSchema));
+    }
+  }
+
+  const canReach = (start: string, target: string): boolean => {
+    const visited = new Set<string>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === undefined || visited.has(cur)) continue;
+      if (cur === target) return true;
+      visited.add(cur);
+      const nexts = adj.get(cur);
+      if (nexts !== undefined) {
+        for (const n of nexts) {
+          if (!visited.has(n)) stack.push(n);
+        }
+      }
+    }
+    return false;
+  };
+
+  const addEdge = (from: string, to: string, conflictCode: string): void => {
+    ensureNode(from);
+    ensureNode(to);
+    if (from === to) {
+      throw new PgCanonInvariantError(
+        conflictCode,
+        `Cycle detected in overlay lock order: "${from}" precedes itself`,
+      );
+    }
+    const fromSet = adj.get(from);
+    if (fromSet === undefined || fromSet.has(to)) return;
+    if (canReach(to, from)) {
+      throw new PgCanonInvariantError(
+        conflictCode,
+        `Lock order conflict involving "${from}" -> "${to}" (contradicts existing lock order)`,
+      );
+    }
+    fromSet.add(to);
+    indegree.set(to, (indegree.get(to) ?? 0) + 1);
+  };
+
+  // Priority 1: Explicit overlay.spec.lockOrder [before, after] pairs (fail closed on cycle).
+  for (const [before, after] of spec.lockOrder ?? []) {
+    const from = qualifyOverlayLockTable(before, defaultSchema);
+    const to = qualifyOverlayLockTable(after, defaultSchema);
+    addEdge(from, to, "PGCANON_LOCK_ORDER_CYCLE");
+  }
+
+  // Priority 2: counterOnAnchor edges (anchorTable -> sourceTable); fail closed if explicit lockOrder contradicts anchor ordering.
+  const anchorEdges: { readonly from: string; readonly to: string }[] = [];
+  for (const inv of spec.invariants ?? []) {
+    if (inv.kind !== "counterOnAnchor") continue;
+    const from = qualifyOverlayLockTable(inv.anchorTable, defaultSchema);
+    const to = qualifyOverlayLockTable(inv.sourceTable, defaultSchema);
+    if (from !== to) anchorEdges.push({ from, to });
+  }
+  anchorEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
+  for (const edge of anchorEdges) {
+    addEdge(edge.from, edge.to, "PGCANON_LOCK_ORDER_CONFLICT");
+  }
+
+  // Kahn's topological sort breaking ties by locale-independent UTF-16 code units.
+  const ready: string[] = [];
+  for (const [name, deg] of indegree) {
+    if (deg === 0) ready.push(name);
+  }
+  ready.sort(compareCodeUnits);
+
+  const rank = new Map<string, number>();
+  let nextRank = 0;
+  while (ready.length > 0) {
+    const current = ready.shift();
+    if (current === undefined) break;
+    rank.set(current, nextRank);
+    nextRank += 1;
+    const nexts = adj.get(current);
+    if (nexts !== undefined) {
+      let inserted = false;
+      for (const target of nexts) {
+        const nextDeg = (indegree.get(target) ?? 0) - 1;
+        indegree.set(target, nextDeg);
+        if (nextDeg === 0) {
+          ready.push(target);
+          inserted = true;
+        }
+      }
+      if (inserted) ready.sort(compareCodeUnits);
+    }
+  }
+  return rank;
 }

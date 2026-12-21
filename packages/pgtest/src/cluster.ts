@@ -233,18 +233,33 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     const syncStopAndRemove = (): void => {
       if (stopped) return;
       stopped = true;
+      let stopConfirmed = false;
       try {
         execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"], {
           stdio: "ignore",
           timeout: 5_000,
         });
+        stopConfirmed = true;
       } catch {
-        // Best-effort emergency teardown on process exit.
+        // Confirm via pg_ctl status (exit code 3 = no server running) before deleting PGDATA.
+        try {
+          execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"], {
+            stdio: "ignore",
+            timeout: 2_000,
+          });
+        } catch (statusErr) {
+          const status = (statusErr as { readonly status?: unknown }).status;
+          if (status === 3) {
+            stopConfirmed = true;
+          }
+        }
       }
-      try {
-        rmSync(rootDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort emergency teardown on process exit.
+      if (stopConfirmed) {
+        try {
+          rmSync(rootDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort emergency teardown on process exit.
+        }
       }
     };
     const onExit = (): void => {

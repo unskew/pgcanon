@@ -95,6 +95,17 @@ function lifecycleOwned(method: string): never {
   );
 }
 
+export interface AsPgClientOptions {
+  /**
+   * Optional hook invoked synchronously with every Promise returned by
+   * `pgClient.query()`, `pgClient.connect()`, or `pgClient.end()` before
+   * returning it to the caller (used by `withScope` to prevent unawaited
+   * query rejections from escaping as Node `unhandledRejection` while still
+   * rejecting when awaited).
+   */
+  readonly onQueryPromise?: ((promise: Promise<unknown>) => void) | undefined;
+}
+
 /**
  * Adapts a `PgConnection` into a `pg.PoolClient`-compatible `PgClientLike`
  * usable directly in `drizzle(tx.pgClient, { schema })` without casts.
@@ -103,56 +114,29 @@ function lifecycleOwned(method: string): never {
  * without `queryRaw`, and fails closed with `PGCANON_CLIENT_LIFECYCLE_OWNED`
  * if callers invoke `release()`, `connect()`, or `end()`.
  */
-export function asPgClient(conn: PgConnection): PgClientLike {
-  const client = {
-    async query(
-      sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
-      params?: readonly unknown[] | ((err: Error, res: unknown) => void),
-      ...extraArgs: readonly unknown[]
-    ): Promise<pg.QueryResult<Record<string, unknown>>> {
-      if (
-        typeof sqlOrConfig === "function" ||
-        typeof params === "function" ||
-        extraArgs.some((arg) => typeof arg === "function")
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
-        );
-      }
-      if (typeof sqlOrConfig === "string") {
-        if (conn.queryRaw !== undefined) {
-          const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
-          return {
-            rows: [...res.rows],
-            rowCount: res.rowCount,
-            command: res.command ?? "",
-            oid: 0,
-            fields: (res.fields ?? []) as pg.FieldDef[],
-          };
-        }
-        const res = await conn.query<Record<string, unknown>>(sqlOrConfig, params);
-        return {
-          rows: [...res.rows],
-          rowCount: res.rowCount,
-          command: res.command ?? "",
-          oid: 0,
-          fields: [],
-        };
-      }
-      if (
-        typeof sqlOrConfig !== "object" ||
-        sqlOrConfig === null ||
-        typeof (sqlOrConfig as { readonly text?: unknown }).text !== "string"
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
-        );
-      }
-      const cfg = sqlOrConfig as PgRawQueryConfig;
+export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgClientLike {
+  const notify = <T>(promise: Promise<T>): Promise<T> => {
+    options?.onQueryPromise?.(promise);
+    return promise;
+  };
+  const runQuery = async (
+    sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
+    params: readonly unknown[] | ((err: Error, res: unknown) => void) | undefined,
+    extraArgs: readonly unknown[],
+  ): Promise<pg.QueryResult<Record<string, unknown>>> => {
+    if (
+      typeof sqlOrConfig === "function" ||
+      typeof params === "function" ||
+      extraArgs.some((arg) => typeof arg === "function")
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_RAW_QUERY_UNSUPPORTED",
+        "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
+      );
+    }
+    if (typeof sqlOrConfig === "string") {
       if (conn.queryRaw !== undefined) {
-        const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
+        const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
         return {
           rows: [...res.rows],
           rowCount: res.rowCount,
@@ -161,19 +145,7 @@ export function asPgClient(conn: PgConnection): PgClientLike {
           fields: (res.fields ?? []) as pg.FieldDef[],
         };
       }
-      if (cfg.rowMode === "array" || cfg.types !== undefined) {
-        const reason =
-          cfg.rowMode === "array" && cfg.types !== undefined
-            ? `rowMode: "array" and custom types`
-            : cfg.rowMode === "array"
-              ? `rowMode: "array"`
-              : `custom types`;
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          `PgConnection does not implement queryRaw, which is required for ${reason} in SQL: ${cfg.text.slice(0, 160)}`,
-        );
-      }
-      const res = await conn.query<Record<string, unknown>>(cfg.text, params ?? cfg.values);
+      const res = await conn.query<Record<string, unknown>>(sqlOrConfig, params);
       return {
         rows: [...res.rows],
         rowCount: res.rowCount,
@@ -181,23 +153,77 @@ export function asPgClient(conn: PgConnection): PgClientLike {
         oid: 0,
         fields: [],
       };
+    }
+    if (
+      typeof sqlOrConfig !== "object" ||
+      sqlOrConfig === null ||
+      typeof (sqlOrConfig as { readonly text?: unknown }).text !== "string"
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_RAW_QUERY_UNSUPPORTED",
+        "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
+      );
+    }
+    const cfg = sqlOrConfig as PgRawQueryConfig;
+    if (conn.queryRaw !== undefined) {
+      const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
+      return {
+        rows: [...res.rows],
+        rowCount: res.rowCount,
+        command: res.command ?? "",
+        oid: 0,
+        fields: (res.fields ?? []) as pg.FieldDef[],
+      };
+    }
+    if (cfg.rowMode === "array" || cfg.types !== undefined) {
+      const reason =
+        cfg.rowMode === "array" && cfg.types !== undefined
+          ? `rowMode: "array" and custom types`
+          : cfg.rowMode === "array"
+            ? `rowMode: "array"`
+            : `custom types`;
+      throw new PgCanonInvariantError(
+        "PGCANON_RAW_QUERY_UNSUPPORTED",
+        `PgConnection does not implement queryRaw, which is required for ${reason} in SQL: ${cfg.text.slice(0, 160)}`,
+      );
+    }
+    const res = await conn.query<Record<string, unknown>>(cfg.text, params ?? cfg.values);
+    return {
+      rows: [...res.rows],
+      rowCount: res.rowCount,
+      command: res.command ?? "",
+      oid: 0,
+      fields: [],
+    };
+  };
+  const client = {
+    query(
+      sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
+      params?: readonly unknown[] | ((err: Error, res: unknown) => void),
+      ...extraArgs: readonly unknown[]
+    ): Promise<pg.QueryResult<Record<string, unknown>>> {
+      return notify(runQuery(sqlOrConfig, params, extraArgs));
     },
     release(): void {
       lifecycleOwned("release");
     },
     connect(): Promise<void> {
-      return Promise.reject(
-        new PgCanonInvariantError(
-          "PGCANON_CLIENT_LIFECYCLE_OWNED",
-          "Connection lifecycle is owned by withScope; do not call pgClient.connect() manually.",
+      return notify(
+        Promise.reject(
+          new PgCanonInvariantError(
+            "PGCANON_CLIENT_LIFECYCLE_OWNED",
+            "Connection lifecycle is owned by withScope; do not call pgClient.connect() manually.",
+          ),
         ),
       );
     },
     end(): Promise<void> {
-      return Promise.reject(
-        new PgCanonInvariantError(
-          "PGCANON_CLIENT_LIFECYCLE_OWNED",
-          "Connection lifecycle is owned by withScope; do not call pgClient.end() manually.",
+      return notify(
+        Promise.reject(
+          new PgCanonInvariantError(
+            "PGCANON_CLIENT_LIFECYCLE_OWNED",
+            "Connection lifecycle is owned by withScope; do not call pgClient.end() manually.",
+          ),
         ),
       );
     },

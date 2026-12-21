@@ -23,6 +23,7 @@ import {
   PgCanonInvariantError,
   quoteDoubleIdent,
   type SemanticOverlay,
+  validateOverlayLockOrder,
 } from "@pgcanon/core";
 import type { ScopedTxContext } from "./exec-with-scope.js";
 
@@ -268,115 +269,7 @@ function qualifyTable(
 
 function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap<string, number> {
   if (overlay === undefined) return new Map();
-
-  const adj = new Map<string, Set<string>>();
-  const indegree = new Map<string, number>();
-
-  const ensureNode = (name: string): void => {
-    if (!adj.has(name)) {
-      adj.set(name, new Set());
-      indegree.set(name, 0);
-    }
-  };
-
-  for (const key of overlay.tables.keys()) {
-    ensureNode(key);
-  }
-
-  const canReach = (start: string, target: string): boolean => {
-    const visited = new Set<string>();
-    const stack = [start];
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      if (cur === undefined || visited.has(cur)) continue;
-      if (cur === target) return true;
-      visited.add(cur);
-      const nexts = adj.get(cur);
-      if (nexts !== undefined) {
-        for (const n of nexts) {
-          if (!visited.has(n)) stack.push(n);
-        }
-      }
-    }
-    return false;
-  };
-
-  const addEdge = (from: string, to: string, conflictCode: string | null): void => {
-    ensureNode(from);
-    ensureNode(to);
-    if (from === to) {
-      if (conflictCode !== null) {
-        throw new PgCanonInvariantError(
-          conflictCode,
-          `Cycle detected in overlay lock order: "${from}" precedes itself`,
-        );
-      }
-      return;
-    }
-    const fromSet = adj.get(from);
-    if (fromSet === undefined || fromSet.has(to)) return;
-    if (canReach(to, from)) {
-      if (conflictCode !== null) {
-        throw new PgCanonInvariantError(
-          conflictCode,
-          `Lock order conflict involving "${from}" -> "${to}" (contradicts existing lock order)`,
-        );
-      }
-      return;
-    }
-    fromSet.add(to);
-    indegree.set(to, (indegree.get(to) ?? 0) + 1);
-  };
-
-  // Priority 1: Explicit overlay.spec.lockOrder [before, after] pairs (fail closed on cycle).
-  for (const [before, after] of overlay.spec.lockOrder ?? []) {
-    const from = qualifyTable(before, undefined, overlay).qualified;
-    const to = qualifyTable(after, undefined, overlay).qualified;
-    addEdge(from, to, "PGCANON_LOCK_ORDER_CYCLE");
-  }
-
-  // Priority 2: counterOnAnchor edges (anchorTable -> sourceTable); fail closed if explicit lockOrder contradicts anchor ordering.
-  const anchorEdges: { readonly from: string; readonly to: string }[] = [];
-  for (const inv of overlay.spec.invariants ?? []) {
-    if (inv.kind !== "counterOnAnchor") continue;
-    const from = qualifyTable(inv.anchorTable, undefined, overlay).qualified;
-    const to = qualifyTable(inv.sourceTable, undefined, overlay).qualified;
-    if (from !== to) anchorEdges.push({ from, to });
-  }
-  anchorEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
-  for (const edge of anchorEdges) {
-    addEdge(edge.from, edge.to, "PGCANON_LOCK_ORDER_CONFLICT");
-  }
-
-  // Kahn's topological sort breaking ties by locale-independent UTF-16 code units.
-  const ready: string[] = [];
-  for (const [name, deg] of indegree) {
-    if (deg === 0) ready.push(name);
-  }
-  ready.sort(compareCodeUnits);
-
-  const rank = new Map<string, number>();
-  let nextRank = 0;
-  while (ready.length > 0) {
-    const current = ready.shift();
-    if (current === undefined) break;
-    rank.set(current, nextRank);
-    nextRank += 1;
-    const nexts = adj.get(current);
-    if (nexts !== undefined) {
-      let inserted = false;
-      for (const target of nexts) {
-        const nextDeg = (indegree.get(target) ?? 0) - 1;
-        indegree.set(target, nextDeg);
-        if (nextDeg === 0) {
-          ready.push(target);
-          inserted = true;
-        }
-      }
-      if (inserted) ready.sort(compareCodeUnits);
-    }
-  }
-  return rank;
+  return validateOverlayLockOrder(overlay.spec, overlay.tables);
 }
 
 function canonicalRowTieKey(lock: OverlayRowLockRequest): string {

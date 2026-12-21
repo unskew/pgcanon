@@ -8,6 +8,7 @@ import {
   createPgDriver,
   isPgDatabaseError,
   PgCanonInvariantError,
+  type PgLeasedConnection,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "@pgcanon/core";
@@ -68,17 +69,75 @@ export interface ClonedDatabaseHandle {
   drop(): Promise<void>;
 }
 
-async function readDatabaseOid(adminUrl: string, dbName: string): Promise<string | undefined> {
+function dbLifecycleLockKey(dbName: string): string {
+  return `pgcanon:pgtest:db:${dbName}`;
+}
+
+/**
+ * Serializes create/terminate/drop operations on `dbName` across concurrent
+ * `pgtest` callers and processes on the same cluster using a PostgreSQL
+ * session-level advisory lock held for the full check-and-act critical section.
+ */
+async function withDbLifecycleLock<T>(
+  adminUrl: string,
+  dbName: string,
+  fn: (conn: PgLeasedConnection) => Promise<T>,
+): Promise<T> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
+  const lockKey = dbLifecycleLockKey(dbName);
   try {
-    const res = await driver.query<{ readonly oid: string }>(
-      "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-      [dbName],
-    );
-    return res.rows[0]?.oid;
+    const conn = await driver.connect();
+    let locked = false;
+    let destroy = false;
+    try {
+      await conn.query(
+        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1::text, 0))",
+        [lockKey],
+      );
+      locked = true;
+      return await fn(conn);
+    } catch (err) {
+      destroy = true;
+      throw err;
+    } finally {
+      if (locked && !destroy) {
+        await conn
+          .query("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::text, 0))", [
+            lockKey,
+          ])
+          .catch(() => {
+            destroy = true;
+          });
+      }
+      conn.release(destroy);
+    }
   } finally {
-    await driver.close();
+    await driver.close().catch(() => {});
   }
+}
+
+async function terminateAndDropOnLockedConn(
+  conn: PgLeasedConnection,
+  safeName: string,
+  expectedOid?: string,
+): Promise<void> {
+  if (expectedOid !== undefined) {
+    const check = await conn.query<{ readonly oid: string }>(
+      "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+      [safeName],
+    );
+    if (check.rows[0]?.oid !== expectedOid) {
+      return;
+    }
+  }
+  await conn.query(
+    `SELECT pg_terminate_backend(pid)
+       FROM pg_stat_activity
+      WHERE datname = $1::text
+        AND pid <> pg_backend_pid()`,
+    [safeName],
+  );
+  await conn.query(`DROP DATABASE IF EXISTS "${safeName}" WITH (FORCE)`);
 }
 
 async function terminateDatabaseConnections(
@@ -86,28 +145,26 @@ async function terminateDatabaseConnections(
   dbName: string,
   expectedOid?: string,
 ): Promise<boolean> {
-  const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
-  try {
+  const safeName = assertPgIdentifier(dbName, "database");
+  return withDbLifecycleLock(adminUrl, safeName, async (conn) => {
     if (expectedOid !== undefined) {
-      const check = await driver.query<{ readonly oid: string }>(
+      const check = await conn.query<{ readonly oid: string }>(
         "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [dbName],
+        [safeName],
       );
       if (check.rows[0]?.oid !== expectedOid) {
         return false;
       }
     }
-    await driver.query(
+    await conn.query(
       `SELECT pg_terminate_backend(pid)
          FROM pg_stat_activity
         WHERE datname = $1::text
           AND pid <> pg_backend_pid()`,
-      [dbName],
+      [safeName],
     );
     return true;
-  } finally {
-    await driver.close();
-  }
+  });
 }
 
 async function dropDatabaseForce(
@@ -116,23 +173,9 @@ async function dropDatabaseForce(
   expectedOid?: string,
 ): Promise<void> {
   const safeName = assertPgIdentifier(dbName, "database");
-  const stillMatches = await terminateDatabaseConnections(adminUrl, safeName, expectedOid);
-  if (!stillMatches) return;
-  const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
-  try {
-    if (expectedOid !== undefined) {
-      const check = await driver.query<{ readonly oid: string }>(
-        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [safeName],
-      );
-      if (check.rows[0]?.oid !== expectedOid) {
-        return;
-      }
-    }
-    await driver.query(`DROP DATABASE IF EXISTS "${safeName}" WITH (FORCE)`);
-  } finally {
-    await driver.close();
-  }
+  await withDbLifecycleLock(adminUrl, safeName, (conn) =>
+    terminateAndDropOnLockedConn(conn, safeName, expectedOid),
+  );
 }
 
 const CLONE_FALLBACK_SQLSTATES = new Set(["0A000", "22023", "58P01", "58030"]);
@@ -172,9 +215,8 @@ export async function prepareTemplateDatabase(
   let templateOid: string | undefined;
 
   try {
-    const adminDriver = createPgDriver({ connectionString: options.adminUrl, max: 1 });
-    try {
-      const existing = await adminDriver.query<{ readonly exists: string }>(
+    await withDbLifecycleLock(options.adminUrl, templateName, async (conn) => {
+      const existing = await conn.query<{ readonly exists: string }>(
         "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
         [templateName],
       );
@@ -185,18 +227,16 @@ export async function prepareTemplateDatabase(
             `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
           );
         }
-        await dropDatabaseForce(options.adminUrl, templateName);
+        await terminateAndDropOnLockedConn(conn, templateName);
       }
-      await adminDriver.query(`CREATE DATABASE "${templateName}"`);
+      await conn.query(`CREATE DATABASE "${templateName}"`);
       created = true;
-      const oidRes = await adminDriver.query<{ readonly oid: string }>(
+      const oidRes = await conn.query<{ readonly oid: string }>(
         "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
         [templateName],
       );
       templateOid = oidRes.rows[0]?.oid;
-    } finally {
-      await adminDriver.close();
-    }
+    });
 
     for (const step of options.migrations) {
       const runAs = step.runAs ?? "admin";
@@ -268,10 +308,9 @@ export async function prepareTemplateDatabase(
 
     await terminateDatabaseConnections(options.adminUrl, templateName, templateOid);
   } catch (error) {
-    if (created) {
+    if (created && templateOid !== undefined) {
       try {
-        const oidForDrop = templateOid ?? (await readDatabaseOid(options.adminUrl, templateName));
-        await dropDatabaseForce(options.adminUrl, templateName, oidForDrop);
+        await dropDatabaseForce(options.adminUrl, templateName, templateOid);
       } catch (cleanupErr) {
         throw new PgCanonInvariantError(
           "PGCANON_TEMPLATE_CLEANUP_FAILED",
@@ -307,14 +346,12 @@ export async function cloneTemplateDatabase(
 
   await verifyPg18Server(template.adminUrl);
 
-  const driver = createPgDriver({ connectionString: template.adminUrl, max: 1 });
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneCreated = false;
   let cloneOid: string | undefined;
 
   try {
-    const conn = await driver.connect();
-    try {
+    await withDbLifecycleLock(template.adminUrl, safeClone, async (conn) => {
       // PG 18 `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when supported.
       try {
         await conn.query("SET file_copy_method = 'clone'");
@@ -402,15 +439,11 @@ export async function cloneTemplateDatabase(
           }
         }
       }
-    } finally {
-      conn.release();
-    }
+    });
   } catch (error) {
-    await driver.close().catch(() => {});
-    if (cloneCreated) {
+    if (cloneCreated && cloneOid !== undefined) {
       try {
-        const oidForDrop = cloneOid ?? (await readDatabaseOid(template.adminUrl, safeClone));
-        await dropDatabaseForce(template.adminUrl, safeClone, oidForDrop);
+        await dropDatabaseForce(template.adminUrl, safeClone, cloneOid);
       } catch (cleanupErr) {
         throw new PgCanonInvariantError(
           "PGCANON_CLONE_CLEANUP_FAILED",
@@ -420,8 +453,6 @@ export async function cloneTemplateDatabase(
       }
     }
     throw error;
-  } finally {
-    await driver.close().catch(() => {});
   }
 
   return {

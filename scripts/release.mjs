@@ -177,6 +177,15 @@ if (!headingRe.test(changelogText)) {
   process.exit(1);
 }
 
+if (targetVersion !== undefined && values.tag) {
+  const tagName = `v${targetVersion}`;
+  const existingTag = capture("git", ["tag", "--list", tagName]);
+  if (existingTag === tagName) {
+    console.error(`Error: git tag "${tagName}" already exists.`);
+    process.exit(1);
+  }
+}
+
 const writtenManifests = [];
 try {
   if (targetVersion !== undefined) {
@@ -211,7 +220,21 @@ try {
 
 if (targetVersion !== undefined && values.commit) {
   run("git", ["add", ...manifests.map((m) => resolve(m.dir, "package.json"))]);
-  run("git", ["commit", "-m", `Release v${targetVersion}`]);
+  let hasStagedDiff = false;
+  try {
+    execFileSync("git", ["diff", "--cached", "--quiet"], { stdio: "ignore" });
+  } catch (diffErr) {
+    if (diffErr && typeof diffErr === "object" && "status" in diffErr && diffErr.status === 1) {
+      hasStagedDiff = true;
+    } else {
+      throw diffErr;
+    }
+  }
+  if (hasStagedDiff) {
+    run("git", ["commit", "-m", `Release v${targetVersion}`]);
+  } else {
+    console.log(`\nManifests already at ${targetVersion}; skipping empty release commit.`);
+  }
   if (values.tag) {
     run("git", ["tag", "-a", `v${targetVersion}`, "-m", `pgcanon v${targetVersion}`]);
   }

@@ -35,8 +35,10 @@ export {
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
   resolveReceiptStoreSpec,
+  validateOverlayLockOrder,
 } from "./contracts.js";
 export type {
+  AsPgClientOptions,
   FromPgPoolOptions,
   PgClientLike,
   PgConnection,
