@@ -8,7 +8,7 @@ The **`pgcanon`** CLI (`@pgcanon/verify`, `packages/verify/dist/bin.js`) is a ze
 
 `pgcanon` does **not** generate schema migrations. Structural DDL stays in plain `.sql` files; the CLI handles bootstrap, opt-in starter policy stubs, and Reference-DB catalog verification (see [ARCHITECTURE-DECISIONS.md](ARCHITECTURE-DECISIONS.md), ADR-002, ADR-005 & ADR-006).
 
-> **Note for repository contributors:** The private workspace-only `pgcanon-kernel` binary (`@pgcanon/kernel`, see ADR-007) exposes legacy full-`Graph` commands (`scaffold`, `verify`, `guards`) alongside `diff`, `bootstrap`, and `stubs`; see [Appendix A](#appendix-a-workspace-internal-pgcanon-kernel-cli).
+> **Note for repository contributors:** The private workspace-only `pgcanon-kernel` binary (`@pgcanon/kernel`, see ADR-007) exposes legacy full-`Graph` commands (`scaffold`, `verify`, `guards`) alongside `diff`, `bootstrap`, and `stubs`; see [Appendix A](#appendix-a--workspace-internal-pgcanon-kernel-cli).
 
 ---
 
@@ -134,7 +134,21 @@ All flags below map directly to `BootstrapOptions` (`emitBootstrapSql`) and `Ver
 | AWS RDS / Aurora PG 18 | Restricted (`pg_database_owner` / `rds_superuser`) | Master user can create roles, or Terraform/IAM pre-provisions | Available if granted by `rds_superuser`; omit if disallowed | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings` for IaC/IAM; `--no-search-bypass-rls` if restricted) |
 | Google Cloud SQL PG 18 | Restricted (`cloudsqlsuperuser`) | `cloudsqlsuperuser` or Terraform/IAM | Restricted on some IAM/org policies | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings --no-search-bypass-rls` as needed) |
 | Neon PG 18 | Restricted / shared default `public` | Console/Terraform or branch admin role | Often restricted depending on role tier | `--table-schema app --no-manage-public --no-search-bypass-rls` |
-| Supabase PG 18 | Managed (`public` holds platform/extension defaults; do not revoke/transfer) | Platform roles coexist; pre-provision via SQL/Terraform | Typically restricted outside `postgres` | `--table-schema app --no-manage-public --no-search-bypass-rls` (add `--no-create-roles --no-pin-role-settings` if managed externally) |
+
+**How far this is tested:** the test suite runs the main flag combinations on a local PostgreSQL 18.7 cluster with matching role restrictions, including a bootstrap admin without `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS`. They have not been run on the hosted services themselves, so try `bootstrap` and `diff` on a staging instance first.
+
+**PostgreSQL versions each host offers** (15 and newer, checked 2026-12-21):
+
+| Host | 15 | 16 | 17 | 18 | 19 |
+|---|---|---|---|---|---|
+| [AWS RDS](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-release-calendar.html) | Yes | Yes | Yes | Yes | No |
+| [AWS Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html) | Yes | Yes | Yes | Yes | No |
+| [Google Cloud SQL](https://cloud.google.com/sql/docs/postgres/db-versions) | Yes | Yes | Yes | Yes (default) | No |
+| [Neon](https://neon.com/docs/postgresql/postgres-version-policy) | Yes | Yes | Yes | Yes (default) | Yes |
+| [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions) | Yes | Yes | Yes | Yes | Preview |
+| [Supabase](https://github.com/supabase/postgres) | Yes | No | Yes | **No** | No |
+
+The profile table above has no row for Azure or Supabase.
 
 ### Single-schema `app`-only mode (verified)
 

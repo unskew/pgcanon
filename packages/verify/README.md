@@ -1,6 +1,8 @@
 # `@pgcanon/verify`
 
-Standalone PostgreSQL 18+ Reference-DB Catalog Oracle, compact `SemanticOverlay` verifier, starter RLS stub emitter, bootstrap SQL generator, and `pgcanon` CLI depending only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` overlays work on all `>=22.12.0`).
+Fails your CI when a live PostgreSQL database differs from your migrations, including RLS policies, grants, triggers, and function bodies. Also provides the `pgcanon` CLI, which generates the roles and functions `@pgcanon/tx` needs and starter RLS policies.
+
+Depends only on `@pgcanon/core` and `pg`. Requires **PostgreSQL 18+** and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` overlays work on all `>=22.12.0`).
 
 ## Install
 

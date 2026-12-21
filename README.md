@@ -1,27 +1,54 @@
 # pgcanon
 
-**Composable PostgreSQL 18+ Custody, Verification & Execution Toolkit:** keep Drizzle ORM, Kysely, `sqlc`, or raw `pg` for queries — use `pgcanon` for the hard OLTP subsystems query builders leave unsolved: deterministic concurrency testing, Reference-DB catalog verification, proof-verified role/RLS/audit scopes (blocking GUC tampering and forged TypeScript scope objects), operation-owned transactions, lossless scalar wire codecs, idempotency receipts, deterministic lock planning, and lease-fenced queues.
+**Safer PostgreSQL transactions, schema checks, and concurrency tests for TypeScript apps.**
 
-Requires **PostgreSQL 18+** (`server_version_num >= 180000`), **`pg >=8.13.0 <9`**, and **Node.js `>=22.12.0`** (native `.ts` CLI overlays require Node `>=22.18.0` or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`; compiled `.js` works on all `>=22.12.0`).
+Keep Drizzle, Kysely, `sqlc`, or raw `pg` for your queries. pgcanon handles the parts around them that are easy to get wrong:
 
-## Packages (`0.1.0`)
+```ts
+const result = await txRunner.withScope(
+  asTenant(tenantId, userId),
+  { operation: "wallets.list", requiredRoles: ["owner", "admin"] },
+  async (tx) => {
+    const db = drizzle(tx.pgClient, { schema });
+    return await db.select().from(schema.wallets); // your RLS policies limit this to one tenant
+  },
+);
+```
 
-Adopt any of the three user-facing entry points independently—no all-or-nothing migration required:
+That call opens the transaction, has PostgreSQL check that the user belongs to the tenant with one of those roles, runs your queries under row-level security, and commits. It retries deadlocks and serialization failures, and tells you when a dropped connection leaves the commit outcome unknown.
 
-| Entry Point | Package | What It Owns |
+## Pick a Package
+
+Each one works on its own, so you can start with whichever problem you have:
+
+| Your problem | Package | What you need first |
 |---|---|---|
-| **Testing-first** | `@pgcanon/pgtest` | Standalone `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` concurrency harness + optional PgBouncer helper. Zero custody setup required. |
-| **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). Pure `devDependency`. |
-| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions (top-level `status: "commit_unknown"` with `PgCanonCommitUnknownError`, `guards` allowlist, narrowed `tx.runtime`, 3-RT folded scope entry), `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), `defineOverlay` + overlay-typed `tx.acquireLocks` / standalone `acquireLocks`, completion-ready lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch` returning `{ row, claim }`, unified `completeQueueItem` supporting both standalone `PgDriver` and atomic in-tx `tx` completion for standard & coalescing queues), and keyed idempotency receipts. |
-| **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, `defineOverlay`, single module-private `WeakSet` scope/codec brands (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), lossless codecs, canonical JSON, error classifiers, and shared types. |
+| You want to test what happens when two transactions race, without sleeps or mocks | `@pgcanon/pgtest` | PostgreSQL installed locally, or a test server URL |
+| You want CI to fail when the production schema, policies, or grants differ from your migrations | `@pgcanon/verify` | Your SQL migrations, or a migrated reference database |
+| You want tenant-scoped transactions, ordered locks, job queues, and safely repeatable requests | `@pgcanon/tx` | The roles and functions from `pgcanon bootstrap` |
 
-> **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) stays permanently private as an internal reference/verification suite so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
+`@pgcanon/core` holds the driver, codecs, and types the other three share. You rarely need to install it yourself.
+
+These terms come up throughout the docs:
+
+| Term | Meaning |
+|---|---|
+| **Scope** | Who a transaction acts for, such as `asTenant(tenantId, userId)`. PostgreSQL checks it on entry, and your RLS policies read it. |
+| **Overlay** | A short TypeScript file with facts PostgreSQL can't work out from your tables, such as which column holds the tenant or which tables are append-only. |
+| **Reference database** | A fresh database built from your migrations. `pgcanon diff` compares production against it. |
+| **Receipt** | A stored result for an idempotency key, so a repeated request returns the first answer instead of running twice. |
+| **Lease** | A worker's temporary claim on a queue item. If it expires and another worker takes over, the first worker can no longer complete the item. |
+
+## Requirements
+
+- **PostgreSQL 18 or newer.** The [managed PostgreSQL guide](docs/MANAGED-PG-AND-CLI.md#2-managed-postgresql-profiles--constraints-matrix) lists the versions each host offers.
+- **Node.js `>=22.12.0`** and **`pg >=8.13.0 <9`**. Passing a `.ts` overlay to the CLI needs Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`.
 
 ## Quickstarts
 
-### 1. `@pgcanon/pgtest` — Deterministic Concurrency Testing (Zero Custody Setup)
+### 1. `@pgcanon/pgtest` — Test Two Transactions Racing
 
-Clone real PostgreSQL 18 template databases with `STRATEGY FILE_COPY` and synchronize 2-connection races directly on `pg_blocking_pids()` (no sleeps, no mocks, no PGlite):
+Each test gets its own copy of a real PostgreSQL database. This one makes two connections compete for the same row, and waits until PostgreSQL itself reports that the second is blocked by the first:
 
 ```ts
 import {
@@ -64,9 +91,11 @@ await withPgCluster(async (cluster) => {
 });
 ```
 
-### 2. `@pgcanon/verify` — Reference-DB Catalog Oracle + Compact `SemanticOverlay`
+### 2. `@pgcanon/verify` — Catch Schema and Policy Drift in CI
 
-Diff a live PostgreSQL 18 database's catalog (schemas, extensions, tables & partitions, enums, columns, constraints & constraint triggers, indexes, triggers & rewrite rules, views & materialized views, RLS policies + `pg_depend` proof functions, privileges, roles, DB/role settings, default ACLs, and `pg_get_functiondef` SHA-256 digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
+Compare a live database with a reference database built from your migrations (`--ref-url`, or a folder of ordered `.sql` files). An overlay adds checks for tenant scoping, append-only tables, and queues.
+
+The comparison covers the PostgreSQL catalog (schemas, extensions, tables & partitions, enums, columns, constraints & constraint triggers, indexes, triggers & rewrite rules, views & materialized views, RLS policies + `pg_depend` proof functions, privileges, roles, DB/role settings, default ACLs, and `pg_get_functiondef` SHA-256 digests):
 
 ```ts
 // src/overlay.ts — pure, side-effect-free (imported safely by both app code and `pgcanon` CLI)
@@ -134,9 +163,14 @@ pnpm exec pgcanon diff \
   --mode exact
 ```
 
-### 3. `@pgcanon/tx` — `withScope` / `createTxRunner` Wrapping Drizzle, Kysely, `sqlc`, or Raw `pg`
+### 3. `@pgcanon/tx` — Scoped Transactions Around Drizzle, Kysely, `sqlc`, or Raw `pg`
 
-`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`, folded into 3 envelope round trips even with `lockTimeoutMs` and `applicationName`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and top-level `status: "commit_unknown"` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK`, and catches leaked/unawaited queries:
+`withScope` owns the whole transaction: it sends `BEGIN`, enters the scope, runs your callback, and commits. `createTxRunner(driver, { overlay, applicationName: true })` is the same thing with your defaults already set.
+
+- **Retries:** `40001`, `40P01`, and `55P03` rerun the callback from `BEGIN` (`maxRetries`, default `2`). Keep emails, HTTP calls, and other side effects outside it.
+- **Outcomes:** rejections and timeouts come back as typed results. If the connection drops after `COMMIT` is sent, you get `status: "commit_unknown"` instead of a guess.
+- **Your query layer:** `tx.pgClient` is typed as a `pg.PoolClient` and parses values the way `pg` normally does. Manual `BEGIN`/`COMMIT`/`ROLLBACK` are blocked, and unawaited queries are reported.
+- **Cost:** one more round trip than a plain `BEGIN`, query, `COMMIT` ([details](packages/tx/README.md#round-trips)).
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -188,7 +222,8 @@ if (result.status === "commit_unknown") {
 - **[Kysely & `sqlc-gen-ts` Recipes](examples/kysely-sqlc/README.md)** — Live-tested copy-paste Kysely `Driver` adapter, zero-cast `sqlc-gen-ts` passthrough, `emitOverlayPolicyStubs` / `pgcanon stubs`, `createTxRunner`, typed locks/queues, and `shareResourceId`.
 - **[Publishability Checklist](docs/PUBLISH-CHECKLIST.md)** — Tracked `0.1.0` readiness gates and post-`0.1.0` roadmap.
 - **[Changelog](CHANGELOG.md)** — Release notes and known `0.1.0` limitations.
-- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Cloud SQL, Neon, Supabase), and incremental adoption.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Aurora, Cloud SQL, Neon), and incremental adoption.
+- **[Internal kernel](docs/ARCHITECTURE-DECISIONS.md)** — `@pgcanon/kernel` is a private workspace package used to develop and check the public ones. It will not be published (ADR-007).
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-007.
 - **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PG 18 testing discipline.
 - **[North Star](docs/NORTH-STAR.md)**, **[Ontology](docs/ONTOLOGY.md)**, **[Rosetta Report](docs/ROSETTA-REPORT.md)**, **[Iteration Plan](docs/ITERATION-PLAN.md)**, **[Anti-Todo Domain](docs/ITERATION-0-DOMAIN.md)** — Architectural background and historical benchmark records.

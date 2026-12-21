@@ -1,8 +1,8 @@
 # `@pgcanon/pgtest`
 
-Standalone PostgreSQL 18+ test harness providing fast `STRATEGY FILE_COPY` template cloning, ephemeral PG 18 cluster management, transaction-mode PgBouncer orchestration, and deterministic 2-connection concurrency synchronization via `pg_blocking_pids()` and `pg_locks`.
+Test how two PostgreSQL transactions behave when they race, without sleeps or mocks. Each test gets its own copy of a real database, and the harness waits until PostgreSQL reports that one connection is blocked by the other. It can start a temporary PostgreSQL server and PgBouncer for you.
 
-Depends only on `@pgcanon/core` (plus peer `pg` `>=8.13.0 <9`) — zero custody setup or `@pgcanon/tx`/`@pgcanon/verify` imports required. Requires **PostgreSQL 18+** (`initdb`/`pg_ctl` on `PATH` or `PGCANON_TEST_ADMIN_URL`) and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
+Depends only on `@pgcanon/core` (plus peer `pg` `>=8.13.0 <9`) — it does not need `@pgcanon/tx`, `@pgcanon/verify`, or any database setup. Requires **PostgreSQL 18+** (`initdb`/`pg_ctl` on `PATH` or `PGCANON_TEST_ADMIN_URL`) and **Node.js `>=22.12.0`** (ESM-native; CommonJS consumers can load via Node `>=22.12` `require(esm)` or dynamic `import()`).
 
 ## Install
 
