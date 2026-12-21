@@ -503,6 +503,7 @@ export async function introspectSchemaObjects(
     readonly ref_table: string | null;
     readonly ref_cols: string | null;
     readonly condef: string;
+    readonly conislocal: string;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -525,7 +526,8 @@ export async function introspectSchemaObjects(
                 FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
                 JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
             ) AS ref_cols,
-            pg_catalog.pg_get_constraintdef(con.oid) AS condef
+            pg_catalog.pg_get_constraintdef(con.oid) AS condef,
+            con.conislocal::text AS conislocal
        FROM pg_catalog.pg_constraint con
        JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -537,7 +539,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, con.conname`,
   );
 
-  // 7. Indexes (indisvalid AND indisready, key columns, access method, predicate)
+  // 7. Indexes (indisvalid AND indisready, key columns, access method, predicate, expressions, inheritance)
   const indexesRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -550,6 +552,8 @@ export async function introspectSchemaObjects(
     readonly predicate: string | null;
     readonly indexdef: string;
     readonly backs_constraint: string;
+    readonly has_expressions: string;
+    readonly is_partition_inherited: string;
   }>(
     `SELECT n.nspname,
             tc.relname AS tablename,
@@ -574,7 +578,13 @@ export async function introspectSchemaObjects(
                  AND d.objid = i.indexrelid
                  AND d.refclassid = 'pg_catalog.pg_constraint'::regclass
                  AND d.deptype = 'i'
-            )::text AS backs_constraint
+            )::text AS backs_constraint,
+            (i.indexprs IS NOT NULL)::text AS has_expressions,
+            EXISTS (
+              SELECT 1
+                FROM pg_catalog.pg_inherits pi
+               WHERE pi.inhrelid = i.indexrelid
+            )::text AS is_partition_inherited
        FROM pg_catalog.pg_index i
        JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
        JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
@@ -586,7 +596,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, tc.relname, ic.relname`,
   );
 
-  // 8. Non-internal triggers (timing / level / events decoded from tgtype)
+  // 8. Non-internal triggers (timing / level / events decoded from tgtype, partition inheritance)
   const triggersRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -600,6 +610,7 @@ export async function introspectSchemaObjects(
     readonly tgoldtable: string | null;
     readonly func_name: string;
     readonly tgdef: string;
+    readonly is_partition_inherited: string;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -612,7 +623,8 @@ export async function introspectSchemaObjects(
             t.tgnewtable::text AS tgnewtable,
             t.tgoldtable::text AS tgoldtable,
             fn.nspname || '.' || p.proname AS func_name,
-            pg_catalog.pg_get_triggerdef(t.oid) AS tgdef
+            pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
+            (t.tgparentid <> 0)::text AS is_partition_inherited
        FROM pg_catalog.pg_trigger t
        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -779,6 +791,7 @@ export async function introspectSchemaObjects(
       refTable: c.ref_table,
       refColumns: parsePgTextArray(c.ref_cols),
       definition: c.condef,
+      isLocal: parsePgBool(c.conislocal),
     })),
     indexes: indexesRes.rows.map((i) => ({
       schema: i.nspname,
@@ -792,6 +805,8 @@ export async function introspectSchemaObjects(
       predicate: i.predicate,
       definition: i.indexdef,
       backsConstraint: parsePgBool(i.backs_constraint),
+      hasExpressions: parsePgBool(i.has_expressions),
+      isPartitionInherited: parsePgBool(i.is_partition_inherited),
     })),
     triggers: triggersRes.rows.map((t) => {
       const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));
@@ -810,6 +825,7 @@ export async function introspectSchemaObjects(
         oldTable: t.tgoldtable,
         functionName: t.func_name,
         definition: t.tgdef,
+        isPartitionInherited: parsePgBool(t.is_partition_inherited),
       };
     }),
     rules: rulesRes.rows.map((rw) => ({

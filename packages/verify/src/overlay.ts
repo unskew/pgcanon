@@ -343,8 +343,26 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     ignoreSchemas.add(rawSchema);
   }
 
+  const reservedTrackedRoles = new Set<string>([
+    "migrator",
+    "app_web",
+    "app_worker",
+    "invariant_owner",
+    "audit_writer",
+    "retention_owner",
+    "purge_owner",
+    "search_owner",
+    ...(spec.trackedRoles ?? []),
+    ...(spec.runtimeRoles ?? []),
+  ]);
   for (const rawMember of spec.allowedRoleMembers ?? []) {
     assertOverlayIdent(rawMember, "allowedRoleMembers");
+    if (reservedTrackedRoles.has(rawMember)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_ALLOW_MEMBER",
+        `Tracked or kernel role "${rawMember}" cannot be placed in allowedRoleMembers`,
+      );
+    }
   }
 
   validateOverlayLockOrder(spec, tables);

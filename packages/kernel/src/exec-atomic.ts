@@ -602,24 +602,33 @@ export async function atomic(
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {
           continue;
         }
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
         const mapped =
           (activeStepConstraintMap !== undefined
             ? mapWriteSqlState<string, string>(error, activeStepConstraintMap)
             : undefined) ?? mapWriteSqlState<string, string>(error, mergedConstraintMap);
         if (mapped !== undefined) {
-          const preserveUnknown =
-            commitUncertain &&
-            (mapped.kind === "Contended" ||
-              mapped.kind === "TimedOut" ||
-              mapped.kind === "ConnectionLost" ||
-              mapped.kind === "NotFound" ||
-              mapped.kind === "Forbidden");
           return {
             status: "rejected",
-            reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
+            reason: mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
+      }
+      if (commitUncertain) {
+        return {
+          status: "rejected",
+          reason: isPgDatabaseError(error)
+            ? { kind: "CommitUnknown" }
+            : { kind: "CommitUnknown", cause: error },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
       }
       throw error;
     } finally {

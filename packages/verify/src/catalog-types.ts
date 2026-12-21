@@ -142,6 +142,8 @@ export interface CatalogConstraintInfo {
   readonly refTable: string | null;
   readonly refColumns: readonly string[];
   readonly definition: string;
+  /** `pg_constraint.conislocal` (`false` when strictly inherited from a partitioned parent). */
+  readonly isLocal?: boolean | undefined;
 }
 
 export interface CatalogIndexInfo {
@@ -159,6 +161,10 @@ export interface CatalogIndexInfo {
   readonly predicate: string | null;
   readonly definition: string;
   readonly backsConstraint?: boolean | undefined;
+  /** `pg_index.indexprs IS NOT NULL` (true when any index key is an expression). */
+  readonly hasExpressions?: boolean | undefined;
+  /** True when the index is attached to a parent partitioned index via `pg_inherits`. */
+  readonly isPartitionInherited?: boolean | undefined;
 }
 
 export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";
@@ -180,6 +186,8 @@ export interface CatalogTriggerInfo {
   readonly functionName: string;
   /** Deparsed trigger definition via `pg_catalog.pg_get_triggerdef(t.oid)`. */
   readonly definition?: string | undefined;
+  /** True when `pg_trigger.tgparentid <> 0` (inherited from a partitioned parent). */
+  readonly isPartitionInherited?: boolean | undefined;
 }
 
 export interface CatalogRuleInfo {
@@ -236,6 +244,16 @@ export interface CatalogFunctionInfo {
   readonly kind?: "f" | "p" | undefined;
   readonly leakproof?: boolean | undefined;
   readonly definition?: string | null | undefined;
+  /** Dynamic shared library path (`pg_proc.probin`), relevant for C routines. */
+  readonly probin?: string | null | undefined;
+  /** `pg_proc.provolatile` (`'i'` | `'s'` | `'v'`). */
+  readonly volatility?: string | undefined;
+  /** `pg_proc.proparallel` (`'s'` | `'r'` | `'u'`). */
+  readonly parallel?: string | undefined;
+  /** `pg_proc.proisstrict` (`STRICT` / `RETURNS NULL ON NULL INPUT`). */
+  readonly strict?: boolean | undefined;
+  /** `pg_catalog.pg_get_function_result(p.oid)` (empty for procedures). */
+  readonly returnType?: string | undefined;
 }
 
 /** Table-level privileges for one role (keys: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN). */

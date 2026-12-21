@@ -147,7 +147,7 @@ For teams authoring plain SQL migrations without maintaining a second full TypeS
 
 1. **Reference-DB Catalog Diff (`introspectCatalogRaw`, `diffCatalogSnapshots`, `verifyAgainstReference`):**
    - Introspects raw `pg_catalog` snapshots from both the live database and a freshly migrated ephemeral PostgreSQL 18 reference database.
-   - Diffs tables, columns, defaults, constraints (including PG 18 `conenforced` / `contype = 'n'`), indexes, triggers, deparsed RLS policies, grants, roles, and **exact whitespace-normalized `prosrc` SHA-256 digests** (eliminating heuristic keyword-regex checks over Turing-complete PL/pgSQL bodies).
+   - Diffs tables, columns, defaults, constraints (including PG 18 `conenforced` / `contype = 'n'`), indexes, triggers, deparsed RLS policies, grants, roles, and **canonicalized `pg_get_functiondef` SHA-256 digests** across all routine languages (with full structured `prosrc`/`probin`/volatility/parallel/strict/return-type fallback when `definition` is absent, eliminating heuristic keyword-regex checks over Turing-complete PL/pgSQL bodies).
    - Pure diff logic lives in `catalog-diff.ts` (zero I/O); exposed operationally via CLI **`pgcanon diff`**.
 2. **Compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`):**
    - A small (~50–120 LOC) TypeScript declaration capturing **only** semantic properties PostgreSQL's catalog cannot infer from DDL alone:

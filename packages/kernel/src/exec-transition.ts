@@ -693,6 +693,16 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         }
       }
 
+      if (commitUncertain) {
+        return {
+          status: "rejected",
+          reason: isPgDatabaseError(error)
+            ? { kind: "CommitUnknown" }
+            : { kind: "CommitUnknown", cause: error },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
+      }
+
       throw error;
     } finally {
       conn?.release(destroyOnRelease);

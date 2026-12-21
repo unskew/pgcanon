@@ -228,20 +228,41 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
           `PgBouncer exited prematurely with code ${proc.exitCode}`,
         );
       }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const attemptTimeoutMs = Math.max(50, Math.min(500, remainingMs));
       const probeDriver = createPgDriver({
         connectionString: probeUrl,
         max: 1,
-        connectionTimeoutMillis: 500,
+        connectionTimeoutMillis: attemptTimeoutMs,
+        query_timeout: attemptTimeoutMs,
       });
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await probeDriver.query("SELECT 1");
+        const probePromise = probeDriver.query("SELECT 1");
+        probePromise.catch(() => {});
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          deadlineTimer = setTimeout(() => {
+            reject(
+              new Error(`PgBouncer readiness probe exceeded remaining ${remainingMs}ms deadline`),
+            );
+          }, remainingMs);
+          deadlineTimer.unref?.();
+        });
+        await Promise.race([probePromise, timeoutPromise]);
         ready = true;
         break;
       } catch (err) {
         lastError = err;
         throwIfSpawnFailed();
-        await new Promise<void>((r) => setTimeout(r, 40));
+        const sleepMs = Math.min(40, Math.max(0, deadline - Date.now()));
+        if (sleepMs > 0) {
+          await new Promise<void>((r) => setTimeout(r, sleepMs));
+        }
       } finally {
+        if (deadlineTimer !== undefined) {
+          clearTimeout(deadlineTimer);
+        }
         await probeDriver.close().catch(() => {});
       }
     }

@@ -201,9 +201,10 @@ const PG_FALSE_LITERALS = new Set(["FALSE", "OFF", "0"]);
  * Splits a SQL script into individual top-level statements using
  * `lexSqlSegments`, preserving dollar-quoted blocks (`DO $$ ... $$`),
  * single-quoted strings, comments (including Drizzle Kit `--> statement-breakpoint`),
- * and SQL-standard `BEGIN ATOMIC ... END` routine bodies (including nested
- * `CASE ... END` expressions inside `BEGIN ATOMIC`). Empty or comment-only
- * segments are omitted.
+ * and SQL-standard `BEGIN ATOMIC ... END` routine bodies (tracking PostgreSQL's
+ * `BEGIN ATOMIC (stmt ';')* END` statement-start boundary so mid-statement `END`
+ * tokens such as `SELECT 1 AS end;` or `CASE ... END` never prematurely close
+ * the body). Empty or comment-only segments are omitted.
  */
 export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   const segments = lexSqlSegments(sql);
@@ -211,8 +212,10 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   let buf = "";
   let hasCode = false;
   let atomicDepth = 0;
-  let caseDepth = 0;
+  let atAtomicStmtStart = false;
   let pendingBegin = false;
+  let prevTokenUpper = "";
+  let prevCodeNonWsChar = "";
 
   const flushStmt = (): void => {
     const trimmed = buf.trim();
@@ -221,7 +224,10 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
     }
     buf = "";
     hasCode = false;
+    atAtomicStmtStart = false;
     pendingBegin = false;
+    prevTokenUpper = "";
+    prevCodeNonWsChar = "";
   };
 
   for (const seg of segments) {
@@ -230,6 +236,9 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
       if (seg.kind !== "comment") {
         hasCode = true;
         pendingBegin = false;
+        atAtomicStmtStart = false;
+        prevTokenUpper = "";
+        prevCodeNonWsChar = seg.text[seg.text.length - 1] ?? "";
       }
       continue;
     }
@@ -240,9 +249,13 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
       const idx = match.index ?? 0;
       const tok = match[0];
       const between = text.slice(lastIdx, idx);
-      if (between.trim().length > 0) {
+      const trimmedBetween = between.trim();
+      if (trimmedBetween.length > 0) {
         hasCode = true;
         pendingBegin = false;
+        atAtomicStmtStart = false;
+        prevTokenUpper = "";
+        prevCodeNonWsChar = trimmedBetween[trimmedBetween.length - 1] ?? "";
       }
       buf += between;
 
@@ -253,28 +266,28 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
         } else {
           buf += ";";
           hasCode = true;
+          atAtomicStmtStart = true;
+          prevTokenUpper = ";";
+          prevCodeNonWsChar = ";";
         }
       } else {
         const upper = tok.toUpperCase();
-        if (upper === "BEGIN") {
+        if (upper === "BEGIN" && prevCodeNonWsChar !== "." && prevTokenUpper !== "AS") {
           pendingBegin = true;
+          atAtomicStmtStart = false;
         } else if (upper === "ATOMIC" && pendingBegin) {
           atomicDepth += 1;
           pendingBegin = false;
+          atAtomicStmtStart = true;
         } else {
           pendingBegin = false;
-          if (atomicDepth > 0) {
-            if (upper === "CASE") {
-              caseDepth += 1;
-            } else if (upper === "END") {
-              if (caseDepth > 0) {
-                caseDepth -= 1;
-              } else {
-                atomicDepth -= 1;
-              }
-            }
+          if (atomicDepth > 0 && atAtomicStmtStart && upper === "END") {
+            atomicDepth -= 1;
           }
+          atAtomicStmtStart = false;
         }
+        prevTokenUpper = upper;
+        prevCodeNonWsChar = tok[tok.length - 1] ?? "";
         buf += tok;
         hasCode = true;
       }
@@ -282,11 +295,19 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
     }
 
     const tail = text.slice(lastIdx);
-    if (tail.trim().length > 0) {
+    const trimmedTail = tail.trim();
+    if (trimmedTail.length > 0) {
       hasCode = true;
       pendingBegin = false;
+      atAtomicStmtStart = false;
+      prevTokenUpper = "";
+      prevCodeNonWsChar = trimmedTail[trimmedTail.length - 1] ?? "";
     }
     buf += tail;
+  }
+
+  if (atomicDepth > 0) {
+    throw unbalanced("Unclosed BEGIN ATOMIC ... END block in SQL text");
   }
 
   flushStmt();

@@ -14,6 +14,7 @@ import {
   type VerifySeverity,
 } from "@pgcanon/core";
 import {
+  type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogEnumInfo,
   type CatalogFunctionInfo,
@@ -23,6 +24,7 @@ import {
   type CatalogPolicyInfo,
   type CatalogRoleInfo,
   type CatalogRoleMembershipInfo,
+  type CatalogRuleInfo,
   type CatalogSchemaInfo,
   type CatalogSnapshot,
   type CatalogTableInfo,
@@ -813,6 +815,24 @@ function isProvablyNonNullDefaultExpr(defaultExpr: string | null | undefined): b
   return PROVABLY_NON_NULL_DEFAULT_PATTERNS.some((re) => re.test(normalized));
 }
 
+const PROVABLY_NULL_DEFAULT_RE = new RegExp(`^NULL(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i");
+
+function isProvablyNullDefaultExpr(defaultExpr: string | null | undefined): boolean {
+  if (typeof defaultExpr !== "string" || defaultExpr.trim() === "") return false;
+  const normalized = stripBalancedOuterParens(defaultExpr);
+  return PROVABLY_NULL_DEFAULT_RE.test(normalized);
+}
+
+function isExpressionIndex(idx: CatalogIndexInfo): boolean {
+  return (
+    idx.hasExpressions === true || idx.columns.length === 0 || idx.columns.some((c) => c === "")
+  );
+}
+
+function isPartialIndex(idx: CatalogIndexInfo): boolean {
+  return idx.predicate !== null && idx.predicate.trim() !== "";
+}
+
 function compareColumns(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
@@ -964,15 +984,30 @@ function compareColumns(
   for (const [cKey, col] of liveMap) {
     if (!refMap.has(cKey)) {
       const colDisplay = `${qualifiedName(col.schema, col.table)}.${col.name}`;
-      // PostgreSQL sets `atthasdef = true` on generated columns too (pg_attrdef holds
-      // the generation expression), and arbitrary DEFAULT expressions (e.g. `NULLIF(1, 1)`)
-      // or generated columns can evaluate to NULL and reject existing INSERTs/UPDATEs.
-      // Fail closed unless the column is an IDENTITY column or has a provably non-null
-      // deparsed DEFAULT expression.
-      const hasProvablyNonNullDefault =
-        col.hasDefault && !col.generated && isProvablyNonNullDefaultExpr(col.defaultExpr);
+      // PostgreSQL evaluates generated expressions (stored on every write, virtual on
+      // reads/constraints) and arbitrary DEFAULT expressions on INSERTs that omit the
+      // column — even when the column is nullable (e.g. `100 / quantity`). Fail closed
+      // on ANY extra generated column, any NOT NULL extra column lacking an IDENTITY or
+      // provably non-null literal/built-in DEFAULT, and any nullable extra column whose
+      // DEFAULT is an unverified expression.
+      const isGenerated = col.generated || col.generatedKind === "s" || col.generatedKind === "v";
       const isIdentity = col.identity === "a" || col.identity === "d";
-      const writeBreaking = col.notNull && !hasProvablyNonNullDefault && !isIdentity;
+      const hasProvablyNonNullDefault =
+        col.hasDefault && !isGenerated && isProvablyNonNullDefaultExpr(col.defaultExpr);
+      const hasProvablySafeNullableDefault =
+        col.hasDefault &&
+        !isGenerated &&
+        (hasProvablyNonNullDefault || isProvablyNullDefaultExpr(col.defaultExpr));
+      const hasUnsafeNullableDefault =
+        !col.notNull &&
+        col.hasDefault &&
+        !isGenerated &&
+        !isIdentity &&
+        !hasProvablySafeNullableDefault;
+      const writeBreaking =
+        isGenerated ||
+        (col.notNull && !hasProvablyNonNullDefault && !isIdentity) ||
+        hasUnsafeNullableDefault;
       if (!writeBreaking) {
         safeExtraColumns.add(cKey);
       }
@@ -982,12 +1017,16 @@ function compareColumns(
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_COLUMN" : "EXTRA_COLUMN",
         object: `column:${colDisplay}`,
         message: writeBreaking
-          ? col.generated
-            ? `Extra generated column ${colDisplay} is NOT NULL and may reject existing INSERTs/UPDATEs when its generation expression evaluates to NULL`
-            : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
+          ? isGenerated
+            ? `Extra generated column ${colDisplay} (${col.generatedKind === "v" ? "virtual" : "stored"}) evaluates an expression not in reference and may fail existing writes or reads`
+            : hasUnsafeNullableDefault
+              ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
+              : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
-          ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a DEFAULT / drop column`
+          ? isGenerated || hasUnsafeNullableDefault
+            ? `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)}; -- or deploy in exact mode after updating reference migrations`
+            : `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a constant DEFAULT / drop column`
           : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
       });
     }
@@ -1195,9 +1234,10 @@ function compareIndexes(
     if (!l.valid || !l.ready) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const refIdx = refMap.get(iKey);
-      const isUnique = l.unique || refIdx?.unique === true;
+      const writeBreaking =
+        l.unique || refIdx?.unique === true || isExpressionIndex(l) || isPartialIndex(l);
       out.push({
-        severity: isUnique ? "error" : extraSeverity,
+        severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
         code: "INVALID_INDEX",
         object: `index:${displayKey}`,
@@ -1242,17 +1282,42 @@ function compareIndexes(
   for (const [iKey, l] of liveMap) {
     if (!refMap.has(iKey)) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
-      const writeBreaking = l.unique;
-      out.push({
-        severity: writeBreaking ? "error" : extraSeverity,
-        category: "integrity",
-        code: writeBreaking ? "INCOMPATIBLE_EXTRA_UNIQUE_INDEX" : "EXTRA_INDEX",
-        object: `index:${displayKey}`,
-        message: writeBreaking
-          ? `Extra unique index ${displayKey} exists in live database and may reject existing writes`
-          : `Extra index ${displayKey} exists in live database but not in reference catalog`,
-        remediationSql: indexDropRemediation(l),
-      });
+      const hasExpr = isExpressionIndex(l);
+      const hasPred = isPartialIndex(l);
+      if (l.unique) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "INCOMPATIBLE_EXTRA_UNIQUE_INDEX",
+          object: `index:${displayKey}`,
+          message: `Extra unique index ${displayKey} exists in live database and may reject existing writes`,
+          remediationSql: indexDropRemediation(l),
+        });
+      } else if (hasExpr || hasPred) {
+        const kindDesc =
+          hasExpr && hasPred
+            ? "expression + partial predicate"
+            : hasExpr
+              ? "expression"
+              : "partial predicate";
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "INCOMPATIBLE_EXTRA_INDEX",
+          object: `index:${displayKey}`,
+          message: `Extra ${kindDesc} index ${displayKey} evaluates expressions on writes and may reject existing INSERT/UPDATE statements`,
+          remediationSql: indexDropRemediation(l),
+        });
+      } else {
+        out.push({
+          severity: extraSeverity,
+          category: "integrity",
+          code: "EXTRA_INDEX",
+          object: `index:${displayKey}`,
+          message: `Extra index ${displayKey} exists in live database but not in reference catalog`,
+          remediationSql: indexDropRemediation(l),
+        });
+      }
     }
   }
 }
@@ -1342,6 +1407,325 @@ function compareTriggers(
           ? `Extra enabled trigger ${displayKey} exists in live database and alters write behavior`
           : `Extra trigger ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: `DROP TRIGGER ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
+      });
+    }
+  }
+}
+
+function constraintSignature(c: CatalogConstraintInfo): string {
+  return JSON.stringify([
+    c.type,
+    c.columns,
+    c.definition,
+    c.refSchema,
+    c.refTable,
+    c.refColumns,
+    c.deleteAction,
+    c.deferrable,
+    c.initDeferred,
+  ]);
+}
+
+function indexSignature(i: CatalogIndexInfo): string {
+  return JSON.stringify([i.unique, i.method, i.columns, i.predicate, isExpressionIndex(i)]);
+}
+
+function triggerSignature(t: CatalogTriggerInfo): string {
+  return JSON.stringify([
+    t.timing,
+    t.level,
+    [...t.events].sort(),
+    t.functionName,
+    t.deferrable,
+    t.initDeferred,
+    t.isConstraintTrigger,
+    t.newTable,
+    t.oldTable,
+  ]);
+}
+
+/**
+ * Inspects live-only (`EXTRA_PARTITION`) descendants of matched partition roots so
+ * compatible mode never misses partition-local constraints, unique/expression/partial
+ * indexes, enabled triggers, column tightenings, rules, or policies that can break
+ * writes routed through the matched parent table.
+ */
+function compareExtraPartitionsOfMatchedRoots(
+  live: CatalogSnapshot,
+  matchedTables: ReadonlySet<string>,
+  livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  mode: VerifyMode,
+  extraSeverity: VerifySeverity,
+  out: VerifyDiagnostic[],
+): void {
+  const extraParts: CatalogPartitionInfo[] = [];
+  for (const [pKey, part] of livePartitions) {
+    if (refPartitions.has(pKey)) continue;
+    // Walk up live partition chain to confirm whether this partition belongs to a matched root.
+    let curParentKey = tupleKey(part.parentSchema, part.parentName);
+    const seen = new Set<string>([pKey]);
+    let attachesToMatchedRoot = false;
+    while (!seen.has(curParentKey)) {
+      seen.add(curParentKey);
+      if (matchedTables.has(curParentKey) || refPartitions.has(curParentKey)) {
+        attachesToMatchedRoot = true;
+        break;
+      }
+      const parentPart = livePartitions.get(curParentKey);
+      if (parentPart === undefined) break;
+      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
+    }
+    if (attachesToMatchedRoot) {
+      extraParts.push(part);
+    }
+  }
+  if (extraParts.length === 0) return;
+
+  const extraPartKeys = new Set(extraParts.map((p) => tupleKey(p.schema, p.name)));
+  const relevantParentKeys = new Set(extraParts.map((p) => tupleKey(p.parentSchema, p.parentName)));
+  const allRelevantKeys = new Set([...extraPartKeys, ...relevantParentKeys]);
+
+  const colsByRel = new Map<string, Map<string, CatalogColumnInfo>>();
+  for (const c of live.columns) {
+    const rk = tupleKey(c.schema, c.table);
+    if (!allRelevantKeys.has(rk)) continue;
+    let map = colsByRel.get(rk);
+    if (map === undefined) {
+      map = new Map();
+      colsByRel.set(rk, map);
+    }
+    map.set(c.name, c);
+  }
+
+  const consByRel = new Map<string, CatalogConstraintInfo[]>();
+  for (const c of live.constraints) {
+    const rk = tupleKey(c.schema, c.table);
+    if (!allRelevantKeys.has(rk)) continue;
+    const list = consByRel.get(rk) ?? [];
+    list.push(c);
+    consByRel.set(rk, list);
+  }
+
+  const idxsByRel = new Map<string, CatalogIndexInfo[]>();
+  for (const i of live.indexes) {
+    const rk = tupleKey(i.schema, i.table);
+    if (!allRelevantKeys.has(rk)) continue;
+    const list = idxsByRel.get(rk) ?? [];
+    list.push(i);
+    idxsByRel.set(rk, list);
+  }
+
+  const trgsByRel = new Map<string, CatalogTriggerInfo[]>();
+  for (const t of live.triggers) {
+    const rk = tupleKey(t.schema, t.table);
+    if (!allRelevantKeys.has(rk)) continue;
+    const list = trgsByRel.get(rk) ?? [];
+    list.push(t);
+    trgsByRel.set(rk, list);
+  }
+
+  const rulesByRel = new Map<string, CatalogRuleInfo[]>();
+  for (const rw of live.rules ?? []) {
+    const rk = tupleKey(rw.schema, rw.table);
+    if (!extraPartKeys.has(rk)) continue;
+    const list = rulesByRel.get(rk) ?? [];
+    list.push(rw);
+    rulesByRel.set(rk, list);
+  }
+
+  const polsByRel = new Map<string, CatalogPolicyInfo[]>();
+  for (const p of live.policies) {
+    const rk = tupleKey(p.schema, p.table);
+    if (!extraPartKeys.has(rk)) continue;
+    const list = polsByRel.get(rk) ?? [];
+    list.push(p);
+    polsByRel.set(rk, list);
+  }
+
+  for (const part of extraParts) {
+    const pKey = tupleKey(part.schema, part.name);
+    const parentKey = tupleKey(part.parentSchema, part.parentName);
+    const pDisplay = qualifiedName(part.schema, part.name);
+    const qt = qTable(part.schema, part.name);
+
+    // 1. Partition-local column tightening / generated expression mismatch vs parent
+    const partCols = colsByRel.get(pKey);
+    const parentCols = colsByRel.get(parentKey);
+    if (partCols !== undefined && parentCols !== undefined) {
+      for (const [colName, col] of partCols) {
+        const pCol = parentCols.get(colName);
+        if (pCol === undefined) continue;
+        const colDisplay = `${pDisplay}.${colName}`;
+        const colGenerated =
+          col.generated || col.generatedKind === "s" || col.generatedKind === "v";
+        const parentGenerated =
+          pCol.generated || pCol.generatedKind === "s" || pCol.generatedKind === "v";
+        if (col.notNull && !pCol.notNull) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_COLUMN",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} tightens column "${colName}" to NOT NULL while parent ${qualifiedName(part.parentSchema, part.parentName)} allows NULL; parent-routed writes may fail`,
+            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} DROP NOT NULL;`,
+          });
+        } else if (colGenerated && !parentGenerated) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_COLUMN",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} defines generated column "${colName}" not generated on parent ${qualifiedName(part.parentSchema, part.parentName)}; parent-routed writes may fail`,
+            remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} with parent`,
+          });
+        }
+      }
+    }
+
+    // 2. Partition-local constraints (CHECK, UNIQUE, FK, EXCLUDE, local NOT NULL)
+    const parentConSigs = new Set((consByRel.get(parentKey) ?? []).map(constraintSignature));
+    for (const c of consByRel.get(pKey) ?? []) {
+      const displayKey = `${pDisplay}.${c.name}`;
+      const qcon = quoteIdent(c.name);
+      if (!c.enforced) {
+        out.push({
+          severity: mode === "exact" ? "error" : extraSeverity,
+          category: "security",
+          code: "CONSTRAINT_NOT_ENFORCED",
+          object: `constraint:${displayKey}`,
+          message: `Constraint ${displayKey} on extra partition ${pDisplay} is NOT ENFORCED (PG 18 conenforced=false)`,
+          remediationSql: `ALTER TABLE ${qt} ALTER CONSTRAINT ${qcon} ENFORCED;`,
+        });
+      }
+      if (!c.validated) {
+        out.push({
+          severity: mode === "exact" ? "error" : extraSeverity,
+          category: "integrity",
+          code: "CONSTRAINT_NOT_VALID",
+          object: `constraint:${displayKey}`,
+          message: `Constraint ${displayKey} on extra partition ${pDisplay} is NOT VALID (convalidated=false)`,
+          remediationSql: `ALTER TABLE ${qt} VALIDATE CONSTRAINT ${qcon};`,
+        });
+      }
+      const inheritedFromParent =
+        c.isLocal === false ||
+        (c.isLocal === undefined && parentConSigs.has(constraintSignature(c)));
+      if (!inheritedFromParent) {
+        const writeBreaking = c.enforced;
+        out.push({
+          severity: writeBreaking ? "error" : extraSeverity,
+          category: "integrity",
+          code: writeBreaking ? "INCOMPATIBLE_EXTRA_CONSTRAINT" : "EXTRA_CONSTRAINT",
+          object: `constraint:${displayKey}`,
+          message: writeBreaking
+            ? `Extra partition ${pDisplay} declares local enforced constraint ${c.name} (${c.definition}) not inherited from parent and may reject parent-routed writes`
+            : `Extra partition ${pDisplay} declares local constraint ${c.name} (${c.definition}) not inherited from parent`,
+          remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${qcon};`,
+        });
+      }
+    }
+
+    // 3. Partition-local indexes (unique, expression, partial, invalid)
+    const parentIdxSigs = new Set((idxsByRel.get(parentKey) ?? []).map(indexSignature));
+    for (const idx of idxsByRel.get(pKey) ?? []) {
+      const displayKey = `${pDisplay}.${idx.name}`;
+      const hasExpr = isExpressionIndex(idx);
+      const hasPred = isPartialIndex(idx);
+      if (!idx.valid || !idx.ready) {
+        out.push({
+          severity: idx.unique || hasExpr || hasPred ? "error" : extraSeverity,
+          category: "integrity",
+          code: "INVALID_INDEX",
+          object: `index:${displayKey}`,
+          message: `Index ${displayKey} on extra partition ${pDisplay} is invalid or not ready (indisvalid=${idx.valid}, indisready=${idx.ready})`,
+          remediationSql: indexDropRemediation(idx),
+        });
+      }
+      const inheritedFromParent =
+        idx.isPartitionInherited === true ||
+        (idx.isPartitionInherited === undefined && parentIdxSigs.has(indexSignature(idx)));
+      if (!inheritedFromParent) {
+        if (idx.unique) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_UNIQUE_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra partition ${pDisplay} defines local unique index ${idx.name} and may reject parent-routed writes`,
+            remediationSql: indexDropRemediation(idx),
+          });
+        } else if (hasExpr || hasPred) {
+          const kindDesc =
+            hasExpr && hasPred
+              ? "expression + partial predicate"
+              : hasExpr
+                ? "expression"
+                : "partial predicate";
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra partition ${pDisplay} defines local ${kindDesc} index ${idx.name} evaluated on writes and may reject parent-routed INSERT/UPDATE statements`,
+            remediationSql: indexDropRemediation(idx),
+          });
+        } else {
+          out.push({
+            severity: extraSeverity,
+            category: "integrity",
+            code: "EXTRA_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra partition ${pDisplay} defines local index ${idx.name} not present on parent`,
+            remediationSql: indexDropRemediation(idx),
+          });
+        }
+      }
+    }
+
+    // 4. Partition-local triggers
+    const parentTrgSigs = new Set((trgsByRel.get(parentKey) ?? []).map(triggerSignature));
+    for (const trg of trgsByRel.get(pKey) ?? []) {
+      const displayKey = `${pDisplay}.${trg.name}`;
+      const inheritedFromParent =
+        trg.isPartitionInherited === true ||
+        (trg.isPartitionInherited === undefined && parentTrgSigs.has(triggerSignature(trg)));
+      if (!inheritedFromParent) {
+        const writeBreaking = trg.enabled !== "D";
+        out.push({
+          severity: writeBreaking ? "error" : extraSeverity,
+          category: "security",
+          code: writeBreaking ? "INCOMPATIBLE_EXTRA_TRIGGER" : "EXTRA_TRIGGER",
+          object: `trigger:${displayKey}`,
+          message: writeBreaking
+            ? `Extra partition ${pDisplay} defines local enabled trigger ${trg.name} not inherited from parent and alters parent-routed writes`
+            : `Extra partition ${pDisplay} defines local trigger ${trg.name} not inherited from parent`,
+          remediationSql: `DROP TRIGGER ${quoteIdent(trg.name)} ON ${qt};`,
+        });
+      }
+    }
+
+    // 5. Partition-local rewrite rules & RLS policies
+    for (const rw of rulesByRel.get(pKey) ?? []) {
+      const displayKey = `${pDisplay}.${rw.name}`;
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "EXTRA_RULE",
+        object: `rule:${displayKey}`,
+        message: `Extra partition ${pDisplay} defines rewrite rule ${rw.name} (${rw.definition})`,
+        remediationSql: `DROP RULE ${quoteIdent(rw.name)} ON ${qt};`,
+      });
+    }
+    for (const pol of polsByRel.get(pKey) ?? []) {
+      const displayKey = `${pDisplay}.${pol.name}`;
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "EXTRA_POLICY",
+        object: `policy:${displayKey}`,
+        message: `Extra partition ${pDisplay} defines RLS policy ${pol.name} not present in reference catalog`,
+        remediationSql: `DROP POLICY ${quoteIdent(pol.name)} ON ${qt};`,
       });
     }
   }
@@ -1658,15 +2042,26 @@ function compareFunctions(
           });
         }
       } else {
-        const liveHash = functionBodySha256(l.source);
-        const refHash = functionBodySha256(r.source);
-        if (liveHash !== refHash) {
+        const fallbackDescriptor = (fn: CatalogFunctionInfo): string =>
+          JSON.stringify({
+            source: functionBodySha256(fn.source),
+            probin: fn.probin ?? null,
+            volatility: fn.volatility ?? null,
+            parallel: fn.parallel ?? null,
+            strict: fn.strict ?? null,
+            returnType: fn.returnType ?? null,
+          });
+        const liveDesc = fallbackDescriptor(l);
+        const refDesc = fallbackDescriptor(r);
+        if (liveDesc !== refDesc) {
+          const liveHash = sha256Hex(liveDesc);
+          const refHash = sha256Hex(refDesc);
           out.push({
             severity: "error",
             category: "security",
             code: "FUNCTION_BODY_DRIFT",
             object: `function:${sig}`,
-            message: `${kindWord} ${sig} body SHA-256 drifted (live=${liveHash}, reference=${refHash})`,
+            message: `${kindWord} ${sig} routine descriptor SHA-256 drifted (live=${liveHash}, reference=${refHash})`,
             remediationSql: `-- Re-apply migration defining ${qsig} matching the reference database`,
           });
         }
@@ -2251,6 +2646,22 @@ function compareRolesAndAcls(
   }
 
   const runtimeRoleSet = new Set([...live.runtimeRoles, ...ref.runtimeRoles]);
+  const trackedRoleSet = new Set([
+    ...liveRoles.keys(),
+    ...refRoles.keys(),
+    ...runtimeRoleSet,
+    "migrator",
+    "app_web",
+    "app_worker",
+    "invariant_owner",
+    "audit_writer",
+    "retention_owner",
+    "purge_owner",
+    "search_owner",
+  ]);
+  const effectiveAllowedMembers = new Set(
+    [...allowedRoleMembers].filter((role) => !trackedRoleSet.has(role)),
+  );
   const liveMemberList = live.trackedMemberships ?? live.runtimeMemberships;
   const refMemberList = ref.trackedMemberships ?? ref.runtimeMemberships;
   const liveMembers = new Map<string, CatalogRoleMembershipInfo>(
@@ -2264,8 +2675,13 @@ function compareRolesAndAcls(
     const r = refMembers.get(mKey);
     if (r === undefined) {
       // Managed-host provisioning/admin roles (explicitly allowlisted via allowedRoleMembers)
-      // may hold membership in tracked owner roles; runtime roles are never exempted.
-      if (allowedRoleMembers.has(m.member) && !runtimeRoleSet.has(m.member)) {
+      // may hold membership in tracked owner roles; runtime roles and tracked kernel roles
+      // are never exempted, and non-allowlisted roles granted membership in an allowlisted
+      // admin role (even ADMIN-only without INHERIT/SET) are never exempted.
+      if (
+        effectiveAllowedMembers.has(m.member) &&
+        (trackedRoleSet.has(m.granted) || effectiveAllowedMembers.has(m.granted))
+      ) {
         continue;
       }
       out.push({
@@ -2713,6 +3129,15 @@ export function diffCatalogSnapshots(
   compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
+  compareExtraPartitionsOfMatchedRoots(
+    live,
+    matched,
+    livePartitions,
+    refPartitions,
+    mode,
+    extraSeverity,
+    diagnostics,
+  );
   compareFunctions(
     live,
     reference,

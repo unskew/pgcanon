@@ -225,6 +225,12 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
       WHERE m.rolname = ANY($1::text[])
          OR r.rolname = ANY($1::text[])
+         OR EXISTS (
+           SELECT 1
+             FROM pg_catalog.pg_roles t
+            WHERE t.rolname = ANY($1::text[])
+              AND pg_catalog.pg_has_role(r.oid, t.oid, 'MEMBER')
+         )
       GROUP BY m.rolname, r.rolname
       ORDER BY m.rolname, r.rolname`,
     [existingTracked],
@@ -249,6 +255,11 @@ export async function runIntrospectionOnConn(
     readonly proleakproof: string;
     readonly lanname: string;
     readonly prosrc: string | null;
+    readonly probin: string | null;
+    readonly provolatile: string;
+    readonly proparallel: string;
+    readonly proisstrict: string;
+    readonly return_type: string | null;
     readonly definition: string | null;
     readonly proconfig: string | null;
     readonly pub_exec: string;
@@ -264,10 +275,15 @@ export async function runIntrospectionOnConn(
             p.proleakproof::text AS proleakproof,
             l.lanname,
             p.prosrc,
+            p.probin,
+            p.provolatile::text AS provolatile,
+            p.proparallel::text AS proparallel,
+            p.proisstrict::text AS proisstrict,
             CASE
-              WHEN l.lanname NOT IN ('c', 'internal') THEN pg_catalog.pg_get_functiondef(p.oid)
-              ELSE NULL
-            END AS definition,
+              WHEN p.prokind = 'f' THEN pg_catalog.pg_get_function_result(p.oid)
+              ELSE ''
+            END AS return_type,
+            pg_catalog.pg_get_functiondef(p.oid) AS definition,
             p.proconfig::text AS proconfig,
             pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS pub_exec,
             (
@@ -484,6 +500,11 @@ export async function runIntrospectionOnConn(
         leakproof: parsePgBool(f.proleakproof),
         language: f.lanname,
         source: f.prosrc ?? "",
+        probin: f.probin,
+        volatility: f.provolatile,
+        parallel: f.proparallel,
+        strict: parsePgBool(f.proisstrict),
+        returnType: f.return_type ?? "",
         definition: f.definition,
         proconfig: parsePgTextArray(f.proconfig),
         publicExecute: parsePgBool(f.pub_exec),

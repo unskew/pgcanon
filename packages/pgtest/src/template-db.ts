@@ -53,6 +53,13 @@ export interface PrepareTemplateOptions {
    * so an externally supplied cluster can never lose an unowned database).
    */
   readonly replaceExisting?: boolean | undefined;
+  /**
+   * Single cluster-wide database used to hold PostgreSQL database-scoped session
+   * advisory locks serializing template/clone lifecycle operations (default `"postgres"`).
+   * Fails closed (`PGCANON_COORDINATION_DB_UNAVAILABLE`) if inaccessible rather than
+   * silently falling back to `template1` or divergent per-caller databases.
+   */
+  readonly coordinationDatabase?: string | undefined;
 }
 
 export interface TemplateDatabaseHandle {
@@ -61,6 +68,8 @@ export interface TemplateDatabaseHandle {
   /** PostgreSQL `pg_database.oid` of the prepared template generation. */
   readonly templateOid: string;
   readonly connectRoles: readonly string[];
+  /** Cluster-wide coordination database used for lifecycle advisory locks. */
+  readonly coordinationDatabase: string;
   drop(): Promise<void>;
 }
 
@@ -75,55 +84,61 @@ function dbLifecycleLockKey(dbName: string): string {
   return `pgcanon:pgtest:db:${dbName}`;
 }
 
+const DEFAULT_COORDINATION_DATABASE = "postgres";
+
 /**
- * Connects to a single cluster-canonical coordination database (`"postgres"`, falling
- * back to `"template1"` only if `"postgres"` is unavailable, and finally `adminUrl`)
- * so PostgreSQL database-scoped advisory locks coordinate even when callers pass
- * different administrative database names on the same cluster.
+ * Connects strictly to one configured cluster coordination database (default
+ * `"postgres"`) so PostgreSQL database-scoped advisory locks always serialize
+ * every administrator on the same cluster. Never silently falls back to
+ * `template1` (which blocks concurrent `CREATE DATABASE`) or divergent per-caller
+ * admin databases (which would split advisory locks across databases).
  */
-async function connectCoordinationDriver(adminUrl: string): Promise<{
+async function connectCoordinationDriver(
+  adminUrl: string,
+  coordinationDatabase?: string,
+): Promise<{
   readonly driver: ReturnType<typeof createPgDriver>;
   readonly conn: PgLeasedConnection;
 }> {
-  const candidates = [
-    buildConnectionUrl(adminUrl, { database: "postgres" }),
-    buildConnectionUrl(adminUrl, { database: "template1" }),
-    adminUrl,
-  ];
-  const tried = new Set<string>();
-  let lastError: unknown;
-  for (const candidateUrl of candidates) {
-    if (tried.has(candidateUrl)) continue;
-    tried.add(candidateUrl);
-    const driver = createPgDriver({ connectionString: candidateUrl, max: 1 });
-    try {
-      const conn = await driver.connect();
-      return { driver, conn };
-    } catch (err) {
-      await driver.close().catch(() => {});
-      lastError = err;
-      const code = isPgDatabaseError(err) ? err.code : undefined;
-      if (candidateUrl !== adminUrl && (code === "3D000" || code === "42501")) {
-        continue;
-      }
-      throw err;
+  const coordDb = assertPgIdentifier(
+    coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
+    "coordinationDatabase",
+  );
+  const coordUrl = buildConnectionUrl(adminUrl, { database: coordDb });
+  const driver = createPgDriver({ connectionString: coordUrl, max: 1 });
+  try {
+    const conn = await driver.connect();
+    return { driver, conn };
+  } catch (err) {
+    await driver.close().catch(() => {});
+    const code = isPgDatabaseError(err) ? err.code : undefined;
+    if (code === "3D000" || code === "42501") {
+      throw new PgCanonInvariantError(
+        "PGCANON_COORDINATION_DB_UNAVAILABLE",
+        `Cannot connect to pgtest coordination database "${coordDb}" (${code}). PostgreSQL advisory locks are database-scoped, so pgtest refuses to silently fall back to template1 or a caller-local database.`,
+        {
+          cause: err,
+          remediation: `Grant CONNECT on database "${coordDb}" to every test administrator on this cluster, or pass the same explicit coordinationDatabase option to every caller.`,
+        },
+      );
     }
+    throw err;
   }
-  throw lastError;
 }
 
 /**
  * Serializes lifecycle operations across one or more database names on the same
- * PostgreSQL cluster using a cluster-canonical coordination database and
+ * PostgreSQL cluster using a single configured coordination database and
  * lexicographically ordered session advisory locks (preventing lock-order deadlocks).
  */
 async function withDbLifecycleLocks<T>(
   adminUrl: string,
   dbNames: readonly string[],
   fn: (conn: PgLeasedConnection) => Promise<T>,
+  coordinationDatabase?: string,
 ): Promise<T> {
   const sortedKeys = [...new Set(dbNames)].sort().map(dbLifecycleLockKey);
-  const { driver, conn } = await connectCoordinationDriver(adminUrl);
+  const { driver, conn } = await connectCoordinationDriver(adminUrl, coordinationDatabase);
   const acquired: string[] = [];
   let destroy = false;
   try {
@@ -165,8 +180,9 @@ async function withDbLifecycleLock<T>(
   adminUrl: string,
   dbName: string,
   fn: (conn: PgLeasedConnection) => Promise<T>,
+  coordinationDatabase?: string,
 ): Promise<T> {
-  return withDbLifecycleLocks(adminUrl, [dbName], fn);
+  return withDbLifecycleLocks(adminUrl, [dbName], fn, coordinationDatabase);
 }
 
 async function terminateAndDropOnLockedConn(
@@ -197,10 +213,14 @@ async function dropDatabaseForce(
   adminUrl: string,
   dbName: string,
   expectedOid?: string,
+  coordinationDatabase?: string,
 ): Promise<void> {
   const safeName = assertPgIdentifier(dbName, "database");
-  await withDbLifecycleLock(adminUrl, safeName, (conn) =>
-    terminateAndDropOnLockedConn(conn, safeName, expectedOid),
+  await withDbLifecycleLock(
+    adminUrl,
+    safeName,
+    (conn) => terminateAndDropOnLockedConn(conn, safeName, expectedOid),
+    coordinationDatabase,
   );
 }
 
@@ -210,13 +230,14 @@ function createIdempotentDropper(
   adminUrl: string,
   dbName: string,
   expectedOid: string,
+  coordinationDatabase: string,
 ): () => Promise<void> {
   let dropped = false;
   let inFlight: Promise<void> | undefined;
   return async (): Promise<void> => {
     if (dropped) return;
     if (inFlight !== undefined) return inFlight;
-    inFlight = dropDatabaseForce(adminUrl, dbName, expectedOid)
+    inFlight = dropDatabaseForce(adminUrl, dbName, expectedOid, coordinationDatabase)
       .then(() => {
         dropped = true;
       })
@@ -231,6 +252,10 @@ export async function prepareTemplateDatabase(
   options: PrepareTemplateOptions,
 ): Promise<TemplateDatabaseHandle> {
   const templateName = assertPgIdentifier(options.templateName, "templateName");
+  const coordinationDatabase = assertPgIdentifier(
+    options.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
+    "coordinationDatabase",
+  );
   const connectRoles = (options.connectRoles ?? []).map((r) =>
     assertPgIdentifier(r, "connectRole"),
   );
@@ -242,139 +267,145 @@ export async function prepareTemplateDatabase(
   // Hold the per-database lifecycle lock across the entire creation, OID capture,
   // migration, ACL, and connection-termination flow so concurrent `replaceExisting`
   // callers cannot replace the database mid-migration.
-  await withDbLifecycleLock(options.adminUrl, templateName, async (lockConn) => {
-    let created = false;
-    try {
-      const existing = await lockConn.query<{ readonly exists: string }>(
-        "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [templateName],
-      );
-      if (existing.rows.length > 0) {
-        if (options.replaceExisting !== true) {
-          throw new PgCanonInvariantError(
-            "PGCANON_TEMPLATE_EXISTS",
-            `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
-          );
-        }
-        await terminateAndDropOnLockedConn(lockConn, templateName);
-      }
-      await lockConn.query(`CREATE DATABASE "${templateName}"`);
-      created = true;
-      const oidRes = await lockConn.query<{ readonly oid: string }>(
-        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [templateName],
-      );
-      const capturedOid = oidRes.rows[0]?.oid;
-      if (capturedOid === undefined || capturedOid.length === 0) {
-        throw new PgCanonInvariantError(
-          "PGCANON_TEMPLATE_OID_MISSING",
-          `Created template database "${templateName}" could not be resolved in pg_database`,
+  await withDbLifecycleLock(
+    options.adminUrl,
+    templateName,
+    async (lockConn) => {
+      let created = false;
+      try {
+        const existing = await lockConn.query<{ readonly exists: string }>(
+          "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [templateName],
         );
-      }
-      templateOid = capturedOid;
-
-      for (const step of options.migrations) {
-        const runAs = step.runAs ?? "admin";
-        const stepUrl =
-          runAs === "admin"
-            ? buildConnectionUrl(options.adminUrl, { database: templateName })
-            : buildConnectionUrl(options.adminUrl, {
-                database: templateName,
-                user: "migrator",
-                ...(options.migratorPassword !== undefined
-                  ? { password: options.migratorPassword }
-                  : {}),
-              });
-        const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
-        try {
-          const splitStatements =
-            step.executionMode === "statement-by-statement" ||
-            (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
-          if (splitStatements) {
-            const conn = await driver.connect();
-            let stepErr = false;
-            try {
-              for (const stmt of splitTopLevelSqlStatements(step.sql)) {
-                await conn.query(stmt);
-              }
-            } catch (err) {
-              stepErr = true;
-              throw err;
-            } finally {
-              conn.release(stepErr);
-            }
-          } else if (driver.execScript !== undefined) {
-            await driver.execScript(step.sql);
-          } else {
-            await driver.query(step.sql);
+        if (existing.rows.length > 0) {
+          if (options.replaceExisting !== true) {
+            throw new PgCanonInvariantError(
+              "PGCANON_TEMPLATE_EXISTS",
+              `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
+            );
           }
-        } catch (error) {
-          const detail = isPgDatabaseError(error)
-            ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
-            : "";
-          throw new PgCanonInvariantError(
-            "PGCANON_MIGRATION_FAILED",
-            `Migration ${step.name} (as ${runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
-            { cause: error },
-          );
-        } finally {
-          await driver.close();
+          await terminateAndDropOnLockedConn(lockConn, templateName);
         }
-      }
-
-      // Apply database-level ACLs on template when connectRoles are declared.
-      // Note: CREATE DATABASE ... STRATEGY FILE_COPY checkpoints automatically and does
-      // not require an explicit superuser-only CHECKPOINT command.
-      if (connectRoles.length > 0) {
-        const templateAdminDriver = createPgDriver({
-          connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
-          max: 1,
-        });
-        try {
-          await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
-          const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-          await templateAdminDriver.query(
-            `GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`,
-          );
-        } finally {
-          await templateAdminDriver.close();
-        }
-      }
-
-      const verifyOidRes = await lockConn.query<{ readonly oid: string }>(
-        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [templateName],
-      );
-      if (verifyOidRes.rows[0]?.oid !== templateOid) {
-        throw new PgCanonInvariantError(
-          "PGCANON_TEMPLATE_OID_CHANGED",
-          `Template database "${templateName}" OID changed unexpectedly during setup (expected ${templateOid}, found ${verifyOidRes.rows[0]?.oid ?? "missing"})`,
+        await lockConn.query(`CREATE DATABASE "${templateName}"`);
+        created = true;
+        const oidRes = await lockConn.query<{ readonly oid: string }>(
+          "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [templateName],
         );
-      }
-      await lockConn.query(
-        `SELECT pg_terminate_backend(pid)
+        const capturedOid = oidRes.rows[0]?.oid;
+        if (capturedOid === undefined || capturedOid.length === 0) {
+          throw new PgCanonInvariantError(
+            "PGCANON_TEMPLATE_OID_MISSING",
+            `Created template database "${templateName}" could not be resolved in pg_database`,
+          );
+        }
+        templateOid = capturedOid;
+
+        for (const step of options.migrations) {
+          const runAs = step.runAs ?? "admin";
+          const stepUrl =
+            runAs === "admin"
+              ? buildConnectionUrl(options.adminUrl, { database: templateName })
+              : buildConnectionUrl(options.adminUrl, {
+                  database: templateName,
+                  user: "migrator",
+                  ...(options.migratorPassword !== undefined
+                    ? { password: options.migratorPassword }
+                    : {}),
+                });
+          const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
+          try {
+            const splitStatements =
+              step.executionMode === "statement-by-statement" ||
+              (step.executionMode !== "transactional" &&
+                requiresNonTransactionalExecution(step.sql));
+            if (splitStatements) {
+              const conn = await driver.connect();
+              let stepErr = false;
+              try {
+                for (const stmt of splitTopLevelSqlStatements(step.sql)) {
+                  await conn.query(stmt);
+                }
+              } catch (err) {
+                stepErr = true;
+                throw err;
+              } finally {
+                conn.release(stepErr);
+              }
+            } else if (driver.execScript !== undefined) {
+              await driver.execScript(step.sql);
+            } else {
+              await driver.query(step.sql);
+            }
+          } catch (error) {
+            const detail = isPgDatabaseError(error)
+              ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
+              : "";
+            throw new PgCanonInvariantError(
+              "PGCANON_MIGRATION_FAILED",
+              `Migration ${step.name} (as ${runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          } finally {
+            await driver.close();
+          }
+        }
+
+        // Apply database-level ACLs on template when connectRoles are declared.
+        // Note: CREATE DATABASE ... STRATEGY FILE_COPY checkpoints automatically and does
+        // not require an explicit superuser-only CHECKPOINT command.
+        if (connectRoles.length > 0) {
+          const templateAdminDriver = createPgDriver({
+            connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
+            max: 1,
+          });
+          try {
+            await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
+            const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
+            await templateAdminDriver.query(
+              `GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`,
+            );
+          } finally {
+            await templateAdminDriver.close();
+          }
+        }
+
+        const verifyOidRes = await lockConn.query<{ readonly oid: string }>(
+          "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [templateName],
+        );
+        if (verifyOidRes.rows[0]?.oid !== templateOid) {
+          throw new PgCanonInvariantError(
+            "PGCANON_TEMPLATE_OID_CHANGED",
+            `Template database "${templateName}" OID changed unexpectedly during setup (expected ${templateOid}, found ${verifyOidRes.rows[0]?.oid ?? "missing"})`,
+          );
+        }
+        await lockConn.query(
+          `SELECT pg_terminate_backend(pid)
            FROM pg_stat_activity
           WHERE datname = $1::text
             AND pid <> pg_backend_pid()`,
-        [templateName],
-      );
-    } catch (error) {
-      if (created) {
-        try {
-          // Still holding the per-name advisory lock: drop cleanly using our captured OID
-          // (or, if OID capture itself failed while still locked, drop the database we just created).
-          await terminateAndDropOnLockedConn(lockConn, templateName, templateOid);
-        } catch (cleanupErr) {
-          throw new PgCanonInvariantError(
-            "PGCANON_TEMPLATE_CLEANUP_FAILED",
-            `Template setup failed (${error instanceof Error ? error.message : String(error)}) and cleanup of "${templateName}" also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
-            { cause: error },
-          );
+          [templateName],
+        );
+      } catch (error) {
+        if (created) {
+          try {
+            // Still holding the per-name advisory lock: drop cleanly using our captured OID
+            // (or, if OID capture itself failed while still locked, drop the database we just created).
+            await terminateAndDropOnLockedConn(lockConn, templateName, templateOid);
+          } catch (cleanupErr) {
+            throw new PgCanonInvariantError(
+              "PGCANON_TEMPLATE_CLEANUP_FAILED",
+              `Template setup failed (${error instanceof Error ? error.message : String(error)}) and cleanup of "${templateName}" also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+              { cause: error },
+            );
+          }
         }
+        throw error;
       }
-      throw error;
-    }
-  });
+    },
+    coordinationDatabase,
+  );
 
   if (templateOid === undefined) {
     throw new PgCanonInvariantError(
@@ -388,7 +419,13 @@ export async function prepareTemplateDatabase(
     templateName,
     templateOid,
     connectRoles,
-    drop: createIdempotentDropper(options.adminUrl, templateName, templateOid),
+    coordinationDatabase,
+    drop: createIdempotentDropper(
+      options.adminUrl,
+      templateName,
+      templateOid,
+      coordinationDatabase,
+    ),
   };
 }
 
@@ -398,11 +435,16 @@ export async function cloneTemplateDatabase(
     readonly templateName: string;
     readonly templateOid?: string | undefined;
     readonly connectRoles?: readonly string[] | undefined;
+    readonly coordinationDatabase?: string | undefined;
   },
   dbName: string,
 ): Promise<ClonedDatabaseHandle> {
   const safeClone = assertPgIdentifier(dbName, "cloneDbName");
   const safeTemplate = assertPgIdentifier(template.templateName, "templateName");
+  const coordinationDatabase = assertPgIdentifier(
+    template.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
+    "coordinationDatabase",
+  );
   const connectRoles = (template.connectRoles ?? []).map((r) =>
     assertPgIdentifier(r, "connectRole"),
   );
@@ -415,75 +457,78 @@ export async function cloneTemplateDatabase(
   // Acquire both source template and destination clone locks in canonical order on the
   // cluster coordination database so the template cannot be replaced between OID check,
   // FILE_COPY cloning, and pg_database.datacl replication.
-  await withDbLifecycleLocks(template.adminUrl, [safeTemplate, safeClone], async (conn) => {
-    let cloneCreated = false;
-    try {
-      if (template.templateOid !== undefined) {
-        const tplCheck = await conn.query<{ readonly oid: string }>(
-          "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-          [safeTemplate],
-        );
-        if (tplCheck.rows[0]?.oid !== template.templateOid) {
-          throw new PgCanonInvariantError(
-            "PGCANON_TEMPLATE_REPLACED",
-            `Template database "${safeTemplate}" was dropped or replaced (expected OID ${template.templateOid}, found ${tplCheck.rows[0]?.oid ?? "missing"})`,
-          );
-        }
-      }
-      // PG 18 `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when supported.
+  await withDbLifecycleLocks(
+    template.adminUrl,
+    [safeTemplate, safeClone],
+    async (conn) => {
+      let cloneCreated = false;
       try {
-        await conn.query("SET file_copy_method = 'clone'");
-        await conn.query(
-          `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
-        );
-        cloneCreated = true;
-        fileCopyMethod = "clone";
-      } catch (error) {
-        // Fallback to FILE_COPY with copy method if build or filesystem rejects reflinks.
-        if (isPgDatabaseError(error) && CLONE_FALLBACK_SQLSTATES.has(error.code ?? "")) {
-          await conn.query("SET file_copy_method = 'copy'");
+        if (template.templateOid !== undefined) {
+          const tplCheck = await conn.query<{ readonly oid: string }>(
+            "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+            [safeTemplate],
+          );
+          if (tplCheck.rows[0]?.oid !== template.templateOid) {
+            throw new PgCanonInvariantError(
+              "PGCANON_TEMPLATE_REPLACED",
+              `Template database "${safeTemplate}" was dropped or replaced (expected OID ${template.templateOid}, found ${tplCheck.rows[0]?.oid ?? "missing"})`,
+            );
+          }
+        }
+        // PG 18 `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when supported.
+        try {
+          await conn.query("SET file_copy_method = 'clone'");
           await conn.query(
             `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
           );
           cloneCreated = true;
-          fileCopyMethod = "copy";
-        } else {
-          throw error;
+          fileCopyMethod = "clone";
+        } catch (error) {
+          // Fallback to FILE_COPY with copy method if build or filesystem rejects reflinks.
+          if (isPgDatabaseError(error) && CLONE_FALLBACK_SQLSTATES.has(error.code ?? "")) {
+            await conn.query("SET file_copy_method = 'copy'");
+            await conn.query(
+              `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
+            );
+            cloneCreated = true;
+            fileCopyMethod = "copy";
+          } else {
+            throw error;
+          }
         }
-      }
 
-      const oidRes = await conn.query<{ readonly oid: string }>(
-        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [safeClone],
-      );
-      const capturedOid = oidRes.rows[0]?.oid;
-      if (capturedOid === undefined || capturedOid.length === 0) {
-        throw new PgCanonInvariantError(
-          "PGCANON_CLONE_OID_MISSING",
-          `Cloned database "${safeClone}" could not be resolved in pg_database`,
+        const oidRes = await conn.query<{ readonly oid: string }>(
+          "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [safeClone],
         );
-      }
-      cloneOid = capturedOid;
+        const capturedOid = oidRes.rows[0]?.oid;
+        if (capturedOid === undefined || capturedOid.length === 0) {
+          throw new PgCanonInvariantError(
+            "PGCANON_CLONE_OID_MISSING",
+            `Cloned database "${safeClone}" could not be resolved in pg_database`,
+          );
+        }
+        cloneOid = capturedOid;
 
-      // Database-level ACLs are per-database and are NOT copied by `CREATE DATABASE ... TEMPLATE`.
-      // Enforce explicit `connectRoles` when declared; otherwise replicate the template database's
-      // explicit `pg_database.datacl` (e.g. `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC`) onto
-      // the clone so cloned test/reference databases match template security invariants verbatim.
-      if (connectRoles.length > 0) {
-        await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
-        const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-        await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
-      } else {
-        const aclRes = await conn.query<{
-          readonly has_explicit_acl: string;
-          readonly no_acl_row: string;
-          readonly is_public: string;
-          readonly is_owner: string;
-          readonly grantee_name: string | null;
-          readonly privilege_type: string | null;
-          readonly is_grantable: string | null;
-        }>(
-          `SELECT
+        // Database-level ACLs are per-database and are NOT copied by `CREATE DATABASE ... TEMPLATE`.
+        // Enforce explicit `connectRoles` when declared; otherwise replicate the template database's
+        // explicit `pg_database.datacl` (e.g. `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC`) onto
+        // the clone so cloned test/reference databases match template security invariants verbatim.
+        if (connectRoles.length > 0) {
+          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+          const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
+          await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
+        } else {
+          const aclRes = await conn.query<{
+            readonly has_explicit_acl: string;
+            readonly no_acl_row: string;
+            readonly is_public: string;
+            readonly is_owner: string;
+            readonly grantee_name: string | null;
+            readonly privilege_type: string | null;
+            readonly is_grantable: string | null;
+          }>(
+            `SELECT
              (d.datacl IS NOT NULL) AS has_explicit_acl,
              (a.grantee IS NULL) AS no_acl_row,
              (a.grantee = 0) AS is_public,
@@ -498,49 +543,51 @@ export async function cloneTemplateDatabase(
            LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee AND a.grantee <> 0
            WHERE d.datname = $1::text
            ORDER BY a.grantee NULLS FIRST, a.privilege_type`,
-          [safeTemplate],
-        );
-        const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
-        if (hasExplicitAcl) {
-          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
-          for (const row of aclRes.rows) {
-            if (row.no_acl_row === "t" || row.is_owner === "t") continue;
-            if (
-              row.privilege_type !== "CONNECT" &&
-              row.privilege_type !== "TEMPORARY" &&
-              row.privilege_type !== "CREATE"
-            ) {
-              continue;
+            [safeTemplate],
+          );
+          const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
+          if (hasExplicitAcl) {
+            await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+            for (const row of aclRes.rows) {
+              if (row.no_acl_row === "t" || row.is_owner === "t") continue;
+              if (
+                row.privilege_type !== "CONNECT" &&
+                row.privilege_type !== "TEMPORARY" &&
+                row.privilege_type !== "CREATE"
+              ) {
+                continue;
+              }
+              const target =
+                row.is_public === "t"
+                  ? "PUBLIC"
+                  : row.grantee_name !== null
+                    ? `"${row.grantee_name.replace(/"/g, '""')}"`
+                    : undefined;
+              if (target === undefined) continue;
+              const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
+              await conn.query(
+                `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
+              );
             }
-            const target =
-              row.is_public === "t"
-                ? "PUBLIC"
-                : row.grantee_name !== null
-                  ? `"${row.grantee_name.replace(/"/g, '""')}"`
-                  : undefined;
-            if (target === undefined) continue;
-            const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
-            await conn.query(
-              `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
+          }
+        }
+      } catch (error) {
+        if (cloneCreated) {
+          try {
+            await terminateAndDropOnLockedConn(conn, safeClone, cloneOid);
+          } catch (cleanupErr) {
+            throw new PgCanonInvariantError(
+              "PGCANON_CLONE_CLEANUP_FAILED",
+              `Clone setup for "${safeClone}" failed (${error instanceof Error ? error.message : String(error)}) and cleanup drop also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+              { cause: error },
             );
           }
         }
+        throw error;
       }
-    } catch (error) {
-      if (cloneCreated) {
-        try {
-          await terminateAndDropOnLockedConn(conn, safeClone, cloneOid);
-        } catch (cleanupErr) {
-          throw new PgCanonInvariantError(
-            "PGCANON_CLONE_CLEANUP_FAILED",
-            `Clone setup for "${safeClone}" failed (${error instanceof Error ? error.message : String(error)}) and cleanup drop also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
-            { cause: error },
-          );
-        }
-      }
-      throw error;
-    }
-  });
+    },
+    coordinationDatabase,
+  );
 
   if (cloneOid === undefined) {
     throw new PgCanonInvariantError(
@@ -560,6 +607,6 @@ export async function cloneTemplateDatabase(
           : { database: safeClone, user: role, password },
       );
     },
-    drop: createIdempotentDropper(template.adminUrl, safeClone, cloneOid),
+    drop: createIdempotentDropper(template.adminUrl, safeClone, cloneOid, coordinationDatabase),
   };
 }

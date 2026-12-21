@@ -870,8 +870,11 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const mergedKeyCodecs: Record<string, AnyPgCodec> = {};
     const mergedReturnCodecs: Record<string, AnyPgCodec> = {};
     const mergedReturnNullable: Record<string, boolean> = {};
+    const returnColRequestingMembers = new Map<string, number[]>();
 
-    for (const m of members) {
+    for (let memberIdx = 0; memberIdx < members.length; memberIdx += 1) {
+      const m = members[memberIdx];
+      if (m === undefined) continue;
       for (const col of m.keyCols) {
         const codec = Object.hasOwn(m.item.lock.keyCodecs, col)
           ? m.item.lock.keyCodecs[col]
@@ -897,6 +900,9 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         }
         mergedReturnCodecs[col] = codec;
         mergedReturnNullable[col] = isNullable || mergedReturnNullable[col] === true;
+        const reqList = returnColRequestingMembers.get(col) ?? [];
+        reqList.push(memberIdx);
+        returnColRequestingMembers.set(col, reqList);
       }
       for (const col of m.keyCols) {
         const keyCodec = mergedKeyCodecs[col] ?? codecs.uuid;
@@ -917,6 +923,8 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const reqIdxCol = chooseUniqueAlias(existingColNames, "__pgcanon_req_idx");
     existingColNames.add(reqIdxCol);
     const reqIdxsAlias = chooseUniqueAlias(existingColNames, "__pgcanon_req_idxs");
+    existingColNames.add(reqIdxsAlias);
+    const reqArrCol = chooseUniqueAlias(existingColNames, "__pgcanon_req_arr");
 
     const encodedColArrays = new Map<string, (string | number | boolean)[]>();
     for (const col of first.keyCols) encodedColArrays.set(col, []);
@@ -938,6 +946,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const qKeyCols = first.keyCols.map((col) => quoteDoubleIdent(col));
     const qReqIdxCol = quoteDoubleIdent(reqIdxCol);
     const qReqIdxsAlias = quoteDoubleIdent(reqIdxsAlias);
+    const qReqArrCol = quoteDoubleIdent(reqArrCol);
     const hasArrayKey = first.keyCols.some((col) =>
       (mergedKeyCodecs[col]?.pgType ?? "").endsWith("[]"),
     );
@@ -969,10 +978,18 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     }
 
     const selectList = Object.entries(mergedReturnCodecs)
-      .map(
-        ([col, codec]) =>
-          `${codec.sqlExpr(`t.${quoteDoubleIdent(col)}`)} AS ${quoteDoubleIdent(col)}`,
-      )
+      .map(([col, codec]) => {
+        const expr = codec.sqlExpr(`t.${quoteDoubleIdent(col)}`);
+        const reqMembers = returnColRequestingMembers.get(col) ?? [];
+        // Guard SQL-side codec evaluation by requesting-member membership so unrequested
+        // columns (e.g. `app.canonical_instant` on an `'infinity'` timestamp) are never
+        // evaluated for rows belonging only to members that did not request `col`.
+        const guardedExpr =
+          reqMembers.length === members.length
+            ? expr
+            : `CASE WHEN _rg.${qReqArrCol} && ARRAY[${reqMembers.join(", ")}]::int4[] THEN ${expr} ELSE NULL END`;
+        return `${guardedExpr} AS ${quoteDoubleIdent(col)}`;
+      })
       .join(", ");
     const orderByClause = first.orderByCols
       .map((col) => {
@@ -991,11 +1008,11 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       opComment(`acquire_locks.lock.${first.table}`),
       `WITH _req_groups AS MATERIALIZED (`,
       `  SELECT ${uKeyCols},`,
-      `         pg_catalog.array_agg(DISTINCT _u.${qReqIdxCol} ORDER BY _u.${qReqIdxCol})::text AS ${qReqIdxsAlias}`,
+      `         pg_catalog.array_agg(DISTINCT _u.${qReqIdxCol} ORDER BY _u.${qReqIdxCol}) AS ${qReqArrCol}`,
       `    FROM ${mergedFromSql}`,
       `   GROUP BY ${uKeyCols}`,
       `)`,
-      `SELECT ${selectList}, _rg.${qReqIdxsAlias} AS ${qReqIdxsAlias}`,
+      `SELECT ${selectList}, _rg.${qReqArrCol}::text AS ${qReqIdxsAlias}`,
       `FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,
       `INNER JOIN _req_groups _rg ON ${onParts.join(" AND ")}`,
       `ORDER BY ${orderByClause}`,

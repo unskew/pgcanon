@@ -268,20 +268,68 @@ function validateResolvedQueueRoles(
   }
 }
 
+const PG_INT2_MAX = 32_767n;
+const PG_INT4_MAX = 2_147_483_647n;
+const PG_INT8_MAX = 9_223_372_036_854_775_807n;
+
+function normalizeQueueIntegerParam(
+  value: bigint | number,
+  label: string,
+  minValue: 0n | 1n,
+  errorCode: string,
+): bigint {
+  if (typeof value === "bigint") {
+    if (value < minValue) {
+      throw new PgCanonInvariantError(
+        errorCode,
+        `${label} must be ${minValue === 1n ? "a positive" : "a non-negative"} integer`,
+      );
+    }
+    return value;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && BigInt(value) >= minValue) {
+    return BigInt(value);
+  }
+  throw new PgCanonInvariantError(
+    errorCode,
+    `${label} must be ${minValue === 1n ? "a positive" : "a non-negative"} safe integer or bigint`,
+  );
+}
+
 function addAttemptsParam(
   params: ParamCollector,
   columns: Readonly<Record<string, QueueColumnDef>>,
   attemptsCol: string,
-  value: number,
+  value: bigint,
+  label: string,
+  errorCode: string,
 ): string {
   const pgType = columns[attemptsCol]?.codec.pgType.toLowerCase();
   if (pgType === "bigint" || pgType === "int8") {
-    return params.add(String(value), "bigint", false);
+    if (value > PG_INT8_MAX) {
+      throw new PgCanonInvariantError(
+        errorCode,
+        `${label} (${value.toString()}) exceeds PostgreSQL bigint range`,
+      );
+    }
+    return params.add(value.toString(), "bigint", false);
   }
   if (pgType === "smallint" || pgType === "int2") {
-    return params.add(value, "smallint", false);
+    if (value > PG_INT2_MAX) {
+      throw new PgCanonInvariantError(
+        errorCode,
+        `${label} (${value.toString()}) exceeds PostgreSQL smallint range`,
+      );
+    }
+    return params.add(Number(value), "smallint", false);
   }
-  return params.add(value, "integer", false);
+  if (value > PG_INT4_MAX) {
+    throw new PgCanonInvariantError(
+      errorCode,
+      `${label} (${value.toString()}) exceeds PostgreSQL integer range`,
+    );
+  }
+  return params.add(Number(value), "integer", false);
 }
 
 function unwrapQueueColumnField(
@@ -697,7 +745,7 @@ export interface ClaimQueueOptions {
   /** Monotonic bigint lease-generation column incremented on every claim (auto-detected if `"lease_epoch"` exists). */
   readonly leaseEpochColumn?: string | undefined;
   /** Excludes rows whose `attempts` count has reached or exceeded this cap (dead-letter cutoff). */
-  readonly maxAttempts?: number | undefined;
+  readonly maxAttempts?: bigint | number | undefined;
   readonly pendingStatus?: string;
   readonly processingStatus?: string;
   /** Defaults to `delivered_at` when the table declares it (claimable rows require `IS NULL`). */
@@ -782,13 +830,14 @@ export async function claimQueueBatch(
         : tbl.columns["lease_epoch"] !== undefined
           ? "lease_epoch"
           : undefined;
+  let maxAttemptsBigInt: bigint | undefined;
   if (options.maxAttempts !== undefined) {
-    if (!Number.isInteger(options.maxAttempts) || options.maxAttempts < 1) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_MAX_ATTEMPTS",
-        "maxAttempts must be a positive integer",
-      );
-    }
+    maxAttemptsBigInt = normalizeQueueIntegerParam(
+      options.maxAttempts,
+      "maxAttempts",
+      1n,
+      "PGCANON_INVALID_MAX_ATTEMPTS",
+    );
     if (attemptsCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_MAX_ATTEMPTS",
@@ -874,8 +923,15 @@ export async function claimQueueBatch(
     false,
   );
   const pMaxAttempts =
-    options.maxAttempts !== undefined && attemptsCol !== undefined
-      ? addAttemptsParam(params, tbl.columns, attemptsCol, options.maxAttempts)
+    maxAttemptsBigInt !== undefined && attemptsCol !== undefined
+      ? addAttemptsParam(
+          params,
+          tbl.columns,
+          attemptsCol,
+          maxAttemptsBigInt,
+          "maxAttempts",
+          "PGCANON_INVALID_MAX_ATTEMPTS",
+        )
       : undefined;
   const pLease = params.add(options.leaseSeconds, "double precision", false);
   const pLimit = params.add(options.limit, "integer", false);
@@ -967,7 +1023,7 @@ export interface CompleteCoalescingOptions {
    * coalescing queues, which require monotonic `expectedLeaseEpoch` by default
    * unless `unsafeAllowUnfenced: true` because `attempts` resets to `0`).
    */
-  readonly expectedAttempts?: number | undefined;
+  readonly expectedAttempts?: bigint | number | undefined;
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
   readonly unsafeAllowUnfenced?: boolean | undefined;
   readonly onTrace?: (event: ReadTraceEvent) => void;
@@ -1091,13 +1147,14 @@ export async function completeCoalescingItem(
       `completeCoalescingItem on "${tbl.name}" requires a monotonic lease_epoch column (leaseEpochColumn) because attempts resets to 0 on done and can collide across claim cycles (add lease_epoch + pass expectedLeaseEpoch, or pass unsafeAllowUnfenced: true explicitly)`,
     );
   }
+  let expectedAttemptsBigInt: bigint | undefined;
   if (options.expectedAttempts !== undefined) {
-    if (!Number.isInteger(options.expectedAttempts) || options.expectedAttempts < 0) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_LEASE_FENCE",
-        "expectedAttempts must be a non-negative integer",
-      );
-    }
+    expectedAttemptsBigInt = normalizeQueueIntegerParam(
+      options.expectedAttempts,
+      "expectedAttempts",
+      0n,
+      "PGCANON_INVALID_LEASE_FENCE",
+    );
     if (attemptsCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
@@ -1156,12 +1213,12 @@ export async function completeCoalescingItem(
     );
   }
   if (
-    options.expectedAttempts !== undefined &&
+    expectedAttemptsBigInt !== undefined &&
     qAttemptsCol !== undefined &&
     attemptsCol !== undefined
   ) {
     whereParts.push(
-      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, options.expectedAttempts)}`,
+      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, expectedAttemptsBigInt, "expectedAttempts", "PGCANON_INVALID_LEASE_FENCE")}`,
     );
   }
 
@@ -1264,7 +1321,7 @@ export interface CompleteQueueOptions {
    * `attempts` is declared and `expectedLeaseEpoch` is not supplied (if `lease_epoch`
    * is declared, `expectedLeaseEpoch` is required instead), unless `unsafeAllowUnfenced: true`.
    */
-  readonly expectedAttempts?: number | undefined;
+  readonly expectedAttempts?: bigint | number | undefined;
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
   readonly unsafeAllowUnfenced?: boolean | undefined;
   readonly retryDelaySeconds?: number | undefined;
@@ -1437,13 +1494,14 @@ export async function completeQueueItem(
       `completeQueueItem on "${tbl.name}" requires expectedLeaseEpoch because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
     );
   }
+  let expectedAttemptsBigInt: bigint | undefined;
   if (options.expectedAttempts !== undefined) {
-    if (!Number.isInteger(options.expectedAttempts) || options.expectedAttempts < 0) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_LEASE_FENCE",
-        "expectedAttempts must be a non-negative integer",
-      );
-    }
+    expectedAttemptsBigInt = normalizeQueueIntegerParam(
+      options.expectedAttempts,
+      "expectedAttempts",
+      0n,
+      "PGCANON_INVALID_LEASE_FENCE",
+    );
     if (attemptsCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
@@ -1535,12 +1593,12 @@ export async function completeQueueItem(
     );
   }
   if (
-    options.expectedAttempts !== undefined &&
+    expectedAttemptsBigInt !== undefined &&
     qAttemptsCol !== undefined &&
     attemptsCol !== undefined
   ) {
     whereParts.push(
-      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, options.expectedAttempts)}`,
+      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, expectedAttemptsBigInt, "expectedAttempts", "PGCANON_INVALID_LEASE_FENCE")}`,
     );
   }
 

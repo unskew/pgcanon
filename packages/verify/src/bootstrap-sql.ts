@@ -1648,10 +1648,36 @@ function emitEntryFunctionsSql(
       ].join("\n")
     : "  RAISE EXCEPTION 'system_access_log is not provisioned in this bootstrap' USING ERRCODE = '42501';";
 
+  const customSchemaGrants: string[] = [];
+  const customOwnerSchemas = new Map<string, Set<string>>();
+  const recordCustomSchemaGrant = (fq: string | undefined, roles: readonly string[]): void => {
+    if (fq === undefined) return;
+    const dot = fq.indexOf(".");
+    const sch = dot === -1 ? "public" : fq.slice(0, dot);
+    if (sch === s || sch === ts || sch === "public") return;
+    const set = customOwnerSchemas.get(sch) ?? new Set<string>();
+    for (const r of roles) set.add(r);
+    customOwnerSchemas.set(sch, set);
+  };
+  recordCustomSchemaGrant(tenantsTable, ["invariant_owner", "audit_writer"]);
+  recordCustomSchemaGrant(actorsTable, ["invariant_owner"]);
+  if (customOwnerSchemas.size > 0) {
+    customSchemaGrants.push("SET ROLE migrator;");
+    for (const [sch, roles] of [...customOwnerSchemas.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      customSchemaGrants.push(
+        `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(sch)} TO ${[...roles].sort().join(", ")};`,
+      );
+    }
+    customSchemaGrants.push("RESET ROLE;", "");
+  }
+
   return [
     "-- ---------------------------------------------------------------------------",
     "-- 6. World/Guest/Actor, Worker & Rollback-Proof System Entry Functions",
     "-- ---------------------------------------------------------------------------",
+    ...customSchemaGrants,
     replaceOwnedFunctionSql(
       s,
       "enter_guest",
@@ -2079,6 +2105,32 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     "",
   ];
 
+  // Ensure definer owners hold schema USAGE on custom non-public domain schemas so
+  // SECURITY DEFINER entry functions can resolve relations in private schemas.
+  const entrySchemaGrants = new Map<string, Set<string>>();
+  const addEntrySchemaGrant = (fq: string | undefined, roles: readonly string[]): void => {
+    if (fq === undefined) return;
+    const [sch] = splitQualified(fq);
+    if (sch === s || sch === "public") return;
+    const set = entrySchemaGrants.get(sch) ?? new Set<string>();
+    for (const r of roles) set.add(r);
+    entrySchemaGrants.set(sch, set);
+  };
+  addEntrySchemaGrant(tenantsTable, ["invariant_owner", "audit_writer"]);
+  addEntrySchemaGrant(actorsTable, ["invariant_owner"]);
+  addEntrySchemaGrant(usersTable, ["invariant_owner"]);
+  addEntrySchemaGrant(membersTable, ["invariant_owner"]);
+  if (entrySchemaGrants.size > 0) {
+    for (const [sch, roles] of [...entrySchemaGrants.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      parts.push(
+        `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(sch)} TO ${[...roles].sort().join(", ")};`,
+      );
+    }
+    parts.push("");
+  }
+
   if (tenantsTable !== undefined) {
     const [tSchema, tName] = splitQualified(tenantsTable);
     const qTenants = sqlQualifiedTable(tenantsTable);
@@ -2313,151 +2365,291 @@ function safeSearchPath(rawConfig: string | null, schema: string): boolean {
   return true;
 }
 
-function stripOuterPolicyParens(raw: string): string {
-  let s = raw.trim();
-  while (s.startsWith("(") && s.endsWith(")")) {
-    let depth = 0;
-    let inQuote = false;
-    let wrapsWhole = true;
-    for (let i = 0; i < s.length; i += 1) {
-      const ch = s[i];
-      if (inQuote) {
-        if (ch === "'") {
-          if (s[i + 1] === "'") i += 1;
-          else inQuote = false;
-        }
+// ---------------------------------------------------------------------------
+// PostgreSQL pg_node_tree AST walker for system-table RLS ceiling verification
+// ---------------------------------------------------------------------------
+
+type PgNodeTreeValue =
+  | null
+  | string
+  | readonly PgNodeTreeValue[]
+  | { readonly kind: "bytes"; readonly length: string; readonly bytes: readonly string[] }
+  | {
+      readonly kind: "node";
+      readonly type: string;
+      readonly fields: ReadonlyMap<string, PgNodeTreeValue>;
+    };
+
+const MAX_PG_NODE_TREE_DEPTH = 64;
+const KERNEL_TRACKED_ROLES = new Set([
+  "migrator",
+  "app_web",
+  "app_worker",
+  "invariant_owner",
+  "audit_writer",
+  "retention_owner",
+  "purge_owner",
+  "search_owner",
+]);
+
+function parsePgNodeTree(raw: string | null): PgNodeTreeValue | undefined {
+  if (raw === null) return undefined;
+  const len = raw.length;
+  let pos = 0;
+
+  const skipWs = (): void => {
+    while (pos < len) {
+      const ch = raw[pos];
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readToken = (): string | undefined => {
+    skipWs();
+    if (pos >= len) return undefined;
+    if (raw[pos] === '"' && raw[pos + 1] === '"') {
+      pos += 2;
+      return "";
+    }
+    let out = "";
+    while (pos < len) {
+      const ch = raw[pos];
+      if (
+        ch === undefined ||
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === "{" ||
+        ch === "}" ||
+        ch === "(" ||
+        ch === ")" ||
+        ch === "[" ||
+        ch === "]"
+      ) {
+        break;
+      }
+      if (ch === "\\") {
+        pos += 1;
+        if (pos >= len) return undefined;
+        out += raw[pos];
+        pos += 1;
         continue;
       }
-      if (ch === "'") inQuote = true;
-      else if (ch === "(") depth += 1;
-      else if (ch === ")") {
-        depth -= 1;
-        if (depth === 0 && i < s.length - 1) {
-          wrapsWhole = false;
-          break;
+      out += ch;
+      pos += 1;
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  const readValue = (depth: number): PgNodeTreeValue | undefined => {
+    if (depth > MAX_PG_NODE_TREE_DEPTH) return undefined;
+    skipWs();
+    if (pos >= len) return undefined;
+    const ch = raw[pos];
+    if (ch === "{") {
+      pos += 1;
+      const type = readToken();
+      if (type === undefined || type.startsWith(":")) return undefined;
+      const fields = new Map<string, PgNodeTreeValue>();
+      while (true) {
+        skipWs();
+        if (pos >= len) return undefined;
+        if (raw[pos] === "}") {
+          pos += 1;
+          return { kind: "node", type, fields };
+        }
+        const keyTok = readToken();
+        if (keyTok === undefined || !keyTok.startsWith(":") || keyTok.length < 2) {
+          return undefined;
+        }
+        const fieldName = keyTok.slice(1);
+        const val = readValue(depth + 1);
+        if (val === undefined) return undefined;
+        skipWs();
+        if (typeof val === "string" && raw[pos] === "[") {
+          pos += 1;
+          const bytes: string[] = [];
+          while (true) {
+            skipWs();
+            if (pos >= len) return undefined;
+            if (raw[pos] === "]") {
+              pos += 1;
+              break;
+            }
+            const b = readToken();
+            if (b === undefined) return undefined;
+            bytes.push(b);
+          }
+          fields.set(fieldName, { kind: "bytes", length: val, bytes });
+        } else {
+          fields.set(fieldName, val);
         }
       }
     }
-    if (!wrapsWhole || depth !== 0) break;
-    s = s.slice(1, -1).trim();
-  }
-  return s;
+    if (ch === "(") {
+      pos += 1;
+      const items: PgNodeTreeValue[] = [];
+      while (true) {
+        skipWs();
+        if (pos >= len) return undefined;
+        if (raw[pos] === ")") {
+          pos += 1;
+          return items;
+        }
+        const item = readValue(depth + 1);
+        if (item === undefined) return undefined;
+        items.push(item);
+      }
+    }
+    if (ch === "<" && raw[pos + 1] === ">") {
+      pos += 2;
+      return null;
+    }
+    return readToken();
+  };
+
+  const parsed = readValue(0);
+  if (parsed === undefined) return undefined;
+  skipWs();
+  return pos === len ? parsed : undefined;
 }
 
-function isConstantBoolPolicyExpr(expr: string | null, expected: "true" | "false"): boolean {
-  if (expr === null) return false;
-  return stripOuterPolicyParens(expr).toLowerCase() === expected;
-}
-
-function splitTopLevelLogical(expr: string): {
-  readonly hasTopLevelOr: boolean;
-  readonly conjuncts: readonly string[];
+function isPgNode(
+  value: PgNodeTreeValue | undefined,
+  type: string,
+): value is {
+  readonly kind: "node";
+  readonly type: string;
+  readonly fields: ReadonlyMap<string, PgNodeTreeValue>;
 } {
-  const conjuncts: string[] = [];
-  let hasTopLevelOr = false;
-  let depth = 0;
-  let inQuote = false;
-  let start = 0;
-  const isWordChar = (ch: string | undefined): boolean =>
-    ch !== undefined && /[a-z0-9_$]/i.test(ch);
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i];
-    if (inQuote) {
-      if (ch === "'") {
-        if (expr[i + 1] === "'") i += 1;
-        else inQuote = false;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inQuote = true;
-    } else if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-    } else if (depth === 0) {
-      const slice = expr.slice(i);
-      if (/^OR\b/i.test(slice) && !isWordChar(expr[i - 1])) {
-        hasTopLevelOr = true;
-      } else if (/^AND\b/i.test(slice) && !isWordChar(expr[i - 1])) {
-        conjuncts.push(expr.slice(start, i).trim());
-        i += 2;
-        start = i + 1;
-      }
-    }
-  }
-  conjuncts.push(expr.slice(start).trim());
-  return { hasTopLevelOr, conjuncts };
+  return (
+    value !== undefined &&
+    value !== null &&
+    typeof value === "object" &&
+    "kind" in value &&
+    value.kind === "node" &&
+    value.type === type
+  );
 }
 
-function isBareProofCall(term: string, expectedProofFn: string): boolean {
-  const unwrapped = stripOuterPolicyParens(term);
-  const fnEsc = expectedProofFn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const fnRe = new RegExp(
-    `^(?:SELECT\\s+)?(?:pg_catalog\\.)?${fnEsc}\\(\\s*\\)(?:\\s+AS\\s+[a-z_][a-z0-9_]*)?$`,
-    "i",
-  );
-  if (fnRe.test(unwrapped)) return true;
-  if (/^SELECT\s+/i.test(unwrapped)) {
-    return fnRe.test(stripOuterPolicyParens(unwrapped.slice("SELECT".length)));
+function isConstFalseNode(value: PgNodeTreeValue | undefined): boolean {
+  if (!isPgNode(value, "CONST")) return false;
+  if (value.fields.get("consttype") !== "16") return false;
+  if (value.fields.get("constisnull") !== "false") return false;
+  const constVal = value.fields.get("constvalue");
+  if (
+    constVal === null ||
+    constVal === undefined ||
+    typeof constVal !== "object" ||
+    !("kind" in constVal) ||
+    constVal.kind !== "bytes"
+  ) {
+    return false;
+  }
+  return constVal.bytes.length > 0 && constVal.bytes.every((b) => b === "0");
+}
+
+function isExactProofCallNode(value: PgNodeTreeValue | undefined, proofOid: string): boolean {
+  if (isPgNode(value, "FUNCEXPR")) {
+    return value.fields.get("funcid") === proofOid && value.fields.get("args") === null;
+  }
+  // Canonical InitPlan scalar subquery: `(SELECT app.web_scope_proven())`
+  if (isPgNode(value, "SUBLINK")) {
+    if (value.fields.get("subLinkType") !== "4") return false;
+    if (value.fields.get("testexpr") !== null) return false;
+    const sub = value.fields.get("subselect");
+    if (!isPgNode(sub, "QUERY")) return false;
+    if (sub.fields.get("commandType") !== "1") return false;
+    if (sub.fields.get("rtable") !== null) return false;
+    if (sub.fields.get("cteList") !== null) return false;
+    if (sub.fields.get("groupClause") !== null) return false;
+    if (sub.fields.get("groupingSets") !== null) return false;
+    if (sub.fields.get("havingQual") !== null) return false;
+    if (sub.fields.get("windowClause") !== null) return false;
+    if (sub.fields.get("distinctClause") !== null) return false;
+    if (sub.fields.get("limitOffset") !== null) return false;
+    if (sub.fields.get("limitCount") !== null) return false;
+    if (sub.fields.get("setOperations") !== null) return false;
+    if (sub.fields.get("hasAggs") !== "false") return false;
+    if (sub.fields.get("hasWindowFuncs") !== "false") return false;
+    if (sub.fields.get("hasTargetSRFs") !== "false") return false;
+    if (sub.fields.get("hasSubLinks") !== "false") return false;
+    const jointree = sub.fields.get("jointree");
+    if (!isPgNode(jointree, "FROMEXPR")) return false;
+    if (jointree.fields.get("fromlist") !== null || jointree.fields.get("quals") !== null) {
+      return false;
+    }
+    const targetList = sub.fields.get("targetList");
+    if (!Array.isArray(targetList) || targetList.length !== 1) return false;
+    const entry = targetList[0];
+    if (!isPgNode(entry, "TARGETENTRY") || entry.fields.get("resjunk") !== "false") return false;
+    return isExactProofCallNode(entry.fields.get("expr"), proofOid);
   }
   return false;
 }
 
-function hasConjunctiveProofPredicate(expr: string | null, expectedProofFn: string): boolean {
-  if (expr === null) return false;
-  const unwrapped = stripOuterPolicyParens(expr);
-  if (unwrapped.toLowerCase() === "false") return true;
-  if (unwrapped.toLowerCase() === "true") return false;
-  // Support canonical `CASE ... WHEN ... THEN <branch> ELSE false END` (single WHEN, ELSE false)
-  const caseMatch = /^CASE\b[\s\S]*?\bWHEN\b[\s\S]*?\bTHEN\b([\s\S]+)\bELSE\s+false\s+END$/i.exec(
-    unwrapped,
-  );
-  if (caseMatch !== null && caseMatch[1] !== undefined) {
-    // Reject multiple WHEN branches that might bypass the proof in another branch.
-    const whenCount = (unwrapped.match(/\bWHEN\b/gi) ?? []).length;
-    if (whenCount === 1) {
-      return hasConjunctiveProofPredicate(caseMatch[1], expectedProofFn);
-    }
-    return false;
+function nodeEnforcesProof(
+  value: PgNodeTreeValue | undefined,
+  proofOid: string | undefined,
+): boolean {
+  if (isConstFalseNode(value)) return true;
+  if (proofOid === undefined) return false;
+  if (isExactProofCallNode(value, proofOid)) return true;
+  if (isPgNode(value, "BOOLEXPR") && value.fields.get("boolop") === "and") {
+    const args = value.fields.get("args");
+    return (
+      Array.isArray(args) && args.length > 0 && args.some((a) => nodeEnforcesProof(a, proofOid))
+    );
   }
-  const { hasTopLevelOr, conjuncts } = splitTopLevelLogical(unwrapped);
-  if (hasTopLevelOr) return false;
-  return conjuncts.some((term) => isBareProofCall(term, expectedProofFn));
+  if (isPgNode(value, "CASEEXPR")) {
+    const args = value.fields.get("args");
+    if (!Array.isArray(args) || args.length === 0) return false;
+    for (const branch of args) {
+      if (!isPgNode(branch, "CASEWHEN")) return false;
+      if (!nodeEnforcesProof(branch.fields.get("result"), proofOid)) return false;
+    }
+    const defResult = value.fields.get("defresult");
+    return defResult === null || nodeEnforcesProof(defResult, proofOid);
+  }
+  return false;
 }
 
 function isSoundSystemRestrictiveCeiling(
   pol: {
     readonly cmd: string;
-    readonly qual: string | null;
-    readonly withCheck: string | null;
+    readonly qualTree: string | null;
+    readonly withCheckTree: string | null;
     readonly referencedFunctions: readonly string[];
   },
   expectedProofFn: string,
+  expectedProofOid: string | undefined,
   weakPinnedFns: ReadonlySet<string>,
 ): boolean {
-  const denyAll =
-    pol.cmd === "a"
-      ? isConstantBoolPolicyExpr(pol.withCheck, "false")
-      : pol.cmd === "r" || pol.cmd === "d"
-        ? isConstantBoolPolicyExpr(pol.qual, "false")
-        : isConstantBoolPolicyExpr(pol.qual, "false") &&
-          (pol.withCheck === null || isConstantBoolPolicyExpr(pol.withCheck, "false"));
-  if (denyAll) return true;
-
   if (pol.referencedFunctions.some((fn) => weakPinnedFns.has(fn))) return false;
+  const qualNode = parsePgNodeTree(pol.qualTree);
+  const withCheckNode = pol.withCheckTree !== null ? parsePgNodeTree(pol.withCheckTree) : qualNode;
+
+  const qualOk = nodeEnforcesProof(qualNode, expectedProofOid);
+  const withCheckOk = nodeEnforcesProof(withCheckNode, expectedProofOid);
+
+  // Confirm pg_depend matches when proof function is not satisfied by pure constant `false`.
+  const pureDeny =
+    pol.cmd === "a"
+      ? isConstFalseNode(withCheckNode)
+      : pol.cmd === "r" || pol.cmd === "d"
+        ? isConstFalseNode(qualNode)
+        : isConstFalseNode(qualNode) && isConstFalseNode(withCheckNode);
+  if (pureDeny) return true;
   if (!pol.referencedFunctions.includes(expectedProofFn)) return false;
 
-  if (pol.cmd === "a") {
-    return hasConjunctiveProofPredicate(pol.withCheck, expectedProofFn);
-  }
-  if (pol.cmd === "r" || pol.cmd === "d") {
-    return hasConjunctiveProofPredicate(pol.qual, expectedProofFn);
-  }
-  return (
-    hasConjunctiveProofPredicate(pol.qual, expectedProofFn) &&
-    hasConjunctiveProofPredicate(pol.withCheck ?? pol.qual, expectedProofFn)
-  );
+  if (pol.cmd === "a") return withCheckOk;
+  if (pol.cmd === "r" || pol.cmd === "d") return qualOk;
+  return qualOk && withCheckOk;
 }
 
 /**
@@ -2666,10 +2858,11 @@ export async function verifyKernelRuntimeContract(
         );
       }
 
-      // Runtime roles (app_web / app_worker) can NEVER be allowlisted, and allowlisting
-      // a managed admin role never exempts roles that inherit from it transitively.
+      // Tracked kernel roles (runtime roles, migrator, and definer owners) can NEVER be
+      // allowlisted, and allowlisting an external managed-host admin role never exempts
+      // roles that hold membership in it (even ADMIN-only WITH INHERIT FALSE, SET FALSE).
       const effectiveAllowedMembers = new Set(
-        [...allowedRoleMembers].filter((r) => r !== "app_web" && r !== "app_worker"),
+        [...allowedRoleMembers].filter((r) => !KERNEL_TRACKED_ROLES.has(r)),
       );
       const secretOwnerMembersRes = await conn.query<{
         readonly member: string;
@@ -2678,14 +2871,14 @@ export async function verifyKernelRuntimeContract(
         `SELECT r.rolname AS member, g.rolname AS granted
          FROM pg_catalog.pg_roles r
          JOIN pg_catalog.pg_roles g
-           ON g.rolname IN ('invariant_owner', 'audit_writer')
+           ON (
+             g.rolname IN ('invariant_owner', 'audit_writer')
+             OR (g.rolname IN ('migrator', 'search_owner') AND g.rolbypassrls)
+           )
         WHERE NOT r.rolsuper
           AND r.rolname !~ '^pg_'
           AND r.oid <> g.oid
-          AND (
-            pg_catalog.pg_has_role(r.oid, g.oid, 'USAGE')
-            OR pg_catalog.pg_has_role(r.oid, g.oid, 'SET')
-          )
+          AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')
         ORDER BY r.rolname, g.rolname`,
       );
       for (const row of secretOwnerMembersRes.rows) {
@@ -2693,7 +2886,7 @@ export async function verifyKernelRuntimeContract(
           push(
             "KERNEL_SECRET_OWNER_MEMBERSHIP",
             `role_membership:${row.member}->${row.granted}`,
-            `Role "${row.member}" holds direct or transitive membership in secret-owner role "${row.granted}" (can read signing secrets and forge scope proofs)`,
+            `Role "${row.member}" holds direct or transitive membership (including ADMIN-only membership) in privileged role "${row.granted}" (can acquire secret custody or BYPASSRLS)`,
             `REVOKE ${sqlIdent(row.granted)} FROM ${sqlIdent(row.member)};`,
           );
         }
@@ -3091,6 +3284,7 @@ export async function verifyKernelRuntimeContract(
       }
 
       const fnRes = await conn.query<{
+        readonly oid: string;
         readonly proname: string;
         readonly identity_args: string;
         readonly owner: string;
@@ -3100,7 +3294,8 @@ export async function verifyKernelRuntimeContract(
         readonly web_exec: string;
         readonly worker_exec: string;
       }>(
-        `SELECT p.proname,
+        `SELECT p.oid::text AS oid,
+              p.proname,
               pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
               pg_catalog.pg_get_userbyid(p.proowner) AS owner,
               p.prosecdef::text AS prosecdef,
@@ -3198,6 +3393,43 @@ export async function verifyKernelRuntimeContract(
         }
       }
 
+      // Verify every schema holding a table explicitly granted to invariant_owner or
+      // audit_writer also grants USAGE on that schema (required for custom-schema
+      // tenant/user/member/actor entrypoints to resolve relations at runtime).
+      const missingSchemaUsageRes = await conn.query<{
+        readonly schema_name: string;
+        readonly role_name: string;
+      }>(
+        `SELECT DISTINCT n.nspname AS schema_name, r.rolname AS role_name
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_catalog.pg_roles r ON r.rolname IN ('invariant_owner', 'audit_writer')
+          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+            AND n.nspname !~ '^pg_toast'
+            AND n.nspname !~ '^pg_temp_'
+            AND c.relkind IN ('r', 'p', 'v', 'm')
+            AND c.relowner <> r.oid
+            AND EXISTS (
+              SELECT 1
+                FROM pg_catalog.aclexplode(
+                  CASE WHEN pg_catalog.array_ndims(c.relacl) = 1 THEN c.relacl ELSE NULL::aclitem[] END
+                ) a
+               WHERE a.grantee = r.oid
+                 AND a.privilege_type = 'SELECT'
+            )
+            AND NOT pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE')
+          ORDER BY n.nspname, r.rolname`,
+      );
+      for (const row of missingSchemaUsageRes.rows) {
+        push(
+          "KERNEL_MISSING_SCHEMA_USAGE",
+          `schema:${row.schema_name}:${row.role_name}`,
+          `Definer role "${row.role_name}" holds explicit table SELECT grants in schema "${row.schema_name}" but lacks USAGE on that schema; SECURITY DEFINER entry functions will fail with 42501`,
+          `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(row.schema_name)} TO ${row.role_name};`,
+          "integrity",
+        );
+      }
+
       if (includeSystemTables) {
         const sysTblRes = await conn.query<{
           readonly relname: string;
@@ -3253,8 +3485,8 @@ export async function verifyKernelRuntimeContract(
           readonly polpermissive: string;
           readonly polcmd: string;
           readonly roles: string | null;
-          readonly qual: string | null;
-          readonly with_check: string | null;
+          readonly qual_tree: string | null;
+          readonly with_check_tree: string | null;
           readonly referenced_functions: string | null;
         }>(
           `SELECT c.relname,
@@ -3269,8 +3501,8 @@ export async function verifyKernelRuntimeContract(
                     FROM unnest(p.polroles) AS r_oid
                     LEFT JOIN pg_catalog.pg_roles r ON r.oid = r_oid
                 ) AS roles,
-                pg_catalog.pg_get_expr(p.polqual, p.polrelid) AS qual,
-                pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) AS with_check,
+                p.polqual::text AS qual_tree,
+                p.polwithcheck::text AS with_check_tree,
                 (
                   SELECT pg_catalog.array_agg(DISTINCT pn.nspname || '.' || pr.proname ORDER BY pn.nspname || '.' || pr.proname)::text
                     FROM pg_catalog.pg_depend d
@@ -3293,8 +3525,8 @@ export async function verifyKernelRuntimeContract(
             readonly permissive: boolean;
             readonly cmd: string;
             readonly roles: readonly string[];
-            readonly qual: string | null;
-            readonly withCheck: string | null;
+            readonly qualTree: string | null;
+            readonly withCheckTree: string | null;
             readonly referencedFunctions: readonly string[];
           }[]
         >();
@@ -3304,13 +3536,15 @@ export async function verifyKernelRuntimeContract(
             permissive: parsePgBool(row.polpermissive),
             cmd: row.polcmd,
             roles: parsePgTextArray(row.roles),
-            qual: row.qual,
-            withCheck: row.with_check,
+            qualTree: row.qual_tree,
+            withCheckTree: row.with_check_tree,
             referencedFunctions: parsePgTextArray(row.referenced_functions),
           });
           polsBySysTbl.set(row.relname, list);
         }
         const weakPinnedFns = new Set([`${s}.web_scope_pinned`, `${s}.system_scope_pinned`]);
+        const webProofOid = liveFns.get("web_scope_proven()")?.oid;
+        const sysProofOid = liveFns.get("system_entry_proven()")?.oid;
         for (const tbl of ["system_access_log", "command_receipts"] as const) {
           if (!liveSys.has(tbl)) continue;
           const tblPols = polsBySysTbl.get(tbl) ?? [];
@@ -3327,11 +3561,17 @@ export async function verifyKernelRuntimeContract(
           for (const role of ["app_web", "app_worker"] as const) {
             const expectedProofFn =
               role === "app_web" ? `${s}.web_scope_proven` : `${s}.system_entry_proven`;
+            const expectedProofOid = role === "app_web" ? webProofOid : sysProofOid;
             const roleRestrictive = tblPols.filter(
               (p) =>
                 !p.permissive &&
                 (p.roles.includes(role) || p.roles.includes("public")) &&
-                isSoundSystemRestrictiveCeiling(p, expectedProofFn, weakPinnedFns),
+                isSoundSystemRestrictiveCeiling(
+                  p,
+                  expectedProofFn,
+                  expectedProofOid,
+                  weakPinnedFns,
+                ),
             );
             const coversAll =
               roleRestrictive.some((p) => p.cmd === "*") ||

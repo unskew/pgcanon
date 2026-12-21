@@ -7,7 +7,16 @@
  * config, runtime, or legacy-command redirect error).
  */
 
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import {
+  constants as fsConstants,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -127,6 +136,8 @@ Options:
   --allow-member <r1,r2>    Non-runtime admin roles allowed to hold memberships in tracked owner roles (e.g. managed-host admin role)
   --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
+  --system-tables           Explicitly require kernel system tables (system_access_log & command_receipts) in runtime contract checks
+  --no-system-tables        Explicitly disable kernel system-table contract checks (for --no-system-tables bootstrap profiles)
   --no-runtime-contract     Skip automatic verifyKernelRuntimeContract when app._scope_secret exists
   --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
   --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
@@ -280,12 +291,33 @@ async function emitOutput(
   }
   const absPath = resolve(io.cwd, outFile);
   await mkdir(dirname(absPath), { recursive: true });
-  await writeFile(absPath, content, {
-    encoding: "utf8",
-    ...(fileMode !== undefined ? { mode: fileMode } : {}),
-  });
-  if (fileMode !== undefined) {
-    await chmod(absPath, fileMode).catch(() => {});
+  if (fileMode === undefined) {
+    await writeFile(absPath, content, { encoding: "utf8" });
+    return;
+  }
+  // Write secret-bearing files atomically via an exclusive sibling temp file created
+  // with restricted mode so an existing file never briefly exposes secrets under looser permissions.
+  const tmpPath = `${absPath}.pgcanon-tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      fileMode,
+    );
+    if (process.platform !== "win32") {
+      await handle.chmod(fileMode);
+    }
+    await handle.writeFile(content, { encoding: "utf8" });
+    await handle.close();
+    handle = undefined;
+    await rename(tmpPath, absPath);
+  } catch (err) {
+    if (handle !== undefined) {
+      await handle.close().catch(() => {});
+    }
+    await unlink(tmpPath).catch(() => {});
+    throw err;
   }
 }
 
@@ -557,6 +589,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "runtime-roles": { type: "string" },
       "allow-member": { type: "string" },
       "table-schema": { type: "string" },
+      "system-tables": { type: "boolean" },
       "ignore-owners": { type: "boolean", default: false },
       "runtime-contract": { type: "boolean", default: true },
       "pin-role-settings": { type: "boolean", default: true },
@@ -637,6 +670,25 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   const trackedRoles = parseCsvList(values["tracked-roles"]);
   const runtimeRoles = parseCsvList(values["runtime-roles"]);
   const allowedRoleMembers = parseCsvList(values["allow-member"]);
+  if (allowedRoleMembers !== undefined) {
+    const forbiddenAllowed = new Set<string>([
+      "migrator",
+      "app_web",
+      "app_worker",
+      "invariant_owner",
+      "audit_writer",
+      "retention_owner",
+      "purge_owner",
+      "search_owner",
+      ...(trackedRoles ?? []),
+      ...(runtimeRoles ?? []),
+    ]);
+    for (const member of allowedRoleMembers) {
+      if (forbiddenAllowed.has(member)) {
+        throw new Error(`Tracked or kernel role "${member}" cannot be passed to --allow-member.`);
+      }
+    }
+  }
 
   const liveDriver = createPgDriver({
     connectionString: liveUrl,
@@ -666,8 +718,10 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       throw new Error("Specify exactly one of --ref-url <REF_URL> or --migrations <dir>.");
     }
 
+    const explicitSystemTables = values["system-tables"];
     const hasCustomContractFlags =
       values["table-schema"] !== undefined ||
+      explicitSystemTables !== undefined ||
       !values["pin-role-settings"] ||
       !values["search-bypass-rls"] ||
       !values["migrator-bypass-rls"] ||
@@ -683,6 +737,9 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
               when: "auto" as const,
               ...(values["table-schema"] !== undefined
                 ? { tableSchema: values["table-schema"] }
+                : {}),
+              ...(explicitSystemTables !== undefined
+                ? { includeSystemTables: explicitSystemTables }
                 : {}),
               pinRoleSettings: values["pin-role-settings"],
               allowSearchOwnerBypassRls: values["search-bypass-rls"],

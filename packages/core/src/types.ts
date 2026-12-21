@@ -28,7 +28,7 @@ export type TransitionFailure<TGuard extends string, TConstraint extends string 
   /** The connection dropped BEFORE `COMMIT` was sent on every attempt: definitely not committed. */
   | { readonly kind: "ConnectionLost" }
   /** The connection dropped AFTER `COMMIT` was sent: outcome unknown. */
-  | { readonly kind: "CommitUnknown" };
+  | { readonly kind: "CommitUnknown"; readonly cause?: unknown };
 
 export type TransitionResult<TValue, TGuard extends string, TConstraint extends string = never> =
   | {

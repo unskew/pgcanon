@@ -462,7 +462,12 @@ const jsonbCodec = registerCodec<unknown, unknown>({
   pgType: "jsonb",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => c,
-  decode: (raw) => JSON.parse(raw) as unknown,
+  decode: (raw) =>
+    assertStrictJsonValue(
+      JSON.parse(expectString(raw, "PGCANON_INVALID_JSONB", "jsonb")) as unknown,
+      "PGCANON_INVALID_JSONB",
+      "jsonb",
+    ),
   decodeJson: (raw) => assertStrictJsonValue(raw, "PGCANON_JSON_JSONB", "jsonb"),
   encode: (v) => JSON.stringify(assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb")),
   toWire: (v) => assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb"),

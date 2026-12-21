@@ -23,12 +23,14 @@ const RAW_TEXT_TYPES: pg.CustomTypesConfig = {
 };
 
 export function createDrizzlePool(connectionString: string, applicationName: string): pg.Pool {
-  return new pg.Pool({
+  const pool = new pg.Pool({
     connectionString,
     max: 10,
     application_name: applicationName,
     types: RAW_TEXT_TYPES,
   });
+  pool.on("error", () => {});
+  return pool;
 }
 
 export interface DrizzleTxContext {

@@ -667,6 +667,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
       connectionString: h.clone.urlFor("app_web", TEST_PASSWORDS.appWeb),
       max: 2,
     });
+    borrowedPool.on("error", () => {});
     const borrowedDriver = fromPgPool(borrowedPool);
     try {
       for (const driver of [h.web, borrowedDriver]) {

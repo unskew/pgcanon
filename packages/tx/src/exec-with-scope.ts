@@ -1384,12 +1384,17 @@ export async function withScope<
         }
       }
 
-      // Never discard an unresolved CommitUnknown when a subsequent retry fails on
-      // an unmapped connection-originated DB error (e.g. 42P01 during receipt lookup).
-      if (commitUncertain && (pgError !== undefined || isFromThisConn(error))) {
+      // Never discard an unresolved CommitUnknown regardless of what error aborted
+      // a subsequent retry (including unmapped DB errors like 42P01 or a throwing
+      // trace observer). Retain non-DB failures in `cause` for diagnostics without
+      // triggering additional retries on observer bugs.
+      if (commitUncertain) {
         return {
           status: "rejected",
-          reason: { kind: "CommitUnknown" },
+          reason:
+            pgError !== undefined || isFromThisConn(error)
+              ? { kind: "CommitUnknown" }
+              : { kind: "CommitUnknown", cause: error },
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }

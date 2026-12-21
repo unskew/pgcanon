@@ -30,6 +30,7 @@ import {
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
 import { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
+import type { CatalogSnapshot } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 
 export interface ReferenceMigrationStep {
@@ -490,6 +491,62 @@ async function withEphemeralReferenceDb<T>(
   return { value: result, clusterWarning };
 }
 
+const KERNEL_RECEIPT_REQUIRED_COLS = [
+  "tenant_id",
+  "scope_kind",
+  "principal_key",
+  "transition_name",
+  "idempotency_key",
+  "command_fingerprint",
+  "outcome_json",
+] as const;
+
+const KERNEL_AUDIT_LOG_REQUIRED_COLS = [
+  "tenant_id",
+  "xid",
+  "actor",
+  "reason",
+  "entered_at",
+] as const;
+
+function findKernelSystemTableSchemas(snap: CatalogSnapshot): readonly string[] {
+  const colsByTable = new Map<string, Set<string>>();
+  for (const col of snap.columns) {
+    if (col.table !== "command_receipts" && col.table !== "system_access_log") continue;
+    const key = `${col.schema}.${col.table}`;
+    let set = colsByTable.get(key);
+    if (set === undefined) {
+      set = new Set<string>();
+      colsByTable.set(key, set);
+    }
+    set.add(col.name);
+  }
+  const receiptsSchemas = new Set<string>();
+  const auditSchemas = new Set<string>();
+  for (const tbl of snap.tables) {
+    if (tbl.name === "command_receipts") {
+      const cols = colsByTable.get(`${tbl.schema}.command_receipts`);
+      if (cols !== undefined && KERNEL_RECEIPT_REQUIRED_COLS.every((c) => cols.has(c))) {
+        receiptsSchemas.add(tbl.schema);
+      }
+    } else if (tbl.name === "system_access_log") {
+      const cols = colsByTable.get(`${tbl.schema}.system_access_log`);
+      if (cols !== undefined && KERNEL_AUDIT_LOG_REQUIRED_COLS.every((c) => cols.has(c))) {
+        auditSchemas.add(tbl.schema);
+      }
+    }
+  }
+  return [...receiptsSchemas].filter((sc) => auditSchemas.has(sc)).sort();
+}
+
+function hasKernelSystemPrunerFunctions(snap: CatalogSnapshot): boolean {
+  return snap.functions.some(
+    (f) =>
+      f.schema === "app" &&
+      (f.name === "prune_command_receipts" || f.name === "prune_system_access_log"),
+  );
+}
+
 /**
  * Verifies a live PG 18 database against a reference database (or ordered SQL
  * migrations replayed in an ephemeral database) and optionally against a compact
@@ -604,11 +661,26 @@ export async function verifyAgainstReference(
       protectedTables.add(resolveReceiptStoreSpec(options.overlay.spec.receipts).table);
     }
   }
-  if (hasBootstrapSecrets) {
-    for (const tbl of [...refSnap.tables, ...liveSnap.tables]) {
-      if (tbl.name === "command_receipts" || tbl.name === "system_access_log") {
-        protectedTables.add(`${tbl.schema}.${tbl.name}`);
-      }
+  const refKernelSysSchemas = findKernelSystemTableSchemas(refSnap);
+  const liveKernelSysSchemas = findKernelSystemTableSchemas(liveSnap);
+  const refHasKernelPruners = hasKernelSystemPrunerFunctions(refSnap);
+  const explicitContractObj =
+    typeof options?.checkRuntimeContract === "object" && options.checkRuntimeContract !== null
+      ? options.checkRuntimeContract
+      : undefined;
+  const overlayReceiptSchema = options?.overlay?.spec.receipts?.table?.includes(".")
+    ? options.overlay.spec.receipts.table.split(".")[0]
+    : undefined;
+
+  if (hasBootstrapSecrets && explicitContractObj?.includeSystemTables !== false) {
+    const protectedSysSchemas = new Set<string>([
+      ...refKernelSysSchemas,
+      ...liveKernelSysSchemas,
+      ...(explicitContractObj?.tableSchema !== undefined ? [explicitContractObj.tableSchema] : []),
+    ]);
+    for (const sc of protectedSysSchemas) {
+      protectedTables.add(`${sc}.command_receipts`);
+      protectedTables.add(`${sc}.system_access_log`);
     }
   }
   let addedPartition = true;
@@ -720,21 +792,53 @@ export async function verifyAgainstReference(
     const explicitContract =
       typeof contractOpt === "object" && contractOpt !== null ? contractOpt : {};
     const { when: _when, ...contractOpts } = explicitContract;
-    // Derive tableSchema & includeSystemTables from the reference catalog when not explicitly
-    // specified so managed-host `--table-schema app` or `--no-system-tables` profiles work cleanly
-    // without failing open if a live table was dropped.
-    const refSystemTable = refSnap.tables.find(
-      (t) => t.name === "command_receipts" || t.name === "system_access_log",
-    );
-    const derivedTableSchema =
-      contractOpts.tableSchema ??
-      refSystemTable?.schema ??
-      (options?.overlay?.spec.receipts?.table?.includes(".")
-        ? options.overlay.spec.receipts.table.split(".")[0]
-        : undefined) ??
-      "public";
-    const derivedIncludeSystemTables =
-      contractOpts.includeSystemTables ?? refSystemTable !== undefined;
+    // Derive tableSchema & includeSystemTables from unambiguous kernel provenance
+    // (both kernel-shaped system tables in the same schema + prune_* functions),
+    // never mistaking an unrelated app table like `billing.command_receipts` under
+    // `--no-system-tables` for a kernel system table. Fail closed on ambiguity.
+    let derivedTableSchema: string;
+    let derivedIncludeSystemTables: boolean;
+    let ambiguousSystemSchemas: readonly string[] | undefined;
+
+    if (contractOpts.includeSystemTables === false) {
+      derivedIncludeSystemTables = false;
+      derivedTableSchema = contractOpts.tableSchema ?? overlayReceiptSchema ?? "public";
+    } else if (contractOpts.tableSchema !== undefined) {
+      derivedTableSchema = contractOpts.tableSchema;
+      derivedIncludeSystemTables =
+        contractOpts.includeSystemTables ??
+        (refHasKernelPruners || refKernelSysSchemas.includes(contractOpts.tableSchema));
+    } else if (refKernelSysSchemas.length === 1 && refKernelSysSchemas[0] !== undefined) {
+      derivedTableSchema = refKernelSysSchemas[0];
+      derivedIncludeSystemTables = contractOpts.includeSystemTables ?? true;
+    } else if (refKernelSysSchemas.length > 1) {
+      if (
+        overlayReceiptSchema !== undefined &&
+        refKernelSysSchemas.includes(overlayReceiptSchema)
+      ) {
+        derivedTableSchema = overlayReceiptSchema;
+        derivedIncludeSystemTables = contractOpts.includeSystemTables ?? true;
+      } else {
+        ambiguousSystemSchemas = refKernelSysSchemas;
+        derivedTableSchema = "public";
+        derivedIncludeSystemTables = false;
+      }
+    } else {
+      derivedTableSchema = overlayReceiptSchema ?? "public";
+      derivedIncludeSystemTables = contractOpts.includeSystemTables ?? refHasKernelPruners;
+    }
+
+    if (ambiguousSystemSchemas !== undefined) {
+      extraDiagnostics.push({
+        severity: "error",
+        category: "integrity",
+        code: "AMBIGUOUS_KERNEL_SYSTEM_TABLE_SCHEMA",
+        object: `schemas:${ambiguousSystemSchemas.join(",")}`,
+        message: `Multiple schemas contain kernel-shaped command_receipts & system_access_log tables (${ambiguousSystemSchemas.join(", ")}); specify --table-schema / checkRuntimeContract.tableSchema explicitly`,
+        remediationSql: `-- Re-run with --table-schema <schema> (or --no-system-tables if system tables are disabled)`,
+      });
+    }
+
     const contractAllowedMembers = [
       ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
     ];
