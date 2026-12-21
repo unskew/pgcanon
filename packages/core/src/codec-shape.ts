@@ -8,6 +8,7 @@ import {
   type AnyPgCodec,
   assertDenseArray,
   assertValidCodec,
+  codecs,
   defineCodec,
   type PgCodec,
 } from "./codecs.js";
@@ -103,6 +104,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The bare `codecs.jsonb` codec represents a PostgreSQL `jsonb` value whose domain
+ * includes JSON `null` (`'null'::jsonb`, distinct from SQL `NULL`).
+ */
+function allowsJsonNull(codec: AnyPgCodec): boolean {
+  return codec === codecs.jsonb;
+}
+
+/**
  * Structured nested codec builders (`shape.object`, `shape.array`, `shape.nullable`).
  * `shape.object` and `shape.array` return registered `jsonb` `PgCodec`s so they
  * compose freely inside `outputShape(...)`, `Transition.output`, and nested fields
@@ -126,7 +135,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
       const v = value[key];
-      if (v === null || v === undefined) {
+      if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
             "PGCANON_OUTPUT_NULL",
@@ -151,7 +160,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
       const v = raw[key];
-      if (v === null || v === undefined) {
+      if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
             isWire ? "PGCANON_WIRE_NULL" : "PGCANON_JSON_NULL",
@@ -194,7 +203,7 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
     const out: FieldWire<TItem>[] = new Array<FieldWire<TItem>>(dense.length);
     for (let idx = 0; idx < dense.length; idx += 1) {
       const v = dense[idx];
-      if (v === null || v === undefined) {
+      if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
             "PGCANON_OUTPUT_NULL",
@@ -219,7 +228,7 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
     const out: FieldValue<TItem>[] = new Array<FieldValue<TItem>>(dense.length);
     for (let idx = 0; idx < dense.length; idx += 1) {
       const v: unknown = dense[idx];
-      if (v === null || v === undefined) {
+      if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
             isWire ? "PGCANON_WIRE_NULL" : "PGCANON_JSON_NULL",
@@ -274,7 +283,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
         const v = rec[key];
-        if (v === null || v === undefined) {
+        if (v === undefined || (v === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
               "PGCANON_OUTPUT_NULL",
@@ -300,7 +309,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
         const w = rec[key];
-        if (w === null || w === undefined) {
+        if (w === undefined || (w === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
               "PGCANON_WIRE_NULL",

@@ -100,6 +100,32 @@ export type AcquiredLockResult =
       readonly rows: readonly Readonly<Record<string, unknown>>[];
     };
 
+type IsOptionalOrUndefKey<TKeyObj, K extends keyof TKeyObj> =
+  Record<never, never> extends Pick<TKeyObj, K>
+    ? true
+    : undefined extends TKeyObj[K]
+      ? true
+      : false;
+
+type ProjectLockedKeyRow<
+  TKeyObj extends Readonly<Record<string, unknown>>,
+  TKeys extends Readonly<Record<string, AnyPgCodec>>,
+> = {
+  readonly [K in keyof TKeyObj & keyof TKeys & string as IsOptionalOrUndefKey<
+    TKeyObj,
+    K
+  > extends true
+    ? never
+    : K]: OutputValueOf<TKeys>[K];
+} & {
+  readonly [K in keyof TKeyObj & keyof TKeys & string as IsOptionalOrUndefKey<
+    TKeyObj,
+    K
+  > extends true
+    ? K
+    : never]?: OutputValueOf<TKeys>[K];
+};
+
 type DefaultRowLockResult<TLock> = TLock extends {
   readonly kind: "rows";
   readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
@@ -115,7 +141,7 @@ type DefaultRowLockResult<TLock> = TLock extends {
     : {
         readonly kind: "rows";
         readonly table: string;
-        readonly rows: readonly (Pick<OutputValueOf<TKeys>, keyof TKeyObj & keyof TKeys & string> &
+        readonly rows: readonly (ProjectLockedKeyRow<TKeyObj, TKeys> &
           Readonly<Record<string, unknown>>)[];
       }
   : AcquiredLockResult;
@@ -693,24 +719,44 @@ export function compileOverlayLock(
       `  ${singleLockClause}`,
     ];
   } else {
-    const unnestArgs = keyCols.map((col, idx) => {
-      const codec = resolvedKeyCodecs.get(col);
-      const arrType = assertPgTypeName(`${codec?.pgType ?? "text"}[]`, `keyCodecs.${col}[]`);
-      params.push(uniqueRows.map((row) => row[col]));
-      return `$${idx + 1}::${arrType}`;
-    });
     const aliasCols = keyCols.map((col) => quoteDoubleIdent(col));
     const distinctCols = keyCols.map((col) => `_u.${quoteDoubleIdent(col)}`).join(", ");
     const onParts = keyCols.map(
       (col) => `t.${quoteDoubleIdent(col)} = _k.${quoteDoubleIdent(col)}`,
     );
+    const hasArrayKey = keyCols.some((col) =>
+      (resolvedKeyCodecs.get(col)?.pgType ?? "").endsWith("[]"),
+    );
+    let fromKeySetSql: string;
+    if (hasArrayKey) {
+      // PostgreSQL treats `text[][]` as the same type as `text[]` and `unnest()` flattens
+      // scalar elements; use `VALUES ($1::type[], ...)` to preserve array-valued keys intact.
+      const valueTuples = uniqueRows.map((row) => {
+        const elems = keyCols.map((col) => {
+          const codec = resolvedKeyCodecs.get(col);
+          const pgType = assertPgTypeName(codec?.pgType ?? "text", `keyCodecs.${col}`);
+          params.push(row[col]);
+          return `$${params.length}::${pgType}`;
+        });
+        return `(${elems.join(", ")})`;
+      });
+      fromKeySetSql = `(VALUES ${valueTuples.join(", ")}) AS _u(${aliasCols.join(", ")})`;
+    } else {
+      const unnestArgs = keyCols.map((col, idx) => {
+        const codec = resolvedKeyCodecs.get(col);
+        const arrType = assertPgTypeName(`${codec?.pgType ?? "text"}[]`, `keyCodecs.${col}[]`);
+        params.push(uniqueRows.map((row) => row[col]));
+        return `$${idx + 1}::${arrType}`;
+      });
+      fromKeySetSql = `unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`;
+    }
     sqlLines = [
       opComment(op),
       `SELECT ${selectList}`,
       `FROM ${tableRef}`,
       `INNER JOIN (`,
       `  SELECT DISTINCT ${distinctCols}`,
-      `    FROM unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`,
+      `    FROM ${fromKeySetSql}`,
       `) AS _k ON ${onParts.join(" AND ")}`,
       `ORDER BY ${orderByClause}`,
       `  ${joinedLockClause}`,
@@ -979,18 +1025,39 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     }
 
     const params: unknown[] = [];
-    const unnestArgs = first.keyCols.map((col, colIdx) => {
-      const codec = mergedKeyCodecs[col] ?? codecs.uuid;
-      const arrType = assertPgTypeName(`${codec.pgType}[]`, `keyCodecs.${col}[]`);
-      params.push(encodedColArrays.get(col) ?? []);
-      return `$${colIdx + 1}::${arrType}`;
-    });
-    params.push(reqIdxArray);
-    unnestArgs.push(`$${first.keyCols.length + 1}::int4[]`);
-
     const qKeyCols = first.keyCols.map((col) => quoteDoubleIdent(col));
     const qReqIdxCol = quoteDoubleIdent(reqIdxCol);
     const qReqIdxsAlias = quoteDoubleIdent(reqIdxsAlias);
+    const hasArrayKey = first.keyCols.some((col) =>
+      (mergedKeyCodecs[col]?.pgType ?? "").endsWith("[]"),
+    );
+    let mergedFromSql: string;
+    if (hasArrayKey) {
+      const valueTuples: string[] = [];
+      for (let rowIdx = 0; rowIdx < reqIdxArray.length; rowIdx += 1) {
+        const elems = first.keyCols.map((col) => {
+          const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+          const pgType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
+          params.push(encodedColArrays.get(col)?.[rowIdx]);
+          return `$${params.length}::${pgType}`;
+        });
+        params.push(reqIdxArray[rowIdx]);
+        elems.push(`$${params.length}::int4`);
+        valueTuples.push(`(${elems.join(", ")})`);
+      }
+      mergedFromSql = `(VALUES ${valueTuples.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
+    } else {
+      const unnestArgs = first.keyCols.map((col, colIdx) => {
+        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+        const arrType = assertPgTypeName(`${codec.pgType}[]`, `keyCodecs.${col}[]`);
+        params.push(encodedColArrays.get(col) ?? []);
+        return `$${colIdx + 1}::${arrType}`;
+      });
+      params.push(reqIdxArray);
+      unnestArgs.push(`$${first.keyCols.length + 1}::int4[]`);
+      mergedFromSql = `unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
+    }
+
     const selectList = Object.entries(mergedReturnCodecs)
       .map(
         ([col, codec]) =>
@@ -1015,7 +1082,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       `WITH _req_groups AS MATERIALIZED (`,
       `  SELECT ${uKeyCols},`,
       `         pg_catalog.array_agg(DISTINCT _u.${qReqIdxCol} ORDER BY _u.${qReqIdxCol})::text AS ${qReqIdxsAlias}`,
-      `    FROM unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`,
+      `    FROM ${mergedFromSql}`,
       `   GROUP BY ${uKeyCols}`,
       `)`,
       `SELECT ${selectList}, _rg.${qReqIdxsAlias} AS ${qReqIdxsAlias}`,

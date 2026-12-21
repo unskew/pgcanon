@@ -784,7 +784,19 @@ export async function withScope<
   }
 
   const isolation: TransitionIsolation = options.isolation ?? "READ COMMITTED";
+  if (isolation !== "READ COMMITTED" && isolation !== "SERIALIZABLE") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_ISOLATION",
+      `withScope("${options.operation}") isolation must be "READ COMMITTED" or "SERIALIZABLE", got ${JSON.stringify(isolation)}`,
+    );
+  }
   const accessMode: TxAccessMode = options.accessMode ?? "READ WRITE";
+  if (accessMode !== "READ WRITE" && accessMode !== "READ ONLY") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_ACCESS_MODE",
+      `withScope("${options.operation}") accessMode must be "READ WRITE" or "READ ONLY", got ${JSON.stringify(accessMode)}`,
+    );
+  }
   const isPreview = options.preview === true;
 
   if (options.idempotency !== undefined) {
@@ -900,7 +912,9 @@ export async function withScope<
       traceEnvelope(`${beginLabel}.begin`, beginSql, []);
       onEnvelope();
       lease.markBeginDispatched();
-      await trackedConn.query(beginSql);
+      await (trackedConn.querySingleStatement !== undefined
+        ? trackedConn.querySingleStatement(beginSql)
+        : trackedConn.query(beginSql));
       lease.markBeginConfirmed();
 
       if (lockTimeoutMs !== undefined) {

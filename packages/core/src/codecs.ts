@@ -378,16 +378,89 @@ const numericCodec = registerCodec<PgNumeric, PgNumeric>({
   fromWire: (w) => assertFiniteNumeric(expectString(w, "PGCANON_WIRE_NUMERIC", "wire.PgNumeric")),
 });
 
+function assertStrictJsonValue(
+  value: unknown,
+  code: string,
+  label: string,
+  ancestors: Set<object> = new Set(),
+): unknown {
+  if (value === null) return null;
+  switch (typeof value) {
+    case "boolean":
+    case "string":
+      return value;
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new PgCanonInvariantError(
+          code,
+          `Non-finite number (${String(value)}) is not valid JSON for ${label}`,
+        );
+      }
+      return value;
+    case "object": {
+      if (ancestors.has(value)) {
+        throw new PgCanonInvariantError(
+          code,
+          `Cyclic object reference is not valid JSON for ${label}`,
+        );
+      }
+      ancestors.add(value);
+      try {
+        if (Array.isArray(value)) {
+          for (let idx = 0; idx < value.length; idx += 1) {
+            if (!Object.hasOwn(value, idx)) {
+              throw new PgCanonInvariantError(
+                code,
+                `Sparse array hole at ${label}[${idx}] is not valid JSON`,
+              );
+            }
+            assertStrictJsonValue(value[idx], code, `${label}[${idx}]`, ancestors);
+          }
+          return value;
+        }
+        const proto: unknown = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+          const ctorName =
+            typeof (value as { constructor?: { name?: unknown } }).constructor?.name === "string"
+              ? String((value as { constructor?: { name?: unknown } }).constructor?.name)
+              : "Object";
+          throw new PgCanonInvariantError(
+            code,
+            `Non-plain JSON object (${ctorName}) is forbidden for ${label}; serialize explicitly before storing in jsonb/receipts`,
+          );
+        }
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          if (v === undefined) {
+            throw new PgCanonInvariantError(
+              code,
+              `Undefined property "${k}" is not valid JSON for ${label}; omit the key or pass null`,
+            );
+          }
+          assertStrictJsonValue(v, code, `${label}.${k}`, ancestors);
+        }
+        return value;
+      } finally {
+        ancestors.delete(value);
+      }
+    }
+    default:
+      throw new PgCanonInvariantError(
+        code,
+        `Unsupported JSON value type "${typeof value}" for ${label}`,
+      );
+  }
+}
+
 const jsonbCodec = registerCodec<unknown, unknown>({
   name: "jsonb",
   pgType: "jsonb",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => c,
   decode: (raw) => JSON.parse(raw) as unknown,
-  decodeJson: (raw) => raw,
-  encode: (v) => JSON.stringify(v),
-  toWire: (v) => v,
-  fromWire: (w) => w,
+  decodeJson: (raw) => assertStrictJsonValue(raw, "PGCANON_JSON_JSONB", "jsonb"),
+  encode: (v) => JSON.stringify(assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb")),
+  toWire: (v) => assertStrictJsonValue(v, "PGCANON_INVALID_JSONB", "jsonb"),
+  fromWire: (w) => assertStrictJsonValue(w, "PGCANON_WIRE_JSONB", "wire.jsonb"),
 });
 
 const xid8Codec = registerCodec<string, string>({
@@ -560,15 +633,20 @@ function formatPgArrayLiteral(items: readonly (string | number | boolean)[]): st
   return `{${items.map((item) => `"${String(item).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
 }
 
-const TO_JSON_SAFE_ARRAY_TYPES = new Set([
-  "text",
-  "uuid",
-  "integer",
-  "smallint",
-  "boolean",
-  "double precision",
-  "date",
-]);
+// Only recognized built-in scalar codecs whose wire JSON representation matches
+// `pg_catalog.to_json(col)` identically may take the direct `to_json` fast path.
+// Custom codecs (e.g. overriding `sqlExpr`/`sqlJsonExpr`) always run element-wise SQL.
+function isBuiltinToJsonSafeCodec(codec: object): boolean {
+  return (
+    codec === textCodec ||
+    codec === uuidCodec ||
+    codec === integerCodec ||
+    codec === smallintCodec ||
+    codec === booleanCodec ||
+    codec === doublePrecisionCodec ||
+    codec === dateCodec
+  );
+}
 
 interface InternalArrayCodecOptions {
   readonly decodeCode: string;
@@ -616,7 +694,7 @@ function createArrayCodec<TItem, TItemWire>(
   const jsonCode = opts?.jsonCode ?? "PGCANON_JSON_ARRAY";
   const wireCode = opts?.wireCode ?? "PGCANON_WIRE_ARRAY";
   const validateItem = opts?.validateItem;
-  const useDirectToJson = TO_JSON_SAFE_ARRAY_TYPES.has(itemCodec.pgType.toLowerCase());
+  const useDirectToJson = isBuiltinToJsonSafeCodec(itemCodec);
 
   const arrayJsonSql = (c: string): string =>
     useDirectToJson

@@ -656,10 +656,28 @@ export async function claimQueueBatch(
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
+  if (options.orderByColumns !== undefined && options.orderByColumns.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `claimQueueBatch("${tbl.name}") orderByColumns must not be empty`,
+    );
+  }
   const orderCols = (options.orderByColumns ?? [availCol, ...pkCols]).map((c) =>
     assertSqlIdentifier(c, "orderCol"),
   );
+  if (options.selectColumns !== undefined && options.selectColumns.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `claimQueueBatch("${tbl.name}") selectColumns must not be empty`,
+    );
+  }
   const selectCols = options.selectColumns ?? Object.keys(tbl.columns);
+  if (selectCols.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `claimQueueBatch("${tbl.name}") requires at least one selectable column`,
+    );
+  }
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
