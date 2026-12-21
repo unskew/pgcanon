@@ -12,7 +12,7 @@ import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
-  hasExplicitTransactionControl,
+  analyzeMigrationRetrySafety,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";
@@ -886,18 +886,29 @@ export async function executeSqlMigrationStep(
         await conn.query(step.sql);
       } catch (err) {
         // PostgreSQL-authoritative fallback for catalog-dependent non-transactional
-        // commands (e.g. `REINDEX TABLE|INDEX` or `CLUSTER` on a partitioned relation):
+        // utility commands (`REINDEX TABLE|INDEX` or `CLUSTER` on a partitioned relation):
         // in `"auto"` mode, execute as one implicit transaction first so ordinary
-        // migrations ALWAYS retain full transactional atomicity. Only if PostgreSQL
-        // itself rejects the batch with `25001` (`active_sql_transaction`), there is
-        // no explicit transaction control in the script, and `SAVEPOINT` -> `25P01`
-        // confirms PostgreSQL completely rolled back the implicit transaction back to
-        // idle ('I'), retry statement-by-statement.
-        const stmts =
-          step.executionMode !== "transactional" &&
+        // migrations ALWAYS retain full transactional atomicity. Only if:
+        //   1. PostgreSQL itself raises `25001` with `"cannot run inside a transaction block"`
+        //      (excluding `SET TRANSACTION` after snapshot and `VACUUM` inside `DO`/functions),
+        //   2. the script actually contains a top-level `REINDEX` or `CLUSTER` statement,
+        //   3. the script contains NO explicit transaction control, transaction-scoped
+        //      statements (`SET LOCAL`, `SET TRANSACTION`, `SET CONSTRAINTS`, `LOCK`,
+        //      `DECLARE`/`FETCH`/`MOVE`/`CLOSE`), or session advisory locks, AND
+        //   4. `SAVEPOINT` -> `25P01` confirms PostgreSQL completely rolled back the
+        //      implicit transaction to idle ('I'),
+        // retry statement-by-statement. If a retry fails after committing an earlier
+        // statement, surface `PGCANON_MIGRATION_PARTIALLY_APPLIED` explicitly.
+        const isTopLevelPreventInTxBlock =
           isPgDatabaseError(err) &&
           err.code === "25001" &&
-          !hasExplicitTransactionControl(step.sql)
+          err.message.toLowerCase().includes("cannot run inside a transaction block");
+        const safety =
+          step.executionMode !== "transactional" && isTopLevelPreventInTxBlock
+            ? analyzeMigrationRetrySafety(step.sql)
+            : undefined;
+        const stmts =
+          safety?.hasCatalogDependentNonTxCandidate && !safety.hasTransactionScopedOrAdvisorySql
             ? splitTopLevelSqlStatements(step.sql)
             : [];
         if (stmts.length > 1) {
@@ -917,8 +928,22 @@ export async function executeSqlMigrationStep(
             destroy = true;
             throw err;
           }
-          for (const stmt of stmts) {
-            await conn.query(stmt);
+          for (let i = 0; i < stmts.length; i += 1) {
+            const stmt = stmts[i];
+            if (stmt === undefined) continue;
+            try {
+              await conn.query(stmt);
+            } catch (stmtErr) {
+              destroy = true;
+              if (i > 0) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+                  `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during non-transactional replay after ${i} prior statement(s) already committed: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+                  { cause: stmtErr },
+                );
+              }
+              throw stmtErr;
+            }
           }
         } else {
           throw err;

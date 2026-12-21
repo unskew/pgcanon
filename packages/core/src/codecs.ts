@@ -229,6 +229,29 @@ function expectString(raw: unknown, code: string, label: string): string {
   return raw;
 }
 
+/**
+ * Validates that a JavaScript string is lossless UTF-8 for PostgreSQL `text` / `jsonb`:
+ * rejects unpaired UTF-16 surrogates (which silently turn into `U+FFFD` replacement
+ * characters during UTF-8 protocol encoding) and embedded NUL bytes (`\0`, forbidden
+ * by PostgreSQL UTF-8 encoding).
+ */
+function assertWellFormedPgText(raw: unknown, code: string, label: string): string {
+  const s = expectString(raw, code, label);
+  if (!s.isWellFormed()) {
+    throw new PgCanonInvariantError(
+      code,
+      `Unpaired UTF-16 surrogate rejected by lossless PostgreSQL text codec for ${label}`,
+    );
+  }
+  if (s.includes("\0")) {
+    throw new PgCanonInvariantError(
+      code,
+      `Embedded NUL (U+0000) byte rejected by PostgreSQL UTF-8 text codec for ${label}`,
+    );
+  }
+  return s;
+}
+
 const uuidCodec = registerCodec<string, string>({
   name: "uuid",
   pgType: "uuid",
@@ -252,11 +275,11 @@ const textCodec = registerCodec<string, string>({
   pgType: "text",
   sqlExpr: (c) => c,
   sqlJsonExpr: (c) => c,
-  decode: (raw) => expectString(raw, "PGCANON_INVALID_TEXT", "text"),
-  decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TEXT", "text"),
-  encode: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
-  toWire: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
-  fromWire: (w) => expectString(w, "PGCANON_WIRE_TEXT", "wire.text"),
+  decode: (raw) => assertWellFormedPgText(raw, "PGCANON_INVALID_TEXT", "text"),
+  decodeJson: (raw) => assertWellFormedPgText(raw, "PGCANON_JSON_TEXT", "text"),
+  encode: (v) => assertWellFormedPgText(v, "PGCANON_INVALID_TEXT", "text"),
+  toWire: (v) => assertWellFormedPgText(v, "PGCANON_INVALID_TEXT", "text"),
+  fromWire: (w) => assertWellFormedPgText(w, "PGCANON_WIRE_TEXT", "wire.text"),
 });
 
 const integerCodec = registerCodec<number, number>({
@@ -455,8 +478,9 @@ function materializeStrictJsonValue(
   if (value === null) return null;
   switch (typeof value) {
     case "boolean":
-    case "string":
       return value;
+    case "string":
+      return assertWellFormedPgText(value, code, label);
     case "number":
       if (!Number.isFinite(value)) {
         throw new PgCanonInvariantError(
@@ -517,6 +541,7 @@ function materializeStrictJsonValue(
         for (const k of Object.keys(record)) {
           const desc = Object.getOwnPropertyDescriptor(record, k);
           if (desc === undefined) continue;
+          assertWellFormedPgText(k, code, `${label} key`);
           if (desc.get !== undefined || desc.set !== undefined || !("value" in desc)) {
             throw new PgCanonInvariantError(
               code,
@@ -584,11 +609,11 @@ const tsvectorCodec = registerCodec<string, string>({
   pgType: "tsvector",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => expectString(raw, "PGCANON_INVALID_TSVECTOR", "tsvector"),
-  decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TSVECTOR", "tsvector"),
-  encode: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
-  toWire: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
-  fromWire: (w) => expectString(w, "PGCANON_WIRE_TSVECTOR", "wire.tsvector"),
+  decode: (raw) => assertWellFormedPgText(raw, "PGCANON_INVALID_TSVECTOR", "tsvector"),
+  decodeJson: (raw) => assertWellFormedPgText(raw, "PGCANON_JSON_TSVECTOR", "tsvector"),
+  encode: (v) => assertWellFormedPgText(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
+  toWire: (v) => assertWellFormedPgText(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
+  fromWire: (w) => assertWellFormedPgText(w, "PGCANON_WIRE_TSVECTOR", "wire.tsvector"),
 });
 
 const CODEC_HOOK_NAMES = [
@@ -1001,7 +1026,7 @@ const textArrayCodec = createArrayCodec<string, string>(textCodec, {
   decodeCode: "PGCANON_INVALID_TEXT_ARRAY",
   jsonCode: "PGCANON_JSON_TEXT_ARRAY",
   wireCode: "PGCANON_WIRE_TEXT_ARRAY",
-  validateItem: (s) => s,
+  validateItem: (s, code, label) => assertWellFormedPgText(s, code, label),
 });
 
 const uuidArrayCodec = createArrayCodec<string, string>(uuidCodec, {
@@ -1046,6 +1071,9 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
       `codecs.pgEnum("${safeType}") requires a non-empty values array`,
     );
   }
+  for (const label of allowed) {
+    assertWellFormedPgText(label, "PGCANON_INVALID_CODEC", `codecs.pgEnum("${safeType}") label`);
+  }
   const allowedSet = new Set<string>(allowed);
   const check = (raw: string, code: string): TValues[number] => {
     if (typeof raw !== "string" || !allowedSet.has(raw)) {
@@ -1074,6 +1102,9 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
 function createEnumCodec<const TValues extends readonly [string, ...string[]]>(
   ...allowed: TValues
 ): PgCodec<TValues[number], TValues[number]> {
+  for (const label of allowed) {
+    assertWellFormedPgText(label, "PGCANON_INVALID_CODEC", "codecs.enum label");
+  }
   const allowedSet = new Set<string>(allowed);
   const check = (raw: string, code: string): TValues[number] => {
     if (typeof raw !== "string" || !allowedSet.has(raw)) {

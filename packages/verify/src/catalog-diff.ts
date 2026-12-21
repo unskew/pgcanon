@@ -1361,41 +1361,96 @@ function alignUpBytes(offset: number, align: number): number {
   return rem === 0 ? offset : offset + (align - rem);
 }
 
-/**
- * Computes a conservative lower bound on the unavoidable inline heap tuple size
- * (header + null bitmap + alignment + non-TOASTable fixed-width / inline default
- * payloads) produced by an existing named-column INSERT that supplies values for
- * matched `NOT NULL` columns and omits extra columns. Rejects provably impossible
- * heap rows (e.g. 1,100 additive `bigint DEFAULT 1` columns > 8,160 bytes) that
- * would make every existing INSERT fail with PostgreSQL `54000`.
- */
-function estimateMinInlineHeapTupleBytes(
-  liveCols: readonly CatalogColumnInfo[],
+const FIXED_COLUMN_ALIGN_BYTES: Readonly<Record<string, number>> = {
+  boolean: 1,
+  uuid: 1,
+  name: 1,
+  macaddr8: 1,
+  smallint: 2,
+  integer: 4,
+  oid: 4,
+  real: 4,
+  date: 4,
+  xid: 4,
+  macaddr: 4,
+  bigint: 8,
+  "double precision": 8,
+  xid8: 8,
+  money: 8,
+  pg_lsn: 8,
+  interval: 8,
+  point: 8,
+  line: 8,
+  lseg: 8,
+  box: 8,
+  circle: 8,
+};
+
+function resolveColumnAlignmentBytes(col: CatalogColumnInfo): number {
+  if (col.typeAlign === "c") return 1;
+  if (col.typeAlign === "s") return 2;
+  if (col.typeAlign === "i") return 4;
+  if (col.typeAlign === "d") return 8;
+  if (col.typeKind === "e") return 4;
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  if (
+    norm === "timestamp with time zone" ||
+    /^timestamp\(\d+\) with time zone$/.test(norm) ||
+    norm === "timestamp without time zone" ||
+    /^timestamp\(\d+\) without time zone$/.test(norm) ||
+    norm === "time without time zone" ||
+    /^time\(\d+\) without time zone$/.test(norm) ||
+    norm === "time with time zone" ||
+    /^time\(\d+\) with time zone$/.test(norm)
+  ) {
+    return 8;
+  }
+  // Never guess a stricter alignment than PostgreSQL actually uses when `typalign` is omitted.
+  return FIXED_COLUMN_ALIGN_BYTES[norm] ?? 1;
+}
+
+function estimateSingleInsertShapeInlineBytes(
+  physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
+  includeMatchedDefaults: boolean,
 ): number {
-  const physicalCols = liveCols.filter((c) => c.generatedKind !== "v");
-  const hasNullable = physicalCols.some((c) => !c.notNull);
-  let offset = alignUpBytes(23 + (hasNullable ? Math.ceil(physicalCols.length / 8) : 0), 8);
+  let hasProvablyNull = false;
+  for (const col of physicalCols) {
+    const isMatched = refColNames.has(col.name);
+    const isIdentity = col.identity === "a" || col.identity === "d";
+    const hasNonNullDefault =
+      isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr));
+    if (!isMatched) {
+      if (!hasNonNullDefault) hasProvablyNull = true;
+    } else if (includeMatchedDefaults && !col.notNull && !hasNonNullDefault) {
+      hasProvablyNull = true;
+    }
+  }
+
+  let offset = alignUpBytes(23 + (hasProvablyNull ? Math.ceil(physicalCols.length / 8) : 0), 8);
   if (offset < 24) offset = 24;
 
   for (const col of physicalCols) {
     const isMatched = refColNames.has(col.name);
     const isIdentity = col.identity === "a" || col.identity === "d";
-    const hasNonNullExtraDefault =
-      !isMatched && (isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr)));
-    const alwaysPopulated = isMatched ? col.notNull : hasNonNullExtraDefault;
-    if (!alwaysPopulated) continue;
+    const hasNonNullDefault =
+      isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr));
+    const populatedByDefault = !isMatched
+      ? hasNonNullDefault
+      : includeMatchedDefaults && hasNonNullDefault;
+    const populated = isMatched ? col.notNull || populatedByDefault : populatedByDefault;
+    if (!populated) continue;
 
     const fixedWidth = resolveFixedColumnByteWidth(col);
     if (fixedWidth !== undefined) {
-      const align = fixedWidth >= 8 ? 8 : fixedWidth >= 4 ? 4 : fixedWidth >= 2 ? 2 : 1;
+      const align = resolveColumnAlignmentBytes(col);
       offset = alignUpBytes(offset, align) + fixedWidth;
       continue;
     }
 
     // Variable-length column:
-    if (isMatched) {
-      // Existing INSERT supplies some value; minimum possible varlena is 1-byte short header.
+    if (isMatched && !populatedByDefault) {
+      // Caller supplies some value; minimum possible varlena is 1-byte short header.
       offset += 1;
       continue;
     }
@@ -1403,20 +1458,43 @@ function estimateMinInlineHeapTupleBytes(
     const bpcharPad = extractFixedCharPaddingBytes(col);
     const effectiveBytes = litBytes !== undefined ? Math.max(litBytes, bpcharPad ?? 0) : bpcharPad;
     if (col.storage === "p" && effectiveBytes !== undefined) {
+      // PLAIN disables both compression and out-of-line TOAST.
       if (effectiveBytes <= 126) {
         offset += effectiveBytes + 1;
       } else {
         offset = alignUpBytes(offset, 4) + effectiveBytes + 4;
       }
+    } else if (col.storage === "e" && effectiveBytes !== undefined) {
+      // EXTERNAL disables compression: values stay inline (< 18B) or occupy an
+      // 18-byte VARTAG_ONDISK external TOAST pointer (1-byte tag + 16-byte struct + 1-byte header).
+      offset += effectiveBytes < 18 ? effectiveBytes + 1 : 18;
     } else if (effectiveBytes !== undefined) {
-      // Short varlena (< 18 bytes) stays inline without TOAST/compression; larger
-      // defaults still occupy at least 8 bytes even under compression/TOAST pointers.
+      // EXTENDED/MAIN allow compression and TOAST: values < 18B stay inline;
+      // larger defaults still require at least 8 inline bytes even compressed/TOASTed.
       offset += effectiveBytes < 18 ? effectiveBytes + 1 : 8;
     } else {
       offset += 1;
     }
   }
   return alignUpBytes(offset, 8);
+}
+
+/**
+ * Computes an exact conservative lower bound on the unavoidable inline heap tuple
+ * size produced by existing INSERTs — evaluating BOTH minimal named-column INSERTs
+ * (matched `NOT NULL` + extra non-null defaults) and default-populated INSERTs
+ * (matched non-null defaults + extra non-null defaults) using real `pg_type.typalign`
+ * alignment and per-storage (`PLAIN`/`EXTERNAL`/`EXTENDED`/`MAIN`) TOAST bounds.
+ */
+function estimateMinInlineHeapTupleBytes(
+  liveCols: readonly CatalogColumnInfo[],
+  refColNames: ReadonlySet<string>,
+): number {
+  const physicalCols = liveCols.filter((c) => c.generatedKind !== "v");
+  return Math.max(
+    estimateSingleInsertShapeInlineBytes(physicalCols, refColNames, false),
+    estimateSingleInsertShapeInlineBytes(physicalCols, refColNames, true),
+  );
 }
 
 const MIN_SAFE_IDENTITY_REMAINING = 1_000_000n;

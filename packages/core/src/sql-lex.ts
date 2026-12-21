@@ -422,26 +422,48 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
   return false;
 }
 
+const ADVISORY_LOCK_FN_RE = /\bpg_(?:try_)?advisory_(?:xact_)?lock(?:_shared)?\b/i;
+
 /**
- * Returns `true` if any top-level statement in `sql` begins with explicit SQL
- * transaction control (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`,
- * `ABORT`, or `PREPARE TRANSACTION`). Used by `executeSqlMigrationStep` to avoid
- * re-executing a script containing explicit transaction boundaries after a `25001`
- * failure. Does not match `DO $$ BEGIN ... END $$` or `CREATE FUNCTION ... BEGIN ATOMIC`.
+ * Classifies a SQL migration script for safe `"auto"`-mode `25001` fallback in
+ * `executeSqlMigrationStep`:
+ * - `hasCatalogDependentNonTxCandidate`: true only when a top-level statement starts
+ *   with a catalog-dependent utility command (`REINDEX` or `CLUSTER`) whose
+ *   transactional eligibility depends on whether its target is partitioned.
+ * - `hasTransactionScopedOrAdvisorySql`: true when any top-level statement uses
+ *   explicit transaction control (`BEGIN`/`START TRANSACTION`/`COMMIT`/`END`/
+ *   `ROLLBACK`/`ABORT`/`PREPARE TRANSACTION`), transaction-scoped commands
+ *   (`SET LOCAL`/`SET TRANSACTION`/`SET CONSTRAINTS`/`LOCK`/`DECLARE`/`FETCH`/
+ *   `MOVE`/`CLOSE`), or session advisory locks (`pg_advisory_lock*`).
  */
-export function hasExplicitTransactionControl(sql: string): boolean {
+export function analyzeMigrationRetrySafety(sql: string): {
+  readonly hasCatalogDependentNonTxCandidate: boolean;
+  readonly hasTransactionScopedOrAdvisorySql: boolean;
+  readonly hasExplicitTxControl: boolean;
+} {
+  let hasCatalogDependentNonTxCandidate = false;
+  let hasTransactionScopedOrAdvisorySql = false;
+  let hasExplicitTxControl = false;
+
   for (const stmt of splitTopLevelSqlStatements(sql)) {
     const words: string[] = [];
     for (const seg of lexSqlSegments(stmt)) {
       if (seg.kind !== "code") continue;
-      for (const m of seg.text.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
-        words.push(m[0].toUpperCase());
-        if (words.length >= 2) break;
+      if (ADVISORY_LOCK_FN_RE.test(seg.text)) {
+        hasTransactionScopedOrAdvisorySql = true;
       }
-      if (words.length >= 2) break;
+      if (words.length < 3) {
+        for (const m of seg.text.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
+          words.push(m[0].toUpperCase());
+          if (words.length >= 3) break;
+        }
+      }
     }
     const w0 = words[0];
     const w1 = words[1];
+    if (w0 === "REINDEX" || w0 === "CLUSTER") {
+      hasCatalogDependentNonTxCandidate = true;
+    }
     if (
       w0 === "BEGIN" ||
       w0 === "COMMIT" ||
@@ -451,10 +473,34 @@ export function hasExplicitTransactionControl(sql: string): boolean {
       (w0 === "START" && w1 === "TRANSACTION") ||
       (w0 === "PREPARE" && w1 === "TRANSACTION")
     ) {
-      return true;
+      hasExplicitTxControl = true;
+      hasTransactionScopedOrAdvisorySql = true;
+    } else if (
+      w0 === "LOCK" ||
+      w0 === "DECLARE" ||
+      w0 === "FETCH" ||
+      w0 === "MOVE" ||
+      w0 === "CLOSE" ||
+      (w0 === "SET" && (w1 === "LOCAL" || w1 === "TRANSACTION" || w1 === "CONSTRAINTS"))
+    ) {
+      hasTransactionScopedOrAdvisorySql = true;
     }
   }
-  return false;
+  return {
+    hasCatalogDependentNonTxCandidate,
+    hasTransactionScopedOrAdvisorySql,
+    hasExplicitTxControl,
+  };
+}
+
+/**
+ * Returns `true` if any top-level statement in `sql` begins with explicit SQL
+ * transaction control (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`,
+ * `ABORT`, or `PREPARE TRANSACTION`). Does not match `DO $$ BEGIN ... END $$`
+ * or `CREATE FUNCTION ... BEGIN ATOMIC`.
+ */
+export function hasExplicitTransactionControl(sql: string): boolean {
+  return analyzeMigrationRetrySafety(sql).hasExplicitTxControl;
 }
 
 /**

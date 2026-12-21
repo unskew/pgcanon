@@ -7,7 +7,7 @@
 import { execFile as execFileCallback, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
-import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -331,6 +331,26 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
         },
       };
     } catch (bootError) {
+      // Capture a bounded, sanitized log tail BEFORE removing `rootDir` so diagnostic
+      // evidence is never destroyed before the caller sees why PostgreSQL failed to start.
+      let logTail = "";
+      try {
+        const rawLog = await readFile(logFile, "utf8");
+        const sanitized = rawLog
+          .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, "postgres://[redacted]")
+          .replace(/(password\s*=\s*)[^\s'"]+/gi, "$1[redacted]")
+          .trim();
+        if (sanitized.length > 0) {
+          const maxChars = 2_048;
+          logTail =
+            sanitized.length > maxChars
+              ? `...\n${sanitized.slice(sanitized.length - maxChars)}`
+              : sanitized;
+        }
+      } catch {
+        // Ignore ENOENT/unreadable log when pg_ctl failed before creating the log file.
+      }
+
       // Stop and remove cleanly here; detach exit hooks only after both stop and rm succeed.
       const cleanupErrors: string[] = [];
       let stopSucceeded = false;
@@ -355,13 +375,15 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
       }
       const cleanupNote =
         cleanupErrors.length > 0 ? ` (cleanup issues: ${cleanupErrors.join("; ")})` : "";
+      const logSection =
+        logTail.length > 0 ? `\n--- PostgreSQL startup log tail ---\n${logTail}` : "";
       throw new PgCanonInvariantError(
         "PGCANON_PG18_BOOT",
-        `Failed to boot ephemeral PostgreSQL 18 cluster: ${bootError instanceof Error ? bootError.message : String(bootError)}${cleanupNote}`,
+        `Failed to boot ephemeral PostgreSQL 18 cluster: ${bootError instanceof Error ? bootError.message : String(bootError)}${cleanupNote}${logSection}`,
         {
           cause: bootError,
           remediation:
-            "Inspect the ephemeral cluster log or set PGCANON_TEST_ADMIN_URL to an existing PostgreSQL 18+ cluster.",
+            "Review the attached PostgreSQL startup log tail or set PGCANON_TEST_ADMIN_URL to an existing PostgreSQL 18+ cluster.",
         },
       );
     }

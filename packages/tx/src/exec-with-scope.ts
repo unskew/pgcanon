@@ -107,8 +107,8 @@ function isRejectSignal(value: unknown): value is WithScopeRejectSignal {
  * Satisfied structurally by `outputShape({ ... })` (`CodecObjectShape`).
  */
 export interface ScopeOutputCodec<TValue, TWire = unknown> {
-  toWire(value: TValue): TWire;
-  fromWire(wire: unknown): TValue;
+  readonly toWire: (value: TValue) => TWire;
+  readonly fromWire: (wire: unknown) => TValue;
 }
 
 export type WithScopeFailure<TGuard extends string = string, TConstraint extends string = never> =
@@ -775,6 +775,38 @@ function createGuardedConnection(
  * custom helpers) inside an operation-owned, scope-enforced PostgreSQL 18+
  * transaction envelope with full retry, idempotency, preview, and breach guards.
  */
+export function withScope<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+>(
+  driver: PgDriver,
+  scope: AnyScope,
+  options: WithScopeOptions<TValue, TConstraint> & {
+    readonly output: ScopeOutputCodec<TValue, unknown>;
+  },
+  body: (tx: ScopedTxContext<TGuard>) => Promise<NoInfer<TValue>>,
+): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
+export function withScope<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+>(
+  driver: PgDriver,
+  scope: AnyScope,
+  options: WithScopeOptions<TValue, TConstraint> & { readonly output?: undefined },
+  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
+export function withScope<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+>(
+  driver: PgDriver,
+  scope: AnyScope,
+  options: WithScopeOptions<TValue, TConstraint>,
+  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
 export async function withScope<
   TValue,
   TGuard extends string = string,

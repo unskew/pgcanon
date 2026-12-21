@@ -918,8 +918,13 @@ export async function claimQueueBatch(
   if (!Number.isInteger(options.limit) || options.limit < 1) {
     throw new PgCanonInvariantError("PGCANON_INVALID_LIMIT", `Queue limit must be >= 1`);
   }
-  if (!Number.isFinite(options.leaseSeconds) || options.leaseSeconds <= 0) {
-    throw new PgCanonInvariantError("PGCANON_INVALID_LEASE", `leaseSeconds must be > 0`);
+  const MIN_QUEUE_LEASE_SECONDS = 0.001;
+
+  if (!Number.isFinite(options.leaseSeconds) || options.leaseSeconds < MIN_QUEUE_LEASE_SECONDS) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LEASE",
+      `leaseSeconds must be a finite number >= ${MIN_QUEUE_LEASE_SECONDS} (1ms minimum so millisecond/microsecond timestamptz leases never round to zero), got ${String(options.leaseSeconds)}`,
+    );
   }
 
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
@@ -1832,11 +1837,13 @@ export async function completeQueueItem(
   }
   if (
     options.retryDelaySeconds !== undefined &&
-    (!Number.isFinite(options.retryDelaySeconds) || options.retryDelaySeconds < 0)
+    (!Number.isFinite(options.retryDelaySeconds) ||
+      options.retryDelaySeconds < 0 ||
+      (options.retryDelaySeconds > 0 && options.retryDelaySeconds < 0.001))
   ) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_RETRY_DELAY",
-      `retryDelaySeconds must be a finite non-negative number, got ${String(options.retryDelaySeconds)}`,
+      `retryDelaySeconds must be 0 or a finite number >= 0.001 (1ms minimum so positive delays never round to zero), got ${String(options.retryDelaySeconds)}`,
     );
   }
 

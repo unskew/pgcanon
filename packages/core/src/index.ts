@@ -152,6 +152,7 @@ export {
 } from "./sql-ident.js";
 export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
 export {
+  analyzeMigrationRetrySafety,
   hasExplicitTransactionControl,
   lexSqlSegments,
   requiresNonTransactionalExecution,

@@ -65,9 +65,9 @@ export type OutputWireOf<TSpec extends OutputShapeSpec> = {
 export interface CodecObjectShape<TSpec extends OutputShapeSpec = OutputShapeSpec> {
   readonly kind: "codecObjectShape";
   readonly fields: TSpec;
-  toWire(value: OutputValueOf<TSpec>): OutputWireOf<TSpec>;
-  fromWire(wire: unknown): OutputValueOf<TSpec>;
-  decodeRow(row: Readonly<Record<string, string | null>>): OutputValueOf<TSpec>;
+  readonly toWire: (value: OutputValueOf<TSpec>) => OutputWireOf<TSpec>;
+  readonly fromWire: (wire: unknown) => OutputValueOf<TSpec>;
+  readonly decodeRow: (row: Readonly<Record<string, string | null>>) => OutputValueOf<TSpec>;
 }
 
 /** Backwards-compatible aliases for nested/flat shape types. */

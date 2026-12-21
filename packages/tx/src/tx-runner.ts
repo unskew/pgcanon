@@ -6,14 +6,15 @@
  * `withScope`, `acquireLocks`, and queue operations.
  */
 
-import type {
-  AnyScope,
-  OutputShapeSpec,
-  PgDriver,
-  ReceiptStoreSpec,
-  RoundTripMetrics,
-  SemanticOverlay,
-  TransitionIsolation,
+import {
+  type AnyScope,
+  type OutputShapeSpec,
+  type PgDriver,
+  type ReceiptStoreSpec,
+  type RoundTripMetrics,
+  resolveReceiptStoreSpec,
+  type SemanticOverlay,
+  type TransitionIsolation,
 } from "@pgcanon/core";
 import {
   type ClaimDescriptorQueueOptions,
@@ -31,6 +32,7 @@ import type { ReadTraceEvent } from "./exec-scope.js";
 import {
   type ScopedTxContext,
   type ScopedTxQueryContext,
+  type ScopeOutputCodec,
   type WithScopeOptions,
   type WithScopeResult,
   withScope,
@@ -63,6 +65,18 @@ export interface TxRunnerDefaults {
 export interface TxRunner {
   readonly driver: PgDriver;
   readonly overlay?: SemanticOverlay | undefined;
+  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
+    scope: AnyScope,
+    options: WithScopeOptions<TValue, TConstraint> & {
+      readonly output: ScopeOutputCodec<TValue, unknown>;
+    },
+    body: (tx: ScopedTxContext<TGuard>) => Promise<NoInfer<TValue>>,
+  ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
+  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
+    scope: AnyScope,
+    options: WithScopeOptions<TValue, TConstraint> & { readonly output?: undefined },
+    body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
   withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
     scope: AnyScope,
     options: WithScopeOptions<TValue, TConstraint>,
@@ -112,7 +126,9 @@ function omitUndefinedProps<T extends object>(source: T): Partial<T> {
  */
 export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
   const defaultOverlay = defaults?.overlay;
-  const defaultReceipts = defaults?.receipts ?? defaultOverlay?.spec.receipts;
+  const rawReceipts = defaults?.receipts ?? defaultOverlay?.spec.receipts;
+  const defaultReceipts: ReceiptStoreSpec | undefined =
+    rawReceipts !== undefined ? Object.freeze(resolveReceiptStoreSpec(rawReceipts)) : undefined;
   const defaultIsolation = defaults?.isolation;
   const defaultMaxRetries = defaults?.maxRetries;
   const defaultLockTimeoutMs = defaults?.lockTimeoutMs;
@@ -165,10 +181,8 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       readonly metrics: RoundTripMetrics;
     }> {
       const merged = {
-        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...(defaults?.onReleaseError !== undefined
-          ? { onReleaseError: defaults.onReleaseError }
-          : {}),
+        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
+        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...omitUndefinedProps(options),
       } as ClaimDescriptorQueueOptions<TCols, TSelect>;
       return claimQueueBatch(driver, queue, merged);
@@ -179,10 +193,8 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       options: CompleteDescriptorQueueOptions<TCols, TPk>,
     ): Promise<CompleteQueueResult> {
       const merged = {
-        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...(defaults?.onReleaseError !== undefined
-          ? { onReleaseError: defaults.onReleaseError }
-          : {}),
+        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
+        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...omitUndefinedProps(options),
       } as CompleteDescriptorQueueOptions<TCols, TPk>;
       return completeQueueItem(driver, queue, merged);
@@ -193,10 +205,8 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
     ): Promise<CompleteCoalescingResult> {
       const merged = {
-        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...(defaults?.onReleaseError !== undefined
-          ? { onReleaseError: defaults.onReleaseError }
-          : {}),
+        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
+        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...omitUndefinedProps(options),
       } as CompleteDescriptorCoalescingOptions<TCols, TPk>;
       return completeCoalescingItem(driver, queue, merged);

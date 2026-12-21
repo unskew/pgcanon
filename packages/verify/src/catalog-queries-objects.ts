@@ -524,6 +524,7 @@ export async function introspectSchemaObjects(
     readonly attcompression: string;
     readonly type_kind: string;
     readonly type_len: string;
+    readonly type_align: string;
     readonly type_schema: string;
     readonly type_name: string;
     readonly type_mod: string;
@@ -558,6 +559,7 @@ export async function introspectSchemaObjects(
             a.attcompression::text AS attcompression,
             at.typtype::text AS type_kind,
             at.typlen::int4::text AS type_len,
+            at.typalign::text AS type_align,
             tn.nspname AS type_schema,
             at.typname AS type_name,
             a.atttypmod::int4::text AS type_mod,
@@ -1145,6 +1147,10 @@ export async function introspectSchemaObjects(
       compression: mapColumnCompression(c.attcompression),
       typeKind: c.type_kind,
       typeLen: Number.parseInt(c.type_len, 10),
+      typeAlign:
+        c.type_align === "c" || c.type_align === "s" || c.type_align === "i" || c.type_align === "d"
+          ? c.type_align
+          : undefined,
       typeSchema: c.type_schema,
       typeName: c.type_name,
       typeMod: Number.parseInt(c.type_mod, 10),

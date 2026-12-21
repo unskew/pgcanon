@@ -181,6 +181,8 @@ export interface CatalogColumnInfo {
   readonly typeKind?: string | undefined;
   /** Direct `pg_type.typlen` (positive fixed byte width, or `-1` varlena / `-2` cstring). */
   readonly typeLen?: number | undefined;
+  /** Direct `pg_type.typalign` (`"c"` 1-byte, `"s"` 2-byte, `"i"` 4-byte, `"d"` 8-byte). */
+  readonly typeAlign?: "c" | "s" | "i" | "d" | undefined;
   /** Schema (`pg_namespace.nspname`) of `pg_attribute.atttypid`. */
   readonly typeSchema?: string | undefined;
   /** Internal `pg_type.typname` of `pg_attribute.atttypid`. */

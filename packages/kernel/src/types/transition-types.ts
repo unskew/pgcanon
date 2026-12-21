@@ -437,7 +437,8 @@ export type Transition<
   readonly isolation: TransitionIsolation;
   readonly touchesTables: readonly string[];
   readonly inputSchema?: StandardSchemaV1<unknown, TInput>;
-  readonly output: CodecObjectShape<OutputShapeSpec>;
+  // biome-ignore lint/suspicious/noExplicitAny: erased output spec on transition container while preserving CodecObjectShape contravariance
+  readonly output: CodecObjectShape<any>;
   readonly onConstraint: Readonly<Record<string, TConstraint>>;
   readonly spec:
     | SqlTransitionSpec<TInput, OutputShapeSpec, TGuard, TConstraint, [ScopeKind, ...ScopeKind[]]>
