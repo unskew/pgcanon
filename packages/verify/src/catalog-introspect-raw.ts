@@ -15,7 +15,11 @@ import {
   type PgLeasedConnection,
   type RoleName,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  DEFAULT_RUNTIME_ROLES,
+  DEFAULT_TRACKED_ROLES,
+  safeReleaseConnection,
+} from "@pgcanon/core/internal";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
 import {
   type CatalogSnapshot,
@@ -64,18 +68,9 @@ export interface WithCatalogSessionOptions {
   readonly allowNonRepeatableSnapshot?: boolean | undefined;
 }
 
-export const FALLBACK_TRACKED_ROLES: readonly RoleName[] = [
-  "migrator",
-  "app_web",
-  "app_worker",
-  "invariant_owner",
-  "audit_writer",
-  "retention_owner",
-  "purge_owner",
-  "search_owner",
-];
+export const FALLBACK_TRACKED_ROLES: readonly RoleName[] = DEFAULT_TRACKED_ROLES;
 
-export const FALLBACK_RUNTIME_ROLES: readonly RoleName[] = ["app_web", "app_worker"];
+export const FALLBACK_RUNTIME_ROLES: readonly RoleName[] = DEFAULT_RUNTIME_ROLES;
 
 function isPgDriver(clientOrPool: PgDriver | PgConnection): clientOrPool is PgDriver {
   return "connect" in clientOrPool && typeof clientOrPool.connect === "function";

@@ -26,8 +26,10 @@ import {
   assertPgTypeName,
   assertSqlIdentifier,
   canonicalizeIdentityArg,
+  defineOwnDataProp,
   extractStrictPlainEntries,
   formatPgArrayLiteral,
+  getCachedOverlayLockOrderRank,
   isNonOrderablePgType,
   isPgTextCollateType,
   opComment,
@@ -59,10 +61,11 @@ export interface OverlayAdvisoryLockRequest {
 export interface OverlayRowLockRequest<
   TKeyCodecs extends Readonly<Record<string, AnyPgCodec>> = Readonly<Record<string, AnyPgCodec>>,
   TReturning extends OutputShapeSpec | undefined = OutputShapeSpec | undefined,
+  TTable extends string = string,
 > {
   readonly kind: "rows";
   /** Table name (`"wallets"` or `"schema.wallets"`). */
-  readonly table: string;
+  readonly table: TTable;
   /** Optional explicit schema (defaults to `overlay.spec.defaultSchema ?? "public"` unless qualified). */
   readonly schema?: string | undefined;
   /** One or more row key objects to lock (e.g. `[{ id: walletA }, { id: walletB }]`). */
@@ -99,7 +102,13 @@ export interface OverlayRowLockRequest<
   readonly allowEmpty?: boolean | undefined;
 }
 
-export type OverlayLockRequest = OverlayAdvisoryLockRequest | OverlayRowLockRequest;
+export type OverlayLockRequest<TTable extends string = string> =
+  | OverlayAdvisoryLockRequest
+  | OverlayRowLockRequest<
+      Readonly<Record<string, AnyPgCodec>>,
+      OutputShapeSpec | undefined,
+      TTable
+    >;
 
 export interface PlannedOverlayLock {
   readonly lock: OverlayLockRequest;
@@ -206,6 +215,23 @@ type ExpectedLockKeyObject<TKeyCodecs extends Readonly<Record<string, AnyPgCodec
     ? Readonly<Record<string, unknown>>
     : { readonly [K in keyof TKeyCodecs & string]?: OutputValueOf<TKeyCodecs>[K] };
 
+type OverlayKeyNameVariant<
+  K extends string,
+  TDefaultSchema extends string,
+> = K extends `${TDefaultSchema}.${infer Unqual}`
+  ? K | Unqual
+  : K extends `${string}.${string}`
+    ? K
+    : K | `${TDefaultSchema}.${K}`;
+
+/** Union of valid table names (bare and default-schema-qualified) declared in a `SemanticOverlay`. */
+export type OverlayTableNameOf<TOverlay extends SemanticOverlay | undefined> =
+  TOverlay extends SemanticOverlay<infer TTables, infer TDefaultSchema>
+    ? string extends keyof TTables
+      ? string
+      : OverlayKeyNameVariant<keyof TTables & string, TDefaultSchema>
+    : string;
+
 type ValidateLockRequest<TLock> = TLock extends {
   readonly kind: "rows";
   readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
@@ -220,7 +246,7 @@ type ValidateLockRequest<TLock> = TLock extends {
       : { readonly keys: readonly ExpectedLockKeyObject<TKeyCodecs>[] }
   : unknown;
 
-/** Validates every row-lock request's `keys` entries against its declared `keyCodecs`. */
+/** Validates every row-lock request's `keys` against its `keyCodecs`. */
 export type ValidatedOverlayLockRequests<TLocks extends readonly OverlayLockRequest[]> = {
   readonly [K in keyof TLocks]: ValidateLockRequest<TLocks[K]>;
 };
@@ -281,15 +307,6 @@ function ownCodec(
   col: string,
 ): AnyPgCodec | undefined {
   return record !== undefined && Object.hasOwn(record, col) ? record[col] : undefined;
-}
-
-function defineOwnDataProp<T>(target: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
 }
 
 function resolveEffectiveOrderBy(
@@ -498,7 +515,9 @@ function qualifyTable(
 
 function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap<string, number> {
   if (overlay === undefined) return new Map();
-  return validateOverlayLockOrder(overlay.spec, overlay.tables);
+  return (
+    getCachedOverlayLockOrderRank(overlay) ?? validateOverlayLockOrder(overlay.spec, overlay.tables)
+  );
 }
 
 function normalizeOverlayLockKeys(
@@ -1062,6 +1081,16 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
   locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
   overlay: SemanticOverlay | null,
 ): Promise<AcquiredLockResults<TLocks>> {
+  if (overlay === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_LOCK_OVERLAY",
+      "acquireLocks requires an explicit SemanticOverlay or null (for overlay-less locking)",
+      {
+        remediation:
+          "Pass your SemanticOverlay (or explicit null) as the third argument to acquireLocks(tx, locks, overlay), or use tx.acquireLocks(locks) with an overlay-bound runner/withScope.",
+      },
+    );
+  }
   const effectiveOverlay = overlay ?? undefined;
   const planned = planOverlayLockOrder(locks, effectiveOverlay);
   const compileOpts: CompileOverlayLockOptions = {

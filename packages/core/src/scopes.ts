@@ -93,6 +93,21 @@ export type AnyScope =
   | ActorScope;
 
 /**
+ * Scope kinds capable of owning tenant-scoped idempotency receipts (`command_receipts`).
+ */
+export type KeyedScope = TenantScope<readonly string[] | undefined> | SystemTenantScope;
+
+/**
+ * Effective scope type observed inside `withScope` callbacks and idempotency hooks
+ * after operation-level `requiredRoles` intersection (widening `TenantScope`'s
+ * `requiredRoles` so callbacks never see a falsely `undefined` role tuple).
+ */
+export type EffectiveScope<TScope extends AnyScope> =
+  TScope extends TenantScope<readonly string[] | undefined>
+    ? TenantScope<readonly string[] | undefined>
+    : TScope;
+
+/**
  * Scope-narrowed runtime context populated after DB scope entry. Eliminates
  * unnecessary `undefined` checks on guaranteed fields (e.g. `tx.runtime.tenantId`
  * and `tx.runtime.userId` are `string` under `TenantScope`).

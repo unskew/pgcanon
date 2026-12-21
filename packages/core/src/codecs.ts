@@ -1204,8 +1204,14 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
 }
 
 function createTextEnumCodec<const TValues extends readonly [string, ...string[]]>(
-  ...allowed: TValues
+  allowed: TValues,
 ): PgCodec<TValues[number], TValues[number]> {
+  if (!Array.isArray(allowed) || allowed.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CODEC",
+      "codecs.textEnum() requires a non-empty values array",
+    );
+  }
   for (const label of allowed) {
     assertWellFormedPgText(label, "PGCANON_INVALID_CODEC", "codecs.textEnum label");
   }
@@ -1297,7 +1303,6 @@ export const codecs = {
   xid8: xid8Codec,
   tsvector: tsvectorCodec,
   countNumber: countNumberCodec,
-  sumNumeric: numericCodec,
   textEnum: createTextEnumCodec,
   pgEnum: createPgEnumCodec,
   jsonArray: createJsonArrayCodec,

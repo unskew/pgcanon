@@ -7,6 +7,7 @@
  * audits, and blocking manual Drizzle `COMMIT` / `db.transaction()`.
  */
 
+import { randomUUID } from "node:crypto";
 import { seedScenario } from "@pgcanon/example-anti-todo";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "@pgcanon/kernel/pgtest";
 import {
@@ -15,7 +16,6 @@ import {
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
-  mintUuidV7,
   outputShape,
   type PgDriver,
   type ReadTraceEvent,
@@ -270,7 +270,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
             .insert(drizzleSchema.exportBatches)
             .values({
               tenantId: h.acmeId,
-              id: mintUuidV7(),
+              id: randomUUID(),
               batchCode,
               createdBy: h.aliceId,
               createdAt: sql`pg_catalog.now()`,
@@ -317,23 +317,29 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
     // Duplicate batch_code maps via onConstraint (23505).
     const dup = await createAndRename("BATCH-001", "Another Title", "drz-k2");
     expect(dup.status).toBe("rejected");
-    if (dup.status === "rejected") {
-      expect(dup.reason).toEqual({
+    if (dup.status === "rejected" && dup.reason.kind === "ConstraintViolation") {
+      expect(dup.reason).toMatchObject({
         kind: "ConstraintViolation",
         code: "DUPLICATE_BATCH_CODE",
         constraint: "export_batches_tenant_code_unique",
       });
+      expect(dup.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected ConstraintViolation");
     }
 
     // Blank title maps via onConstraint (23514).
     const blank = await createAndRename("BATCH-002", "   ", "drz-k3");
     expect(blank.status).toBe("rejected");
-    if (blank.status === "rejected") {
-      expect(blank.reason).toEqual({
+    if (blank.status === "rejected" && blank.reason.kind === "ConstraintViolation") {
+      expect(blank.reason).toMatchObject({
         kind: "ConstraintViolation",
         code: "EMPTY_TITLE",
         constraint: "proposals_title_nonempty",
       });
+      expect(blank.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected ConstraintViolation");
     }
 
     // Preview rolls back Drizzle UPDATE cleanly.

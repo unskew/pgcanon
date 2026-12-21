@@ -100,9 +100,10 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
     );
 
     // Codec renames & subtractions
-    const statusCodec = codecs.textEnum("pending", "done");
+    const statusCodec = codecs.textEnum(["pending", "done"]);
     expect(statusCodec.decode("pending")).toBe("pending");
-    expect(codecs.sumNumeric.decode("9007199254740993")).toBe("9007199254740993");
+    expect(codecs.numeric.decode("9007199254740993")).toBe("9007199254740993");
+    expect("sumNumeric" in codecs).toBe(false);
     expect("count" in codecs).toBe(false);
     expect("sumBigInt" in codecs).toBe(false);
   });
@@ -130,27 +131,59 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
     expect(Object.getPrototypeOf(ov.spec.tables)).toBe(Object.prototype);
   });
 
-  it("CLI pgcanon diff --json emits structured redacted exit-2 JSON on usage/connection errors", async () => {
-    const out: string[] = [];
-    const err: string[] = [];
-    const code = await runVerifyCli(
+  it("CLI pgcanon diff --json emits structured redacted exit-2 JSON on usage AND real connection errors", async () => {
+    // 1. Usage error (missing --ref-url / --migrations)
+    const usageOut: string[] = [];
+    const usageErr: string[] = [];
+    const usageCode = await runVerifyCli(
       ["diff", "--url", "postgres://app:super_secret_pw@127.0.0.1:1/bad", "--json"],
       {
-        stdout: (s) => out.push(s),
-        stderr: (s) => err.push(s),
+        stdout: (s) => usageOut.push(s),
+        stderr: (s) => usageErr.push(s),
       },
     );
-    expect(code).toBe(2);
-    const parsed = JSON.parse(out.join("")) as {
+    expect(usageCode).toBe(2);
+    const usageParsed = JSON.parse(usageOut.join("")) as {
       readonly ok: boolean;
       readonly exitCode: number;
       readonly error: { readonly code: string; readonly message: string };
     };
-    expect(parsed.ok).toBe(false);
-    expect(parsed.exitCode).toBe(2);
-    expect(typeof parsed.error.code).toBe("string");
-    expect(out.join("")).not.toContain("super_secret_pw");
-    expect(err.join("")).not.toContain("super_secret_pw");
+    expect(usageParsed.ok).toBe(false);
+    expect(usageParsed.exitCode).toBe(2);
+    expect(usageParsed.error.code).toBe("PGCANON_CLI_ERROR");
+    expect(usageOut.join("")).not.toContain("super_secret_pw");
+    expect(usageErr.join("")).not.toContain("super_secret_pw");
+
+    // 2. Real connection error (both --url and --ref-url provided, unreachable port)
+    const connOut: string[] = [];
+    const connErr: string[] = [];
+    const connCode = await runVerifyCli(
+      [
+        "diff",
+        "--url",
+        "postgres://app:live_secret_pw@127.0.0.1:1/bad",
+        "--ref-url",
+        "postgres://ref:ref_secret_pw@127.0.0.1:1/refbad",
+        "--json",
+      ],
+      {
+        stdout: (s) => connOut.push(s),
+        stderr: (s) => connErr.push(s),
+      },
+    );
+    expect(connCode).toBe(2);
+    const connParsed = JSON.parse(connOut.join("")) as {
+      readonly ok: boolean;
+      readonly exitCode: number;
+      readonly error: { readonly code: string; readonly message: string };
+    };
+    expect(connParsed.ok).toBe(false);
+    expect(connParsed.exitCode).toBe(2);
+    expect(connParsed.error.code).not.toBe("PGCANON_CLI_ERROR");
+    expect(connOut.join("")).not.toContain("live_secret_pw");
+    expect(connOut.join("")).not.toContain("ref_secret_pw");
+    expect(connErr.join("")).not.toContain("live_secret_pw");
+    expect(connErr.join("")).not.toContain("ref_secret_pw");
   });
 
   it("queue pre-COMMIT transient 55P03/40001 retries release connection BEFORE sleeping", async () => {
@@ -654,7 +687,9 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
                   onTrace: (ev) => traceEvents.push(ev),
                 });
                 expect(retried.updated).toBe(true);
-                expect(retried.statusAfter).toBe("queued");
+                if (retried.updated) {
+                  expect(retried.statusAfter).toBe("queued");
+                }
                 const bodyTrace = traceEvents.find((e) => e.phase === "body");
                 expect(bodyTrace).toBeDefined();
                 expect(bodyTrace?.redactedParams).toContain("[REDACTED]");
@@ -705,12 +740,77 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
                 });
                 expect(coalDone.updated).toBe(true);
                 expect(coalDone.requeued).toBe(false);
-                expect(coalDone.statusAfter).toBe("done");
+                if (coalDone.updated) {
+                  expect(coalDone.statusAfter).toBe("done");
+                }
+              }
+
+              // Real-PG 55P03 lock-contention retry on completeQueueItem:
+              // re-claim std_jobs row, hold an explicit FOR UPDATE lock from an admin connection,
+              // then release it after the first lockTimeoutMs=40ms timeout so retry #2 succeeds!
+              const stdReclaimed = await claimQueueBatch(worker, stdQueue, {
+                scope: asWorker("wave1-worker"),
+                limit: 1,
+                leaseSeconds: 60,
+                selectColumns: ["topic"],
+              });
+              expect(stdReclaimed.items).toHaveLength(1);
+              const contenderClaim = stdReclaimed.items[0]?.claim;
+              expect(contenderClaim).toBeDefined();
+              if (contenderClaim !== undefined) {
+                const blockerConn = await admin.connect();
+                let blockerDone = false;
+                let releaseBlockerTimer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await blockerConn.query("BEGIN");
+                  await blockerConn.query(
+                    "SELECT 1 FROM public.std_jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR UPDATE",
+                    [TENANT_A, JOB_1],
+                  );
+                  releaseBlockerTimer = setTimeout(() => {
+                    void blockerConn.query("ROLLBACK").finally(() => {
+                      blockerDone = true;
+                    });
+                  }, 90);
+                  const contendedTraces: TraceEvent[] = [];
+                  const contended = await completeQueueItem(worker, stdQueue, {
+                    scope: asWorker("wave1-worker"),
+                    claim: contenderClaim,
+                    outcome: "delivered",
+                    lockTimeoutMs: 40,
+                    maxRetries: 6,
+                    onTrace: (ev) => contendedTraces.push(ev),
+                  });
+                  expect(contended.updated).toBe(true);
+                  if (contended.updated) {
+                    expect(contended.statusAfter).toBe("done");
+                  }
+                  expect(
+                    contendedTraces.filter((e) => e.phase === "body").length,
+                  ).toBeGreaterThanOrEqual(2);
+                } finally {
+                  if (releaseBlockerTimer !== undefined) clearTimeout(releaseBlockerTimer);
+                  if (!blockerDone) {
+                    await blockerConn.query("ROLLBACK").catch(() => {});
+                  }
+                  blockerConn.release();
+                }
               }
 
               // 4. Bootstrap auto-classification + checkRuntimeContract: "auto" default!
+              // Wave 2 (Opus H1 / Astra A5): standalone verifyOverlay fails closed on unverified
+              // command_receipts/system_access_log unless verifiedSystemTableSchema is provided!
               const liveSnap = await introspectCatalogRaw(admin);
-              const ovReport = verifyOverlay(liveSnap, appOverlay, { mode: "exact" });
+              const standaloneOvReport = verifyOverlay(liveSnap, appOverlay, { mode: "exact" });
+              expect(standaloneOvReport.ok).toBe(false);
+              expect(
+                standaloneOvReport.errors.filter((d) => d.code === "UNCLASSIFIED_TABLE").length,
+              ).toBeGreaterThanOrEqual(2);
+
+              const ovReport = verifyOverlay(liveSnap, appOverlay, {
+                mode: "exact",
+                verifiedSystemTableSchema: "public",
+              });
               expect(ovReport.errors).toEqual([]);
               expect(ovReport.ok).toBe(true);
 

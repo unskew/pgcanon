@@ -43,7 +43,6 @@ import {
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
 import { acquireLocks, claimQueueBatch, defineQueue, withScope } from "@pgcanon/tx";
-import { completeGraphCoalescingItem } from "@pgcanon/tx/internal";
 import {
   type CatalogSnapshot,
   defineOverlay,
@@ -53,6 +52,7 @@ import {
   verifyOverlay,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { completeCoalescingItem as completeGraphCoalescingItem } from "../src/kernel-queues.js";
 
 const TENANT_ID = "01950000-0000-7000-8000-000000000014";
 const USER_ID = "01950000-0000-7000-8000-000000000099";
@@ -592,31 +592,26 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
         [TENANT_ID],
       );
 
-      // 3. Per-operation override with narrower column on claimQueueBatch fails closed
-      const queueWithNarrowExtra = defineQueue({
-        table: "coalescing_jobs",
-        primaryKey: ["tenant_id", "job_key"],
-        mode: "coalescing",
-        revColumn: "dirty_rev",
-        columns: {
-          tenant_id: codecs.uuid,
-          job_key: codecs.text,
-          status: codecs.text,
-          available_at: codecs.timestamptz,
-          attempts: codecs.integer,
-          lease_epoch: codecs.bigint,
-          dirty_rev: codecs.bigint,
-          narrow_rev: codecs.smallint,
-        },
-      });
-      await expect(
-        claimQueueBatch(worker, queueWithNarrowExtra, {
-          scope: asSystem("test-worker", TENANT_ID, "r14-m2"),
-          limit: 1,
-          leaseSeconds: 30,
+      // 3. Narrower attemptedRevColumn fails closed upfront in defineQueue
+      expect(() =>
+        defineQueue({
+          table: "coalescing_jobs",
+          primaryKey: ["tenant_id", "job_key"],
+          mode: "coalescing",
+          revColumn: "dirty_rev",
           attemptedRevColumn: "narrow_rev",
+          columns: {
+            tenant_id: codecs.uuid,
+            job_key: codecs.text,
+            status: codecs.text,
+            available_at: codecs.timestamptz,
+            attempts: codecs.integer,
+            lease_epoch: codecs.bigint,
+            dirty_rev: codecs.bigint,
+            narrow_rev: codecs.smallint,
+          },
         }),
-      ).rejects.toThrow(/cannot represent the full domain of revColumn/);
+      ).toThrow(/cannot represent the full domain of revColumn/);
 
       // 4. completeCoalescingItem with Graph-like narrow attempted_rev also fails closed
       const badGraphLike = {
@@ -851,8 +846,8 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(m6Res.status).toBe("commit_unknown");
       if (m6Res.status === "commit_unknown") {
-        expect(m6Res.cause).toBeInstanceOf(PgCanonInvariantError);
-        expect((m6Res.cause as PgCanonInvariantError).code).toBe("DRIVER_WRAPPED_NET");
+        expect(m6Res.error.cause).toBeInstanceOf(PgCanonInvariantError);
+        expect((m6Res.error.cause as PgCanonInvariantError).code).toBe("DRIVER_WRAPPED_NET");
       }
 
       // --- Astra L1: Mutating options.onConstraint mid-flight does not break ConstraintViolation mapping ---
@@ -886,12 +881,15 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
         },
       );
       expect(l1Res.status).toBe("rejected");
-      if (l1Res.status === "rejected") {
-        expect(l1Res.reason).toEqual({
+      if (l1Res.status === "rejected" && l1Res.reason.kind === "ConstraintViolation") {
+        expect(l1Res.reason).toMatchObject({
           kind: "ConstraintViolation",
           code: "DUPLICATE_CODE",
           constraint: "unique_items_code_key",
         });
+        expect(l1Res.reason.cause).toBeDefined();
+      } else {
+        expect.unreachable("expected ConstraintViolation");
       }
 
       // --- Astra L3: Guarded tx.pgClient.query with `name` executes unnamed (zero pg_prepared_statements) ---

@@ -7,14 +7,18 @@
 import { randomBytes } from "node:crypto";
 import {
   createPgDriver,
-  executeSqlMigrationStep,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
   type SqlMigrationStep,
 } from "@pgcanon/core";
-import { formatPgGucSetValue, quotePgGucName, safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  executeSqlMigrationStep,
+  formatPgGucSetValue,
+  quotePgGucName,
+  safeReleaseConnection,
+} from "@pgcanon/core/internal";
 import { buildConnectionUrl, verifyPgServer } from "./cluster.js";
 
 export type { SqlMigrationStep } from "@pgcanon/core";

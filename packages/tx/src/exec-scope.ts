@@ -178,7 +178,7 @@ export function buildPreEntryRuntimeContext(scope: AnyScope): ScopeRuntimeContex
     case "guest":
       return {};
     case "actor":
-      return { actor: validScope.actorId, userId: validScope.actorId };
+      return { actor: validScope.actorId };
     case "share":
     case "invite":
     case "system":
@@ -209,15 +209,33 @@ function resolveApplicationName(
   return truncateUtf8Bytes(applicationName === true ? `pgcanon:${safeOp}` : applicationName, 63);
 }
 
+function requireNonEmptyEntryField(
+  row: Readonly<Record<string, unknown>>,
+  field: string,
+  fnName: string,
+): string {
+  const raw = Object.hasOwn(row, field) ? row[field] : undefined;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ENTRY",
+      `${fnName} returned missing or empty "${field}" value`,
+    );
+  }
+  return raw;
+}
+
 /**
  * Folds optional transaction-local `lock_timeout` and `application_name`
  * `set_config(..., true)` calls into a `WITH _cfg AS MATERIALIZED (...)` CTE
- * prefixed to the scope-entry `SELECT`, cutting envelope round trips from 5 to 3.
+ * joined via `CROSS JOIN LATERAL (... WHERE _cfg._ok)` so PostgreSQL always
+ * applies transaction-local GUCs before invoking `app.enter_*` / `attach_system_audit`,
+ * cutting envelope round trips from 5 to 3.
  */
 function foldLocalSettingsIntoEntrySql(
   labelComment: string,
   selectColumnsSql: string,
-  fromTargetSql: string,
+  fromTargetCallSql: string,
+  fromTargetAlias: string,
   baseParams: readonly unknown[],
   baseRedactedParams: readonly unknown[],
   safeOp: string,
@@ -231,14 +249,14 @@ function foldLocalSettingsIntoEntrySql(
   const appName = resolveApplicationName(safeOp, localSettings?.applicationName);
   if (lockTimeoutMs === undefined && appName === undefined) {
     return {
-      sql: `${labelComment}\n         SELECT ${selectColumnsSql}\n           FROM ${fromTargetSql}`,
+      sql: `${labelComment}\n         SELECT ${selectColumnsSql}\n           FROM ${fromTargetCallSql} AS ${fromTargetAlias}`,
       params: baseParams,
       redactedParams: baseRedactedParams,
     };
   }
   const params = [...baseParams];
   const redactedParams = [...baseRedactedParams];
-  const cfgCalls: string[] = [];
+  const cfgCalls: string[] = ["true AS _ok"];
   if (lockTimeoutMs !== undefined) {
     params.push(`${lockTimeoutMs}ms`);
     redactedParams.push(`${lockTimeoutMs}ms`);
@@ -258,7 +276,9 @@ function foldLocalSettingsIntoEntrySql(
          )
          SELECT ${selectColumnsSql}
            FROM _cfg
-           CROSS JOIN ${fromTargetSql}`,
+           CROSS JOIN LATERAL (
+             SELECT * FROM ${fromTargetCallSql} WHERE _cfg._ok
+           ) AS ${fromTargetAlias}`,
     params,
     redactedParams,
   };
@@ -352,7 +372,8 @@ export async function enterSystemScopeWithAudit(
                 a.tenant_id::text AS tenant_id,
                 a.actor AS actor,
                 a.audit_id::text AS audit_id`,
-    "app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text) AS a",
+    "app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text)",
+    "a",
     [ticket.tenantId, ticket.actor, ticket.auditId, ticket.proof],
     [ticket.tenantId, ticket.actor, ticket.auditId, "[REDACTED]"],
     safeOp,
@@ -487,7 +508,7 @@ export function buildScopeEntryStatement(
   const wrap = (
     suffix: string,
     selectCols: string,
-    fromTarget: string,
+    fromTargetCall: string,
     params: readonly unknown[],
     redactedParams: readonly unknown[],
     decodeRow: PreparedScopeEntryStatement["decodeRow"],
@@ -496,7 +517,8 @@ export function buildScopeEntryStatement(
     const folded = foldLocalSettingsIntoEntrySql(
       opComment(label),
       selectCols,
-      fromTarget,
+      fromTargetCall,
+      "e",
       params,
       redactedParams,
       safeOp,
@@ -516,12 +538,12 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_user",
         "e.now_utc, e.user_id::text AS user_id",
-        "app.enter_user($1::uuid) AS e",
+        "app.enter_user($1::uuid)",
         [validScope.userId],
         [validScope.userId],
         (row) => ({
           nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_user.now_utc"),
-          runtimeContext: { userId: String(row["user_id"] ?? "") },
+          runtimeContext: { userId: requireNonEmptyEntryField(row, "user_id", "app.enter_user") },
         }),
       );
 
@@ -529,7 +551,7 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_tenant_user",
         "e.now_utc, e.actor_role",
-        "app.enter_tenant_user($1::uuid, $2::uuid, $3::text[]) AS e",
+        "app.enter_tenant_user($1::uuid, $2::uuid, $3::text[])",
         [validScope.tenantId, validScope.userId, validScope.requiredRoles ?? null],
         [validScope.tenantId, validScope.userId, validScope.requiredRoles ?? null],
         (row) => ({
@@ -538,7 +560,7 @@ export function buildScopeEntryStatement(
             "enter_tenant_user.now_utc",
           ),
           runtimeContext: { tenantId: validScope.tenantId, userId: validScope.userId },
-          actorRole: String(row["actor_role"] ?? ""),
+          actorRole: requireNonEmptyEntryField(row, "actor_role", "app.enter_tenant_user"),
         }),
       );
 
@@ -546,7 +568,7 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_share_token",
         "e.now_utc, e.tenant_id::text AS tenant_id, e.resource_id::text AS resource_id",
-        "app.enter_share_token($1::text) AS e",
+        "app.enter_share_token($1::text)",
         [validScope.token],
         ["[REDACTED]"],
         (row) => ({
@@ -555,8 +577,8 @@ export function buildScopeEntryStatement(
             "enter_share_token.now_utc",
           ),
           runtimeContext: {
-            tenantId: String(row["tenant_id"] ?? ""),
-            shareResourceId: String(row["resource_id"] ?? ""),
+            tenantId: requireNonEmptyEntryField(row, "tenant_id", "app.enter_share_token"),
+            shareResourceId: requireNonEmptyEntryField(row, "resource_id", "app.enter_share_token"),
           },
         }),
       );
@@ -565,7 +587,7 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_invitation",
         "e.now_utc, e.tenant_id::text AS tenant_id, e.invitation_id::text AS invitation_id",
-        "app.enter_invitation($1::uuid, $2::text) AS e",
+        "app.enter_invitation($1::uuid, $2::text)",
         [validScope.userId, validScope.token],
         [validScope.userId, "[REDACTED]"],
         (row) => ({
@@ -574,9 +596,9 @@ export function buildScopeEntryStatement(
             "enter_invitation.now_utc",
           ),
           runtimeContext: {
-            tenantId: String(row["tenant_id"] ?? ""),
+            tenantId: requireNonEmptyEntryField(row, "tenant_id", "app.enter_invitation"),
             userId: validScope.userId,
-            inviteId: String(row["invitation_id"] ?? ""),
+            inviteId: requireNonEmptyEntryField(row, "invitation_id", "app.enter_invitation"),
           },
         }),
       );
@@ -585,7 +607,7 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_worker",
         "e.now_utc",
-        "app.enter_worker($1::text) AS e",
+        "app.enter_worker($1::text)",
         [validScope.actor],
         [validScope.actor],
         (row) => ({
@@ -595,7 +617,7 @@ export function buildScopeEntryStatement(
       );
 
     case "guest":
-      return wrap("enter_guest", "e.now_utc", "app.enter_guest() AS e", [], [], (row) => ({
+      return wrap("enter_guest", "e.now_utc", "app.enter_guest()", [], [], (row) => ({
         nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_guest.now_utc"),
         runtimeContext: {},
       }));
@@ -604,12 +626,12 @@ export function buildScopeEntryStatement(
       return wrap(
         "enter_actor",
         "e.now_utc",
-        "app.enter_actor($1::uuid) AS e",
+        "app.enter_actor($1::uuid)",
         [validScope.actorId],
         [validScope.actorId],
         (row) => ({
           nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_actor.now_utc"),
-          runtimeContext: { actor: validScope.actorId, userId: validScope.actorId },
+          runtimeContext: { actor: validScope.actorId },
         }),
       );
 

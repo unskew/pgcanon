@@ -57,7 +57,6 @@ import {
   canonicalJsonStringify,
   codecs,
   createPgDriver,
-  executeSqlMigrationStep,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
@@ -69,6 +68,7 @@ import {
 } from "@pgcanon/core";
 import {
   containsPreparedTxControl,
+  executeSqlMigrationStep,
   isCommitOutcomeUnknownSqlState,
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
@@ -686,7 +686,9 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         expectedLeaseEpoch: u2 as string,
       });
       expect(doneB.updated).toBe(true);
-      expect(doneB.statusAfter).toBe("done");
+      if (doneB.updated) {
+        expect(doneB.statusAfter).toBe("done");
+      }
 
       // Step 3 & 4: Retention prunes completed row K (`DELETE`), then new work recreates K (rev=1, lease_epoch=NULL)!
       await admin.query(
@@ -733,7 +735,9 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         expectedLeaseEpoch: u3 as string,
       });
       expect(doneC.updated).toBe(true);
-      expect(doneC.statusAfter).toBe("done");
+      if (doneC.updated) {
+        expect(doneC.statusAfter).toBe("done");
+      }
 
       // verifyOverlay matrix:
       const snap = await introspectCatalogRaw(admin);

@@ -24,9 +24,11 @@ import {
   createPgDriver,
   defineOverlay,
   isPgCanonInvariantError,
+  PgCanonInvariantError,
   type SemanticOverlay,
   type VerifyMode,
 } from "@pgcanon/core";
+import { DEFAULT_TRACKED_ROLES } from "@pgcanon/core/internal";
 import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 import { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 import {
@@ -140,7 +142,8 @@ Options:
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
   --system-tables           Explicitly require kernel system tables (system_access_log & command_receipts) in runtime contract checks
   --no-system-tables        Explicitly disable kernel system-table contract checks (for --no-system-tables bootstrap profiles)
-  --no-runtime-contract     Skip automatic verifyRuntimeContract when app._scope_secret exists
+  --runtime-contract <mode> Runtime contract check mode: auto (default), always, or never
+  --no-runtime-contract     Alias for --runtime-contract never (skip automatic verifyRuntimeContract)
   --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
   --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
   --no-migrator-bypass-rls  Expect migrator as NOBYPASSRLS in runtime contract checks
@@ -270,6 +273,44 @@ function redactAllStrings(
   return env !== undefined ? redactEnvPasswords(out, env) : out;
 }
 
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    if (err.message.trim().length > 0) return err.message;
+    if ("errors" in err && Array.isArray((err as { readonly errors?: unknown }).errors)) {
+      const sub = (err as { readonly errors: readonly unknown[] }).errors
+        .map((e) => (e instanceof Error ? e.message : String(e)))
+        .filter((s) => s.trim().length > 0);
+      if (sub.length > 0) return sub.join("; ");
+    }
+    if ("code" in err && typeof (err as { readonly code?: unknown }).code === "string") {
+      return `${err.name}: ${(err as { readonly code: string }).code}`;
+    }
+    return err.name;
+  }
+  return String(err);
+}
+
+function extractCliErrorCode(err: unknown): string {
+  if (isPgCanonInvariantError(err)) return err.code;
+  if (typeof err === "object" && err !== null) {
+    const directCode = (err as { readonly code?: unknown }).code;
+    if (typeof directCode === "string" && directCode.trim().length > 0) {
+      return directCode;
+    }
+    if ("errors" in err && Array.isArray((err as { readonly errors?: unknown }).errors)) {
+      for (const sub of (err as { readonly errors: readonly unknown[] }).errors) {
+        if (typeof sub === "object" && sub !== null) {
+          const subCode = (sub as { readonly code?: unknown }).code;
+          if (typeof subCode === "string" && subCode.trim().length > 0) {
+            return subCode;
+          }
+        }
+      }
+    }
+  }
+  return "PGCANON_CLI_ERROR";
+}
+
 function errorText(
   err: unknown,
   rawUrl?: string,
@@ -277,43 +318,60 @@ function errorText(
   extraUrls?: readonly (string | undefined)[],
   extraSecrets?: readonly (string | undefined)[],
 ): string {
-  return redactAllStrings(
-    err instanceof Error ? err.message : String(err),
-    rawUrl,
-    env,
-    extraUrls,
-    extraSecrets,
-  );
+  return redactAllStrings(extractErrorMessage(err), rawUrl, env, extraUrls, extraSecrets);
 }
 
-function emitDiffJsonError(
+function emitCliError(
   io: ResolvedCliIo,
+  command: string,
   err: unknown,
-  redactedMessage: string,
-  rawUrl?: string,
-  extraUrls?: readonly (string | undefined)[],
-  extraSecrets?: readonly (string | undefined)[],
-): void {
-  const code = isPgCanonInvariantError(err) ? err.code : "PGCANON_CLI_ERROR";
+  options: {
+    readonly json: boolean;
+    readonly rawUrl?: string | undefined;
+    readonly extraUrls?: readonly (string | undefined)[] | undefined;
+    readonly extraSecrets?: readonly (string | undefined)[] | undefined;
+  },
+): number {
+  const redactedMessage = errorText(
+    err,
+    options.rawUrl,
+    io.env,
+    options.extraUrls,
+    options.extraSecrets,
+  );
   const remediation =
     isPgCanonInvariantError(err) && err.remediation !== undefined
-      ? redactAllStrings(err.remediation, rawUrl, io.env, extraUrls, extraSecrets)
+      ? redactAllStrings(
+          err.remediation,
+          options.rawUrl,
+          io.env,
+          options.extraUrls,
+          options.extraSecrets,
+        )
       : undefined;
-  io.stdout(
-    `${JSON.stringify(
-      {
-        ok: false,
-        exitCode: EXIT_USAGE_ERROR,
-        error: {
-          code,
-          message: redactedMessage,
-          ...(remediation !== undefined ? { remediation } : {}),
+  if (options.json) {
+    const code = extractCliErrorCode(err);
+    io.stdout(
+      `${JSON.stringify(
+        {
+          ok: false,
+          exitCode: EXIT_USAGE_ERROR,
+          error: {
+            code,
+            message: redactedMessage,
+            ...(remediation !== undefined ? { remediation } : {}),
+          },
         },
-      },
-      null,
-      2,
-    )}\n`,
-  );
+        null,
+        2,
+      )}\n`,
+    );
+  }
+  io.stderr(`pgcanon ${command} error: ${redactedMessage}\n`);
+  if (remediation !== undefined) {
+    io.stderr(`  remediation: ${remediation}\n`);
+  }
+  return EXIT_USAGE_ERROR;
 }
 
 function resolveIo(io?: CliIo): ResolvedCliIo {
@@ -590,6 +648,10 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
   }
   rejectPositionals("stubs", positionals);
 
+  if (values["no-set-role"] && values["set-role"] !== undefined) {
+    throw new Error("Contradictory flags: cannot combine --set-role with --no-set-role.");
+  }
+
   const overlayPath = values.overlay;
   if (overlayPath === undefined || overlayPath.trim() === "") {
     throw new Error("Missing required --overlay <path> for `pgcanon stubs`.");
@@ -608,8 +670,10 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
 }
 
 async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<number> {
+  const hasNoRuntimeContractArg = args.includes("--no-runtime-contract");
+  const normalizedArgs = args.filter((a) => a !== "--no-runtime-contract");
   const { values, positionals } = parseArgs({
-    args: [...args],
+    args: normalizedArgs,
     strict: true,
     allowNegative: true,
     allowPositionals: true,
@@ -628,7 +692,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "table-schema": { type: "string" },
       "system-tables": { type: "boolean" },
       "ignore-owners": { type: "boolean", default: false },
-      "runtime-contract": { type: "boolean", default: true },
+      "runtime-contract": { type: "string" },
       "pin-role-settings": { type: "boolean", default: true },
       "search-bypass-rls": { type: "boolean", default: true },
       "migrator-bypass-rls": { type: "boolean", default: true },
@@ -664,6 +728,31 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   if (normalizedRefUrl !== undefined && normalizedMigrationsDir !== undefined) {
     throw new Error("Pass only one of --ref-url <REF_URL> or --migrations <dir>, not both.");
   }
+  if (normalizedRefUrl !== undefined && values["admin-url"] !== undefined) {
+    throw new Error(
+      "Contradictory flags: --admin-url is only valid with --migrations, not --ref-url.",
+    );
+  }
+
+  const rawRuntimeContract = values["runtime-contract"];
+  if (hasNoRuntimeContractArg && rawRuntimeContract !== undefined) {
+    throw new Error(
+      "Contradictory flags: cannot combine --no-runtime-contract with --runtime-contract.",
+    );
+  }
+  if (
+    rawRuntimeContract !== undefined &&
+    rawRuntimeContract !== "auto" &&
+    rawRuntimeContract !== "always" &&
+    rawRuntimeContract !== "never"
+  ) {
+    throw new Error(
+      `Invalid --runtime-contract ${JSON.stringify(rawRuntimeContract)}; expected "auto", "always", or "never".`,
+    );
+  }
+  const runtimeContractMode: "auto" | "always" | "never" = hasNoRuntimeContractArg
+    ? "never"
+    : (rawRuntimeContract ?? "auto");
 
   const adminUrl =
     normalizedMigrationsDir !== undefined
@@ -688,10 +777,36 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     throw new Error("Invalid empty --overlay-export name.");
   }
   if (normalizedRefUrl !== undefined && liveUrl.trim() === normalizedRefUrl.trim()) {
-    throw new Error(
-      "Refusing to diff identical --url and --ref-url targets; point --ref-url at a separate freshly migrated reference database.",
+    throw new PgCanonInvariantError(
+      "PGCANON_SAME_DATABASE_REFERENCE",
+      "Refusing to diff identical --url and --ref-url targets.",
+      {
+        remediation:
+          "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+      },
     );
   }
+
+  const explicitSystemTables = values["system-tables"];
+  if (runtimeContractMode === "never") {
+    const conflictingContractFlags: string[] = [];
+    if (explicitSystemTables !== undefined) {
+      conflictingContractFlags.push(
+        explicitSystemTables ? "--system-tables" : "--no-system-tables",
+      );
+    }
+    if (values["table-schema"] !== undefined) conflictingContractFlags.push("--table-schema");
+    if (!values["pin-role-settings"]) conflictingContractFlags.push("--no-pin-role-settings");
+    if (!values["search-bypass-rls"]) conflictingContractFlags.push("--no-search-bypass-rls");
+    if (!values["migrator-bypass-rls"]) conflictingContractFlags.push("--no-migrator-bypass-rls");
+    if (values["allow-runtime-temp"]) conflictingContractFlags.push("--allow-runtime-temp");
+    if (conflictingContractFlags.length > 0) {
+      throw new Error(
+        `Contradictory flags: ${conflictingContractFlags.join(", ")} cannot be combined with --no-runtime-contract / --runtime-contract never.`,
+      );
+    }
+  }
+
   const overlay =
     values.overlay !== undefined
       ? await loadOverlayFromModule(io.cwd, values.overlay, values["overlay-export"])
@@ -709,14 +824,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   const allowedRoleMembers = parseCsvList(values["allow-member"]);
   if (allowedRoleMembers !== undefined) {
     const forbiddenAllowed = new Set<string>([
-      "migrator",
-      "app_web",
-      "app_worker",
-      "invariant_owner",
-      "audit_writer",
-      "retention_owner",
-      "purge_owner",
-      "search_owner",
+      ...DEFAULT_TRACKED_ROLES,
       ...(trackedRoles ?? []),
       ...(runtimeRoles ?? []),
     ]);
@@ -755,12 +863,6 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       throw new Error("Specify exactly one of --ref-url <REF_URL> or --migrations <dir>.");
     }
 
-    const explicitSystemTables = values["system-tables"];
-    if (explicitSystemTables !== undefined && !values["runtime-contract"]) {
-      throw new Error(
-        "Contradictory flags: --system-tables / --no-system-tables cannot be combined with --no-runtime-contract.",
-      );
-    }
     const hasCustomContractFlags =
       values["table-schema"] !== undefined ||
       explicitSystemTables !== undefined ||
@@ -769,29 +871,33 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       !values["migrator-bypass-rls"] ||
       values["allow-runtime-temp"] ||
       allowedRoleMembers !== undefined;
-    const contractWhen = explicitSystemTables === true ? ("always" as const) : ("auto" as const);
+    const contractWhen =
+      runtimeContractMode === "always" || explicitSystemTables === true
+        ? ("always" as const)
+        : ("auto" as const);
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
       ignoreOwners: values["ignore-owners"],
-      checkRuntimeContract: values["runtime-contract"]
-        ? hasCustomContractFlags
-          ? {
-              when: contractWhen,
-              ...(values["table-schema"] !== undefined
-                ? { tableSchema: values["table-schema"] }
-                : {}),
-              ...(explicitSystemTables !== undefined
-                ? { includeSystemTables: explicitSystemTables }
-                : {}),
-              pinRoleSettings: values["pin-role-settings"],
-              allowSearchOwnerBypassRls: values["search-bypass-rls"],
-              allowMigratorBypassRls: values["migrator-bypass-rls"],
-              allowRuntimeTempTables: values["allow-runtime-temp"],
-              ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
-            }
-          : "auto"
-        : false,
+      checkRuntimeContract:
+        runtimeContractMode === "never"
+          ? false
+          : hasCustomContractFlags || contractWhen === "always"
+            ? {
+                when: contractWhen,
+                ...(values["table-schema"] !== undefined
+                  ? { tableSchema: values["table-schema"] }
+                  : {}),
+                ...(explicitSystemTables !== undefined
+                  ? { includeSystemTables: explicitSystemTables }
+                  : {}),
+                pinRoleSettings: values["pin-role-settings"],
+                allowSearchOwnerBypassRls: values["search-bypass-rls"],
+                allowMigratorBypassRls: values["migrator-bypass-rls"],
+                allowRuntimeTempTables: values["allow-runtime-temp"],
+                ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
+              }
+            : "auto",
       ...(overlay !== undefined ? { overlay } : {}),
       ...(ignoreSchemas !== undefined ? { ignoreSchemas } : {}),
       ...(ignoreTables !== undefined ? { ignoreTables } : {}),
@@ -800,6 +906,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
     });
 
+    const contractSummary = report.runtimeContractChecked ? "checked" : "skipped";
     if (values.json) {
       io.stdout(
         `${JSON.stringify(
@@ -818,11 +925,13 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
         )}\n`,
       );
     } else if (report.diagnostics.length === 0) {
-      io.stdout(`pgcanon diff (${report.mode}): OK (0 errors, 0 warnings)\n`);
+      io.stdout(
+        `pgcanon diff (${report.mode}): OK (0 errors, 0 warnings) [runtime contract: ${contractSummary}]\n`,
+      );
     } else {
       const status = report.ok ? "OK" : "FAILED";
       const lines = [
-        `pgcanon diff (${report.mode}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s))`,
+        `pgcanon diff (${report.mode}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s)) [runtime contract: ${contractSummary}]`,
       ];
       for (const d of report.diagnostics) {
         lines.push(`[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${d.object})`);
@@ -841,13 +950,12 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ...extractAllFlagValues(args, "--ref-url"),
       ...extractAllFlagValues(args, "--admin-url"),
     ];
-    const allSecrets = [migratorPassword];
-    const redacted = errorText(err, liveUrl, io.env, allUrls, allSecrets);
-    if (values.json) {
-      emitDiffJsonError(io, err, redacted, liveUrl, allUrls, allSecrets);
-    }
-    io.stderr(`pgcanon diff error: ${redacted}\n`);
-    return EXIT_USAGE_ERROR;
+    return emitCliError(io, "diff", err, {
+      json: values.json,
+      rawUrl: liveUrl,
+      extraUrls: allUrls,
+      extraSecrets: [migratorPassword],
+    });
   } finally {
     await Promise.allSettled([liveDriver.close(), refDriver?.close()]);
   }
@@ -893,12 +1001,12 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
     ];
     const migratorPasswords = extractAllFlagValues(rest, "--migrator-password");
     const allUrls = [...rawUrls, ...refUrls, ...adminUrls];
-    const redacted = errorText(err, rawUrls[0], resolved.env, allUrls, migratorPasswords);
-    if (first === "diff" && rest.includes("--json")) {
-      emitDiffJsonError(resolved, err, redacted, rawUrls[0], allUrls, migratorPasswords);
-    }
-    resolved.stderr(`pgcanon ${first} error: ${redacted}\n`);
-    return EXIT_USAGE_ERROR;
+    return emitCliError(resolved, first, err, {
+      json: first === "diff" && rest.includes("--json"),
+      rawUrl: rawUrls[0],
+      extraUrls: allUrls,
+      extraSecrets: migratorPasswords,
+    });
   }
 }
 

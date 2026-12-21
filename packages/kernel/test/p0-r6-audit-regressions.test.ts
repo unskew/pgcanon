@@ -1008,6 +1008,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         mode: "coalescing",
         revColumn: "rev",
         primaryKey: ["id"],
+        statuses: { pending: "queued", processing: "running", done: "done" },
         columns: {
           id: codecs.uuid,
           status: upperStatusCodec,
@@ -1023,8 +1024,6 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         scope: asSystem("worker:r6", TENANT_A, "r6 claim"),
         limit: 2,
         leaseSeconds: 60,
-        pendingStatus: "queued",
-        processingStatus: "running",
       });
       expect(claimed.items).toHaveLength(2);
       expect(claimed.items.map((r) => r.row.status)).toEqual(["running", "running"]);
@@ -1036,6 +1035,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const r6StdQueue = defineQueue({
         table: "public.r6_jobs",
         primaryKey: ["id"],
+        statuses: { pending: "queued", processing: "running", done: "done" },
         columns: {
           id: codecs.uuid,
           status: upperStatusCodec,
@@ -1050,12 +1050,12 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         scope: asSystem("worker:r6", TENANT_A, "r6 complete 1"),
         key: { id: JOB_1 },
         outcome: "delivered",
-        doneStatus: "done",
         expectedLeaseEpoch: item1?.row.lease_epoch ?? 1n,
-        processingStatus: "running",
       });
       expect(comp1.updated).toBe(true);
-      expect(comp1.statusAfter).toBe("done");
+      if (comp1.updated) {
+        expect(comp1.statusAfter).toBe("done");
+      }
 
       // Bump JOB_2 rev concurrently before coalescing completion -> must requeue with statusAfter="queued" and requeued=true!
       await admin.query(`UPDATE public.r6_jobs SET rev = rev + 1 WHERE id = $1::uuid`, [JOB_2]);
@@ -1063,36 +1063,32 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         scope: asSystem("worker:r6", TENANT_A, "r6 coalesce 2"),
         key: { id: JOB_2 },
         claimedRev: item2?.row.rev ?? 1n,
-        doneStatus: "done",
-        pendingStatus: "queued",
-        processingStatus: "running",
         expectedLeaseEpoch: item2?.row.lease_epoch ?? 1n,
       });
       expect(comp2.updated).toBe(true);
       expect(comp2.requeued).toBe(true);
-      expect(comp2.statusAfter).toBe("queued");
+      if (comp2.updated) {
+        expect(comp2.statusAfter).toBe("queued");
+      }
 
       // Re-claim JOB_2 and complete without concurrent rev bump -> requeued=false, statusAfter="done"!
       const reclaimed = await claimQueueBatch(workerPool, r6Queue, {
         scope: asSystem("worker:r6", TENANT_A, "r6 reclaim 2"),
         limit: 2,
         leaseSeconds: 60,
-        pendingStatus: "queued",
-        processingStatus: "running",
       });
       expect(reclaimed.items).toHaveLength(1);
       const comp2Done = await completeQueueItem(workerPool, r6Queue, {
         scope: asSystem("worker:r6", TENANT_A, "r6 coalesce 2 done"),
         key: { id: JOB_2 },
         claimedRev: reclaimed.items[0]?.row.rev ?? 2n,
-        doneStatus: "done",
-        pendingStatus: "queued",
-        processingStatus: "running",
         expectedLeaseEpoch: reclaimed.items[0]?.row.lease_epoch ?? 2n,
       });
       expect(comp2Done.updated).toBe(true);
       expect(comp2Done.requeued).toBe(false);
-      expect(comp2Done.statusAfter).toBe("done");
+      if (comp2Done.updated) {
+        expect(comp2Done.statusAfter).toBe("done");
+      }
 
       // 5. Astra M9: live acquireLocks with custom Date codec key
       const dateCodec = defineCodec<Date, string>({

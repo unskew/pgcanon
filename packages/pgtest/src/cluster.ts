@@ -62,18 +62,24 @@ function discoverInstalledPgBinDirs(): readonly string[] {
   return dirs.map((d) => d.dir);
 }
 
-function findPg18BinDir(): string {
-  const candidates = [
-    process.env["PGCANON_PG_BIN"],
-    process.env["PGCANON_PG18_BIN"],
-    ...discoverInstalledPgBinDirs(),
-    "",
-  ].filter((value): value is string => value !== undefined);
-
-  for (const dir of candidates) {
-    if (dir === "") {
-      return "";
+function findPgBinDir(): string {
+  const explicitBin = process.env["PGCANON_PG_BIN"];
+  if (explicitBin !== undefined && explicitBin.trim() !== "") {
+    const trimmed = explicitBin.trim();
+    if (!existsSync(join(trimmed, "initdb")) || !existsSync(join(trimmed, "pg_ctl"))) {
+      throw new PgCanonInvariantError(
+        "PGCANON_PG_BIN_INVALID",
+        `PGCANON_PG_BIN=${JSON.stringify(trimmed)} does not contain both "initdb" and "pg_ctl" executables`,
+        {
+          remediation:
+            "Point PGCANON_PG_BIN to a PostgreSQL 18+ bin directory (containing initdb and pg_ctl), or unset it to auto-discover installed binaries.",
+        },
+      );
     }
+    return trimmed;
+  }
+
+  for (const dir of discoverInstalledPgBinDirs()) {
     if (existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl"))) {
       return dir;
     }
@@ -159,7 +165,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     };
   }
 
-  const binDir = findPg18BinDir();
+  const binDir = findPgBinDir();
 
   // Fail fast before initializing or starting a postmaster if initdb is older than PG 18.
   try {
@@ -172,7 +178,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
         `pgcanon requires PostgreSQL 18+, but initdb reports "${stdout.trim()}"`,
         {
           remediation:
-            "Install PostgreSQL 18+ or set PGCANON_PG18_BIN / PGCANON_TEST_ADMIN_URL to a PostgreSQL 18+ cluster.",
+            "Install PostgreSQL 18+ or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL to a PostgreSQL 18+ cluster.",
         },
       );
     }

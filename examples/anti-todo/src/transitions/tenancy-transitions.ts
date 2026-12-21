@@ -28,7 +28,7 @@ import type {
   TenantRole,
 } from "../port.js";
 
-const roleCodec = codecs.textEnum("owner", "member", "viewer");
+const roleCodec = codecs.textEnum(["owner", "member", "viewer"]);
 
 // ---------------------------------------------------------------------------
 // W0 — Bootstrap Create Tenant + Initial Owner (`definerTransition`)

@@ -214,7 +214,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
     expect(h1Res.status).toBe("commit_unknown");
     if (h1Res.status === "commit_unknown") {
-      expect(h1Res.cause).toBe(invariantErr);
+      expect(h1Res.error.cause).toBe(invariantErr);
     }
     expect(connectCount).toBe(2);
 
@@ -302,8 +302,6 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           ownerRole: "invariant_owner",
           triggerName: "orders_status_trg",
           constraintName: "orders_status_chk",
-          readPredicateSql: "nonexistent_cnt >= 0",
-          recomputeSql: "SELECT 0",
         },
       ],
     });

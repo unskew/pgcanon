@@ -411,7 +411,8 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         expectedAttempts: 1,
       } as never),
     ).rejects.toSatisfy(
-      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_QUEUE_STATUS",
+      (err: unknown) =>
+        isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_QUEUE_OPTIONS",
     );
   });
 
@@ -609,9 +610,11 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       expectedAttempts: 1,
     });
     expect(completed.updated).toBe(true);
-    expect(completed.statusAfter).toBe("delivered");
-    expect(completed.deliveredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
-    expect(completed.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+    if (completed.updated) {
+      expect(completed.statusAfter).toBe("delivered");
+      expect(completed.deliveredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+      expect(completed.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+    }
 
     // Claim remaining due rows with maxAttempts: 2 — MSG_3 (attempts = 2) is dead-letter excluded.
     const claimedSecond = await claimQueueBatch(worker, emailQueueOverlay, {
@@ -662,7 +665,9 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       expectedAttempts: 2,
     });
     expect(activeReclaim.updated).toBe(true);
-    expect(activeReclaim.statusAfter).toBe("delivered");
+    if (activeReclaim.updated) {
+      expect(activeReclaim.statusAfter).toBe("delivered");
+    }
   });
 
   it("enforces coalescing dirty_rev CAS via unified completeQueueItem and resets attempts on done past maxAttempts", async () => {

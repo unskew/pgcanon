@@ -261,7 +261,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
     expect(res.status).toBe("commit_unknown");
     if (res.status === "commit_unknown") {
-      expect(res.cause).toBe(observerError);
+      expect(res.error.cause).toBe(observerError);
     }
     expect(connectCount).toBe(2);
 
@@ -874,7 +874,9 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expectedAttempts: item.row.attempts,
       });
       expect(completed.updated).toBe(true);
-      expect(completed.statusAfter).toBe("delivered");
+      if (completed.updated) {
+        expect(completed.statusAfter).toBe("delivered");
+      }
 
       // Astra M4: merged row locks on public.lock_items do not evaluate app.canonical_instant on lockInf!
       const lockRes = await withScope(

@@ -10,10 +10,10 @@ pnpm add @pgcanon/tx pg
 
 ## Capabilities
 
-- **`withScope` & `createTxRunner`** — operation-owned `BEGIN ... COMMIT` with `WeakSet`-branded scopes (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), 3-RT folded scope entry + `lockTimeoutMs` + `applicationName`, pre-committed system audit custody, blocked manual tx/role control, leak/unawaited-query guards, optional keyed idempotency receipts (with compile-time option discrimination and identity locked across retries), `guards` allowlist (compile-time & runtime `PGCANON_UNKNOWN_GUARD`), narrowed `tx.runtime`, top-level `status: "commit_unknown"` discriminant, actionable `PGCANON_BOOTSTRAP_MISSING` diagnostics, and `createTxRunner(driver, defaults)` to pre-bind `overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`, `lockTimeoutMs`, and `onTrace`.
+- **`withScope` & `createTxRunner`** — operation-owned `BEGIN ... COMMIT` with `WeakSet`-branded scopes (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), 3-RT folded scope entry + `lockTimeoutMs` + `applicationName`, pre-committed system audit custody, blocked manual tx/role control, leak/unawaited-query guards, optional keyed idempotency receipts (with compile-time keyed-scope & option discrimination and identity locked across retries), `guards` allowlist (compile-time & latched runtime `PGCANON_UNKNOWN_GUARD`), narrowed `tx.runtime`, top-level `status: "commit_unknown"` discriminant carrying a guaranteed `PgCanonCommitUnknownError` (`res.error`), optional `.cause` on DB-caused `WithScopeFailure` variants, actionable `PGCANON_BOOTSTRAP_MISSING` diagnostics, and `createTxRunner(driver, defaults)` to pre-bind `overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`, `lockTimeoutMs`, and `onTrace`.
 - **`defineOverlay` / `fromPgPool` / `createPgDriver` / `tx.pgClient`** — define your `SemanticOverlay` directly from `@pgcanon/tx` (keeping `@pgcanon/verify` as a pure `devDependency`), and wrap an existing `pg.Pool` (TLS/IAM/OTel; must connect as least-privilege `app_web` or `app_worker`, never `SUPERUSER`/`BYPASSRLS`) or create a pool. `tx.pgClient` is a promise-based `pg.PoolClient` query facade using standard `pg` type parsing (live-tested with **Drizzle ORM**, **Kysely**, **`sqlc-gen-ts`**, and **raw `pg`**); `tx.query(...)` returns lossless raw PostgreSQL text for pgcanon codecs.
-- **`tx.acquireLocks` / `acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — deterministic advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs, coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys and tuple/nullability-aware decoded row inference (`nullableField` for SQL `NULL`). `tx.acquireLocks(locks)` uses the overlay bound to `withScope` / `createTxRunner` (failing closed with `PGCANON_MISSING_LOCK_OVERLAY` unless an overlay or explicit `null` opt-out is supplied). _(Declare `primaryKey` — plus `primaryKeyCodecs` for `text`/`varchar` keys — on the `SemanticOverlay` table entry to enforce one table-wide canonical `ORDER BY` across all selectors regardless of filter `keys` or `returning`; conflicting `orderBy` overrides fail closed with `PGCANON_CONFLICTING_LOCK_ORDER`.)_
-- **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem`** — `FOR NO KEY UPDATE SKIP LOCKED` lease claiming binding physical `(tableoid, ctid)` tuple identity (decoding/validating returned rows before `COMMIT`; requires table-level `SELECT` plus `UPDATE` on mutable delivery columns for `app_worker`), returning completion-ready `{ row, claim }` pairs even when `selectColumns` omits PK or fencing columns, unified `completeQueueItem` for BOTH `"standard"` and `"coalescing"` queues, descriptor-level column/status defaults (`statuses`, `lastErrorColumn`, auto-redacted `lastError` in traces), monotonic `lease_epoch` fencing (PG 18 `uuidv7()` `uuid` tokens or non-pruned integer epochs), coalescing `revColumn` CAS completion, bounded pre-COMMIT transient retries releasing connections before sleep, and `PgCanonCommitUnknownError` on ambiguous `COMMIT` outcomes.
+- **`tx.acquireLocks` / `acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — deterministic advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs (with cached topological rank lookup), coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys and tuple/nullability-aware decoded row inference (`nullableField` for SQL `NULL`). `tx.acquireLocks(locks)` uses the overlay bound to `withScope` / `createTxRunner`, validates table names at compile time against the overlay, and fails closed with `PGCANON_MISSING_LOCK_OVERLAY` unless an overlay or explicit `null` opt-out is supplied. _(Declare `primaryKey` — plus `primaryKeyCodecs` for `text`/`varchar` keys — on the `SemanticOverlay` table entry to enforce one table-wide canonical `ORDER BY` across all selectors regardless of filter `keys` or `returning`; conflicting `orderBy` overrides fail closed with `PGCANON_CONFLICTING_LOCK_ORDER`.)_
+- **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem`** — upfront descriptor validation (fencing & distinct encoded statuses verified in `defineQueue`), `FOR NO KEY UPDATE SKIP LOCKED` lease claiming binding physical `(tableoid, ctid)` tuple identity (decoding/validating returned rows before `COMMIT`; requires table-level `SELECT` plus `UPDATE` on mutable delivery columns for `app_worker`), returning queue-branded `{ row, claim }` pairs even when `selectColumns` omits PK or fencing columns, unified `completeQueueItem` supporting BOTH standalone `PgDriver` transactions and atomic in-transaction `completeQueueItem(tx, queue, ...)` completion (for both `"standard"` and `"coalescing"` queues, returning discriminated `updated: true | false`), descriptor-level column/status defaults (`statuses`, `lastErrorColumn`, auto-redacted `lastError` in traces), monotonic `lease_epoch` fencing (PG 18 `uuidv7()` `uuid` tokens or non-pruned integer epochs), coalescing `revColumn` CAS completion, bounded pre-COMMIT transient retries releasing connections before sleep (never retrying decoder bugs), full `BEGIN`/`COMMIT` envelope tracing, and `PgCanonCommitUnknownError` on ambiguous `COMMIT` outcomes.
 
 > **Important semantics:**
 > - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`), so keep non-idempotent external side effects outside the callback.
@@ -85,7 +85,7 @@ const res = await txRunner.withScope(
   },
 );
 if (res.status === "commit_unknown") {
-  throw res.cause;
+  throw res.error;
 }
 
 // `asWorker(actor)` targets `sink`/`system`-classified cross-tenant queues;
@@ -99,11 +99,15 @@ const { items } = await claimQueueBatch(workerDriver, outbox, {
 });
 for (const { row, claim } of items) {
   console.log("Handling:", row.topic);
-  await completeQueueItem(workerDriver, outbox, {
+  // Standalone completion (or pass `tx` from `withScope` as arg 1 for atomic in-tx completion):
+  const done = await completeQueueItem(workerDriver, outbox, {
     scope: workerScope,
     claim,
     outcome: "delivered",
   });
+  if (done.updated) {
+    console.log("Delivered:", done.statusAfter, done.deliveredAt);
+  }
 }
 ```
 

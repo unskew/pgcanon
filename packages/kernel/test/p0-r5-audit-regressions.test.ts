@@ -741,7 +741,9 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expectedLeaseEpoch: claimedStd.items[0]?.row.lease_epoch ?? 1n,
       });
       expect(completedStd.updated).toBe(true);
-      expect(completedStd.statusAfter).toBe("delivered");
+      if (completedStd.updated) {
+        expect(completedStd.statusAfter).toBe("delivered");
+      }
 
       const coalQueue = defineQueue({
         table: "public.enum_coalesce_jobs",
@@ -772,7 +774,9 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       });
       expect(completedCoal.updated).toBe(true);
       expect(completedCoal.requeued).toBe(false);
-      expect(completedCoal.statusAfter).toBe("done");
+      if (completedCoal.updated) {
+        expect(completedCoal.statusAfter).toBe("done");
+      }
     } finally {
       await Promise.all([admin.close(), web.close(), worker.close()]);
       await clone.drop();

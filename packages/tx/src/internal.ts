@@ -1,24 +1,9 @@
 /**
  * `@pgcanon/tx/internal` — Unstable low-level scope-entry, receipt-table, and
- * Graph-target queue plumbing shared with private `@pgcanon/kernel`. Not
+ * queue compilation plumbing shared with private `@pgcanon/kernel`. Not
  * published in `publishConfig.exports` and not covered by semver guarantees.
  */
 
-export type {
-  ClaimGraphQueueOptions,
-  CompleteGraphCoalescingOptions,
-  CompleteGraphCoalescingResult,
-  CompleteGraphQueueOptions,
-  QueueGraphLike,
-  QueueTableLike,
-  QueueTarget,
-} from "./exec-queues.js";
-export {
-  claimGraphQueueBatch,
-  completeGraphCoalescingItem,
-  completeGraphQueueItem,
-  isQueueTableDescriptor,
-} from "./exec-queues.js";
 export type {
   InsertedCommandReceipt,
   KernelReceiptDescriptor,
@@ -29,6 +14,7 @@ export {
   insertCommandReceipt,
   insertCommandReceiptWithCanonicalJson,
   lockAndLookupReceipt,
+  mintUuidV7,
   receiptAdvisoryKey,
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
@@ -38,6 +24,7 @@ export type {
   ReadTraceEvent,
   ScopedTxPlan,
   ScopeEntryResult,
+  SystemAuditTicket,
 } from "./exec-scope.js";
 export {
   applyLocalApplicationName,
@@ -52,3 +39,29 @@ export {
   securityBreachToThrow,
   wrapTraceObserver,
 } from "./exec-scope.js";
+export type { WithScopeBaseOptions } from "./exec-with-scope.js";
+export type {
+  CompiledQueueStatement,
+  DecodedCoalescingCompletion,
+  DecodedStandardCompletion,
+  InternalClaimedEntry,
+} from "./queue-compile.js";
+export {
+  compileClaimQueueBatch,
+  compileCompleteCoalescing,
+  compileCompleteStandard,
+} from "./queue-compile.js";
+export type {
+  QueueStatusBinding,
+  QueueTableSpecBase,
+  ResolvedQueueContract,
+} from "./queue-descriptor.js";
+export {
+  assertDistinctEncodedQueueStatuses,
+  assertNonEmptyQueueStatus,
+  canonicalQueueStatusKey,
+  isQueueTableDescriptor,
+  resolveQueueContract,
+  resolveStatusBinding,
+} from "./queue-descriptor.js";
+export { runInternalQueueStatement } from "./queue-exec.js";

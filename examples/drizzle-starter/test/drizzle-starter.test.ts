@@ -30,6 +30,7 @@ import {
 import {
   type BootstrapPasswords,
   emitBootstrapSql,
+  emitTenantEntrySql,
   type SqlMigrationStep,
   verifyAgainstReference,
   verifyRuntimeContract,
@@ -79,12 +80,18 @@ async function loadStarterMigrations(options?: {
     },
     {
       name: "0002_kernel_system_tables.sql",
-      sql: emitBootstrapSql({
-        tenantsTable: "public.tenants",
-        includeSystemTables: true,
-        createRoles: false,
-        pinRoleSettings: false,
-      }),
+      sql: [
+        emitBootstrapSql({
+          tenantsTable: "public.tenants",
+          includeSystemTables: true,
+          createRoles: false,
+          pinRoleSettings: false,
+        }),
+        emitTenantEntrySql({
+          tenantsTable: "public.tenants",
+          membersTable: "public.tenant_members",
+        }),
+      ].join("\n"),
       runAs: "admin",
     },
   ];
@@ -276,7 +283,13 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(runtimeReport.diagnostics).toEqual([]);
     expect(runtimeReport.ok).toBe(true);
 
-    // Live DB invariant probes: last owner cannot be demoted/deleted; wallet_events is append-only.
+    // Live DB invariant probes: last owner cannot be demoted/deleted; ownerless tenant cannot commit; wallet_events is append-only.
+    await expect(
+      h.migrator.query(
+        "INSERT INTO public.tenants (id, name) VALUES ('01950000-0000-7000-8000-000000000099'::uuid, 'Orphan')",
+      ),
+    ).rejects.toMatchObject({ code: "23514", constraint: "tenants_owner_count_positive" });
+
     await expect(
       h.migrator.query(
         "DELETE FROM public.tenant_members WHERE tenant_id = $1::uuid AND user_id = $2::uuid",
@@ -659,6 +672,48 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(processed).toHaveLength(1);
     expect(processed[0]?.updated).toBe(true);
     expect(processed[0]?.deliveredAt).toMatch(CANONICAL_INSTANT_RE);
+
+    // Astra A14 + A7: uppercase UUID transfer canonicalizes cleanly and terminal attempts >= 3 transitions to "failed"!
+    const upperXfer = await transferBetweenWallets(h.web, asTenant(TENANT_A, USER_OWNER_A), {
+      fromWalletId: WALLET_A1.toUpperCase(),
+      toWalletId: WALLET_A2.toUpperCase(),
+      amountMinor: 5n,
+      reason: "upper-uuid-test",
+    });
+    expect(upperXfer.status).toBe("applied");
+    if (upperXfer.status === "applied") {
+      expect(upperXfer.value.fromBalanceMinor).toBe(BIG_BALANCE - 15n);
+      expect(upperXfer.value.toBalanceMinor).toBe(515n);
+    }
+
+    // Repeated retry up to attempt 3 transitions to terminal "failed" instead of stranding in "pending"!
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const batch = await processOutboxBatch(
+        h.worker,
+        "webhook-dispatcher",
+        10,
+        async () => "retry",
+      );
+      expect(batch).toHaveLength(1);
+      expect(batch[0]?.outcome).toBe("retry");
+      await h.migrator.query(
+        "UPDATE public.webhook_outbox SET available_at = pg_catalog.now() - interval '1 second' WHERE status = 'pending'",
+      );
+    }
+    const terminalBatch = await processOutboxBatch(
+      h.worker,
+      "webhook-dispatcher",
+      10,
+      async () => "retry",
+    );
+    expect(terminalBatch).toHaveLength(1);
+    expect(terminalBatch[0]?.outcome).toBe("failed");
+    expect(terminalBatch[0]?.updated).toBe(true);
+    const failedRow = await h.migrator.query<{ readonly status: string }>(
+      "SELECT status FROM public.webhook_outbox WHERE id = $1::uuid",
+      [terminalBatch[0]?.id],
+    );
+    expect(failedRow.rows[0]?.status).toBe("failed");
   });
 
   it("parses Drizzle boolean, serial, integer, bigint, jsonb, timestamptz, and db.execute natively on both borrowed and owned pools", async () => {

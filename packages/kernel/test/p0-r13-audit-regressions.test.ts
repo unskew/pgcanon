@@ -595,7 +595,9 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         expectedLeaseEpoch: claimRev9.items[0]?.row.lease_epoch ?? 0n,
       });
       expect(done9.updated).toBe(true);
-      expect(done9.statusAfter).toBe("done");
+      if (done9.updated) {
+        expect(done9.statusAfter).toBe("done");
+      }
 
       // --- Astra L3: waitUntilBlockedBy clears observer deadline timer immediately on mid-flight early settlement ---
       const activeTimers = new Set<ReturnType<typeof setTimeout>>();

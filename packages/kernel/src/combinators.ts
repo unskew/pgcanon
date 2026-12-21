@@ -7,7 +7,7 @@
 import type { AnyScope, PgInstant } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
 import type { ValidationIssue } from "@pgcanon/core/internal";
-import { mintUuidV7 } from "@pgcanon/tx";
+import { mintUuidV7 } from "@pgcanon/tx/internal";
 import type { AnyExprNode, ColumnExprNode, ExprNode } from "./ast.js";
 import { expr } from "./expr.js";
 import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";

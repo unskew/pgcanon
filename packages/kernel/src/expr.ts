@@ -595,7 +595,7 @@ function sumAgg(
   any
 > {
   const codec =
-    options !== undefined ? assertValidCodec(options.codec, "expr.sum") : codecs.sumNumeric;
+    options !== undefined ? assertValidCodec(options.codec, "expr.sum") : codecs.numeric;
   return {
     kind: "agg",
     fn: "sum",

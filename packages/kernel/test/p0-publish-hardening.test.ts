@@ -435,12 +435,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
   });
 
   it("H7 & H8: coalescing lease_epoch fence, unfenced/retryDelay validation, and same-table lock coalescing + total orderBy", async () => {
-    // Queue without attempts or lease_epoch must reject unfenced completion unless unsafeAllowUnfenced: true.
-    const minimalQueue = defineQueue({
-      table: "bare_jobs",
-      primaryKey: ["id"],
-      columns: { id: codecs.uuid, status: codecs.text },
-    });
+    // Queue without attempts or lease_epoch must reject upfront in defineQueue unless unsafeAllowUnfenced: true (Wave 2 A3).
     const unusedDriver: PgDriver = {
       async connect() {
         throw new Error("should not connect");
@@ -451,11 +446,11 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       async close() {},
     };
     await expectInvariantCode(
-      () =>
-        completeQueueItem(unusedDriver, minimalQueue, {
-          scope: asWorker("w"),
-          key: { id: USER_1 },
-          outcome: "delivered",
+      async () =>
+        defineQueue({
+          table: "bare_jobs",
+          primaryKey: ["id"],
+          columns: { id: codecs.uuid, status: codecs.text },
         }),
       "PGCANON_MISSING_LEASE_FENCE",
     );

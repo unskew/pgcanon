@@ -6,18 +6,18 @@
  */
 
 import type {
-  AggregateFootprintInvariant,
-  CounterAnchorInvariant,
   PgCodec,
   PolicyCommand,
   ReceiptStoreSpec,
   RoleName,
   ScopeKind,
   SetInvariant,
-  StateMachineInvariant,
 } from "@pgcanon/core";
 import type {
+  AggregateFootprintInvariant,
+  KernelCounterAnchorInvariant as CounterAnchorInvariant,
   GraphInvariant,
+  KernelStateMachineInvariant as StateMachineInvariant,
   TableLifecycle,
   KernelTableScope as TableScope,
 } from "@pgcanon/core/internal";

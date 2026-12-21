@@ -291,7 +291,12 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const q = defineQueue({
       table: "jobs",
       primaryKey: ["id"],
-      columns: { id: codecs.uuid, status: codecs.text, available_at: codecs.timestamptz },
+      columns: {
+        id: codecs.uuid,
+        status: codecs.text,
+        available_at: codecs.timestamptz,
+        attempts: codecs.integer,
+      },
     });
     await expectInvariant(
       () =>

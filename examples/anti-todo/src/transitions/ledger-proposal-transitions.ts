@@ -48,7 +48,7 @@ import type {
   SealedExportBatchValue,
 } from "../port.js";
 
-const statusCodec = codecs.textEnum("draft", "sent", "approved");
+const statusCodec = codecs.textEnum(["draft", "sent", "approved"]);
 
 const supersededCreditParamsSchema: StandardSchemaV1<{
   readonly proposalId: string;

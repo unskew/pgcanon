@@ -45,7 +45,6 @@ export const billingOverlay = defineOverlay({
           "delivered_at",
           "updated_at",
         ],
-        pruneFunction: "app.prune_webhook_outbox",
       },
     },
   },
@@ -59,9 +58,6 @@ export const billingOverlay = defineOverlay({
       ownerRole: "invariant_owner",
       triggerName: "tenant_members_sync_owner_count",
       constraintName: "tenants_owner_count_positive",
-      readPredicateSql: "owner_count >= 1",
-      recomputeSql:
-        "SELECT count(*)::integer FROM public.tenant_members tm WHERE tm.tenant_id = t.id AND tm.role = 'owner'",
     },
   ],
   lockOrder: [

@@ -236,8 +236,6 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
               ownerRole: "invariant_owner",
               constraintName: "totals_count_nonneg",
               triggerName: "trg_billing_event_count",
-              readPredicateSql: "event_count >= 0",
-              recomputeSql: "SELECT 0",
             },
           ],
         }),
@@ -266,8 +264,6 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
           ownerRole: "invariant_owner",
           constraintName: "totals_count_nonneg",
           triggerName: "trg_billing_event_count",
-          readPredicateSql: "event_count >= 0",
-          recomputeSql: "SELECT 0",
         },
       ],
     });
@@ -329,8 +325,6 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
               ownerRole: "invariant_owner",
               constraintName: "totals_count_nonneg",
               triggerName: "trg_billing_event_count",
-              readPredicateSql: "event_count >= 0",
-              recomputeSql: "SELECT 0",
             },
           ],
         }),
@@ -419,7 +413,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
     // queueFromOverlay resolves unqualified queue strictly against defaultSchema ("billing") + normalizes legacy "appendOnly"
     const derivedQueue = queueFromOverlay(billingOverlay, "jobs", {
       primaryKey: ["id"],
-      columns: { id: codecs.uuid, status: codecs.text },
+      columns: { id: codecs.uuid, status: codecs.text, attempts: codecs.integer },
     });
     expect(derivedQueue.schema).toBe("billing");
     expect(derivedQueue.name).toBe("jobs");
@@ -667,9 +661,9 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
 
       expect(res.status).toBe("commit_unknown");
       if (res.status === "commit_unknown") {
-        expect(isPgCanonInvariantError(res.cause)).toBe(true);
-        if (isPgCanonInvariantError(res.cause)) {
-          expect(res.cause.code).toBe("PGC01");
+        expect(isPgCanonInvariantError(res.error.cause)).toBe(true);
+        if (isPgCanonInvariantError(res.error.cause)) {
+          expect(res.error.cause.code).toBe("PGC01");
         }
       }
       // Both the dropped-COMMIT connection AND the PGC01-breached retry connection MUST be destroyed

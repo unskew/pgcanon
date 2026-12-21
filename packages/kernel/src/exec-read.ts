@@ -33,7 +33,6 @@ import {
   type ValidationIssue,
   validateStandardSchema,
 } from "@pgcanon/core/internal";
-import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
@@ -44,6 +43,7 @@ import {
   prepareScopedTransaction,
   type ReadTraceEvent,
   type ScopeEntryResult,
+  type SystemAuditTicket,
   securityBreachToThrow,
 } from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
@@ -57,8 +57,8 @@ import type {
 } from "./types/projection-types.js";
 
 // Import compatibility re-exports for `packages/kernel/src/index.ts`.
-export type { SystemAuditTicket, TxAccessMode } from "@pgcanon/tx";
-export type { ReadTraceEvent } from "@pgcanon/tx/internal";
+export type { TxAccessMode } from "@pgcanon/tx";
+export type { ReadTraceEvent, SystemAuditTicket } from "@pgcanon/tx/internal";
 export {
   applyLocalApplicationName,
   enterScopeOnConn,

@@ -35,15 +35,8 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  asGuest,
-  asSystem,
-  asWorker,
-  codecs,
-  createPgDriver,
-  executeSqlMigrationStep,
-  outputShape,
-} from "@pgcanon/core";
+import { asGuest, asSystem, asWorker, codecs, createPgDriver, outputShape } from "@pgcanon/core";
+import { executeSqlMigrationStep } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   ensurePgCluster,
@@ -531,7 +524,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
     expect(() => codecs.jsonb.encode({ nul: "a\0b" })).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_JSONB" }),
     );
-    expect(() => codecs.textEnum(loneSurrogate)).toThrowError(
+    expect(() => codecs.textEnum([loneSurrogate])).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_CODEC" }),
     );
     // Valid emoji & multibyte UTF-8 pass cleanly!
@@ -609,9 +602,9 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
       await chmod(pgCtlPath, 0o755);
 
       const prevEnv = process.env["PGCANON_TEST_ADMIN_URL"];
-      const prevBin = process.env["PGCANON_PG18_BIN"];
+      const prevBin = process.env["PGCANON_PG_BIN"];
       delete process.env["PGCANON_TEST_ADMIN_URL"];
-      process.env["PGCANON_PG18_BIN"] = fakeBinDir;
+      process.env["PGCANON_PG_BIN"] = fakeBinDir;
       try {
         await expect(ensurePgCluster()).rejects.toSatisfy((err: unknown) => {
           return (
@@ -625,8 +618,8 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
         });
       } finally {
         if (prevEnv !== undefined) process.env["PGCANON_TEST_ADMIN_URL"] = prevEnv;
-        if (prevBin !== undefined) process.env["PGCANON_PG18_BIN"] = prevBin;
-        else delete process.env["PGCANON_PG18_BIN"];
+        if (prevBin !== undefined) process.env["PGCANON_PG_BIN"] = prevBin;
+        else delete process.env["PGCANON_PG_BIN"];
       }
     } finally {
       await rm(fakeBinDir, { recursive: true, force: true });

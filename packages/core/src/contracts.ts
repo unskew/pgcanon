@@ -214,7 +214,7 @@ const PG_JSONB_COMPAT_TYPES: ReadonlySet<string> = new Set(["jsonb"]);
 /**
  * Complete pure column contract required by `@pgcanon/tx`'s receipt lookup and
  * insert queries (`exec-receipts.ts`), shared identically by `verifyOverlay`,
- * `verifyKernelRuntimeContract`, and `verifyAgainstReference` provenance checks.
+ * `verifyRuntimeContract`, and `verifyAgainstReference` provenance checks.
  */
 export const RECEIPT_TABLE_REQUIRED_COLUMNS: readonly ReceiptColumnContract[] = Object.freeze([
   {
@@ -426,11 +426,56 @@ function validateQualifiedReceiptTable(table: unknown): string {
 }
 
 /**
+ * Canonical `system_access_log` column names required for bootstrap provenance
+ * detection, shared identically across `verifyAgainstReference` and `verifyOverlay`.
+ */
+export const SYSTEM_ACCESS_LOG_REQUIRED_COLUMNS: readonly string[] = Object.freeze([
+  "id",
+  "tenant_id",
+  "actor",
+  "reason",
+  "xid",
+  "entered_at",
+]);
+
+/** Canonical default tracked PostgreSQL roles across bootstrap, introspection, and diffing. */
+export const DEFAULT_TRACKED_ROLES: readonly string[] = Object.freeze([
+  "migrator",
+  "app_web",
+  "app_worker",
+  "invariant_owner",
+  "audit_writer",
+  "retention_owner",
+  "purge_owner",
+  "search_owner",
+]);
+
+/** Canonical default runtime PostgreSQL roles (`LOGIN NOBYPASSRLS`). */
+export const DEFAULT_RUNTIME_ROLES: readonly string[] = Object.freeze(["app_web", "app_worker"]);
+
+/**
+ * Defines an own enumerable data property safely even when `key === "__proto__"`,
+ * avoiding prototype mutation.
+ */
+export function defineOwnDataProp(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
  * Pure shared resolver for `ReceiptStoreSpec` ensuring execution (`withScope`,
  * `createTxRunner`) and verification (`verifyOverlay`) enforce identical
  * default table names, constraint names, and identifier rules (including
  * mixed-case and reserved-keyword schema/table identifiers supported by
- * `emitKernelBootstrapSql({ tableSchema })`).
+ * `emitBootstrapSql({ tableSchema })`).
  */
 export function resolveReceiptStoreSpec(
   declared: ReceiptStoreSpec | undefined,

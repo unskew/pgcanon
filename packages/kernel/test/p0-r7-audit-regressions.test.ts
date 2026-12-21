@@ -59,7 +59,7 @@ import {
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
-import { claimQueueBatch, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
+import { defineQueue, withScope } from "@pgcanon/tx";
 import {
   defineOverlay,
   diffCatalogSnapshots,
@@ -281,7 +281,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       b: codecs.bytea,
       iv: codecs.interval,
       r: codecs.tstzrange,
-      e: codecs.textEnum("open", "closed"),
+      e: codecs.textEnum(["open", "closed"]),
       pe: codecs.pgEnum("public.state", ["open", "closed"]),
     });
     await expectInvariant(
@@ -313,7 +313,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       "PGCANON_INVALID_TSTZRANGE",
     );
     await expectInvariant(
-      () => codecs.textEnum("open", "closed").toWire(["open"] as unknown as "open"),
+      () => codecs.textEnum(["open", "closed"]).toWire(["open"] as unknown as "open"),
       "PGCANON_INVALID_ENUM",
     );
     await expectInvariant(
@@ -417,38 +417,31 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       "PGCANON_INVALID_QUEUE_SPEC",
     );
 
-    const validQueue = defineQueue({
-      table: "public.q",
-      primaryKey: ["id"],
-      columns: {
-        id: codecs.uuid,
-        status: codecs.text,
-        available_at: codecs.timestamptz,
-        attempts: codecs.integer,
-        lease_epoch: codecs.bigint,
-        updated_at: nullableField(codecs.timestamptz),
-      },
-    });
-    const fakeDriver = makeCommitLossDriver(new Error("unused"), false);
+    const validColumns = {
+      id: codecs.uuid,
+      status: codecs.text,
+      available_at: codecs.timestamptz,
+      attempts: codecs.integer,
+      lease_epoch: codecs.bigint,
+      updated_at: nullableField(codecs.timestamptz),
+    };
     await expectInvariant(
       () =>
-        claimQueueBatch(fakeDriver, validQueue, {
-          scope: asTenant(TENANT_A, USER_A),
-          limit: 1,
-          leaseSeconds: 10,
+        defineQueue({
+          table: "public.q",
+          primaryKey: ["id"],
+          columns: validColumns,
           attemptsColumn: "lease_epoch",
         }),
       "PGCANON_INVALID_QUEUE_SPEC",
     );
     await expectInvariant(
       () =>
-        completeQueueItem(fakeDriver, validQueue, {
-          scope: asTenant(TENANT_A, USER_A),
-          key: { id: TENANT_A },
-          outcome: "delivered",
-          expectedLeaseEpoch: 1n,
+        defineQueue({
+          table: "public.q",
+          primaryKey: ["id"],
+          columns: validColumns,
           lastErrorColumn: "updated_at",
-          lastError: "boom",
         }),
       "PGCANON_INVALID_QUEUE_SPEC",
     );

@@ -8,6 +8,7 @@
  * read-retry behavior.
  */
 
+import type { KernelCounterAnchorInvariant } from "@pgcanon/core/internal";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { compareCodeUnits } from "../src/compile-locks.js";
 import { createEffectBuilders } from "../src/compile-write.js";
@@ -18,7 +19,6 @@ import {
   asTenant,
   asUser,
   asWorker,
-  type CounterAnchorInvariant,
   codecs,
   col,
   compileCteStatement,
@@ -1520,11 +1520,11 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
     type CounterTypedGraph = Omit<typeof typedGraph, "spec"> & {
       readonly spec: Omit<(typeof typedGraph)["spec"], "invariants"> & {
         readonly invariants: readonly [
-          CounterAnchorInvariant & {
+          KernelCounterAnchorInvariant & {
             readonly anchorTable: "tenants";
             readonly counterColumn: "owner_count";
           },
-          CounterAnchorInvariant & {
+          KernelCounterAnchorInvariant & {
             readonly anchorTable: "proposals";
             readonly counterColumn: "credited_minor";
           },

@@ -697,7 +697,7 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       const _memo: string | null | undefined = walletLock.rows[0]?.memo;
       void [_bal, _memo];
       // Astra H4: excess keyCodecs omitted from keys must NOT infer absent fields as required numbers!
-      const [excessLock] = await runner.acquireLocks(tx, [
+      const [excessLock] = await tx.acquireLocks([
         {
           kind: "rows",
           table: "wallets",
@@ -712,9 +712,21 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
         const _badExcess: number = excessLock.rows[0].n;
         void _badExcess;
       }
+      // Opus B3 (Wave 2): misspelled table name in tx.acquireLocks fails compile-time check!
+      if (fromId === "bad-table") {
+        await tx.acquireLocks([
+          {
+            kind: "rows",
+            // @ts-expect-error — typo table name must fail compile-time check against overlay!
+            table: "wallts",
+            keys: [{ id: fromId }],
+            keyCodecs: { id: codecs.uuid },
+          },
+        ]);
+      }
       // Astra M-03: conditional returning ({ label } | undefined) distributes across union instead of collapsing to key-only!
       const wantLabel = fromId.length > 0;
-      const [unionReturningLock] = await runner.acquireLocks(tx, [
+      const [unionReturningLock] = await tx.acquireLocks([
         {
           kind: "rows",
           table: "wallets",
@@ -737,7 +749,7 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       }
       // Astra M9: optional lock-key properties must stay optional in default row inference!
       const optKeys: { readonly id: string; readonly shard?: number }[] = [{ id: fromId }];
-      const [optKeyLock] = await runner.acquireLocks(tx, [
+      const [optKeyLock] = await tx.acquireLocks([
         {
           kind: "rows",
           table: "wallets",
@@ -760,7 +772,7 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
     },
   );
   if (res.status === "commit_unknown") {
-    throw res.cause;
+    throw res.error;
   }
   const workerScope = asWorker("outbox-worker");
   const sysScope = asSystem("audit-job", tenantId, "reconcile");
@@ -800,12 +812,30 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
   for (const { row, claim } of batch.items) {
     const _delivered: string | null = row.delivered_at;
     void _delivered;
-    await runner.completeQueueItem(q2, {
+    const completed = await runner.completeQueueItem(q2, {
       scope: workerScope,
       claim,
       outcome: "delivered",
     });
+    if (completed.updated) {
+      const _after: string = completed.statusAfter;
+      void _after;
+    } else {
+      // @ts-expect-error — statusAfter does not exist when updated === false!
+      const _badAfter: string = completed.statusAfter;
+      void _badAfter;
+    }
+    // Opus C1 (Wave 2): atomic in-tx queue completion compiles cleanly!
+    await runner.withScope(workerScope, { operation: "unpacked.atomic_complete" }, async (tx) => {
+      return completeQueueItem(tx, q2, { claim, outcome: "delivered" });
+    });
     if (false) {
+      // @ts-expect-error — retry outcome requires retryDelaySeconds!
+      await runner.completeQueueItem(q2, {
+        scope: workerScope,
+        claim,
+        outcome: "retry",
+      });
       // @ts-expect-error — wrong primary key field must fail compile-time check!
       await runner.completeQueueItem(q2, {
         scope: workerScope,

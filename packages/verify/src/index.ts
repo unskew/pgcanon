@@ -5,7 +5,6 @@
  */
 
 export type {
-  AggregateFootprintInvariant,
   AnyPgCodec,
   CounterAnchorInvariant,
   FromPgPoolOptions,
@@ -55,14 +54,8 @@ export type {
   BootstrapOptions,
   BootstrapPasswords,
   TenantEntrySqlOptions,
-  VerifyRuntimeContractOptions,
-  VerifyRuntimeContractReport,
 } from "./bootstrap-sql.js";
-export {
-  emitBootstrapSql,
-  emitTenantEntrySql,
-  verifyRuntimeContract,
-} from "./bootstrap-sql.js";
+export { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
 export { diffCatalogSnapshots } from "./catalog-diff.js";
 export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
@@ -95,11 +88,16 @@ export type {
   TablePrivilegeFlags,
   TriggerEvent,
 } from "./catalog-types.js";
+export type { VerifyOverlayOptions } from "./overlay.js";
 export { verifyOverlay } from "./overlay.js";
 export type { OverlayPolicyStubsOptions } from "./overlay-stubs.js";
 export { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 export type {
-  ReferenceMigrationStep,
+  VerifyRuntimeContractOptions,
+  VerifyRuntimeContractReport,
+} from "./runtime-contract.js";
+export { verifyRuntimeContract } from "./runtime-contract.js";
+export type {
   ReferenceSource,
   VerifyAgainstReferenceOptions,
   VerifyAgainstReferenceReport,

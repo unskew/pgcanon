@@ -374,6 +374,9 @@ export async function withTwoConnections<T>(
   let c2Destroy = false;
   const trackedPending = new Set<Promise<unknown>>();
   let hadError = false;
+  let teardownTimedOut = false;
+  let ownershipEnded = false;
+  let result!: T;
 
   const track = <TResult>(promise: Promise<TResult>): Promise<TResult> => {
     trackedPending.add(promise);
@@ -386,37 +389,50 @@ export async function withTwoConnections<T>(
 
   try {
     c2 = await connectBounded(driver, acquireTimeoutMs);
-    const [pid1, pid2] = await Promise.all([getBackendPid(c1), getBackendPid(c2)]);
-    return await fn({ c1, c2, pid1, pid2, track });
+    const [pid1Res, pid2Res] = await Promise.allSettled([getBackendPid(c1), getBackendPid(c2)]);
+    if (pid1Res.status === "rejected") {
+      throw pid1Res.reason;
+    }
+    if (pid2Res.status === "rejected") {
+      throw pid2Res.reason;
+    }
+    result = await fn({ c1, c2, pid1: pid1Res.value, pid2: pid2Res.value, track });
   } catch (err) {
     hadError = true;
     throw err;
   } finally {
     const runBoundedCleanup = async (): Promise<void> => {
+      if (ownershipEnded) {
+        return;
+      }
       if (trackedPending.size > 0) {
         c1Destroy = true;
         c2Destroy = true;
         const rollbacks: Promise<unknown>[] = [];
         const s1 = c1.txStatus?.();
-        if (s1 === "T" || s1 === "E") {
+        if (!ownershipEnded && (s1 === "T" || s1 === "E")) {
           rollbacks.push(c1.query("ROLLBACK").catch(() => {}));
         }
         const s2 = c2?.txStatus?.();
-        if (c2 !== undefined && (s2 === "T" || s2 === "E")) {
+        if (!ownershipEnded && c2 !== undefined && (s2 === "T" || s2 === "E")) {
           rollbacks.push(c2.query("ROLLBACK").catch(() => {}));
         }
-        await Promise.all(rollbacks);
-        await Promise.allSettled([...trackedPending]);
+        await Promise.allSettled(rollbacks);
+        if (!ownershipEnded) {
+          await Promise.allSettled([...trackedPending]);
+        }
         return;
       }
 
       const cleanupConn = async (conn: PgLeasedConnection): Promise<boolean> => {
+        if (ownershipEnded) return true;
         const status = conn.txStatus?.();
         if (status === "I" && !hadError) {
           return false;
         }
         if (status === "T" || status === "E") {
           try {
+            if (ownershipEnded) return true;
             await conn.query("ROLLBACK");
             return conn.txStatus?.() !== "I";
           } catch {
@@ -425,6 +441,7 @@ export async function withTwoConnections<T>(
         }
         if (hadError && status === undefined) {
           try {
+            if (ownershipEnded) return true;
             await conn.query("ROLLBACK");
             return true;
           } catch {
@@ -434,9 +451,15 @@ export async function withTwoConnections<T>(
         return status !== "I";
       };
 
-      c1Destroy = await cleanupConn(c1);
-      if (c2 !== undefined) {
-        c2Destroy = await cleanupConn(c2);
+      // Clean up both connections concurrently so a hung connection never starves the other.
+      const cleanups = [
+        cleanupConn(c1),
+        c2 !== undefined ? cleanupConn(c2) : Promise.resolve(false),
+      ] as const;
+      const [d1, d2] = await Promise.all(cleanups);
+      if (!ownershipEnded) {
+        c1Destroy = d1;
+        c2Destroy = d2;
       }
     };
 
@@ -455,6 +478,7 @@ export async function withTwoConnections<T>(
         }),
       ]);
       if (outcome === CLEANUP_TIMEOUT) {
+        teardownTimedOut = true;
         c1Destroy = true;
         c2Destroy = true;
       }
@@ -462,6 +486,7 @@ export async function withTwoConnections<T>(
       if (teardownTimer !== undefined) {
         clearTimeout(teardownTimer);
       }
+      ownershipEnded = true;
     }
 
     if (c2 !== undefined) {
@@ -469,4 +494,15 @@ export async function withTwoConnections<T>(
     }
     safeReleaseConnection(c1, c1Destroy);
   }
+  if (teardownTimedOut && !hadError) {
+    throw new PgCanonInvariantError(
+      "PGCANON_CONCURRENCY_TEARDOWN_TIMEOUT",
+      `withTwoConnections teardown exceeded ${teardownTimeoutMs}ms deadline (connections were forcibly destroyed)`,
+      {
+        remediation:
+          "Ensure both connections commit or roll back open transactions (or settle tracked racing promises) before returning from withTwoConnections, or increase teardownTimeoutMs.",
+      },
+    );
+  }
+  return result;
 }

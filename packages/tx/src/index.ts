@@ -9,17 +9,18 @@
 
 export type {
   ActorScope,
-  AggregateFootprintInvariant,
   AnyOutputFieldSpec,
   AnyPgCodec,
   AnyScope,
   CodecObjectShape,
   CounterAnchorInvariant,
+  EffectiveScope,
   FromPgPoolOptions,
   GuestScope,
   IdempotencyDescriptor,
   InsufficientPrivilegeKind,
   InviteScope,
+  KeyedScope,
   LockStrength,
   OutputFieldSpec,
   OutputShapeField,
@@ -96,42 +97,11 @@ export {
   shape,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-export type {
-  ClaimedQueueItem,
-  ClaimedQueueRowOf,
-  ClaimQueueBatchOptions,
-  CompleteCoalescingQueueCommonOptions,
-  CompleteCoalescingQueueOptions,
-  CompleteCoalescingResult,
-  CompleteQueueItemOptions,
-  CompleteQueueItemResult,
-  CompleteQueueResult,
-  CompleteStandardQueueCommonOptions,
-  CompleteStandardQueueOptions,
-  QueueClaim,
-  QueueColumnDef,
-  QueueDescriptorLifecycle,
-  QueueFromOverlaySpec,
-  QueueKeyOf,
-  QueueMode,
-  QueueStatusConfig,
-  QueueTableDescriptor,
-  QueueTableSpec,
-  QueueTableSpecBase,
-} from "./exec-queues.js";
-export {
-  claimQueueBatch,
-  completeQueueItem,
-  defineQueue,
-  queueFromOverlay,
-} from "./exec-queues.js";
-export { mintUuidV7 } from "./exec-receipts.js";
-export type { SystemAuditTicket, TraceEvent, TxAccessMode } from "./exec-scope.js";
+export type { TraceEvent, TxAccessMode } from "./exec-scope.js";
 export type {
   ScopedTxContext,
   ScopedTxQueryContext,
   ScopeOutputCodec,
-  WithScopeBaseOptions,
   WithScopeFailure,
   WithScopeKeyedOptions,
   WithScopeOptions,
@@ -149,9 +119,41 @@ export type {
   OverlayLockRequest,
   OverlayLockStrength,
   OverlayRowLockRequest,
+  OverlayTableNameOf,
   PlannedOverlayLock,
   ValidatedOverlayLockRequests,
 } from "./overlay-locks.js";
 export { acquireLocks, compileOverlayLock, planOverlayLockOrder } from "./overlay-locks.js";
+export type {
+  ClaimQueueBatchOptions,
+  CompleteCoalescingQueueInTxOptions,
+  CompleteCoalescingQueueOptions,
+  CompleteCoalescingResult,
+  CompleteQueueItemInTxOptions,
+  CompleteQueueItemOptions,
+  CompleteQueueItemResult,
+  CompleteQueueResult,
+  CompleteStandardQueueInTxOptions,
+  CompleteStandardQueueOptions,
+  QueueCompletionOutcome,
+  QueueEnvelopeOptions,
+} from "./queue-compile.js";
+export type {
+  ClaimedQueueItem,
+  ClaimedQueueRowOf,
+  QueueClaim,
+  QueueClaimIdentity,
+  QueueColumnDef,
+  QueueDescriptorLifecycle,
+  QueueFenceKind,
+  QueueFromOverlaySpec,
+  QueueKeyOf,
+  QueueMode,
+  QueueStatusConfig,
+  QueueTableDescriptor,
+  QueueTableSpec,
+} from "./queue-descriptor.js";
+export { defineQueue, queueFromOverlay } from "./queue-descriptor.js";
+export { claimQueueBatch, completeQueueItem } from "./queue-exec.js";
 export type { TxRunner, TxRunnerDefaults } from "./tx-runner.js";
 export { createTxRunner } from "./tx-runner.js";

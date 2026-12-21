@@ -41,7 +41,6 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
-  executeSqlMigrationStep,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   outputShape,
@@ -51,7 +50,11 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { planMigrationStatements, requiresNonTransactionalExecution } from "@pgcanon/core/internal";
+import {
+  executeSqlMigrationStep,
+  planMigrationStatements,
+  requiresNonTransactionalExecution,
+} from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -595,7 +598,8 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(res.status).toBe("commit_unknown");
       if (res.status === "commit_unknown") {
-        expect(isPgCanonInvariantError(res.cause)).toBe(true);
+        expect(isPgCanonCommitUnknownError(res.error)).toBe(true);
+        expect(isPgCanonInvariantError(res.error.cause)).toBe(true);
       }
 
       const q = defineQueue({

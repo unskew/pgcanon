@@ -939,8 +939,6 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
             ownerRole: "invariant_owner",
             triggerName: "",
             constraintName: "chk",
-            readPredicateSql: "cnt >= 0",
-            recomputeSql: "SELECT 0",
           },
         ],
       }),
@@ -1057,7 +1055,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
     // L2: Ephemeral cluster startup error recommends PGCANON_TEST_ADMIN_URL (never PGCANON_PG18_URL)
     const fakeBinDir = await mkdtemp(join(tmpdir(), "pgcanon-r12-fakebin-"));
-    const prevBin = process.env["PGCANON_PG18_BIN"];
+    const prevBin = process.env["PGCANON_PG_BIN"];
     const prevAdmin = process.env["PGCANON_TEST_ADMIN_URL"];
     try {
       const fakeInitdb = join(fakeBinDir, "initdb");
@@ -1072,7 +1070,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
       );
       await chmod(fakeInitdb, 0o755);
       await chmod(fakePgCtl, 0o755);
-      process.env["PGCANON_PG18_BIN"] = fakeBinDir;
+      process.env["PGCANON_PG_BIN"] = fakeBinDir;
       delete process.env["PGCANON_TEST_ADMIN_URL"];
 
       await expect(ensurePgCluster()).rejects.toSatisfy((err: unknown) => {
@@ -1081,8 +1079,8 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         return rem.includes("PGCANON_TEST_ADMIN_URL") && !rem.includes("PGCANON_PG18_URL");
       });
     } finally {
-      if (prevBin === undefined) delete process.env["PGCANON_PG18_BIN"];
-      else process.env["PGCANON_PG18_BIN"] = prevBin;
+      if (prevBin === undefined) delete process.env["PGCANON_PG_BIN"];
+      else process.env["PGCANON_PG_BIN"] = prevBin;
       if (prevAdmin === undefined) delete process.env["PGCANON_TEST_ADMIN_URL"];
       else process.env["PGCANON_TEST_ADMIN_URL"] = prevAdmin;
       await rm(fakeBinDir, { recursive: true, force: true }).catch(() => {});

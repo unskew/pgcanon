@@ -215,10 +215,10 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(h1Missing.status).toBe("commit_unknown");
       if (h1Missing.status === "commit_unknown") {
-        expect(h1Missing.cause).toBeInstanceOf(PgCanonInvariantError);
-        expect((h1Missing.cause as PgCanonInvariantError).code).toBe(
-          "PGCANON_UNEXPECTED_COMMIT_TAG",
-        );
+        expect(h1Missing.error).toBeInstanceOf(PgCanonInvariantError);
+        expect(h1Missing.error.code).toBe("PGCANON_COMMIT_UNKNOWN");
+        expect(h1Missing.error.commandTag).toBeUndefined();
+        expect(h1Missing.error.message).toContain("missing or inconclusive command tag");
       }
       expect(missingTagDestroyed).toBe(true);
       // Confirm the write DID commit in PostgreSQL (which is why CommitUnknown was mandatory!)
@@ -685,64 +685,55 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       ).toBe(true);
       expect(tracedSql.some((s) => s.includes("CROSS JOIN LATERAL"))).toBe(false);
 
-      // --- Astra M5: Colliding queue lifecycle statuses fail closed; valid retry never stamps delivered_at ---
+      // --- Astra M5 / Wave 2 A3: Colliding queue lifecycle statuses fail closed upfront in defineQueue; valid retry never stamps delivered_at ---
+      const outboxColumns = {
+        id: codecs.integer,
+        status: codecs.text,
+        available_at: codecs.timestamptz,
+        attempts: codecs.integer,
+        delivered_at: codecs.timestamptz,
+        updated_at: codecs.timestamptz,
+      };
       const outboxQueue = defineQueue({
         table: "global_outbox",
         primaryKey: ["id"],
-        columns: {
-          id: codecs.integer,
-          status: codecs.text,
-          available_at: codecs.timestamptz,
-          attempts: codecs.integer,
-          delivered_at: codecs.timestamptz,
-          updated_at: codecs.timestamptz,
-        },
+        columns: outboxColumns,
       });
-      await expect(
-        claimQueueBatch(worker, outboxQueue, {
-          scope: asSystem("test-worker", TENANT_ID, "r15-m5-claim-collide"),
-          limit: 1,
-          leaseSeconds: 30,
-          pendingStatus: "active",
-          processingStatus: "active",
+      expect(() =>
+        defineQueue({
+          table: "global_outbox",
+          primaryKey: ["id"],
+          columns: outboxColumns,
+          statuses: { pending: "active", processing: "active" },
         }),
-      ).rejects.toMatchObject({ code: "PGCANON_INVALID_QUEUE_OPTIONS" });
+      ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
 
-      await expect(
-        completeQueueItem(worker, outboxQueue, {
-          scope: asSystem("test-worker", TENANT_ID, "r15-m5-complete-collide"),
-          key: { id: 1 },
-          outcome: "retry",
-          doneStatus: "queued",
-          pendingStatus: "queued",
-          expectedAttempts: 1,
+      expect(() =>
+        defineQueue({
+          table: "global_outbox",
+          primaryKey: ["id"],
+          columns: outboxColumns,
+          statuses: { done: "queued", pending: "queued" },
         }),
-      ).rejects.toMatchObject({ code: "PGCANON_INVALID_QUEUE_OPTIONS" });
+      ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
 
-      const coalQueue = defineQueue({
-        table: "coal_dummy",
-        primaryKey: ["id"],
-        mode: "coalescing",
-        revColumn: "rev",
-        columns: {
-          id: codecs.integer,
-          status: codecs.text,
-          available_at: codecs.timestamptz,
-          attempts: codecs.integer,
-          lease_epoch: codecs.bigint,
-          rev: codecs.bigint,
-        },
-      });
-      await expect(
-        completeQueueItem(worker, coalQueue, {
-          scope: asSystem("test-worker", TENANT_ID, "r15-m5-coal-collide"),
-          key: { id: 1 },
-          claimedRev: 1n,
-          expectedLeaseEpoch: 1n,
-          doneStatus: "pending",
-          pendingStatus: "pending",
+      expect(() =>
+        defineQueue({
+          table: "coal_dummy",
+          primaryKey: ["id"],
+          mode: "coalescing",
+          revColumn: "rev",
+          columns: {
+            id: codecs.integer,
+            status: codecs.text,
+            available_at: codecs.timestamptz,
+            attempts: codecs.integer,
+            lease_epoch: codecs.bigint,
+            rev: codecs.bigint,
+          },
+          statuses: { done: "pending", pending: "pending" },
         }),
-      ).rejects.toMatchObject({ code: "PGCANON_INVALID_QUEUE_OPTIONS" });
+      ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
 
       // Valid retry leaves delivered_at NULL so the item is claimable again immediately (delay 0)
       const claimed = await claimQueueBatch(worker, outboxQueue, {

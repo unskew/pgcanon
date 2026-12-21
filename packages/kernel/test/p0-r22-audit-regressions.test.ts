@@ -36,12 +36,11 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
-  executeSqlMigrationStep,
   isPgCanonInvariantError,
   outputShape,
   type PgDatabaseError,
 } from "@pgcanon/core";
-import { planMigrationStatements } from "@pgcanon/core/internal";
+import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

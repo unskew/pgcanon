@@ -1818,6 +1818,7 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
       expectedAttempts: attempts,
     });
     expect(retried.updated).toBe(true);
+    if (!retried.updated) expect.unreachable("expected retried.updated === true");
     expect(retried.statusAfter).toBe("pending");
     expect(retried.deliveredAt).toBeNull();
     expect(retried.updatedAt).toBeDefined();
@@ -1867,6 +1868,7 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
       expectedAttempts: attempts2,
     });
     expect(done.updated).toBe(true);
+    if (!done.updated) expect.unreachable("expected done.updated === true");
     expect(done.statusAfter).toBe("delivered");
     expect(done.deliveredAt).toBeDefined();
     expect(done.updatedAt).toBeDefined();
@@ -2031,7 +2033,9 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
       unsafeAllowUnfenced: true,
     });
     expect(unfenced.updated).toBe(true);
-    expect(unfenced.statusAfter).toBe("failed");
+    if (unfenced.updated) {
+      expect(unfenced.statusAfter).toBe("failed");
+    }
   });
 
   it("matches null vs empty-string join keys identically across lateral and batched on PG 18.7", async () => {

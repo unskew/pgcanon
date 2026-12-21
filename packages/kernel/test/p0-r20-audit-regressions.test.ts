@@ -43,7 +43,6 @@ import {
   asWorker,
   codecs,
   createPgDriver,
-  executeSqlMigrationStep,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   outputShape,
@@ -52,6 +51,7 @@ import {
   type PgQueryResult,
   shape,
 } from "@pgcanon/core";
+import { executeSqlMigrationStep } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

@@ -31,12 +31,15 @@ import {
   asSystem,
   codecs,
   createPgDriver,
-  executeSqlMigrationStep,
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { formatPgGucSetValue, validateReceiptTableColumns } from "@pgcanon/core/internal";
+import {
+  executeSqlMigrationStep,
+  formatPgGucSetValue,
+  validateReceiptTableColumns,
+} from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

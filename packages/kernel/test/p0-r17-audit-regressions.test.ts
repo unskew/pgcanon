@@ -35,15 +35,8 @@
  *   `SET`/`RESET` remediation SQL.
  */
 
-import {
-  asGuest,
-  asWorker,
-  codecs,
-  createPgDriver,
-  executeSqlMigrationStep,
-  outputShape,
-} from "@pgcanon/core";
-import { isValidQueueLeaseTimestampPgType } from "@pgcanon/core/internal";
+import { asGuest, asWorker, codecs, createPgDriver, outputShape } from "@pgcanon/core";
+import { executeSqlMigrationStep, isValidQueueLeaseTimestampPgType } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -673,7 +666,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
       id: codecs.uuid,
       n: codecs.bigint,
       x: codecs.xid8,
-      total: codecs.sumNumeric,
+      total: codecs.numeric,
     });
     expect(() => shape.toWire({ id: "not-a-uuid", n: 1n, x: "1", total: "1" })).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_UUID" }),

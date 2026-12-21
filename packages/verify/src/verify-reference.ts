@@ -4,6 +4,12 @@
  * reference database freshly created from ordered SQL migrations and always
  * dropped with `WITH (FORCE)` in `finally`. Zero imports from `@pgcanon/pgtest`
  * or `@pgcanon/kernel`.
+ *
+ * Runs live catalog introspection and live `verifyRuntimeContract` inside ONE
+ * `REPEATABLE READ READ ONLY` transaction so both checks observe the same
+ * MVCC snapshot, uses `Promise.allSettled` for concurrent branch cleanup, and
+ * only exempts bootstrap system tables in `verifyOverlay` when
+ * `verifyRuntimeContract` verified that exact schema.
  */
 
 import { randomUUID } from "node:crypto";
@@ -11,7 +17,6 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   createPgDriver,
-  executeSqlMigrationStep,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
@@ -23,21 +28,35 @@ import {
 } from "@pgcanon/core";
 import {
   BOOTSTRAP_SECRET_TABLES,
+  executeSqlMigrationStep,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
 } from "@pgcanon/core/internal";
-import { type VerifyRuntimeContractOptions, verifyRuntimeContract } from "./bootstrap-sql.js";
 import {
   type CatalogDiffOptions,
   type CatalogDiffReport,
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
-import { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
+import {
+  assertPg18Server,
+  FALLBACK_RUNTIME_ROLES,
+  FALLBACK_TRACKED_ROLES,
+  introspectCatalogRaw,
+  runIntrospectionOnConn,
+  withCatalogSession,
+} from "./catalog-introspect-raw.js";
+import { collectDescendantRelations } from "./catalog-relations.js";
 import { assertVerifyMode, type CatalogSnapshot } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
-
-/** Alias of `@pgcanon/core`'s `SqlMigrationStep` for ordered reference migrations. */
-export type ReferenceMigrationStep = SqlMigrationStep;
+import {
+  type VerifyRuntimeContractOptions,
+  type VerifyRuntimeContractReport,
+  verifyRuntimeContractOnConn,
+} from "./runtime-contract.js";
+import {
+  type ResolvedBootstrapSystemTables,
+  resolveBootstrapSystemTables,
+} from "./system-tables.js";
 
 export type ReferenceSource =
   | { readonly kind: "driver"; readonly driver: PgDriver | PgConnection }
@@ -106,6 +125,26 @@ function buildDbUrl(
 }
 
 /**
+ * Runs two concurrent async branches with `Promise.allSettled` so if one fails,
+ * the sibling branch ALWAYS finishes its transaction `ROLLBACK`/cleanup before
+ * rethrowing the primary error (preventing leaked open read-only transactions
+ * on borrowed `PgConnection` handles).
+ */
+async function runConcurrentPair<A, B>(
+  first: () => Promise<A>,
+  second: () => Promise<B>,
+): Promise<readonly [A, B]> {
+  const [r1, r2] = await Promise.allSettled([first(), second()]);
+  if (r1.status === "rejected") {
+    throw r1.reason;
+  }
+  if (r2.status === "rejected") {
+    throw r2.reason;
+  }
+  return [r1.value, r2.value];
+}
+
+/**
  * Loads all top-level `*.sql` files inside `dirPath`, ordered lexicographically.
  * Fails closed on migration-tool layouts that cannot be replayed safely by flat
  * lexicographic order (`*.down.sql`, Flyway `V<n>__`, Prisma nested `migration.sql`,
@@ -113,7 +152,7 @@ function buildDbUrl(
  */
 export async function loadSqlMigrationsFromDir(
   dirPath: string,
-): Promise<readonly ReferenceMigrationStep[]> {
+): Promise<readonly SqlMigrationStep[]> {
   const entries = await readdir(dirPath, { withFileTypes: true });
   const sqlFiles: string[] = [];
 
@@ -151,7 +190,6 @@ export async function loadSqlMigrationsFromDir(
       );
     }
 
-    // Detect Prisma-style nested `<migration>/migration.sql` directories (fail closed if unreadable).
     if (isDir) {
       let subEntries: string[];
       try {
@@ -329,10 +367,6 @@ async function readClusterIdentity(
 type ClusterComparison = "same" | "distinct" | "unknown";
 
 function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): ClusterComparison {
-  // Only two successfully obtained, unequal pg_control_system() system identifiers
-  // prove distinct clusters. Endpoint comparisons can only positively identify the
-  // same cluster (e.g. matching loopback/port) and MUST fail closed as "unknown"
-  // when endpoints differ (e.g. Unix socket vs 127.0.0.1 or dual-homed/proxy IPs).
   if (live.systemIdentifier !== undefined && admin.systemIdentifier !== undefined) {
     return live.systemIdentifier === admin.systemIdentifier ? "same" : "distinct";
   }
@@ -530,65 +564,6 @@ async function withEphemeralReferenceDb<T>(
   return { value: result, clusterWarning };
 }
 
-const KERNEL_RECEIPT_REQUIRED_COLS = [
-  "id",
-  "tenant_id",
-  "scope_kind",
-  "principal_key",
-  "transition_name",
-  "idempotency_key",
-  "command_fingerprint",
-  "fingerprint_version",
-  "outcome_schema_version",
-  "outcome_json",
-] as const;
-
-const KERNEL_AUDIT_LOG_REQUIRED_COLS = [
-  "tenant_id",
-  "xid",
-  "actor",
-  "reason",
-  "entered_at",
-] as const;
-
-function findKernelSystemTableSchemas(snap: CatalogSnapshot): readonly string[] {
-  const colsByTable = new Map<string, Set<string>>();
-  for (const col of snap.columns) {
-    if (col.table !== "command_receipts" && col.table !== "system_access_log") continue;
-    const key = `${col.schema}.${col.table}`;
-    let set = colsByTable.get(key);
-    if (set === undefined) {
-      set = new Set<string>();
-      colsByTable.set(key, set);
-    }
-    set.add(col.name);
-  }
-  const receiptsSchemas = new Set<string>();
-  const auditSchemas = new Set<string>();
-  for (const tbl of snap.tables) {
-    if (tbl.name === "command_receipts") {
-      const cols = colsByTable.get(`${tbl.schema}.command_receipts`);
-      if (cols !== undefined && KERNEL_RECEIPT_REQUIRED_COLS.every((c) => cols.has(c))) {
-        receiptsSchemas.add(tbl.schema);
-      }
-    } else if (tbl.name === "system_access_log") {
-      const cols = colsByTable.get(`${tbl.schema}.system_access_log`);
-      if (cols !== undefined && KERNEL_AUDIT_LOG_REQUIRED_COLS.every((c) => cols.has(c))) {
-        auditSchemas.add(tbl.schema);
-      }
-    }
-  }
-  return [...receiptsSchemas].filter((sc) => auditSchemas.has(sc)).sort();
-}
-
-function hasKernelSystemPrunerFunctions(snap: CatalogSnapshot): boolean {
-  return snap.functions.some(
-    (f) =>
-      f.schema === "app" &&
-      (f.name === "prune_command_receipts" || f.name === "prune_system_access_log"),
-  );
-}
-
 /**
  * Verifies a live PG 18 database against a reference database (or ordered SQL
  * migrations replayed in an ephemeral database) and optionally against a compact
@@ -657,6 +632,16 @@ export async function verifyAgainstReference(
             : {}),
         }
       : rawContractOpt;
+  const explicitContractObj =
+    typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined;
+  const contractWhen =
+    explicitContractObj !== undefined
+      ? (explicitContractObj.when ?? "always")
+      : contractOpt === "auto"
+        ? "auto"
+        : contractOpt === true
+          ? "always"
+          : "never";
   const diffBaseOptions: CatalogDiffOptions = {
     mode,
     ...(options?.ignoreOwners !== undefined ? { ignoreOwners: options.ignoreOwners } : {}),
@@ -668,14 +653,81 @@ export async function verifyAgainstReference(
       ? { checkRoleSettings: options.checkRoleSettings }
       : {}),
   };
+  const effectiveRuntimeRoles =
+    runtimeRoles !== undefined ? [...runtimeRoles] : FALLBACK_RUNTIME_ROLES;
+  const effectiveTrackedRoles = [
+    ...new Set([...(trackedRoles ?? FALLBACK_TRACKED_ROLES), ...effectiveRuntimeRoles]),
+  ];
   const introspectOpts = {
     ...(trackedRoles !== undefined ? { trackedRoles } : {}),
     ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
     ...(allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : {}),
   };
+  const mergedAllowedRoleMembers = [
+    ...new Set([...optAllowedRoleMembers, ...(overlay?.spec.allowedRoleMembers ?? [])]),
+  ];
+  const overlayReceiptSchema = overlay?.spec.receipts?.table?.includes(".")
+    ? overlay.spec.receipts.table.split(".")[0]
+    : undefined;
+
+  interface CollectedSnapshotsAndContract {
+    readonly refSnap: CatalogSnapshot;
+    readonly liveSnap: CatalogSnapshot;
+    readonly shouldRunContract: boolean;
+    readonly sysTables: ResolvedBootstrapSystemTables;
+    readonly contractReport?: VerifyRuntimeContractReport | undefined;
+  }
+
+  /**
+   * Introspects `ref` and `live` concurrently via `Promise.allSettled` and, when
+   * enabled, runs `verifyRuntimeContractOnConn` inside the SAME live
+   * `REPEATABLE READ READ ONLY` catalog session so catalog diff, overlay check,
+   * and runtime contract all inspect one coherent MVCC snapshot.
+   */
+  const collectAgainstRef = async (
+    refDriverOrConn: PgDriver | PgConnection,
+  ): Promise<CollectedSnapshotsAndContract> =>
+    withCatalogSession(
+      liveDriverOrConn,
+      async (liveConn) => {
+        const [refSnap, liveSnap] = await runConcurrentPair(
+          () => introspectCatalogRaw(refDriverOrConn, introspectOpts),
+          () => runIntrospectionOnConn(liveConn, effectiveTrackedRoles, effectiveRuntimeRoles),
+        );
+        const liveHasBootstrapSecrets = liveSnap.tables.some(
+          (t) => t.schema === "app" && t.name === "_scope_secret",
+        );
+        const shouldRunContract =
+          contractWhen === "always" || (contractWhen === "auto" && liveHasBootstrapSecrets);
+        const sysTables = resolveBootstrapSystemTables({
+          refSnap,
+          liveSnap,
+          overlayReceiptSchema,
+          explicitTableSchema: explicitContractObj?.tableSchema,
+          explicitIncludeSystemTables: explicitContractObj?.includeSystemTables,
+        });
+        let contractReport: VerifyRuntimeContractReport | undefined;
+        if (shouldRunContract) {
+          const { when: _when, ...contractOpts } = explicitContractObj ?? {};
+          const contractAllowedMembers = [
+            ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
+          ];
+          contractReport = await verifyRuntimeContractOnConn(liveConn, {
+            ...contractOpts,
+            tableSchema: sysTables.derivedTableSchema,
+            includeSystemTables: sysTables.derivedIncludeSystemTables,
+            ...(contractAllowedMembers.length > 0
+              ? { allowedRoleMembers: contractAllowedMembers }
+              : {}),
+          });
+        }
+        return { refSnap, liveSnap, shouldRunContract, sysTables, contractReport };
+      },
+      allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : undefined,
+    );
 
   let clusterWarning: "same" | "unknown" | undefined;
-  const { refSnap, liveSnap } =
+  const collected: CollectedSnapshotsAndContract =
     refSnapshot.kind === "driver"
       ? await (async () => {
           if (liveDriverOrConn === refSnapshot.driver) {
@@ -688,14 +740,10 @@ export async function verifyAgainstReference(
               },
             );
           }
-          await Promise.all([
-            assertPg18Server(liveDriverOrConn),
-            assertPg18Server(refSnapshot.driver),
-          ]);
-          const [liveCluster, refCluster] = await Promise.all([
-            readClusterIdentity(liveDriverOrConn),
-            readClusterIdentity(refSnapshot.driver),
-          ]);
+          const [liveCluster, refCluster] = await runConcurrentPair(
+            () => readClusterIdentity(liveDriverOrConn),
+            () => readClusterIdentity(refSnapshot.driver),
+          );
           const clusterCmp = compareClusters(liveCluster, refCluster);
           const sameDbName =
             liveCluster.dbName !== undefined &&
@@ -726,11 +774,7 @@ export async function verifyAgainstReference(
             }
             clusterWarning = "unknown";
           }
-          const [refSnapshotResult, liveSnapshotResult] = await Promise.all([
-            introspectCatalogRaw(refSnapshot.driver, introspectOpts),
-            introspectCatalogRaw(liveDriverOrConn, introspectOpts),
-          ]);
-          return { refSnap: refSnapshotResult, liveSnap: liveSnapshotResult };
+          return await collectAgainstRef(refSnapshot.driver);
         })()
       : await (async () => {
           // Upfront PG 18+ preflight on live before creating any ephemeral reference DB.
@@ -740,17 +784,13 @@ export async function verifyAgainstReference(
             refSnapshot,
             liveCluster,
             allowSameCluster,
-            async (refDriver) => {
-              const [refSnapshotResult, liveSnapshotResult] = await Promise.all([
-                introspectCatalogRaw(refDriver, introspectOpts),
-                introspectCatalogRaw(liveDriverOrConn, introspectOpts),
-              ]);
-              return { refSnap: refSnapshotResult, liveSnap: liveSnapshotResult };
-            },
+            (refDriver) => collectAgainstRef(refDriver),
           );
           clusterWarning = result.clusterWarning;
           return result.value;
         })();
+
+  const { refSnap, liveSnap, shouldRunContract, sysTables, contractReport } = collected;
 
   // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
   const mergedIgnoreSchemas = [
@@ -759,63 +799,42 @@ export async function verifyAgainstReference(
 
   // Build one unified protected-table set combining bootstrap secrets, caller-supplied
   // protectedTables, explicitly declared overlay tables, receipt/system tables, and
-  // any descendant partitions so ignoreSchemas / ignoreTables can never hide them.
+  // any descendant partitions (via shared O(V + E) BFS) so ignore lists never hide them.
   const normalizeIgnore = (raw: string): string =>
     raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
   const hasBootstrapSecrets =
     liveSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret") ||
     refSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret");
-  const protectedTables = new Set<string>([
+  const baseProtectedTables = new Set<string>([
     ...BOOTSTRAP_SECRET_TABLES,
     ...optProtectedTables.map(normalizeIgnore),
   ]);
   if (overlay !== undefined) {
     for (const tableKey of overlay.tables.keys()) {
-      protectedTables.add(tableKey);
+      baseProtectedTables.add(tableKey);
     }
     if (overlay.spec.receipts !== undefined) {
-      protectedTables.add(resolveReceiptStoreSpec(overlay.spec.receipts).table);
+      baseProtectedTables.add(resolveReceiptStoreSpec(overlay.spec.receipts).table);
     }
   }
-  const refKernelSysSchemas = findKernelSystemTableSchemas(refSnap);
-  const liveKernelSysSchemas = findKernelSystemTableSchemas(liveSnap);
-  const refHasKernelPruners = hasKernelSystemPrunerFunctions(refSnap);
-  const liveHasKernelPruners = hasKernelSystemPrunerFunctions(liveSnap);
-  const explicitContractObj =
-    typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined;
-  const overlayReceiptSchema = overlay?.spec.receipts?.table?.includes(".")
-    ? overlay.spec.receipts.table.split(".")[0]
-    : undefined;
-
-  // Always protect kernel-shaped system tables whenever bootstrap secrets exist,
-  // regardless of `--no-system-tables`, so ignore flags can never hide tampered
-  // `command_receipts` / `system_access_log` tables.
   if (hasBootstrapSecrets) {
     const protectedSysSchemas = new Set<string>([
-      ...refKernelSysSchemas,
-      ...liveKernelSysSchemas,
+      ...sysTables.refKernelSysSchemas,
+      ...sysTables.liveKernelSysSchemas,
       ...(explicitContractObj?.tableSchema !== undefined &&
       explicitContractObj.includeSystemTables !== false
         ? [explicitContractObj.tableSchema]
         : []),
     ]);
     for (const sc of protectedSysSchemas) {
-      protectedTables.add(`${sc}.command_receipts`);
-      protectedTables.add(`${sc}.system_access_log`);
+      baseProtectedTables.add(`${sc}.command_receipts`);
+      baseProtectedTables.add(`${sc}.system_access_log`);
     }
   }
-  let addedPartition = true;
-  while (addedPartition) {
-    addedPartition = false;
-    for (const part of [...refSnap.partitions, ...liveSnap.partitions]) {
-      const parentKey = `${part.parentSchema}.${part.parentName}`;
-      const partKey = `${part.schema}.${part.name}`;
-      if (protectedTables.has(parentKey) && !protectedTables.has(partKey)) {
-        protectedTables.add(partKey);
-        addedPartition = true;
-      }
-    }
-  }
+  const protectedTables = collectDescendantRelations(baseProtectedTables, [
+    ...refSnap.partitions,
+    ...liveSnap.partitions,
+  ]);
   const mergedCatalogIgnoreTables = [
     ...new Set([...optIgnoreTables.map(normalizeIgnore), ...(overlay?.ignoreTables ?? [])]),
   ].filter((t) => !protectedTables.has(t));
@@ -823,10 +842,6 @@ export async function verifyAgainstReference(
   const mergedOverlayIgnoreTables = optIgnoreTables
     .map(normalizeIgnore)
     .filter((t) => !protectedTables.has(t));
-
-  const mergedAllowedRoleMembers = [
-    ...new Set([...optAllowedRoleMembers, ...(overlay?.spec.allowedRoleMembers ?? [])]),
-  ];
 
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...diffBaseOptions,
@@ -838,12 +853,24 @@ export async function verifyAgainstReference(
       ? { allowedRoleMembers: mergedAllowedRoleMembers }
       : {}),
   });
+
+  // ONLY exempt the exact bootstrap system-table schema when `verifyRuntimeContract`
+  // actually verified `command_receipts` and `system_access_log` on that schema.
+  const verifiedSystemTableSchema =
+    shouldRunContract &&
+    sysTables.derivedIncludeSystemTables &&
+    sysTables.ambiguousDiagnostic === undefined &&
+    sysTables.conflictDiagnostic === undefined
+      ? sysTables.derivedTableSchema
+      : undefined;
+
   const overlayReport =
     overlay !== undefined
       ? verifyOverlay(liveSnap, overlay, {
           mode,
           ignoreSchemas: mergedIgnoreSchemas,
           ignoreTables: mergedOverlayIgnoreTables,
+          ...(verifiedSystemTableSchema !== undefined ? { verifiedSystemTableSchema } : {}),
         })
       : undefined;
 
@@ -889,102 +916,16 @@ export async function verifyAgainstReference(
     });
   }
 
-  const liveHasBootstrapSecrets = liveSnap.tables.some(
-    (t) => t.schema === "app" && t.name === "_scope_secret",
-  );
-  const contractWhen =
-    typeof contractOpt === "object" && contractOpt !== null
-      ? (contractOpt.when ?? "always")
-      : contractOpt === "auto"
-        ? "auto"
-        : contractOpt === true
-          ? "always"
-          : "never";
-  const shouldRunContract =
-    contractWhen === "always" || (contractWhen === "auto" && liveHasBootstrapSecrets);
   if (shouldRunContract) {
-    const explicitContract =
-      typeof contractOpt === "object" && contractOpt !== null ? contractOpt : {};
-    const { when: _when, ...contractOpts } = explicitContract;
-    // Derive tableSchema & includeSystemTables from unambiguous kernel provenance
-    // (both kernel-shaped system tables in the same schema + prune_* functions),
-    // never mistaking an unrelated app table like `billing.command_receipts` under
-    // `--no-system-tables` for a kernel system table. Fail closed on ambiguity.
-    let derivedTableSchema: string;
-    let derivedIncludeSystemTables: boolean;
-    let ambiguousSystemSchemas: readonly string[] | undefined;
-
-    if (contractOpts.includeSystemTables === false) {
-      derivedIncludeSystemTables = false;
-      derivedTableSchema = contractOpts.tableSchema ?? overlayReceiptSchema ?? "public";
-      const presentKernelSchemas = [
-        ...new Set([...refKernelSysSchemas, ...liveKernelSysSchemas]),
-      ].sort();
-      if (presentKernelSchemas.length > 0 || refHasKernelPruners || liveHasKernelPruners) {
-        extraDiagnostics.push({
-          severity: "error",
-          category: "security",
-          code: "KERNEL_SYSTEM_TABLES_PRESENT_CONFLICT",
-          object:
-            presentKernelSchemas.length > 0
-              ? `schemas:${presentKernelSchemas.join(",")}`
-              : "app.prune_command_receipts",
-          message: `--no-system-tables (includeSystemTables: false) was specified, but kernel system tables or retention pruners exist on the database (${presentKernelSchemas.length > 0 ? presentKernelSchemas.join(", ") : "app.prune_*"})`,
-          remediationSql:
-            "-- Remove --no-system-tables (and pass --table-schema <schema> if using a non-public system table schema)",
-        });
-      }
-    } else if (contractOpts.tableSchema !== undefined) {
-      derivedTableSchema = contractOpts.tableSchema;
-      derivedIncludeSystemTables =
-        contractOpts.includeSystemTables ??
-        (refHasKernelPruners || refKernelSysSchemas.includes(contractOpts.tableSchema));
-    } else if (refKernelSysSchemas.length === 1 && refKernelSysSchemas[0] !== undefined) {
-      derivedTableSchema = refKernelSysSchemas[0];
-      derivedIncludeSystemTables = contractOpts.includeSystemTables ?? true;
-    } else if (refKernelSysSchemas.length > 1) {
-      if (
-        overlayReceiptSchema !== undefined &&
-        refKernelSysSchemas.includes(overlayReceiptSchema)
-      ) {
-        derivedTableSchema = overlayReceiptSchema;
-        derivedIncludeSystemTables = contractOpts.includeSystemTables ?? true;
-      } else {
-        ambiguousSystemSchemas = refKernelSysSchemas;
-        derivedTableSchema = "public";
-        derivedIncludeSystemTables = false;
-      }
-    } else {
-      derivedTableSchema = overlayReceiptSchema ?? "public";
-      derivedIncludeSystemTables = contractOpts.includeSystemTables ?? refHasKernelPruners;
+    if (sysTables.conflictDiagnostic !== undefined) {
+      extraDiagnostics.push(sysTables.conflictDiagnostic);
     }
-
-    if (ambiguousSystemSchemas !== undefined) {
-      extraDiagnostics.push({
-        severity: "error",
-        category: "integrity",
-        code: "AMBIGUOUS_KERNEL_SYSTEM_TABLE_SCHEMA",
-        object: `schemas:${ambiguousSystemSchemas.join(",")}`,
-        message: `Multiple schemas contain kernel-shaped command_receipts & system_access_log tables (${ambiguousSystemSchemas.join(", ")}); specify --table-schema / checkRuntimeContract.tableSchema explicitly`,
-        remediationSql: `-- Re-run with --table-schema <schema> (or --no-system-tables if system tables are disabled)`,
-      });
+    if (sysTables.ambiguousDiagnostic !== undefined) {
+      extraDiagnostics.push(sysTables.ambiguousDiagnostic);
     }
-
-    const contractAllowedMembers = [
-      ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
-    ];
-    const effectiveAllowNonRepeatable =
-      contractOpts.allowNonRepeatableSnapshot ?? allowNonRepeatableSnapshotOpt;
-    const contractReport = await verifyRuntimeContract(liveDriverOrConn, {
-      ...contractOpts,
-      tableSchema: derivedTableSchema,
-      includeSystemTables: derivedIncludeSystemTables,
-      ...(contractAllowedMembers.length > 0 ? { allowedRoleMembers: contractAllowedMembers } : {}),
-      ...(effectiveAllowNonRepeatable !== undefined
-        ? { allowNonRepeatableSnapshot: effectiveAllowNonRepeatable }
-        : {}),
-    });
-    extraDiagnostics.push(...contractReport.diagnostics);
+    if (contractReport !== undefined) {
+      extraDiagnostics.push(...contractReport.diagnostics);
+    }
   }
 
   const catalogDiagnostics = sortDiagnostics([...catalogReport.diagnostics, ...extraDiagnostics]);

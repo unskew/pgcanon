@@ -270,10 +270,13 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
     });
+    expect(casStale.updated).toBe(true);
     expect(casStale.found).toBe(true);
     expect(casStale.requeued).toBe(true);
-    expect(casStale.statusAfter).toBe("pending");
-    expect(casStale.revAfter).toBe(2n);
+    if (casStale.updated) {
+      expect(casStale.statusAfter).toBe("pending");
+      expect(casStale.revAfter).toBe(2n);
+    }
 
     // Re-claim at rev 2 (bumps lease_epoch to 2); stale worker with epoch 1 cannot clobber it!
     const claimed2 = await claimQueueBatch(db.worker, worldQueueGraph, {
@@ -302,10 +305,13 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
       claimedRev: 2n,
       expectedLeaseEpoch: 2n,
     });
+    expect(casDone.updated).toBe(true);
     expect(casDone.found).toBe(true);
     expect(casDone.requeued).toBe(false);
-    expect(casDone.statusAfter).toBe("done");
-    expect(casDone.revAfter).toBe(2n);
+    if (casDone.updated) {
+      expect(casDone.statusAfter).toBe("done");
+      expect(casDone.revAfter).toBe(2n);
+    }
   });
 
   it("executes defineViewProjection (security_invoker) and defineFunctionProjection via run() & runAll()", async () => {

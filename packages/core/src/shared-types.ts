@@ -78,13 +78,19 @@ export interface StateMachineInvariant {
   readonly kind: "states";
   readonly table: string;
   readonly column: string;
-  readonly initial: readonly string[];
-  readonly transitions: Readonly<Record<string, readonly string[]>>;
-  readonly freezeAfter?: readonly string[];
+  readonly initial?: readonly string[] | undefined;
+  readonly transitions?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly freezeAfter?: readonly string[] | undefined;
   /** When true, forbids updating any non-state column from creation and forbids DELETE/TRUNCATE. */
-  readonly freezePayload?: boolean;
+  readonly freezePayload?: boolean | undefined;
   readonly constraintName: string;
   readonly triggerName: string;
+}
+
+/** @internal Full-kernel state-machine invariant requiring initial/transition maps. */
+export interface KernelStateMachineInvariant extends StateMachineInvariant {
+  readonly initial: readonly string[];
+  readonly transitions: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface CounterAnchorInvariant {
@@ -96,6 +102,10 @@ export interface CounterAnchorInvariant {
   readonly ownerRole: RoleName;
   readonly triggerName: string;
   readonly constraintName: string;
+}
+
+/** @internal Full-kernel counter-on-anchor invariant adding compiler/reconciler SQL metadata. */
+export interface KernelCounterAnchorInvariant extends CounterAnchorInvariant {
   readonly readPredicateSql: string;
   readonly recomputeSql: string;
 }
@@ -109,6 +119,7 @@ export interface SetInvariant {
   readonly deferred: boolean;
 }
 
+/** @internal Private-kernel aggregate footprint invariant used by Transition compilation. */
 export interface AggregateFootprintInvariant {
   readonly kind: "footprint";
   readonly name: string;
@@ -117,11 +128,14 @@ export interface AggregateFootprintInvariant {
   readonly errorCode: string;
 }
 
-export type OverlayInvariant =
-  StateMachineInvariant | CounterAnchorInvariant | SetInvariant | AggregateFootprintInvariant;
+export type OverlayInvariant = StateMachineInvariant | CounterAnchorInvariant | SetInvariant;
 
-/** @internal Legacy kernel alias for `OverlayInvariant`. */
-export type GraphInvariant = OverlayInvariant;
+/** @internal Legacy full-kernel invariant union (retained for private `@pgcanon/kernel`). */
+export type GraphInvariant =
+  | KernelStateMachineInvariant
+  | KernelCounterAnchorInvariant
+  | SetInvariant
+  | AggregateFootprintInvariant;
 
 export type OverlayTableLifecycle =
   | { readonly kind: "mutable" }
@@ -185,8 +199,9 @@ export interface SemanticOverlaySpec<
   TTables extends Readonly<Record<string, OverlayTableSpec>> = Readonly<
     Record<string, OverlayTableSpec>
   >,
+  TDefaultSchema extends string = string,
 > {
-  readonly defaultSchema?: string | undefined;
+  readonly defaultSchema?: TDefaultSchema | undefined;
   readonly tables: TTables;
   readonly invariants?: readonly OverlayInvariant[] | undefined;
   readonly lockOrder?: readonly (readonly [string, string])[] | undefined;
@@ -219,8 +234,9 @@ export interface SemanticOverlay<
   TTables extends Readonly<Record<string, OverlayTableSpec>> = Readonly<
     Record<string, OverlayTableSpec>
   >,
+  TDefaultSchema extends string = string,
 > {
-  readonly spec: SemanticOverlaySpec<TTables>;
+  readonly spec: SemanticOverlaySpec<TTables, TDefaultSchema>;
   readonly tables: ReadonlyMap<string, OverlayTableSpec>;
   readonly ignoreTables: ReadonlySet<string>;
   readonly unclassifiedTables?: ReadonlySet<string> | undefined;

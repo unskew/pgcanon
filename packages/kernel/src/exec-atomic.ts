@@ -20,7 +20,6 @@ import {
   type PgLeasedConnection,
 } from "@pgcanon/core";
 import { safeReleaseConnection, validateStandardSchema } from "@pgcanon/core/internal";
-import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
@@ -29,6 +28,7 @@ import {
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
+  type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
 } from "@pgcanon/tx/internal";

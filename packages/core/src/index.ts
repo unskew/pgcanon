@@ -30,14 +30,8 @@ export type {
   PgRawQueryResult,
   PgStatement,
   PgTxStatus,
-  SqlMigrationExecutionStep,
 } from "./driver.js";
-export {
-  asPgClient,
-  createPgDriver,
-  executeSqlMigrationStep,
-  fromPgPool,
-} from "./driver.js";
+export { asPgClient, createPgDriver, fromPgPool } from "./driver.js";
 export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   classifyInsufficientPrivilege,
@@ -54,8 +48,10 @@ export { defineOverlay } from "./overlay.js";
 export type {
   ActorScope,
   AnyScope,
+  EffectiveScope,
   GuestScope,
   InviteScope,
+  KeyedScope,
   ScopeRuntimeContextFor,
   ShareTokenScope,
   SystemTenantScope,
@@ -75,7 +71,6 @@ export {
   isValidScope,
 } from "./scopes.js";
 export type {
-  AggregateFootprintInvariant,
   CounterAnchorInvariant,
   IdempotencyDescriptor,
   LockStrength,

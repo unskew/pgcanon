@@ -34,14 +34,13 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
-  executeSqlMigrationStep,
   fromPgPool,
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { rewritePgConnectionString } from "@pgcanon/core/internal";
+import { executeSqlMigrationStep, rewritePgConnectionString } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

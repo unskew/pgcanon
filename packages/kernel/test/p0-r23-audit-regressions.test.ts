@@ -41,7 +41,6 @@ import {
   asTenant,
   codecs,
   createPgDriver,
-  executeSqlMigrationStep,
   isPgCanonInvariantError,
   nullableField,
   outputShape,
@@ -51,7 +50,7 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { planMigrationStatements } from "@pgcanon/core/internal";
+import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   createBarrier,

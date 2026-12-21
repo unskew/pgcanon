@@ -8,6 +8,7 @@
 
 import { assertValidCodec, isPgCodec } from "./codecs.js";
 import {
+  defineOwnDataProp,
   isNonOrderablePgType,
   resolveOverlayTableKey,
   resolveReceiptStoreSpec,
@@ -34,15 +35,6 @@ const VALID_SCOPE_KINDS = new Set<string>([
   "global",
   "world",
 ]);
-
-function defineOwnDataProp(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-}
 
 function deepFreezeClone<T>(value: T): T {
   if (value === null || typeof value !== "object") {
@@ -286,6 +278,7 @@ export function validateOverlayInvariant(
   index: number,
   defaultSchema: string,
   tables: ReadonlyMap<string, OverlayTableSpec> | undefined,
+  options?: { readonly allowKernelOnlyKinds?: boolean | undefined },
 ): void {
   if (typeof inv !== "object" || inv === null) {
     throw new PgCanonInvariantError(
@@ -403,7 +396,7 @@ export function validateOverlayInvariant(
     }
     return;
   }
-  if (kind === "footprint") {
+  if (kind === "footprint" && options?.allowKernelOnlyKinds === true) {
     const fp = inv as {
       readonly name?: unknown;
       readonly anchor?: unknown;
@@ -428,13 +421,27 @@ export function validateOverlayInvariant(
   );
 }
 
+const OVERLAY_LOCK_ORDER_RANKS = new WeakMap<object, ReadonlyMap<string, number>>();
+
+/** @internal Returns true if `overlay` was minted and frozen by `defineOverlay`. */
+export function isBrandedOverlay(overlay: unknown): boolean {
+  return typeof overlay === "object" && overlay !== null && OVERLAY_LOCK_ORDER_RANKS.has(overlay);
+}
+
+/** @internal Returns the precomputed topological lock-order rank for a branded overlay. */
+export function getCachedOverlayLockOrderRank(
+  overlay: SemanticOverlay,
+): ReadonlyMap<string, number> | undefined {
+  return OVERLAY_LOCK_ORDER_RANKS.get(overlay);
+}
 /**
  * Validates and deeply freezes a compact `SemanticOverlay` descriptor while
  * preserving literal table keys, lifecycles, and primary keys at the type level.
  */
-export function defineOverlay<const TTables extends Readonly<Record<string, OverlayTableSpec>>>(
-  rawSpec: SemanticOverlaySpec<TTables>,
-): SemanticOverlay<TTables> {
+export function defineOverlay<
+  const TTables extends Readonly<Record<string, OverlayTableSpec>>,
+  const TDefaultSchema extends string = "public",
+>(rawSpec: SemanticOverlaySpec<TTables, TDefaultSchema>): SemanticOverlay<TTables, TDefaultSchema> {
   const spec = deepFreezeClone(rawSpec);
   const defaultSchema = spec.defaultSchema ?? "public";
   if (!PG_IDENT_RE.test(defaultSchema)) {
@@ -537,7 +544,8 @@ export function defineOverlay<const TTables extends Readonly<Record<string, Over
     for (const col of tblSpec.sensitive ?? []) {
       assertOverlayIdent(col, `tables[${key}].sensitive`);
     }
-    tables.set(key, deepFreezeClone(tblSpec));
+    // `spec` is already deeply frozen above, so `tblSpec` is immutable without re-cloning.
+    tables.set(key, tblSpec);
   }
 
   const companionParent = new Map<string, string>();
@@ -625,13 +633,15 @@ export function defineOverlay<const TTables extends Readonly<Record<string, Over
   for (let i = 0; i < (spec.invariants ?? []).length; i += 1) {
     validateOverlayInvariant(spec.invariants?.[i], i, defaultSchema, tables);
   }
-  validateOverlayLockOrder(spec, tables);
+  const lockOrderRank = validateOverlayLockOrder(spec, tables);
 
-  return Object.freeze({
+  const frozenOverlay = Object.freeze({
     spec,
     tables: createReadonlyMap(tables),
     ignoreTables: createReadonlySet(ignoreTables),
     unclassifiedTables: createReadonlySet(unclassifiedTables),
     ignoreSchemas: createReadonlySet(ignoreSchemas),
   });
+  OVERLAY_LOCK_ORDER_RANKS.set(frozenOverlay, createReadonlyMap(new Map(lockOrderRank)));
+  return frozenOverlay;
 }

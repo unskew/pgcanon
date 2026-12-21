@@ -369,55 +369,39 @@ CREATE POLICY webhook_outbox_worker_scope_ceiling ON public.webhook_outbox
   );
 
 -- ---------------------------------------------------------------------------
--- 4. Tenant Entry Function & Definer-Owned Invariant Triggers
+-- 4. Definer-Owned Invariant Triggers
+--    (`app.enter_tenant_user` is emitted by `emitTenantEntrySql` in migrations)
 -- ---------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION app.enter_tenant_user(
-  p_tenant_id uuid,
-  p_user_id uuid,
-  p_required_roles text[] DEFAULT NULL
-)
-RETURNS TABLE (now_utc text, actor_role text)
+CREATE OR REPLACE FUNCTION app.assert_tenant_has_owner()
+RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, app, pg_temp
 AS $$
 DECLARE
-  v_role text;
+  v_owners integer;
 BEGIN
-  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
-    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
-  END IF;
-
-  SELECT tm.role
-    INTO v_role
+  SELECT count(*)::integer
+    INTO v_owners
     FROM public.tenant_members tm
-   WHERE tm.tenant_id = p_tenant_id
-     AND tm.user_id = p_user_id;
+   WHERE tm.tenant_id = NEW.id
+     AND tm.role = 'owner';
 
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';
+  IF v_owners < 1 THEN
+    RAISE EXCEPTION 'Tenant % must have at least one owner member on commit', NEW.id
+      USING ERRCODE = '23514',
+            CONSTRAINT = 'tenants_owner_count_positive',
+            SCHEMA = TG_TABLE_SCHEMA,
+            TABLE = TG_TABLE_NAME;
   END IF;
 
-  IF p_required_roles IS NOT NULL AND NOT coalesce(v_role = ANY(p_required_roles), false) THEN
-    RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';
-  END IF;
+  UPDATE public.tenants t
+     SET owner_count = v_owners
+   WHERE t.id = NEW.id
+     AND t.owner_count IS DISTINCT FROM v_owners;
 
-  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
-  PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);
-  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
-  PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);
-  PERFORM pg_catalog.set_config('app.actor_role', v_role, true);
-  PERFORM pg_catalog.set_config('app.actor_id', '', true);
-  PERFORM pg_catalog.set_config('app.invite_id', '', true);
-  PERFORM pg_catalog.set_config('app.share_resource_id', '', true);
-  PERFORM pg_catalog.set_config('app.system_actor', '', true);
-  PERFORM pg_catalog.set_config('app.system_audit_id', '', true);
-  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);
-  PERFORM pg_catalog.set_config('app.web_scope_proof', app._web_scope_mac(), true);
-
-  RETURN QUERY
-  SELECT app.canonical_instant(pg_catalog.transaction_timestamp()), v_role;
+  RETURN NEW;
 END;
 $$;
 
@@ -471,6 +455,12 @@ BEGIN
 END;
 $$;
 
+CREATE CONSTRAINT TRIGGER tenants_require_initial_owner
+  AFTER INSERT ON public.tenants
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION app.assert_tenant_has_owner();
+
 CREATE OR REPLACE TRIGGER tenant_members_sync_owner_count
   AFTER INSERT OR UPDATE OR DELETE ON public.tenant_members
   FOR EACH ROW
@@ -483,12 +473,10 @@ CREATE OR REPLACE TRIGGER wallet_events_append_only
 
 RESET ROLE;
 
-ALTER FUNCTION app.enter_tenant_user(uuid, uuid, text[]) OWNER TO invariant_owner;
+ALTER FUNCTION app.assert_tenant_has_owner() OWNER TO invariant_owner;
 ALTER FUNCTION app.sync_tenant_owner_count() OWNER TO invariant_owner;
 ALTER FUNCTION app.forbid_wallet_event_mutation() OWNER TO invariant_owner;
 
-REVOKE ALL ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.assert_tenant_has_owner() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.sync_tenant_owner_count() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.forbid_wallet_event_mutation() FROM PUBLIC;
-
-GRANT EXECUTE ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) TO app_web;

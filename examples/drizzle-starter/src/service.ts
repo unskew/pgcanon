@@ -1,14 +1,13 @@
 /**
- * Direct `withScope` + Drizzle ORM service layer — zero custom `envelope.ts`
+ * Direct `createTxRunner` + Drizzle ORM service layer — zero custom `envelope.ts`
  * wrapper, zero `Graph` / `Projection` AST imports, zero `@pgcanon/verify`
  * runtime imports.
  */
 
 import {
   asWorker,
-  claimQueueBatch,
   codecs,
-  completeQueueItem,
+  createTxRunner,
   outputShape,
   type PgDriver,
   type PgInstant,
@@ -16,9 +15,8 @@ import {
   type SystemTenantScope,
   type TenantScope,
   type WithScopeResult,
-  withScope,
 } from "@pgcanon/tx";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { billingOverlay, webhookOutboxQueue } from "./overlay.js";
 import { billingSchema, walletEvents, wallets } from "./schema.js";
@@ -59,109 +57,110 @@ export async function transferBetweenWallets(
   input: TransferInput,
   options?: TransferOptions,
 ): Promise<WithScopeResult<TransferOutput, TransferGuard, TransferConstraint>> {
-  return await withScope(
-    driver,
+  // Snapshot & canonicalize caller inputs upfront so case variants (e.g. uppercase UUIDs)
+  // match PostgreSQL's canonical lowercase UUIDs and mid-flight mutations cannot skew receipts.
+  const fromWalletId = String(codecs.uuid.encode(input.fromWalletId));
+  const toWalletId = String(codecs.uuid.encode(input.toWalletId));
+  const amountMinor = input.amountMinor;
+  const reason = input.reason ?? "transfer";
+  const idempotencyKey = input.idempotencyKey;
+  const maxRetries = options?.maxRetries;
+  const preview = options?.preview;
+  const afterLocks = options?.afterLocks;
+
+  const runner = createTxRunner(driver, { overlay: billingOverlay });
+  return await runner.withScope(
     scope,
     {
       operation: "billing.transfer",
-      overlay: billingOverlay,
       allowedScopes: ["tenant"],
       requiredRoles: ["owner", "admin"],
       guards: ["InvalidAmount", "SameWallet", "WalletNotFound"],
       isolation: "READ COMMITTED",
-      ...(options?.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
-      ...(options?.preview !== undefined ? { preview: options.preview } : {}),
+      ...(maxRetries !== undefined ? { maxRetries } : {}),
+      ...(preview !== undefined ? { preview } : {}),
       onConstraint: {
         "public.wallets.wallets_balance_nonnegative": "InsufficientFunds",
       },
       output: transferOutputShape,
       idempotency:
-        input.idempotencyKey !== undefined
+        idempotencyKey !== undefined
           ? () => ({
-              key: input.idempotencyKey as string,
+              key: idempotencyKey,
               canonicalInput: {
-                fromWalletId: input.fromWalletId,
-                toWalletId: input.toWalletId,
-                amountMinor: input.amountMinor,
-                reason: input.reason ?? "transfer",
+                fromWalletId,
+                toWalletId,
+                amountMinor,
+                reason,
               },
             })
           : undefined,
     },
     async (tx): Promise<TransferOutput> => {
-      if (input.amountMinor <= 0n) {
+      if (amountMinor <= 0n) {
         return tx.reject("InvalidAmount", "Transfer amount must be positive");
       }
-      if (input.fromWalletId === input.toWalletId) {
+      if (fromWalletId === toWalletId) {
         return tx.reject("SameWallet", "Source and destination wallets must differ");
       }
 
       const tenantId = tx.runtime.tenantId;
 
-      // 1. Acquire both wallet locks in deadlock-free canonical UUID order before CTE/DML.
+      // 1. Acquire both wallet locks in deadlock-free canonical UUID order before DML.
       const [walletLock] = await tx.acquireLocks([
         {
           kind: "rows",
           table: "wallets",
-          keys: [{ id: input.fromWalletId }, { id: input.toWalletId }],
+          keys: [{ id: fromWalletId }, { id: toWalletId }],
           keyCodecs: { id: codecs.uuid },
           returning: { id: codecs.uuid, balance_minor: codecs.bigint },
           strength: "FOR NO KEY UPDATE",
         },
       ]);
 
-      if (options?.afterLocks !== undefined) {
-        await options.afterLocks(tx);
+      if (afterLocks !== undefined) {
+        await afterLocks(tx);
       }
 
       const lockedRows = walletLock.rows;
-      const fromRow = lockedRows.find((r) => r.id === input.fromWalletId);
-      const toRow = lockedRows.find((r) => r.id === input.toWalletId);
+      const fromRow = lockedRows.find((r) => r.id === fromWalletId);
+      const toRow = lockedRows.find((r) => r.id === toWalletId);
       if (fromRow === undefined || toRow === undefined) {
         return tx.reject("WalletNotFound");
       }
 
-      const amountLiteral = input.amountMinor.toString();
+      const amountLiteral = amountMinor.toString();
       const db = drizzle(tx.pgClient, { schema: billingSchema });
 
-      // 2. Update balances via Drizzle (`wallets_balance_nonnegative` enforces >= 0 in PG).
-      const [debited] = await db
+      // 2. Apply debit + credit in a single conditional two-row UPDATE (`wallets_balance_nonnegative` enforces >= 0 in PG).
+      const updatedWallets = await db
         .update(wallets)
         .set({
-          balanceMinor: sql`${wallets.balanceMinor} - ${amountLiteral}::bigint`,
+          balanceMinor: sql`CASE WHEN ${wallets.id} = ${fromWalletId}::uuid THEN ${wallets.balanceMinor} - ${amountLiteral}::bigint ELSE ${wallets.balanceMinor} + ${amountLiteral}::bigint END`,
           version: sql`${wallets.version} + 1`,
           updatedAt: sql`pg_catalog.now()`,
         })
-        .where(and(eq(wallets.tenantId, tenantId), eq(wallets.id, input.fromWalletId)))
-        .returning({ balanceMinor: wallets.balanceMinor });
+        .where(and(eq(wallets.tenantId, tenantId), inArray(wallets.id, [fromWalletId, toWalletId])))
+        .returning({ id: wallets.id, balanceMinor: wallets.balanceMinor });
 
-      const [credited] = await db
-        .update(wallets)
-        .set({
-          balanceMinor: sql`${wallets.balanceMinor} + ${amountLiteral}::bigint`,
-          version: sql`${wallets.version} + 1`,
-          updatedAt: sql`pg_catalog.now()`,
-        })
-        .where(and(eq(wallets.tenantId, tenantId), eq(wallets.id, input.toWalletId)))
-        .returning({ balanceMinor: wallets.balanceMinor });
-
+      const debited = updatedWallets.find((w) => w.id === fromWalletId);
+      const credited = updatedWallets.find((w) => w.id === toWalletId);
       if (debited === undefined || credited === undefined) {
         return tx.reject("WalletNotFound");
       }
 
       // 3. Record double-entry append-only ledger rows via Drizzle.
-      const reason = input.reason ?? "transfer";
       await db.insert(walletEvents).values([
         {
           tenantId,
-          walletId: input.fromWalletId,
-          deltaMinor: -input.amountMinor,
+          walletId: fromWalletId,
+          deltaMinor: -amountMinor,
           reason: `${reason}:debit`,
         },
         {
           tenantId,
-          walletId: input.toWalletId,
-          deltaMinor: input.amountMinor,
+          walletId: toWalletId,
+          deltaMinor: amountMinor,
           reason: `${reason}:credit`,
         },
       ]);
@@ -175,8 +174,8 @@ export async function transferBetweenWallets(
           tenantId,
           "billing.wallet.transferred",
           JSON.stringify({
-            fromWalletId: input.fromWalletId,
-            toWalletId: input.toWalletId,
+            fromWalletId,
+            toWalletId,
             amountMinor: amountLiteral,
             reason,
             transferredAt: tx.nowUtc,
@@ -214,8 +213,9 @@ export async function getWalletSummary(
   scope: TenantScope<readonly string[] | undefined> | SystemTenantScope,
   walletId: string,
 ): Promise<WithScopeResult<WalletSummary | null>> {
-  return await withScope(
-    driver,
+  const canonicalWalletId = String(codecs.uuid.encode(walletId));
+  const runner = createTxRunner(driver, { overlay: billingOverlay });
+  return await runner.withScope(
     scope,
     {
       operation: "billing.wallet_summary",
@@ -225,7 +225,7 @@ export async function getWalletSummary(
     async (tx): Promise<WalletSummary | null> => {
       const db = drizzle(tx.pgClient, { schema: billingSchema });
       const found = await db.query.wallets.findFirst({
-        where: eq(wallets.id, walletId),
+        where: eq(wallets.id, canonicalWalletId),
         with: {
           events: {
             orderBy: (e, { asc }) => [asc(e.createdAt), asc(e.id)],
@@ -268,46 +268,71 @@ export interface ProcessedOutboxItem {
   readonly tenantId: string;
   readonly id: string;
   readonly topic: string;
-  readonly outcome: "delivered" | "retry";
+  readonly outcome: "delivered" | "retry" | "failed";
   readonly updated: boolean;
   readonly deliveredAt?: PgInstant | null | undefined;
 }
+
+const MAX_OUTBOX_ATTEMPTS = 3;
 
 export async function processOutboxBatch(
   workerDriver: PgDriver,
   actor: string,
   limit: number,
-  deliverFn: (item: OutboxDeliveryItem) => Promise<"delivered" | "retry">,
+  deliverFn: (item: OutboxDeliveryItem) => Promise<"delivered" | "retry" | "failed">,
 ): Promise<readonly ProcessedOutboxItem[]> {
   const workerScope = asWorker(actor);
-  const { items } = await claimQueueBatch(workerDriver, webhookOutboxQueue, {
+  const runner = createTxRunner(workerDriver, { overlay: billingOverlay });
+  const { items } = await runner.claimQueueBatch(webhookOutboxQueue, {
     scope: workerScope,
     limit,
     leaseSeconds: 30,
-    maxAttempts: 3,
+    maxAttempts: MAX_OUTBOX_ATTEMPTS,
   });
 
   const processed: ProcessedOutboxItem[] = [];
   for (const { row, claim } of items) {
-    const outcome = await deliverFn({
+    const requestedOutcome = await deliverFn({
       tenantId: row.tenant_id,
       id: row.id,
       topic: row.topic,
       payloadJson: row.payload_json,
       attempts: row.attempts,
     });
-    const completed = await completeQueueItem(workerDriver, webhookOutboxQueue, {
-      scope: workerScope,
-      claim,
-      outcome,
-    });
+    // Transition terminal retries (attempts >= maxAttempts) to "failed" rather than
+    // leaving an unclaimable "pending" row in the outbox.
+    const effectiveOutcome: "delivered" | "retry" | "failed" =
+      requestedOutcome === "retry" && row.attempts >= MAX_OUTBOX_ATTEMPTS
+        ? "failed"
+        : requestedOutcome;
+    const completed =
+      effectiveOutcome === "retry"
+        ? await runner.completeQueueItem(webhookOutboxQueue, {
+            scope: workerScope,
+            claim,
+            outcome: "retry",
+            retryDelaySeconds: 5,
+          })
+        : effectiveOutcome === "failed"
+          ? await runner.completeQueueItem(webhookOutboxQueue, {
+              scope: workerScope,
+              claim,
+              outcome: "failed",
+            })
+          : await runner.completeQueueItem(webhookOutboxQueue, {
+              scope: workerScope,
+              claim,
+              outcome: "delivered",
+            });
     processed.push({
       tenantId: row.tenant_id,
       id: row.id,
       topic: row.topic,
-      outcome,
+      outcome: effectiveOutcome,
       updated: completed.updated,
-      ...(completed.deliveredAt !== undefined ? { deliveredAt: completed.deliveredAt } : {}),
+      ...(completed.updated && completed.deliveredAt !== undefined
+        ? { deliveredAt: completed.deliveredAt }
+        : {}),
     });
   }
   return processed;

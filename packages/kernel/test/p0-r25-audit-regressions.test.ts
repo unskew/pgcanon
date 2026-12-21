@@ -33,7 +33,6 @@ import {
   asSystem,
   asTenant,
   asUser,
-  asWorker,
   codecs,
   createPgDriver,
   isCommitOutcomeUnknownError,
@@ -439,11 +438,22 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       expect(qMock.destroyed[qMock.destroyed.length - 1]).toBe(true);
     }
 
-    // 2. Astra M1: conflicting per-call leaseEpochColumn / attemptedRevColumn override rejected!
-    const dualLeaseQueue = defineQueue({
-      table: "public.std_uuid_q",
-      primaryKey: ["tenant_id", "id"],
-      leaseEpochColumn: "lease_epoch",
+    // 2. Astra M1 / Wave 2 B1: per-call leaseEpochColumn overrides are banned at compile time;
+    //    queueFromOverlay derives leaseEpochColumn strictly from the overlay and rejects PK mismatches!
+    const ovWithLease = defineOverlay({
+      tables: {
+        std_uuid_q: {
+          scope: { kind: "tenant" },
+          primaryKey: ["tenant_id", "id"],
+          lifecycle: {
+            kind: "queue",
+            mode: "standard",
+            leaseEpochColumn: "lease_epoch",
+          },
+        },
+      },
+    });
+    const derivedQ = queueFromOverlay(ovWithLease, "std_uuid_q", {
       columns: {
         tenant_id: codecs.uuid,
         id: codecs.uuid,
@@ -454,64 +464,20 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
         alt_lease_epoch: nullableField(codecs.uuid),
       },
     });
-    const unusedDriver: PgDriver = {
-      async connect() {
-        throw new Error("should not connect");
-      },
-      async query() {
-        throw new Error("should not query");
-      },
-      async close() {},
-    };
-    await expect(
-      claimQueueBatch(unusedDriver, dualLeaseQueue, {
-        scope: asWorker("r25-m1"),
-        limit: 1,
-        leaseSeconds: 30,
-        leaseEpochColumn: "alt_lease_epoch",
+    expect(derivedQ.leaseEpochColumn).toBe("lease_epoch");
+    expect(() =>
+      queueFromOverlay(ovWithLease, "std_uuid_q", {
+        primaryKey: ["id"],
+        columns: {
+          tenant_id: codecs.uuid,
+          id: codecs.uuid,
+          status: codecs.text,
+          available_at: codecs.timestamptz,
+          attempts: codecs.integer,
+          lease_epoch: nullableField(codecs.uuid),
+        },
       }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_QUEUE_OPTION_CONFLICT",
-    );
-    await expect(
-      completeQueueItem(unusedDriver, dualLeaseQueue, {
-        scope: asWorker("r25-m1"),
-        key: { tenant_id: TENANT_ID, id: JOB_ID },
-        outcome: "delivered",
-        leaseEpochColumn: "alt_lease_epoch",
-        expectedLeaseEpoch: JOB_ID,
-      }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_QUEUE_OPTION_CONFLICT",
-    );
-
-    const coalDualLease = defineQueue({
-      table: "public.coal_q",
-      primaryKey: ["tenant_id", "id"],
-      mode: "coalescing",
-      revColumn: "dirty_rev",
-      leaseEpochColumn: "lease_epoch",
-      columns: {
-        tenant_id: codecs.uuid,
-        id: codecs.uuid,
-        status: codecs.text,
-        available_at: codecs.timestamptz,
-        dirty_rev: codecs.bigint,
-        lease_epoch: nullableField(codecs.uuid),
-        alt_lease_epoch: nullableField(codecs.uuid),
-      },
-    });
-    await expect(
-      completeQueueItem(unusedDriver, coalDualLease, {
-        scope: asWorker("r25-m1"),
-        key: { tenant_id: TENANT_ID, id: JOB_ID },
-        claimedRev: 1n,
-        leaseEpochColumn: "alt_lease_epoch",
-        expectedLeaseEpoch: JOB_ID,
-      }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_QUEUE_OPTION_CONFLICT",
-    );
+    ).toThrowError(expect.objectContaining({ code: "PGCANON_QUEUE_PRIMARY_KEY_MISMATCH" }));
 
     // 3. Astra M2: primaryKey overlapping mutated lease/lifecycle columns fails closed!
     expect(() =>

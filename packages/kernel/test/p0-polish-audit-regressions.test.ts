@@ -52,14 +52,7 @@ import {
   type TemplateDatabaseHandle,
   waitUntilBlockedBy,
 } from "@pgcanon/pgtest";
-import {
-  acquireLocks,
-  claimQueueBatch,
-  completeQueueItem,
-  createTxRunner,
-  defineQueue,
-  withScope,
-} from "@pgcanon/tx";
+import { acquireLocks, claimQueueBatch, createTxRunner, defineQueue, withScope } from "@pgcanon/tx";
 import {
   buildApplicationNameStatement,
   buildPreEntryRuntimeContext,
@@ -325,34 +318,19 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       "PGCANON_UNVERIFIED_CLUSTER_ISOLATION",
     );
 
-    // Astra H1: coalescing queue without lease_epoch throws PGCANON_MISSING_LEASE_FENCE even if expectedAttempts is passed
-    const noEpochCoalescing = defineQueue({
-      table: "tile_no_epoch",
-      primaryKey: ["rx"],
-      columns: {
-        rx: codecs.integer,
-        dirty_rev: codecs.bigint,
-        attempts: codecs.integer,
-      },
-      mode: "coalescing",
-      revColumn: "dirty_rev",
-    });
-    const unusedDriver: PgDriver = {
-      async connect() {
-        throw new Error("unused");
-      },
-      async query() {
-        throw new Error("unused");
-      },
-      async close() {},
-    };
+    // Astra H1 / Wave 2 A3: coalescing queue without lease_epoch fails fast upfront in defineQueue!
     await expectInvariant(
-      () =>
-        completeQueueItem(unusedDriver, noEpochCoalescing, {
-          scope: asWorker("worker"),
-          key: { rx: 1 },
-          claimedRev: 1n,
-          expectedAttempts: 1,
+      async () =>
+        defineQueue({
+          table: "tile_no_epoch",
+          primaryKey: ["rx"],
+          columns: {
+            rx: codecs.integer,
+            dirty_rev: codecs.bigint,
+            attempts: codecs.integer,
+          },
+          mode: "coalescing",
+          revColumn: "dirty_rev",
         }),
       "PGCANON_MISSING_LEASE_FENCE",
     );

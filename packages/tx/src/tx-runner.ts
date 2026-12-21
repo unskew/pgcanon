@@ -1,59 +1,60 @@
 /**
  * Core invariant: Lightweight, zero-magic bound service runner (`createTxRunner`)
- * pre-binding `driver`, optional `SemanticOverlay`, default `receipts` (falling
- * back to `overlay.spec.receipts`), `applicationName`, `maxRetries`, `isolation`,
- * `lockTimeoutMs`, `onTrace`, and `onReleaseError` while preserving full type
- * inference across `withScope`, `acquireLocks`, and queue operations.
+ * pre-binding `driver`, optional typed `SemanticOverlay`, default `receipts`
+ * (without clobbering a per-call overlay's `receipts`), `applicationName`,
+ * `maxRetries`, `isolation`, `lockTimeoutMs`, `onTrace`, and `onReleaseError`
+ * while preserving full type inference across `withScope` (`tx.acquireLocks`)
+ * and queue operations.
  */
 
-import {
-  type AnyScope,
-  type OutputShapeSpec,
-  PgCanonInvariantError,
-  type PgDriver,
-  type ReceiptStoreSpec,
-  type RoundTripMetrics,
-  type SemanticOverlay,
-  type TransitionIsolation,
+import type {
+  AnyScope,
+  OutputShapeSpec,
+  PgDriver,
+  ReceiptStoreSpec,
+  RoundTripMetrics,
+  SemanticOverlay,
+  TransitionIsolation,
 } from "@pgcanon/core";
 import { resolveReceiptStoreSpec } from "@pgcanon/core/internal";
-import {
-  type ClaimedQueueItem,
-  type ClaimedQueueRowOf,
-  type ClaimQueueBatchOptions,
-  type CompleteCoalescingQueueOptions,
-  type CompleteCoalescingResult,
-  type CompleteQueueItemOptions,
-  type CompleteQueueItemResult,
-  type CompleteQueueResult,
-  type CompleteStandardQueueOptions,
-  claimQueueBatch,
-  completeQueueItem,
-  type QueueKeyOf,
-  type QueueMode,
-  type QueueTableDescriptor,
-} from "./exec-queues.js";
 import type { TraceEvent } from "./exec-scope.js";
 import {
   type ScopedTxContext,
-  type ScopedTxQueryContext,
   type ScopeOutputCodec,
   type WithScopeOptions,
   type WithScopeResult,
   type WithScopeUnkeyedOptions,
   withScope,
 } from "./exec-with-scope.js";
-import {
-  type AcquiredLockResults,
-  acquireLocks,
-  type OverlayLockRequest,
-  type ValidatedOverlayLockRequests,
-} from "./overlay-locks.js";
+import type {
+  ClaimQueueBatchOptions,
+  CompleteCoalescingQueueOptions,
+  CompleteCoalescingResult,
+  CompleteQueueItemOptions,
+  CompleteQueueItemResult,
+  CompleteQueueResult,
+  CompleteStandardQueueOptions,
+} from "./queue-compile.js";
+import type {
+  ClaimedQueueItem,
+  ClaimedQueueRowOf,
+  QueueKeyOf,
+  QueueMode,
+  QueueTableDescriptor,
+} from "./queue-descriptor.js";
+import { claimQueueBatch, completeQueueItem } from "./queue-exec.js";
 
-export interface TxRunnerDefaults {
-  /** Default `SemanticOverlay` bound to `tx.acquireLocks`, `runner.acquireLocks`, and fallback `receipts`. */
-  readonly overlay?: SemanticOverlay | undefined;
-  /** Default receipt store (falls back to `overlay.spec.receipts`, then `public.command_receipts`). */
+type EffectiveTxOverlay<
+  TRunnerOverlay extends SemanticOverlay | undefined,
+  TCallOverlay extends SemanticOverlay | undefined,
+> = TCallOverlay extends SemanticOverlay ? TCallOverlay : TRunnerOverlay;
+
+export interface TxRunnerDefaults<
+  TOverlay extends SemanticOverlay | undefined = SemanticOverlay | undefined,
+> {
+  /** Default `SemanticOverlay` bound to `tx.acquireLocks` and fallback `receipts`. */
+  readonly overlay?: TOverlay;
+  /** Default receipt store (explicit override; when omitted, `withScope` falls back to the effective `overlay.spec.receipts`, then `public.command_receipts`). */
   readonly receipts?: ReceiptStoreSpec | undefined;
   /** Default `SET LOCAL application_name` (`true` -> `pgcanon:<operation>`). */
   readonly applicationName?: string | boolean | undefined;
@@ -69,46 +70,54 @@ export interface TxRunnerDefaults {
   readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
-export interface TxRunner {
+export interface TxRunner<
+  TRunnerOverlay extends SemanticOverlay | undefined = SemanticOverlay | undefined,
+> {
   readonly driver: PgDriver;
-  readonly overlay?: SemanticOverlay | undefined;
+  readonly overlay?: TRunnerOverlay;
   withScope<
     TValue,
     const TGuard extends string = string,
     const TConstraint extends string = never,
     TScope extends AnyScope = AnyScope,
+    TCallOverlay extends SemanticOverlay | undefined = undefined,
   >(
     scope: TScope,
-    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope> & {
+    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope, TCallOverlay> & {
       readonly output: ScopeOutputCodec<TValue, unknown>;
     },
-    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<NoInfer<TValue>>,
+    body: (
+      tx: ScopedTxContext<TGuard, TScope, EffectiveTxOverlay<TRunnerOverlay, TCallOverlay>>,
+    ) => Promise<NoInfer<TValue>>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
   withScope<
     TValue,
     const TGuard extends string = string,
     const TConstraint extends string = never,
     TScope extends AnyScope = AnyScope,
+    TCallOverlay extends SemanticOverlay | undefined = undefined,
   >(
     scope: TScope,
-    options: WithScopeUnkeyedOptions<TValue, TGuard, TConstraint> & { readonly output?: undefined },
-    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
+    options: WithScopeUnkeyedOptions<TValue, TGuard, TConstraint, TCallOverlay> & {
+      readonly output?: undefined;
+    },
+    body: (
+      tx: ScopedTxContext<TGuard, TScope, EffectiveTxOverlay<TRunnerOverlay, TCallOverlay>>,
+    ) => Promise<TValue>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
   withScope<
     TValue,
     const TGuard extends string = string,
     const TConstraint extends string = never,
     TScope extends AnyScope = AnyScope,
+    TCallOverlay extends SemanticOverlay | undefined = undefined,
   >(
     scope: TScope,
-    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
-    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
+    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope, TCallOverlay>,
+    body: (
+      tx: ScopedTxContext<TGuard, TScope, EffectiveTxOverlay<TRunnerOverlay, TCallOverlay>>,
+    ) => Promise<TValue>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
-  acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-    tx: ScopedTxQueryContext,
-    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
-    overlay?: SemanticOverlay | null,
-  ): Promise<AcquiredLockResults<TLocks>>;
   claimQueueBatch<
     TCols extends OutputShapeSpec,
     TPk extends readonly string[],
@@ -172,16 +181,8 @@ const CLAIM_QUEUE_KEY_MAP: Record<keyof ClaimQueueBatchOptions, true> = {
   scope: true,
   limit: true,
   leaseSeconds: true,
-  statusColumn: true,
-  availableAtColumn: true,
-  attemptsColumn: true,
-  leaseEpochColumn: true,
-  attemptedRevColumn: true,
-  unsafeAllowRevisionBlindMaxAttempts: true,
   maxAttempts: true,
-  pendingStatus: true,
-  processingStatus: true,
-  deliveredAtColumn: true,
+  unsafeAllowRevisionBlindMaxAttempts: true,
   selectColumns: true,
   orderByColumns: true,
   maxRetries: true,
@@ -192,28 +193,27 @@ const CLAIM_QUEUE_KEY_MAP: Record<keyof ClaimQueueBatchOptions, true> = {
 };
 const CLAIM_QUEUE_KEYS = Object.keys(CLAIM_QUEUE_KEY_MAP);
 
-const COMPLETE_QUEUE_KEY_MAP: Record<
-  keyof CompleteStandardQueueOptions | keyof CompleteCoalescingQueueOptions,
-  true
-> = {
+type AllCompleteQueueKeys =
+  | keyof CompleteStandardQueueOptions
+  | keyof CompleteCoalescingQueueOptions
+  | "claim"
+  | "key"
+  | "claimedRev"
+  | "outcome"
+  | "retryDelaySeconds"
+  | "lastError"
+  | "expectedLeaseEpoch"
+  | "expectedAttempts"
+  | "unsafeAllowUnfenced";
+
+const COMPLETE_QUEUE_KEY_MAP: Record<AllCompleteQueueKeys, true> = {
   scope: true,
   claim: true,
   key: true,
   claimedRev: true,
   outcome: true,
   retryDelaySeconds: true,
-  lastErrorColumn: true,
   lastError: true,
-  doneStatus: true,
-  failedStatus: true,
-  pendingStatus: true,
-  processingStatus: true,
-  statusColumn: true,
-  availableAtColumn: true,
-  deliveredAtColumn: true,
-  updatedAtColumn: true,
-  attemptsColumn: true,
-  leaseEpochColumn: true,
   expectedLeaseEpoch: true,
   expectedAttempts: true,
   unsafeAllowUnfenced: true,
@@ -247,12 +247,20 @@ function snapshotDefinedOptions(
  * defaults (`overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`,
  * `lockTimeoutMs`, `onTrace`, `onReleaseError`). Per-call defined options always
  * override runner defaults; explicit `undefined` properties preserve runner defaults.
+ *
+ * When `defaults.receipts` is omitted, `withScope` resolves `receipts` from the
+ * effective call `overlay.spec.receipts`, so a per-call `overlay` override
+ * inherits its own receipt store cleanly.
  */
-export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
+export function createTxRunner<TOverlay extends SemanticOverlay | undefined = undefined>(
+  driver: PgDriver,
+  defaults?: TxRunnerDefaults<TOverlay>,
+): TxRunner<TOverlay> {
   const defaultOverlay = defaults?.overlay;
-  const rawReceipts = defaults?.receipts ?? defaultOverlay?.spec.receipts;
   const defaultReceipts: ReceiptStoreSpec | undefined =
-    rawReceipts !== undefined ? Object.freeze(resolveReceiptStoreSpec(rawReceipts)) : undefined;
+    defaults?.receipts !== undefined
+      ? Object.freeze(resolveReceiptStoreSpec(defaults.receipts))
+      : undefined;
   const defaultIsolation = defaults?.isolation;
   const defaultMaxRetries = defaults?.maxRetries;
   const defaultLockTimeoutMs = defaults?.lockTimeoutMs;
@@ -279,10 +287,13 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       const TGuard extends string = string,
       const TConstraint extends string = never,
       TScope extends AnyScope = AnyScope,
+      TCallOverlay extends SemanticOverlay | undefined = undefined,
     >(
       scope: TScope,
-      options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
-      body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
+      options: WithScopeOptions<TValue, TGuard, TConstraint, TScope, TCallOverlay>,
+      body: (
+        tx: ScopedTxContext<TGuard, TScope, EffectiveTxOverlay<TOverlay, TCallOverlay>>,
+      ) => Promise<TValue>,
     ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
       const definedOptions = snapshotDefinedOptions(
         options,
@@ -301,27 +312,20 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
         ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
         ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...definedOptions,
-      } as WithScopeOptions<TValue, TGuard, TConstraint, TScope>;
-      return withScope<TValue, TGuard, TConstraint, TScope>(driver, scope, merged, body);
-    },
-
-    acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-      tx: ScopedTxQueryContext,
-      locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
-      overlay?: SemanticOverlay | null,
-    ): Promise<AcquiredLockResults<TLocks>> {
-      const effectiveOverlay = overlay !== undefined ? overlay : defaultOverlay;
-      if (effectiveOverlay === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_MISSING_LOCK_OVERLAY",
-          "runner.acquireLocks requires a SemanticOverlay (or explicit null for overlay-less locking)",
-          {
-            remediation:
-              "Pass `overlay` to `createTxRunner(driver, { overlay })`, or pass `overlay` (or `null`) to `runner.acquireLocks(tx, locks, overlay)`.",
-          },
-        );
-      }
-      return acquireLocks<TLocks>(tx, locks, effectiveOverlay);
+      } as WithScopeOptions<
+        TValue,
+        TGuard,
+        TConstraint,
+        TScope,
+        EffectiveTxOverlay<TOverlay, TCallOverlay>
+      >;
+      return withScope<
+        TValue,
+        TGuard,
+        TConstraint,
+        TScope,
+        EffectiveTxOverlay<TOverlay, TCallOverlay>
+      >(driver, scope, merged, body);
     },
 
     claimQueueBatch<
@@ -361,5 +365,5 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       } as CompleteQueueItemOptions<TCols, TPk, TMode>;
       return completeQueueItem(driver, queue, merged);
     },
-  }) as TxRunner;
+  }) as TxRunner<TOverlay>;
 }

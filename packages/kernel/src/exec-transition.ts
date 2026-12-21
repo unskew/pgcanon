@@ -21,7 +21,6 @@ import {
   type TransitionFailure,
   validateStandardSchema,
 } from "@pgcanon/core/internal";
-import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
@@ -31,6 +30,7 @@ import {
   lockAndLookupReceipt,
   prepareScopedTransaction,
   type ScopeEntryResult,
+  type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
 } from "@pgcanon/tx/internal";

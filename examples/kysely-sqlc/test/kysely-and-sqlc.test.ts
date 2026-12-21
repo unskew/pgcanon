@@ -43,8 +43,10 @@ import {
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
+import type { Generated } from "kysely";
 import { afterAll, describe, expect, inject, it } from "vitest";
 import { createItem, createScopedKysely, listItems } from "../src/index.js";
 
@@ -67,7 +69,7 @@ interface ItemsTable {
   qty: number;
   memo: string | null;
   meta: Record<string, unknown>;
-  created_at: Date;
+  created_at: Generated<Date>;
 }
 
 interface DemoDb {
@@ -208,12 +210,19 @@ AS $$
 DECLARE
   v_row record;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+  IF session_user <> 'app_web' AND NOT pg_catalog.pg_has_role(session_user, 'app_web', 'MEMBER') THEN
+    RAISE EXCEPTION 'INVALID_SCOPE_ROLE: app.enter_share_token requires app_web' USING ERRCODE = 'PGC02';
+  END IF;
   SELECT i.tenant_id, i.id INTO v_row
     FROM public.items i
    WHERE i.share_token_hash = app.sha256_hex(p_token);
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Share token not found' USING ERRCODE = 'P0002';
   END IF;
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'share', true);
   PERFORM pg_catalog.set_config('app.tenant_id', v_row.tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.share_resource_id', v_row.id::text, true);
@@ -325,9 +334,14 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
     });
 
     try {
-      // 1. Verify stubs pass verifyOverlay with ZERO errors on real PG 18.7!
+      // 1. Verify runtime contract + stubs pass verifyOverlay with ZERO errors on real PG 18.7!
+      const rtReport = await verifyRuntimeContract(admin);
+      expect(rtReport.diagnostics, JSON.stringify(rtReport.diagnostics, null, 2)).toEqual([]);
+      expect(rtReport.ok).toBe(true);
       const liveSnap = await introspectCatalogRaw(admin);
-      const ovReport = verifyOverlay(liveSnap, demoOverlay);
+      const ovReport = verifyOverlay(liveSnap, demoOverlay, {
+        verifiedSystemTableSchema: "public",
+      });
       expect(ovReport.errors, JSON.stringify(ovReport.errors, null, 2)).toEqual([]);
       expect(ovReport.ok).toBe(true);
 
@@ -386,12 +400,12 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
               qty: 7,
               memo: null,
               meta: { source: "kysely", tags: ["a", "b"] },
-            } as unknown as ItemsTable)
+            })
             .returningAll()
             .executeTakeFirstOrThrow();
 
-          // Typed acquireLocks with nullableField(codecs.text) for memo: ZERO casts!
-          const [advLock, itemLock] = await webRunner.acquireLocks(tx, [
+          // Typed tx.acquireLocks with nullableField(codecs.text) for memo: ZERO casts!
+          const [advLock, itemLock] = await tx.acquireLocks([
             { kind: "advisory", key: `tenant:${TENANT_A}:items` },
             {
               kind: "rows",
@@ -432,7 +446,7 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
           asTenant(TENANT_A, USER_A),
           { operation: "lock.null_soundness", maxRetries: 0 },
           async (tx) => {
-            await webRunner.acquireLocks(tx, [
+            await tx.acquireLocks([
               {
                 kind: "rows",
                 table: "items",

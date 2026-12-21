@@ -91,7 +91,7 @@ export const col = Object.freeze({
   text: (): ColumnBuilder<string> => baseCol(codecs.text),
   enum: <const TValues extends readonly [string, ...string[]]>(
     ...values: TValues
-  ): ColumnBuilder<TValues[number]> => baseCol(codecs.textEnum(...values)),
+  ): ColumnBuilder<TValues[number]> => baseCol(codecs.textEnum(values)),
   pgEnum: <const TValues extends readonly [string, ...string[]]>(
     pgType: string,
     values: TValues,

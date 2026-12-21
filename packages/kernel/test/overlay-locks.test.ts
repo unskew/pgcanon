@@ -216,8 +216,6 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
           ownerRole: "invariant_owner",
           triggerName: "tr_wallet_entries",
           constraintName: "chk_wallet_entries",
-          readPredicateSql: "entry_count >= 0",
-          recomputeSql: "SELECT 1",
         },
       ],
     });
@@ -381,7 +379,7 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
       kind: "rows",
       table: "items",
       keys: [{ code: "b" }, { code: "a" }],
-      keyCodecs: { code: codecs.textEnum("a", "b") },
+      keyCodecs: { code: codecs.textEnum(["a", "b"]) },
     });
     expect(varcharCompiled.sql).toContain('ORDER BY t."code" COLLATE "C" ASC');
 

@@ -48,19 +48,6 @@ export { defineOverlay };
 
 const WHEN_FALSE_RE = /\bWHEN\s*\(\s*false\s*\)/i;
 const NON_MUTATING_FK_ACTIONS = new Set(["a", "r", " ", ""]);
-const BOOTSTRAP_RECEIPT_COLS = [
-  "id",
-  "tenant_id",
-  "scope_kind",
-  "principal_key",
-  "transition_name",
-  "idempotency_key",
-  "command_fingerprint",
-  "fingerprint_version",
-  "outcome_schema_version",
-  "outcome_json",
-] as const;
-const BOOTSTRAP_AUDIT_LOG_COLS = ["tenant_id", "xid", "actor", "reason", "entered_at"] as const;
 
 function formatFkActionName(code: string | undefined): string {
   switch (code) {
@@ -453,15 +440,25 @@ function checkInvariantConstraint(
   });
 }
 
+export interface VerifyOverlayOptions {
+  readonly mode?: VerifyMode | undefined;
+  readonly ignoreSchemas?: readonly string[] | undefined;
+  readonly ignoreTables?: readonly string[] | undefined;
+  /**
+   * Schema whose bootstrap-managed `command_receipts` and `system_access_log`
+   * tables have ALREADY been verified by `verifyRuntimeContract` (with
+   * `includeSystemTables: true`). Standalone `verifyOverlay` never auto-exempts
+   * arbitrary tables named `command_receipts` / `system_access_log` unless this
+   * exact verified schema is supplied.
+   */
+  readonly verifiedSystemTableSchema?: string | undefined;
+}
+
 /** Verifies a live PG 18 catalog snapshot against a compact `SemanticOverlay`. */
 export function verifyOverlay(
   snapshot: CatalogSnapshot,
   overlay: SemanticOverlay,
-  options?: {
-    readonly mode?: VerifyMode | undefined;
-    readonly ignoreSchemas?: readonly string[] | undefined;
-    readonly ignoreTables?: readonly string[] | undefined;
-  },
+  options?: VerifyOverlayOptions,
 ): CatalogDiffReport {
   const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
@@ -493,15 +490,21 @@ export function verifyOverlay(
       extraIgnoredTables.add(qualified);
     }
   }
-  const liveHasBootstrapSecrets = snapshot.tables.some(
-    (t) => t.schema === "app" && t.name === "_scope_secret",
-  );
+  const verifiedSystemTables = new Set<string>();
+  if (
+    options?.verifiedSystemTableSchema !== undefined &&
+    options.verifiedSystemTableSchema.trim() !== ""
+  ) {
+    verifiedSystemTables.add(qualifiedName(options.verifiedSystemTableSchema, "command_receipts"));
+    verifiedSystemTables.add(qualifiedName(options.verifiedSystemTableSchema, "system_access_log"));
+  }
   const isOverlayClassificationIgnored = (schema: string, key: string): boolean =>
     ignoredSchemas.has(schema) ||
     extraIgnoredTables.has(key) ||
     overlay.ignoreTables.has(key) ||
     (overlay.unclassifiedTables?.has(key) ?? false) ||
-    BOOTSTRAP_SECRET_TABLES.has(key);
+    BOOTSTRAP_SECRET_TABLES.has(key) ||
+    verifiedSystemTables.has(key);
   const isCatalogIgnored = (schema: string, key: string): boolean =>
     ignoredSchemas.has(schema) || extraIgnoredTables.has(key);
 
@@ -615,21 +618,11 @@ export function verifyOverlay(
       }
     }
     // Config-only overlays (`tables.size === 0`) do not require classifying every table.
-    // Bootstrap-managed `command_receipts` and `system_access_log` tables (when
-    // `app._scope_secret` is present and canonical bootstrap columns match) are
-    // verified by `verifyRuntimeContract` and do not need boilerplate overlay entries.
-    const colMapForLive = columnsByTable.get(key);
-    const isBootstrapSystemTable =
-      liveHasBootstrapSecrets &&
-      colMapForLive !== undefined &&
-      ((live.name === "command_receipts" &&
-        BOOTSTRAP_RECEIPT_COLS.every((col) => colMapForLive.has(col))) ||
-        (live.name === "system_access_log" &&
-          BOOTSTRAP_AUDIT_LOG_COLS.every((col) => colMapForLive.has(col))));
+    // Bootstrap system tables are ONLY exempted when `verifiedSystemTableSchema` is
+    // explicitly provided after `verifyRuntimeContract` verified them.
     if (
       overlay.tables.size > 0 &&
       !isOverlayClassificationIgnored(live.schema, key) &&
-      !isBootstrapSystemTable &&
       !overlay.tables.has(key)
     ) {
       const runtimeReachable = snapshot.runtimeRoles.some((role) =>
@@ -1680,6 +1673,67 @@ export function verifyOverlay(
       if (tblSpec.lifecycle.ageColumn !== undefined) {
         checkOverlayColumnExists(tblSpec.lifecycle.ageColumn, "queue.ageColumn");
       }
+      // Verify `app_worker` holds UPDATE on every scheduling/delivery column
+      // required to claim and complete work (`claimQueueBatch` / `completeQueueItem`).
+      if (snapshot.runtimeRoles.includes("app_worker")) {
+        const workerTblPriv = snapshot.privileges.tablePrivs[key]?.["app_worker"];
+        if (workerTblPriv?.["UPDATE"] !== true) {
+          const workerUpdateCols = new Set(
+            snapshot.privileges.columnPrivs[key]?.["app_worker"]?.UPDATE ?? [],
+          );
+          const requiredUpdateCols = new Set<string>();
+          if (resolvedQueueRoles.statusColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.statusColumn);
+          }
+          if (resolvedQueueRoles.availableAtColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.availableAtColumn);
+          }
+          if (resolvedQueueRoles.attemptsColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.attemptsColumn);
+          }
+          if (resolvedQueueRoles.leaseEpochColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.leaseEpochColumn);
+          }
+          if (resolvedQueueRoles.attemptedRevColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.attemptedRevColumn);
+          }
+          if (resolvedQueueRoles.deliveredAtColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.deliveredAtColumn);
+          }
+          if (resolvedQueueRoles.updatedAtColumn !== undefined) {
+            requiredUpdateCols.add(resolvedQueueRoles.updatedAtColumn);
+          }
+          for (const col of tblSpec.lifecycle.mutableDeliveryColumns ?? []) {
+            if (tableCols?.has(col) === true) {
+              requiredUpdateCols.add(col);
+            }
+          }
+          if (requiredUpdateCols.size > 0) {
+            const missingCols = [...requiredUpdateCols]
+              .filter((c) => !workerUpdateCols.has(c))
+              .sort();
+            if (missingCols.length > 0) {
+              diagnostics.push({
+                severity: "error",
+                category: "integrity",
+                code: "MISSING_QUEUE_WORKER_UPDATE",
+                object: `table:${key}:app_worker`,
+                message: `Queue ${key} is missing app_worker UPDATE grant on required delivery column(s) [${missingCols.join(", ")}] needed by claimQueueBatch / completeQueueItem`,
+                remediationSql: `GRANT UPDATE (${missingCols.map(quoteIdent).join(", ")}) ON TABLE ${qt} TO app_worker;`,
+              });
+            }
+          } else if (workerUpdateCols.size === 0) {
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "MISSING_QUEUE_WORKER_UPDATE",
+              object: `table:${key}:app_worker`,
+              message: `Queue ${key} grants no UPDATE privilege to app_worker, so claimQueueBatch / completeQueueItem cannot claim or complete work`,
+              remediationSql: `GRANT UPDATE (status, available_at) ON TABLE ${qt} TO app_worker; -- adjust to your queue's mutable delivery columns`,
+            });
+          }
+        }
+      }
       if (
         tblSpec.lifecycle.mutableDeliveryColumns !== undefined &&
         tblSpec.lifecycle.mutableDeliveryColumns.length > 0
@@ -1987,8 +2041,6 @@ export function verifyOverlay(
           inv.deferred,
         );
       }
-    } else if (inv.kind === "footprint") {
-      // Footprint invariants are enforced by the Transition compiler (not catalog DDL).
     }
   }
 

@@ -831,7 +831,7 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
     const { driver } = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_tenant_user")) {
         return {
-          rows: [{ role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rows: [{ actor_role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
           rowCount: 1,
         };
       }
@@ -886,7 +886,10 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
         throw new Error("Connection terminated unexpectedly");
       }
       if (sql.includes("app.enter_user")) {
-        return { rows: [{ now_utc: "2026-01-01T00:00:00.000000Z" }], rowCount: 1 };
+        return {
+          rows: [{ user_id: USER_ID, now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rowCount: 1,
+        };
       }
       return { rows: [], rowCount: 0 };
     });
@@ -897,7 +900,10 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
     // 2. Post-commit socket drop (non-idempotent) -> NEVER retries, returns CommitUnknown!
     const postDrop = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_user")) {
-        return { rows: [{ now_utc: "2026-01-01T00:00:00.000000Z" }], rowCount: 1 };
+        return {
+          rows: [{ user_id: USER_ID, now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rowCount: 1,
+        };
       }
       if (sql === "COMMIT") {
         throw new Error("Connection terminated unexpectedly");
@@ -926,7 +932,7 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
     const deadlockMock = makeFakeDriver(async (sql, _params, attempt) => {
       if (sql.includes("app.enter_tenant_user")) {
         return {
-          rows: [{ role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rows: [{ actor_role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
           rowCount: 1,
         };
       }
@@ -980,7 +986,7 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
     const previewMock = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_tenant_user")) {
         return {
-          rows: [{ role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rows: [{ actor_role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
           rowCount: 1,
         };
       }
@@ -1006,7 +1012,7 @@ describe("Iteration 3: executor lifecycle, retries, preview & CommitUnknown (fak
     const contendedPreviewMock = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_tenant_user")) {
         return {
-          rows: [{ role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
+          rows: [{ actor_role: "owner", now_utc: "2026-01-01T00:00:00.000000Z" }],
           rowCount: 1,
         };
       }

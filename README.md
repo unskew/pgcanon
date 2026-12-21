@@ -12,7 +12,7 @@ Adopt any of the three user-facing entry points independently—no all-or-nothin
 |---|---|---|
 | **Testing-first** | `@pgcanon/pgtest` | Standalone `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` concurrency harness + optional PgBouncer helper. Zero custody setup required. |
 | **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). Pure `devDependency`. |
-| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions (top-level `status: "commit_unknown"`, `guards` allowlist, narrowed `tx.runtime`, 3-RT folded scope entry), `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), `defineOverlay` + bound `tx.acquireLocks` / standalone `acquireLocks`, completion-ready lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch` returning `{ row, claim }`, unified `completeQueueItem` for standard & coalescing queues), and keyed idempotency receipts. |
+| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions (top-level `status: "commit_unknown"` with `PgCanonCommitUnknownError`, `guards` allowlist, narrowed `tx.runtime`, 3-RT folded scope entry), `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), `defineOverlay` + overlay-typed `tx.acquireLocks` / standalone `acquireLocks`, completion-ready lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch` returning `{ row, claim }`, unified `completeQueueItem` supporting both standalone `PgDriver` and atomic in-tx `tx` completion for standard & coalescing queues), and keyed idempotency receipts. |
 | **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, `defineOverlay`, single module-private `WeakSet` scope/codec brands (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), lossless codecs, canonical JSON, error classifiers, and shared types. |
 
 > **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) stays permanently private as an internal reference/verification suite so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
@@ -80,7 +80,19 @@ export const overlay = defineOverlay({
     webhook_outbox: {
       scope: { kind: "sink", tenantKey: "tenant_id" },
       primaryKey: ["tenant_id", "id"],
-      lifecycle: { kind: "queue", mode: "standard" },
+      lifecycle: {
+        kind: "queue",
+        mode: "standard",
+        leaseEpochColumn: "lease_epoch",
+        mutableDeliveryColumns: [
+          "status",
+          "attempts",
+          "lease_epoch",
+          "available_at",
+          "delivered_at",
+          "updated_at",
+        ],
+      },
     },
   },
   lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
@@ -157,8 +169,8 @@ const result = await txRunner.withScope(
   },
 );
 if (result.status === "commit_unknown") {
-  // Ambiguous post-dispatch COMMIT outcome — never confuse with a clean rollback!
-  throw result.cause;
+  // Ambiguous post-dispatch COMMIT outcome (`PgCanonCommitUnknownError`) — never confuse with a clean rollback!
+  throw result.error;
 }
 ```
 

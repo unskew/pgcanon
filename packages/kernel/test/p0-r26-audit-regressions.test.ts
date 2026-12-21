@@ -33,7 +33,6 @@ import {
   asWorker,
   codecs,
   createPgDriver,
-  executeSqlMigrationStep,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
@@ -44,7 +43,7 @@ import {
   type PgQueryResult,
   shape,
 } from "@pgcanon/core";
-import { planMigrationStatements } from "@pgcanon/core/internal";
+import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -214,56 +213,44 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       expect(qMock.destroyed[qMock.destroyed.length - 1]).toBe(true);
     }
 
-    // 2. Astra M2: canonicalizing status codec (codecs.uuid uppercase vs lowercase) fails closed!
-    const uuidStatusQueue = defineQueue({
-      table: "public.q_uuid_status",
-      primaryKey: ["id"],
-      columns: {
-        id: codecs.uuid,
-        status: codecs.uuid,
-        available_at: codecs.timestamptz,
-        attempts: codecs.integer,
-      },
-    });
-    const unusedDriver: PgDriver = {
-      async connect() {
-        throw new Error("should not connect");
-      },
-      async query() {
-        throw new Error("should not query");
-      },
-      async close() {},
-    };
+    // 2. Astra M2 / Wave 2 A3: canonicalizing status codec (codecs.uuid uppercase vs lowercase) fails closed upfront in defineQueue!
     const statusLower = "01960000-0000-7000-8000-0000000000aa";
     const statusUpper = "01960000-0000-7000-8000-0000000000AA";
     const statusOther1 = "01960000-0000-7000-8000-0000000000bb";
     const statusOther2 = "01960000-0000-7000-8000-0000000000cc";
+    const uuidStatusColumns = {
+      id: codecs.uuid,
+      status: codecs.uuid,
+      available_at: codecs.timestamptz,
+      attempts: codecs.integer,
+    };
 
-    await expect(
-      claimQueueBatch(unusedDriver, uuidStatusQueue, {
-        scope: asWorker("r26-m2"),
-        limit: 1,
-        leaseSeconds: 30,
-        pendingStatus: statusLower,
-        processingStatus: statusUpper,
+    expect(() =>
+      defineQueue({
+        table: "public.q_uuid_status",
+        primaryKey: ["id"],
+        columns: uuidStatusColumns,
+        statuses: {
+          pending: statusLower,
+          processing: statusUpper,
+          done: statusOther1,
+          failed: statusOther2,
+        },
       }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_QUEUE_OPTIONS",
-    );
-    await expect(
-      completeQueueItem(unusedDriver, uuidStatusQueue, {
-        scope: asWorker("r26-m2"),
-        key: { id: JOB_ID },
-        outcome: "delivered",
-        pendingStatus: statusLower,
-        doneStatus: statusUpper,
-        processingStatus: statusOther1,
-        failedStatus: statusOther2,
-        expectedAttempts: 1,
+    ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
+    expect(() =>
+      defineQueue({
+        table: "public.q_uuid_status",
+        primaryKey: ["id"],
+        columns: uuidStatusColumns,
+        statuses: {
+          pending: statusLower,
+          done: statusUpper,
+          processing: statusOther1,
+          failed: statusOther2,
+        },
       }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_QUEUE_OPTIONS",
-    );
+    ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
 
     // 3. Astra M3: NBSP (`\u00a0`) is preserved inside unquoted PostgreSQL identifiers during splitting!
     const nbspSql =

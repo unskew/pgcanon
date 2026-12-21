@@ -1,8 +1,10 @@
 /**
- * `@pgcanon/core/internal` — Unstable cross-package plumbing shared across
+ * `@pgcanon/core/internal` — Cross-package plumbing shared across
  * `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel`.
  *
- * Not covered by `@pgcanon/core`'s semver public API guarantee.
+ * Stability note: symbols here are intentionally omitted from the top-level
+ * public API docs, but are kept backwards-compatible across `0.1.x` patch
+ * releases so caret-ranged sibling packages (`^0.1.0`) never break on upgrades.
  */
 
 export {
@@ -28,6 +30,9 @@ export {
   CANONICAL_APP_SCHEMA,
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
+  DEFAULT_RUNTIME_ROLES,
+  DEFAULT_TRACKED_ROLES,
+  defineOwnDataProp,
   formatPgGucSetValue,
   getPgIntegerBitWidth,
   isNonOrderablePgType,
@@ -42,6 +47,7 @@ export {
   resolveOverlayTableKey,
   resolveOverlayTenantColumn,
   resolveReceiptStoreSpec,
+  SYSTEM_ACCESS_LOG_REQUIRED_COLUMNS,
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
@@ -60,9 +66,22 @@ export {
   toSecurityBreachError,
 } from "./errors.js";
 export { functionBodySha256, sha256Hex } from "./hash.js";
-export { validateOverlayInvariant } from "./overlay.js";
+export type { SqlMigrationExecutionStep } from "./migration-exec.js";
+export { executeSqlMigrationStep } from "./migration-exec.js";
+export {
+  getCachedOverlayLockOrderRank,
+  isBrandedOverlay,
+  validateOverlayInvariant,
+} from "./overlay.js";
 export { canonicalizeIdentityArg } from "./scopes.js";
-export type { GraphInvariant, KernelTableScope, TableLifecycle } from "./shared-types.js";
+export type {
+  AggregateFootprintInvariant,
+  GraphInvariant,
+  KernelCounterAnchorInvariant,
+  KernelStateMachineInvariant,
+  KernelTableScope,
+  TableLifecycle,
+} from "./shared-types.js";
 export {
   assertOperationLabel,
   assertPgTypeName,

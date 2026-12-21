@@ -5,19 +5,15 @@
  * `pg.types.setTypeParser` and never overriding pool-wide parsing for caller
  * `queryRaw` / `tx.pgClient` queries), omit `values` when `params === undefined`
  * to preserve PostgreSQL Simple Query protocol, and fail closed on `undefined`
- * bind parameters.
+ * bind parameters (snapshotting parameters upfront before async dispatches).
  */
 
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, markPgServerError, PgCanonInvariantError } from "./errors.js";
-import type { SqlMigrationStep } from "./shared-types.js";
-import {
-  containsPreparedTxControl,
-  lexSqlStatementTokens,
-  parseCanonicalRelationIdentity,
-  planMigrationStatements,
-} from "./sql-lex.js";
+
+export type { AsPgClientOptions, PgClientLike } from "./pg-client.js";
+export { asPgClient } from "./pg-client.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -26,10 +22,10 @@ export interface PgQueryResult<TRow = Record<string, unknown>> {
    * PostgreSQL command tag verb (`SELECT`, `UPDATE`, `COMMIT`, `ROLLBACK`, ...).
    * Executors verify `COMMIT` answered `COMMIT`: an explicit `ROLLBACK` tag fails
    * closed with `PGCANON_UNEXPECTED_COMMIT_TAG`, whereas an omitted or inconclusive
-   * tag poisons the connection and yields `CommitUnknown` (with
-   * `PGCANON_UNEXPECTED_COMMIT_TAG` as `cause`) so durable commits are never
-   * misreported as rolled back. Transactional custom `PgDriver` adapters must
-   * populate `command`.
+   * tag poisons the connection and yields `commit_unknown` (with a
+   * `PgCanonCommitUnknownError` wrapping `PGCANON_UNEXPECTED_COMMIT_TAG`) so
+   * durable commits are never misreported as rolled back. Transactional custom
+   * `PgDriver` adapters must populate `command`.
    */
   readonly command?: string | undefined;
   /**
@@ -104,166 +100,6 @@ export interface PgConnection {
   pipeline?(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]>;
 }
 
-/**
- * `pg.PoolClient`-compatible query surface for composing third-party query
- * builders (Drizzle `drizzle(tx.pgClient, { schema })` with zero casts, Kysely,
- * `sqlc`, or raw `pg`) inside a `withScope` transaction without adding external
- * ORM runtime dependencies. Connection lifecycle methods (`release`, `connect`,
- * `end`) fail closed with `PGCANON_CLIENT_LIFECYCLE_OWNED`.
- */
-export type PgClientLike = pg.PoolClient;
-
-function lifecycleOwned(method: string): never {
-  throw new PgCanonInvariantError(
-    "PGCANON_CLIENT_LIFECYCLE_OWNED",
-    `Connection lifecycle is owned by withScope; do not call pgClient.${method}() manually.`,
-  );
-}
-
-export interface AsPgClientOptions {
-  /**
-   * Optional hook invoked synchronously with every Promise returned by
-   * `pgClient.query()`, `pgClient.connect()`, or `pgClient.end()` before
-   * returning it to the caller (used by `withScope` to prevent unawaited
-   * query rejections from escaping as Node `unhandledRejection` while still
-   * rejecting when awaited).
-   */
-  readonly onQueryPromise?: ((promise: Promise<unknown>) => void) | undefined;
-}
-
-/**
- * Adapts a `PgConnection` into a `pg.PoolClient`-compatible `PgClientLike`
- * usable directly in `drizzle(tx.pgClient, { schema })` without casts.
- * Fails closed with `PGCANON_RAW_QUERY_UNSUPPORTED` (as a rejected promise)
- * when `rowMode: "array"` or custom `types` is requested on a connection
- * without `queryRaw`, and fails closed with `PGCANON_CLIENT_LIFECYCLE_OWNED`
- * if callers invoke `release()`, `connect()`, or `end()`.
- */
-export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgClientLike {
-  const notify = <T>(promise: Promise<T>): Promise<T> => {
-    options?.onQueryPromise?.(promise);
-    return promise;
-  };
-  const runQuery = async (
-    sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
-    params: readonly unknown[] | undefined,
-  ): Promise<pg.QueryResult<Record<string, unknown>>> => {
-    if (typeof sqlOrConfig === "string") {
-      if (conn.queryRaw === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing (use tx.query(...) for raw-text drivers)`,
-        );
-      }
-      const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
-      return {
-        rows: [...res.rows],
-        rowCount: res.rowCount,
-        command: res.command ?? "",
-        oid: 0,
-        fields: (res.fields ?? []) as pg.FieldDef[],
-      };
-    }
-    if (
-      typeof sqlOrConfig !== "object" ||
-      sqlOrConfig === null ||
-      typeof (sqlOrConfig as { readonly submit?: unknown }).submit === "function" ||
-      typeof (sqlOrConfig as { readonly text?: unknown }).text !== "string"
-    ) {
-      throw new PgCanonInvariantError(
-        "PGCANON_RAW_QUERY_UNSUPPORTED",
-        "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
-      );
-    }
-    const cfg = sqlOrConfig as PgRawQueryConfig;
-    if (conn.queryRaw === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_RAW_QUERY_UNSUPPORTED",
-        `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing in SQL: ${cfg.text.slice(0, 160)}`,
-      );
-    }
-    const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
-    return {
-      rows: [...res.rows],
-      rowCount: res.rowCount,
-      command: res.command ?? "",
-      oid: 0,
-      fields: (res.fields ?? []) as pg.FieldDef[],
-    };
-  };
-  const client = {
-    query(
-      sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
-      params?: readonly unknown[] | ((err: Error, res: unknown) => void),
-      ...extraArgs: readonly unknown[]
-    ): Promise<pg.QueryResult<Record<string, unknown>>> {
-      // Reject callback-style queries and Submittable objects synchronously so
-      // non-awaiting callback callers fail loudly rather than hanging silently.
-      if (
-        typeof sqlOrConfig === "function" ||
-        typeof params === "function" ||
-        extraArgs.some((arg) => typeof arg === "function")
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
-        );
-      }
-      if (
-        typeof sqlOrConfig === "object" &&
-        sqlOrConfig !== null &&
-        typeof (sqlOrConfig as { readonly submit?: unknown }).submit === "function"
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
-        );
-      }
-      if (
-        typeof sqlOrConfig === "object" &&
-        sqlOrConfig !== null &&
-        (sqlOrConfig as { readonly binary?: unknown }).binary === true
-      ) {
-        throw new PgCanonInvariantError(
-          "PGCANON_UNSUPPORTED_DRIVER_OPTION",
-          "binary: true query mode is not supported on asPgClient(); pgcanon requires PostgreSQL text-mode results.",
-        );
-      }
-      return notify(runQuery(sqlOrConfig, params));
-    },
-    release(): void {
-      lifecycleOwned("release");
-    },
-    connect(): Promise<void> {
-      return notify(
-        Promise.reject(
-          new PgCanonInvariantError(
-            "PGCANON_CLIENT_LIFECYCLE_OWNED",
-            "Connection lifecycle is owned by withScope; do not call pgClient.connect() manually.",
-          ),
-        ),
-      );
-    },
-    end(): Promise<void> {
-      return notify(
-        Promise.reject(
-          new PgCanonInvariantError(
-            "PGCANON_CLIENT_LIFECYCLE_OWNED",
-            "Connection lifecycle is owned by withScope; do not call pgClient.end() manually.",
-          ),
-        ),
-      );
-    },
-    escapeIdentifier(str: string): string {
-      return pg.Client.prototype.escapeIdentifier(str);
-    },
-    escapeLiteral(str: string): string {
-      return pg.Client.prototype.escapeLiteral(str);
-    },
-  };
-  return client as unknown as PgClientLike;
-}
-
 export type PgTxStatus = "I" | "T" | "E";
 
 export interface PgLeasedConnection extends PgConnection {
@@ -327,25 +163,6 @@ type ExtendedPgQueryConfig = pg.QueryConfig & {
   readonly queryMode?: "extended" | "simple" | undefined;
 };
 
-/**
- * Builds a per-query `pg.QueryConfig` with `RAW_TEXT_PG_TYPES`. Omits `values`
- * whenever `params === undefined` so `node-postgres` preserves PostgreSQL's
- * Simple Query protocol (required for multi-statement SQL migrations), unless
- * `singleStatement` is `true`, which forces Extended Query Protocol (`queryMode: "extended"`).
- */
-function buildRawTextQueryConfig(
-  sql: string,
-  params?: readonly unknown[],
-  singleStatement?: boolean,
-): ExtendedPgQueryConfig {
-  return {
-    text: sql,
-    ...(params !== undefined ? { values: [...params] } : {}),
-    types: RAW_TEXT_PG_TYPES,
-    ...(singleStatement === true ? { queryMode: "extended" as const } : {}),
-  };
-}
-
 function assertNoBinaryMode(source: unknown, context: string): void {
   if (
     typeof source === "object" &&
@@ -359,12 +176,17 @@ function assertNoBinaryMode(source: unknown, context: string): void {
   }
 }
 
-function assertNoUndefinedInArray(
+/**
+ * Validates and deeply snapshots bind-parameter arrays synchronously before any
+ * async dispatch so mutating a caller-owned array (or nested PG array) mid-flight
+ * cannot introduce `undefined`/sparse slots after validation passed.
+ */
+function snapshotValidatedArray(
   arr: readonly unknown[],
   path: string,
   sql: string,
   seen: WeakSet<object>,
-): void {
+): unknown[] {
   if (seen.has(arr)) {
     throw new PgCanonInvariantError(
       "PGCANON_CYCLIC_PARAM",
@@ -373,6 +195,7 @@ function assertNoUndefinedInArray(
   }
   seen.add(arr);
   try {
+    const out: unknown[] = new Array(arr.length);
     for (let idx = 0; idx < arr.length; idx += 1) {
       if (!Object.hasOwn(arr, idx) || arr[idx] === undefined) {
         throw new PgCanonInvariantError(
@@ -384,20 +207,26 @@ function assertNoUndefinedInArray(
           },
         );
       }
-      if (Array.isArray(arr[idx])) {
-        assertNoUndefinedInArray(arr[idx] as readonly unknown[], `${path}[${idx}]`, sql, seen);
-      }
+      const el = arr[idx];
+      out[idx] = Array.isArray(el)
+        ? snapshotValidatedArray(el as readonly unknown[], `${path}[${idx}]`, sql, seen)
+        : el;
     }
+    return out;
   } finally {
     seen.delete(arr);
   }
 }
 
-function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: string): void {
+function validateAndSnapshotParams(
+  params: readonly unknown[] | undefined,
+  sql: string,
+): unknown[] | undefined {
   if (params === undefined) {
-    return;
+    return undefined;
   }
   const seen = new WeakSet<object>();
+  const out: unknown[] = new Array(params.length);
   for (let i = 0; i < params.length; i += 1) {
     if (!Object.hasOwn(params, i) || params[i] === undefined) {
       throw new PgCanonInvariantError(
@@ -409,10 +238,31 @@ function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: st
         },
       );
     }
-    if (Array.isArray(params[i])) {
-      assertNoUndefinedInArray(params[i] as readonly unknown[], `$${i + 1}`, sql, seen);
-    }
+    const val = params[i];
+    out[i] = Array.isArray(val)
+      ? snapshotValidatedArray(val as readonly unknown[], `$${i + 1}`, sql, seen)
+      : val;
   }
+  return out;
+}
+
+/**
+ * Builds a per-query `pg.QueryConfig` with `RAW_TEXT_PG_TYPES`. Omits `values`
+ * whenever `values === undefined` so `node-postgres` preserves PostgreSQL's
+ * Simple Query protocol (required for multi-statement SQL migrations), unless
+ * `singleStatement` is `true`, which forces Extended Query Protocol (`queryMode: "extended"`).
+ */
+function buildRawTextQueryConfig(
+  sql: string,
+  values?: unknown[],
+  singleStatement?: boolean,
+): ExtendedPgQueryConfig {
+  return {
+    text: sql,
+    ...(values !== undefined ? { values } : {}),
+    types: RAW_TEXT_PG_TYPES,
+    ...(singleStatement === true ? { queryMode: "extended" as const } : {}),
+  };
 }
 
 function normalizeSinglePgResult<TRow>(result: pg.QueryResult): PgQueryResult<TRow> {
@@ -487,9 +337,6 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       client.release();
       throw err;
     }
-    // Capture asynchronous backend-termination errors (e.g. PG 18 25P03/25P04 FATAL
-    // timeouts arriving while idle between queries) so the next query surfaces the
-    // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
     let asyncFatalError: Error | undefined;
     const onClientError = (err: Error): void => {
       tagIfPgWireError(err);
@@ -499,9 +346,6 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     };
     client.on("error", onClientError);
 
-    // Observe server-pushed PostgreSQL ParameterStatus ('S') and ReadyForQuery ('Z')
-    // frames with zero extra round-trips so session-persisted `standard_conforming_strings = off`
-    // and unclosed transactions (`'T'`/`'E'`) are detected directly from PostgreSQL's wire state.
     let reportedStandardConformingStrings: string | undefined;
     let lastReadyForQueryStatus: PgTxStatus | undefined;
     const wireConn = (
@@ -534,6 +378,30 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     wireConn?.on?.("readyForQuery", onReadyForQuery);
 
     let released = false;
+    const assertUsable = (action: string): void => {
+      if (released) {
+        throw new PgCanonInvariantError(
+          "PGCANON_RELEASED_CONNECTION",
+          `Attempted to execute ${action} on an already released PgLeasedConnection.`,
+        );
+      }
+      if (asyncFatalError !== undefined) {
+        throw asyncFatalError;
+      }
+    };
+    const runLeasedOp = async <T>(action: string, fn: () => Promise<T>): Promise<T> => {
+      assertUsable(action);
+      try {
+        return await fn();
+      } catch (error) {
+        tagIfPgWireError(error);
+        if (asyncFatalError !== undefined) {
+          throw asyncFatalError;
+        }
+        throw error;
+      }
+    };
+
     return {
       txStatus(): PgTxStatus | undefined {
         return lastReadyForQueryStatus;
@@ -542,87 +410,36 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         sql: string,
         params?: readonly unknown[],
       ): Promise<PgQueryResult<TRow>> {
-        if (released) {
-          throw new PgCanonInvariantError(
-            "PGCANON_RELEASED_CONNECTION",
-            "Attempted to execute SQL on an already released PgLeasedConnection.",
-          );
-        }
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
-        assertNoUndefinedParams(params, sql);
-        try {
-          const result = await client.query(buildRawTextQueryConfig(sql, params));
+        assertUsable("SQL");
+        const snap = validateAndSnapshotParams(params, sql);
+        return runLeasedOp("SQL", async () => {
+          const result = await client.query(buildRawTextQueryConfig(sql, snap));
           return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
-        } catch (error) {
-          tagIfPgWireError(error);
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          throw error;
-        }
+        });
       },
       async querySingleStatement<TRow = Record<string, unknown>>(
         sql: string,
         params?: readonly unknown[],
       ): Promise<PgQueryResult<TRow>> {
-        if (released) {
-          throw new PgCanonInvariantError(
-            "PGCANON_RELEASED_CONNECTION",
-            "Attempted to execute SQL on an already released PgLeasedConnection.",
-          );
-        }
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
-        assertNoUndefinedParams(params, sql);
-        try {
-          const result = await client.query(buildRawTextQueryConfig(sql, params, true));
+        assertUsable("SQL");
+        const snap = validateAndSnapshotParams(params, sql);
+        return runLeasedOp("SQL", async () => {
+          const result = await client.query(buildRawTextQueryConfig(sql, snap, true));
           return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
-        } catch (error) {
-          tagIfPgWireError(error);
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          throw error;
-        }
+        });
       },
       async execScript(sql: string): Promise<void> {
-        if (released) {
-          throw new PgCanonInvariantError(
-            "PGCANON_RELEASED_CONNECTION",
-            "Attempted to execute SQL script on an already released PgLeasedConnection.",
-          );
-        }
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
-        try {
+        await runLeasedOp("SQL script", async () => {
           await client.query(buildRawTextQueryConfig(sql, undefined));
-        } catch (error) {
-          tagIfPgWireError(error);
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          throw error;
-        }
+        });
       },
       async queryRaw<TRow = unknown>(
         config: PgRawQueryConfig,
         params?: readonly unknown[],
       ): Promise<PgRawQueryResult<TRow>> {
-        if (released) {
-          throw new PgCanonInvariantError(
-            "PGCANON_RELEASED_CONNECTION",
-            "Attempted to execute SQL on an already released PgLeasedConnection.",
-          );
-        }
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
+        assertUsable("SQL");
         const effectiveParams = params ?? config.values;
-        assertNoUndefinedParams(effectiveParams, config.text);
+        const snap = validateAndSnapshotParams(effectiveParams, config.text);
         const queryConfig: ExtendedPgQueryConfig = {
           text: config.text,
           ...(config.name !== undefined && config.singleStatement !== true
@@ -632,58 +449,38 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           ...(config.types !== undefined ? { types: config.types } : {}),
           ...(config.singleStatement === true ? { queryMode: "extended" as const } : {}),
         };
-        try {
+        return runLeasedOp("SQL", async () => {
           const result =
-            effectiveParams === undefined
+            snap === undefined
               ? await client.query(queryConfig)
-              : await client.query(queryConfig, [...effectiveParams]);
+              : await client.query(queryConfig, snap);
           return normalizePgRawQueryResult<TRow>(
             result as pg.QueryResult | readonly pg.QueryResult[],
           );
-        } catch (error) {
-          tagIfPgWireError(error);
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          throw error;
-        }
+        });
       },
       supportsProtocolPipelining: false,
       async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
-        if (released) {
-          throw new PgCanonInvariantError(
-            "PGCANON_RELEASED_CONNECTION",
-            "Attempted to execute SQL pipeline on an already released PgLeasedConnection.",
-          );
-        }
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
+        assertUsable("SQL pipeline");
+        // Snapshot every statement's SQL, flags, and validated parameters synchronously
+        // before the first async boundary so caller mutations cannot corrupt later steps.
+        const configs: ExtendedPgQueryConfig[] = [];
         for (const stmt of queries) {
-          assertNoUndefinedParams(stmt.params, stmt.sql);
+          const snap = validateAndSnapshotParams(stmt.params, stmt.sql);
+          configs.push(buildRawTextQueryConfig(stmt.sql, snap, stmt.singleStatement));
         }
-        if (queries.length === 0) {
+        if (configs.length === 0) {
           return [];
         }
-        // Execute sequentially on node-postgres (which deprecates concurrent client.query()
-        // queueing in pg 8.23+ and removes it in pg@9) while keeping supportsProtocolPipelining: false.
         const out: PgQueryResult[] = [];
-        for (const stmt of queries) {
-          if (asyncFatalError !== undefined) {
-            throw asyncFatalError;
-          }
-          try {
-            const result = await client.query(
-              buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement),
+        for (const cfg of configs) {
+          const res = await runLeasedOp("SQL pipeline", async () => {
+            const result = await client.query(cfg);
+            return normalizePgQueryResult<Record<string, unknown>>(
+              result as pg.QueryResult | readonly pg.QueryResult[],
             );
-            out.push(normalizePgQueryResult(result as pg.QueryResult | readonly pg.QueryResult[]));
-          } catch (error) {
-            tagIfPgWireError(error);
-            if (asyncFatalError !== undefined) {
-              throw asyncFatalError;
-            }
-            throw error;
-          }
+          });
+          out.push(res);
         }
         return out;
       },
@@ -707,12 +504,6 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         try {
           client.release(shouldDestroy);
         } catch (releaseErr) {
-          // In pg-pool, `this.emit('release', err, client)` fires AFTER the one-shot
-          // release guard flips to true and BEFORE `_remove(client)` / `_idle.push(...)`.
-          // If an application `'release'` listener throws synchronously, pg-pool strands
-          // the client in `_clients` forever (permanently consuming pool capacity and
-          // blocking `pool.end()`). Always dispose the abandoned client and reclaim its
-          // slot immediately, while preserving the caller's established transaction result.
           const raw = client as unknown as {
             readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
             readonly end?: (cb?: () => void) => unknown;
@@ -744,8 +535,6 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
                   // Best-effort waiter wakeup.
                 }
               });
-              // `_remove` removes `client` from `_clients` synchronously before `client.end()`,
-              // so pulsing immediately lets queued checkouts allocate a replacement right away.
               poolInternal._pulseQueue?.();
             } catch {
               reclaimedViaPool = false;
@@ -779,14 +568,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       sql: string,
       params?: readonly unknown[],
     ): Promise<PgQueryResult<TRow>> {
-      assertNoUndefinedParams(params, sql);
+      const snap = validateAndSnapshotParams(params, sql);
       const conn = await connect();
       let destroy = true;
       try {
-        const res = await conn.query<TRow>(sql, params);
-        // Only return a one-shot connection to the pool when PostgreSQL's wire
-        // ReadyForQuery indicator confirms idle ('I') state; unmatched BEGIN or
-        // unverified transaction state destroys the connection cleanly.
+        const res = await conn.query<TRow>(sql, snap);
         destroy = conn.txStatus !== undefined ? conn.txStatus() !== "I" : false;
         return res;
       } finally {
@@ -844,8 +630,6 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   }
 
   const pool = new pg.Pool(poolConfig);
-  // Prevent unhandled EventEmitter errors on owned idle-client disconnects / FATAL timeouts;
-  // forward to `onError` when supplied by the caller.
   pool.on("error", (err) => {
     onError?.(err);
   });
@@ -902,347 +686,5 @@ export function safeReleaseConnection(
       releaseError,
       "Connection release failed after transaction completion (connection was disposed to preserve pool health)",
     );
-  }
-}
-
-export type SqlMigrationExecutionStep = Pick<SqlMigrationStep, "name" | "sql" | "executionMode">;
-
-async function probeMigrationCatalogContext(
-  conn: PgLeasedConnection,
-  targets: readonly string[],
-): Promise<{ readonly hasPartitionedTarget: boolean; readonly currentSchema: string | null }> {
-  try {
-    const batch = await conn.query<{
-      readonly cur_schema: string | null;
-      readonly has_part: string;
-    }>(
-      `SELECT pg_catalog.current_schema()::text AS cur_schema,
-              EXISTS (
-                SELECT 1
-                  FROM pg_catalog.unnest($1::text[]) AS t(target)
-                  JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.target)
-                 WHERE c.relkind IN ('p', 'I')
-              )::text AS has_part`,
-      [targets],
-    );
-    const row = batch.rows[0];
-    return {
-      hasPartitionedTarget: row?.has_part === "t" || row?.has_part === "true",
-      currentSchema: typeof row?.cur_schema === "string" ? row.cur_schema : null,
-    };
-  } catch {
-    // One target may be syntactically invalid for `to_regclass`; fetch `current_schema()`
-    // and probe targets individually so PostgreSQL handles malformed SQL during execution.
-    let currentSchema: string | null = null;
-    try {
-      const schemaRes = await conn.query<{ readonly cur_schema: string | null }>(
-        "SELECT pg_catalog.current_schema()::text AS cur_schema",
-      );
-      const raw = schemaRes.rows[0]?.cur_schema;
-      currentSchema = typeof raw === "string" ? raw : null;
-    } catch {
-      // Ignore probe error.
-    }
-    for (const target of targets) {
-      try {
-        const res = await conn.query<{ readonly relkind: string }>(
-          "SELECT c.relkind::text AS relkind FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1::text)",
-          [target],
-        );
-        const rk = res.rows[0]?.relkind;
-        if (rk === "p" || rk === "I") {
-          return { hasPartitionedTarget: true, currentSchema };
-        }
-      } catch {
-        // Ignore unparseable target identifier.
-      }
-    }
-    return { hasPartitionedTarget: false, currentSchema };
-  }
-}
-
-/**
- * Executes a single SQL migration script on ONE leased connection in a single
- * pass (NEVER replaying after executing any prefix, so non-transactional side
- * effects such as sequence `nextval`/identity advances or `PREPARE` can never
- * execute twice).
- *
- * Mode resolution BEFORE statement 0:
- * - `"statement-by-statement"`: executes each top-level statement in autocommit
- *   mode, throwing `PGCANON_MIGRATION_PARTIALLY_APPLIED` if a statement fails
- *   after prior statements have committed (tracking explicit `BEGIN`/`COMMIT`
- *   and `ReadyForQuery` status so rolled-back explicit blocks report 0 commits).
- * - `"transactional"`: executes the full script once verbatim via Simple Query Protocol.
- * - `"auto"` (default):
- *   1. Scripts with explicit `BEGIN`/`COMMIT` run via Simple Query Protocol as written.
- *   2. Scripts with unconditionally non-transactional DDL (`VACUUM`, `CREATE/DROP INDEX
- *      CONCURRENTLY`, `REINDEX CONCURRENTLY|SCHEMA|DATABASE|SYSTEM`, bare `CLUSTER`,
- *      `ALTER SYSTEM`, `CREATE/DROP DATABASE|TABLESPACE`, `DISCARD ALL`,
- *      `DETACH PARTITION CONCURRENTLY`) run statement-by-statement once.
- *   3. Multi-statement scripts with top-level `REINDEX TABLE|INDEX` or `CLUSTER <table>`
- *      and zero transaction-scoped/advisory-lock statements probe PostgreSQL
- *      `pg_class.relkind` via `to_regclass` BEFORE executing statement 0; if any target
- *      is already a partitioned relation (`'p'`/`'I'`), the script runs statement-by-
- *      statement once. Otherwise it runs atomically in one implicit transaction with no
- *      automatic replay.
- *
- * Always verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`) state via
- * `SAVEPOINT` -> `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`) and always disposes
- * the dedicated migration connection so session state never leaks back to a pool.
- */
-type StatementTxBoundaryKind =
-  | "begin"
-  | "commit"
-  | "commit_and_chain"
-  | "rollback"
-  | "rollback_and_chain"
-  | "prepared_finish"
-  | "other";
-
-function hasAndChainSuffix(
-  tokens: readonly { readonly kind: string; readonly upper: string }[],
-): boolean {
-  for (let i = 1; i < tokens.length - 1; i += 1) {
-    if (
-      tokens[i]?.kind === "word" &&
-      tokens[i]?.upper === "AND" &&
-      tokens[i + 1]?.kind === "word" &&
-      tokens[i + 1]?.upper === "CHAIN"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
-  const tokens = lexSqlStatementTokens(stmt, 8);
-  const t0 = tokens[0];
-  const t1 = tokens[1];
-  if (t0?.kind !== "word") return "other";
-  const w0 = t0.upper;
-  const w1 = t1?.kind === "word" ? t1.upper : undefined;
-
-  if (w0 === "BEGIN" || (w0 === "START" && w1 === "TRANSACTION")) {
-    return "begin";
-  }
-  if ((w0 === "COMMIT" || w0 === "ROLLBACK") && w1 === "PREPARED") {
-    return "prepared_finish";
-  }
-  if (w0 === "COMMIT" || w0 === "END") {
-    return hasAndChainSuffix(tokens) ? "commit_and_chain" : "commit";
-  }
-  if (w0 === "PREPARE" && w1 === "TRANSACTION") {
-    return "commit";
-  }
-  if (w0 === "ROLLBACK") {
-    // `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name` stays inside the active transaction.
-    for (let i = 1; i < tokens.length; i += 1) {
-      if (tokens[i]?.kind === "word" && tokens[i]?.upper === "TO") {
-        return "other";
-      }
-    }
-    return hasAndChainSuffix(tokens) ? "rollback_and_chain" : "rollback";
-  }
-  if (w0 === "ABORT") {
-    return hasAndChainSuffix(tokens) ? "rollback_and_chain" : "rollback";
-  }
-  return "other";
-}
-
-export async function executeSqlMigrationStep(
-  driver: PgDriver,
-  step: SqlMigrationExecutionStep,
-): Promise<void> {
-  // Snapshot caller-owned step fields synchronously before the first `await` so
-  // mutating the step object mid-execution cannot alter SQL or execution mode.
-  const stepName = step.name;
-  const stepSql = step.sql;
-  const executionMode = step.executionMode;
-
-  // Reject two-phase prepared transaction control (`PREPARE TRANSACTION`, `COMMIT PREPARED`,
-  // `ROLLBACK PREPARED`) upfront across EVERY execution mode — including verbatim
-  // `"transactional"` mode — using a top-level scanner that preserves verbatim
-  // scripts without splitting/rewriting, and never interferes with concurrent
-  // sessions' prepared transactions on shared clusters.
-  if (containsPreparedTxControl(stepSql)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
-      {
-        remediation:
-          "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
-      },
-    );
-  }
-  // In explicit `"transactional"` mode, never split or rewrite the SQL — pass
-  // the script verbatim to PostgreSQL's Simple Query Protocol.
-  const plan = executionMode === "transactional" ? undefined : planMigrationStatements(stepSql);
-  if (plan?.hasPreparedTxControl === true) {
-    throw new PgCanonInvariantError(
-      "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
-      {
-        remediation:
-          "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
-      },
-    );
-  }
-  const conn = await driver.connect();
-  try {
-    let splitStatements = false;
-    if (executionMode === "statement-by-statement") {
-      splitStatements = true;
-    } else if (plan !== undefined) {
-      if (plan.hasNonTxDirective) {
-        splitStatements = true;
-      } else if (plan.hasExplicitTxControl) {
-        splitStatements = false;
-      } else if (plan.hasUnconditionalNonTx) {
-        splitStatements = true;
-      } else if (plan.statements.length > 1 && !plan.hasTransactionScopedOrAdvisorySql) {
-        if (plan.hasSameScriptPartitionedUtility) {
-          splitStatements = true;
-        } else if (plan.catalogDependentTargets.length > 0) {
-          // If the script modifies `search_path`, only probe schema-qualified targets
-          // so a stale session `search_path` can never misclassify an unqualified table.
-          const probeTargets = [
-            ...new Set(
-              plan.catalogDependentTargets
-                .filter((t) => !plan.setsSearchPath || t.isQualified)
-                .map((t) => t.target),
-            ),
-          ];
-          const catalogCtx = await probeMigrationCatalogContext(conn, probeTargets);
-          if (catalogCtx.hasPartitionedTarget) {
-            splitStatements = true;
-          } else if (
-            !plan.setsSearchPath &&
-            catalogCtx.currentSchema !== null &&
-            plan.createdPartitionedRelations.length > 0
-          ) {
-            // Resolve mixed schema-qualified vs unqualified same-script targets
-            // (e.g. `CREATE TABLE items ... PARTITION BY; REINDEX TABLE public.items;`
-            // or Drizzle Kit's `CREATE TABLE "public"."ev" ...; REINDEX TABLE "ev";`)
-            // against PostgreSQL's real `current_schema()` without conflating distinct schemas.
-            const curSchema = catalogCtx.currentSchema;
-            for (const dep of plan.catalogDependentTargets) {
-              const parsedDep = parseCanonicalRelationIdentity(dep.target);
-              const depSchema = parsedDep.schema ?? curSchema;
-              const matchesPriorCreated = plan.createdPartitionedRelations.some(
-                (created) =>
-                  created.statementIndex < dep.statementIndex &&
-                  (created.schema ?? curSchema) === depSchema &&
-                  created.name === parsedDep.name,
-              );
-              if (matchesPriorCreated) {
-                splitStatements = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (splitStatements && plan !== undefined) {
-      const stmts = plan.statements;
-      let inExplicitTx = false;
-      let committedStatements = 0;
-      for (let i = 0; i < stmts.length; i += 1) {
-        const stmt = stmts[i];
-        if (stmt === undefined) continue;
-        const txKind = classifyStatementTxBoundary(stmt);
-        try {
-          await conn.query(stmt);
-        } catch (stmtErr) {
-          if (committedStatements > 0) {
-            const txNote = inExplicitTx ? " (the active explicit transaction was rolled back)" : "";
-            throw new PgCanonInvariantError(
-              "PGCANON_MIGRATION_PARTIALLY_APPLIED",
-              `Migration "${stepName}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
-              { cause: stmtErr },
-            );
-          }
-          throw stmtErr;
-        }
-        const serverTxStatus = conn.txStatus?.();
-        if (txKind === "prepared_finish") {
-          committedStatements += 1;
-        } else if (txKind === "commit_and_chain") {
-          if (inExplicitTx) committedStatements += 1;
-          inExplicitTx = true;
-        } else if (txKind === "rollback_and_chain") {
-          inExplicitTx = true;
-        } else if (txKind === "commit") {
-          if (inExplicitTx) committedStatements += 1;
-          inExplicitTx = false;
-        } else if (txKind === "rollback") {
-          inExplicitTx = false;
-        } else if (txKind === "begin") {
-          inExplicitTx = true;
-        } else if (serverTxStatus !== undefined) {
-          if (serverTxStatus === "I") {
-            committedStatements += 1;
-          }
-        } else if (!inExplicitTx) {
-          committedStatements += 1;
-        }
-        // Synchronize with PostgreSQL's authoritative wire ReadyForQuery status whenever available.
-        if (serverTxStatus !== undefined) {
-          inExplicitTx = serverTxStatus !== "I";
-        }
-      }
-    } else {
-      try {
-        await conn.query(stepSql);
-      } catch (err) {
-        if (isPgDatabaseError(err) && err.code === "25001" && !err.hint) {
-          try {
-            Object.defineProperty(err, "hint", {
-              value:
-                "Split non-transactional DDL (such as partitioned REINDEX/CLUSTER or VACUUM) into its own migration file, add a `-- pgcanon: non-transactional` header comment, schema-qualify targets when setting search_path, or pass executionMode: 'statement-by-statement'.",
-              configurable: true,
-              enumerable: true,
-            });
-          } catch {
-            // Non-extensible error object; rethrow unchanged.
-          }
-        }
-        throw err;
-      }
-    }
-
-    // Verify PostgreSQL is NOT inside an open or aborted explicit transaction block:
-    // `SAVEPOINT` deterministically raises `25P01` when idle ('I'), succeeds when in
-    // an open transaction ('T'), and raises `25P02` when in an aborted transaction ('E').
-    let leftInTransaction = false;
-    try {
-      await conn.query("SAVEPOINT _pgcanon_migration_idle_check");
-      leftInTransaction = true;
-    } catch (probeErr) {
-      if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
-        leftInTransaction = false;
-      } else if (isPgDatabaseError(probeErr) && probeErr.code === "25P02") {
-        leftInTransaction = true;
-      } else {
-        throw probeErr;
-      }
-    }
-    if (leftInTransaction) {
-      await conn.query("ROLLBACK").catch(() => {});
-      throw new PgCanonInvariantError(
-        "PGCANON_MIGRATION_UNCOMMITTED_TX",
-        `Migration "${stepName}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
-      );
-    }
-  } catch (err) {
-    await conn.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    // Always dispose the dedicated migration connection on completion so session-level
-    // DDL side effects (`SET search_path`, prepared statements, or DO-block advisory
-    // locks) can never leak back into a caller's shared connection pool.
-    safeReleaseConnection(conn, true);
   }
 }

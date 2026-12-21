@@ -36,7 +36,6 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
-  executeSqlMigrationStep,
   isConnectionLossError,
   isPgCanonInvariantError,
   isPgDatabaseError,
@@ -44,7 +43,7 @@ import {
   outputShape,
   type PgDriver,
 } from "@pgcanon/core";
-import { planMigrationStatements } from "@pgcanon/core/internal";
+import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   ensurePgCluster,
@@ -161,26 +160,21 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     });
     await closedDriver.close();
 
-    const lowerQueue = defineQueue({
-      table: "public.lower_q",
-      primaryKey: ["id"],
-      columns: {
-        id: codecs.uuid,
-        status: lowerTextCodec,
-        attempts: codecs.integer,
-      },
-    });
-    await expect(
-      completeQueueItem(closedDriver, lowerQueue, {
-        scope: asWorker("r27-m1"),
-        key: { id: JOB_ID },
-        outcome: "delivered",
-        doneStatus: "PENDING",
-        expectedAttempts: 1,
+    // Astra M1 / Wave 2 A3: omitted implicit default `pending = "pending"` collides with lowercased `done: "PENDING"` upfront in defineQueue
+    expect(() =>
+      defineQueue({
+        table: "public.lower_q",
+        primaryKey: ["id"],
+        columns: {
+          id: codecs.uuid,
+          status: lowerTextCodec,
+          attempts: codecs.integer,
+        },
+        statuses: {
+          done: "PENDING",
+        },
       }),
-    ).rejects.toSatisfy(
-      (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_QUEUE_OPTIONS",
-    );
+    ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_OPTIONS" }));
 
     // Astra M3: completeCoalescingItem rejects precision-lost JS number and out-of-range bigint claimedRev
     const coalQueue = defineQueue({

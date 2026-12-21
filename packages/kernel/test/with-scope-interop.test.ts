@@ -279,8 +279,10 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       async () => "should-not-run",
     );
     expect(viewerDenied.status).toBe("rejected");
-    if (viewerDenied.status === "rejected") {
-      expect(viewerDenied.reason).toEqual({ kind: "Forbidden" });
+    if (viewerDenied.status === "rejected" && viewerDenied.reason.kind === "Forbidden") {
+      expect(viewerDenied.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected Forbidden");
     }
 
     // Qualified constraint mapping (`schema.table.constraint` overrides `table.constraint` & bare name).
@@ -301,12 +303,18 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       },
     );
     expect(constraintRes.status).toBe("rejected");
-    if (constraintRes.status === "rejected") {
-      expect(constraintRes.reason).toEqual({
+    if (
+      constraintRes.status === "rejected" &&
+      constraintRes.reason.kind === "ConstraintViolation"
+    ) {
+      expect(constraintRes.reason).toMatchObject({
         kind: "ConstraintViolation",
         code: "fq",
         constraint: "proposals_title_nonempty",
       });
+      expect(constraintRes.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected ConstraintViolation");
     }
 
     // tx.reject rolls back writes cleanly and never inserts a receipt.
@@ -606,8 +614,10 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       async (tx) => tx.query("SELECT 1"),
     );
     expect(lostRes.status).toBe("rejected");
-    if (lostRes.status === "rejected") {
-      expect(lostRes.reason).toEqual({ kind: "ConnectionLost" });
+    if (lostRes.status === "rejected" && lostRes.reason.kind === "ConnectionLost") {
+      expect(lostRes.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected ConnectionLost");
     }
 
     // 4. COMMIT returning command tag ROLLBACK fails closed.
@@ -664,8 +674,11 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     );
     expect(attempts).toBe(3);
     expect(contendedRes.status).toBe("rejected");
-    if (contendedRes.status === "rejected") {
-      expect(contendedRes.reason).toEqual({ kind: "Contended", code: "55P03" });
+    if (contendedRes.status === "rejected" && contendedRes.reason.kind === "Contended") {
+      expect(contendedRes.reason.code).toBe("55P03");
+      expect(contendedRes.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected Contended");
     }
   });
 
@@ -1102,12 +1115,15 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     );
     expect(deferredRollback).toBe(false);
     expect(deferredRes.status).toBe("rejected");
-    if (deferredRes.status === "rejected") {
-      expect(deferredRes.reason).toEqual({
+    if (deferredRes.status === "rejected" && deferredRes.reason.kind === "ConstraintViolation") {
+      expect(deferredRes.reason).toMatchObject({
         kind: "ConstraintViolation",
         code: "DUP_X",
         constraint: "uniq_x",
       });
+      expect(deferredRes.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected ConstraintViolation");
     }
 
     // 3. commitUncertain preserved when retry hits GuardFailed or ConstraintViolation.
@@ -1280,8 +1296,11 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       async () => ({ ok: true }),
     );
     expect(receiptExhausted.status).toBe("rejected");
-    if (receiptExhausted.status === "rejected") {
-      expect(receiptExhausted.reason).toEqual({ kind: "Contended", code: "23505" });
+    if (receiptExhausted.status === "rejected" && receiptExhausted.reason.kind === "Contended") {
+      expect(receiptExhausted.reason.code).toBe("23505");
+      expect(receiptExhausted.reason.cause).toBeDefined();
+    } else {
+      expect.unreachable("expected Contended");
     }
   });
 
