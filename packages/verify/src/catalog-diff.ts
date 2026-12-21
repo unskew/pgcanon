@@ -262,6 +262,7 @@ function compareSchemas(
 }
 
 function compareTables(
+  live: CatalogSnapshot,
   liveTables: ReadonlyMap<string, CatalogTableInfo>,
   refTables: ReadonlyMap<string, CatalogTableInfo>,
   extraSeverity: VerifySeverity,
@@ -396,11 +397,23 @@ function compareTables(
   for (const [tKey, tbl] of liveTables) {
     if (!refTables.has(tKey)) {
       const displayKey = qualifiedName(tbl.schema, tbl.name);
+      const tablePrivByRole = live.privileges.tablePrivs[displayKey] ?? {};
+      const anyColPrivByRole = live.privileges.anyColumnPrivs[displayKey] ?? {};
+      const runtimeGrantRoles = live.runtimeRoles.filter((role) => {
+        if (role === tbl.owner) return false;
+        const tFlags = tablePrivByRole[role];
+        const cFlags = anyColPrivByRole[role];
+        return (
+          (tFlags !== undefined && Object.values(tFlags).some(Boolean)) ||
+          (cFlags !== undefined && Object.values(cFlags).some(Boolean))
+        );
+      });
       const unprotected =
         !tbl.rlsEnabled ||
         !tbl.rlsForced ||
         tbl.hasPublicGrants ||
-        tbl.hasPublicColumnGrants === true;
+        tbl.hasPublicColumnGrants === true ||
+        runtimeGrantRoles.length > 0;
       const qt = qTable(tbl.schema, tbl.name);
       out.push({
         severity: unprotected ? "error" : extraSeverity,
@@ -408,10 +421,10 @@ function compareTables(
         code: unprotected ? "EXTRA_UNPROTECTED_TABLE" : "EXTRA_TABLE",
         object: `table:${displayKey}`,
         message: unprotected
-          ? `Extra unprotected table ${displayKey} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true})`
+          ? `Extra unprotected table ${displayKey} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true}, runtimeGrants=[${runtimeGrantRoles.join(", ")}])`
           : `Extra table ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: unprotected
-          ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`
+          ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC${runtimeGrantRoles.length > 0 ? `, ${runtimeGrantRoles.map(quoteIdent).join(", ")}` : ""};`
           : `-- Confirm whether ${qt} belongs in migrations or lock it down / drop it`,
       });
     }
@@ -879,19 +892,51 @@ function compareConstraints(
     }
   }
 
+  const partitionParentByKey = new Map<
+    string,
+    { readonly schema: string; readonly name: string }
+  >();
+  for (const p of live.partitions) {
+    partitionParentByKey.set(tupleKey(p.schema, p.name), {
+      schema: p.parentSchema,
+      name: p.parentName,
+    });
+  }
+  const isSafeExtraColumnOrInherited = (
+    schema: string,
+    table: string,
+    colName: string,
+  ): boolean => {
+    let curSchema = schema;
+    let curTable = table;
+    const seen = new Set<string>();
+    while (true) {
+      if (safeExtraColumns.has(tupleKey(curSchema, curTable, colName))) {
+        return true;
+      }
+      const relKey = tupleKey(curSchema, curTable);
+      if (seen.has(relKey)) return false;
+      seen.add(relKey);
+      const parent = partitionParentByKey.get(relKey);
+      if (parent === undefined) return false;
+      curSchema = parent.schema;
+      curTable = parent.name;
+    }
+  };
+
   for (const [cKey, l] of liveMap) {
     if (!refMap.has(cKey)) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const qt = qTable(l.schema, l.table);
       // In PG 18, `ADD COLUMN c ... NOT NULL DEFAULT ...` creates a first-class `contype = 'n'`
-      // constraint. Tolerate that constraint in `compatible` mode when its target column is a
-      // safe additive extra column (has a DEFAULT, identity, or generated expression).
+      // constraint (inherited by child partitions). Tolerate that constraint in `compatible` mode
+      // when its target column is a safe additive extra column on the relation or its parent.
       const isSafeExtraColNotNull =
         mode === "compatible" &&
         l.type === "n" &&
         l.columns.length === 1 &&
         l.columns[0] !== undefined &&
-        safeExtraColumns.has(tupleKey(l.schema, l.table, l.columns[0]));
+        isSafeExtraColumnOrInherited(l.schema, l.table, l.columns[0]);
       const writeBreaking = l.enforced && !isSafeExtraColNotNull;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
@@ -1409,7 +1454,9 @@ function compareViewsAndMatviews(
   extraSeverity: VerifySeverity,
   ignoreOwners: boolean,
   out: VerifyDiagnostic[],
-): void {
+): { readonly matchedViews: readonly string[]; readonly matchedMatviews: readonly string[] } {
+  const matchedViews: string[] = [];
+  const matchedMatviews: string[] = [];
   const liveViews = new Map<string, CatalogViewInfo>();
   for (const v of live.views) {
     if (!isIgnored(v.schema, v.name)) liveViews.set(tupleKey(v.schema, v.name), v);
@@ -1434,6 +1481,7 @@ function compareViewsAndMatviews(
       });
       continue;
     }
+    matchedViews.push(vKey);
     if (!ignoreOwners && l.owner !== r.owner) {
       out.push({
         severity: "error",
@@ -1565,6 +1613,7 @@ function compareViewsAndMatviews(
       });
       continue;
     }
+    matchedMatviews.push(mKey);
     if (!ignoreOwners && l.owner !== undefined && r.owner !== undefined && l.owner !== r.owner) {
       out.push({
         severity: "error",
@@ -1648,6 +1697,7 @@ function compareViewsAndMatviews(
       });
     }
   }
+  return { matchedViews, matchedMatviews };
 }
 
 const CASE_INSENSITIVE_PG_SETTINGS = new Set([
@@ -1743,6 +1793,7 @@ function compareRules(
 function compareRolesAndAcls(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
+  ignoreSchemas: ReadonlySet<string>,
   checkRoleSettings: boolean,
   out: VerifyDiagnostic[],
 ): void {
@@ -1942,8 +1993,16 @@ function compareRolesAndAcls(
     tupleKey(d.role, d.schema ?? "", d.objType, d.schema == null ? "global" : "schema");
   const defAclDisplay = (d: (typeof live.defaultAcls)[number]): string =>
     `${d.role}:${d.schema ?? "*"}:${d.objType}`;
-  const liveDefAcls = new Map(live.defaultAcls.map((d) => [defAclTupleKey(d), d]));
-  const refDefAcls = new Map(ref.defaultAcls.map((d) => [defAclTupleKey(d), d]));
+  const liveDefAcls = new Map(
+    live.defaultAcls
+      .filter((d) => d.schema == null || !ignoreSchemas.has(d.schema))
+      .map((d) => [defAclTupleKey(d), d]),
+  );
+  const refDefAcls = new Map(
+    ref.defaultAcls
+      .filter((d) => d.schema == null || !ignoreSchemas.has(d.schema))
+      .map((d) => [defAclTupleKey(d), d]),
+  );
   for (const [dKey, r] of refDefAcls) {
     const displayKey = defAclDisplay(r);
     const l = liveDefAcls.get(dKey);
@@ -2175,6 +2234,9 @@ function comparePrivileges(
   }
 }
 
+const PROTECTED_CATALOG_SCHEMAS = new Set(["app"]);
+const PROTECTED_CATALOG_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
+
 /**
  * Pure structural & security diff between a live PG 18 catalog snapshot and a
  * reference catalog snapshot produced by running the canonical SQL migrations.
@@ -2186,8 +2248,14 @@ export function diffCatalogSnapshots(
 ): CatalogDiffReport {
   const mode: VerifyMode = options?.mode ?? "exact";
   const extraSeverity: VerifySeverity = mode === "exact" ? "error" : "warning";
-  const ignoreSchemas = new Set(options?.ignoreSchemas ?? []);
-  const ignoreTables = normalizeTableSet(options?.ignoreTables, options?.defaultSchema ?? "public");
+  const ignoreSchemas = new Set(
+    (options?.ignoreSchemas ?? []).filter((s) => !PROTECTED_CATALOG_SCHEMAS.has(s)),
+  );
+  const ignoreTables = new Set(
+    [...normalizeTableSet(options?.ignoreTables, options?.defaultSchema ?? "public")].filter(
+      (t) => !PROTECTED_CATALOG_TABLES.has(t),
+    ),
+  );
   const ignoreOwners = options?.ignoreOwners === true;
   const checkFunctionBodies = options?.checkFunctionBodies ?? true;
   const checkComments = options?.checkComments ?? true;
@@ -2209,7 +2277,15 @@ export function diffCatalogSnapshots(
   compareSchemas(live, reference, ignoreSchemas, extraSeverity, ignoreOwners, diagnostics);
   compareEnums(live, reference, ignoreSchemas, mode, extraSeverity, diagnostics);
   const matched = new Set(
-    compareTables(liveTables, refTables, extraSeverity, checkComments, ignoreOwners, diagnostics),
+    compareTables(
+      live,
+      liveTables,
+      refTables,
+      extraSeverity,
+      checkComments,
+      ignoreOwners,
+      diagnostics,
+    ),
   );
   const matchedPartitions = comparePartitions(
     live.partitions,
@@ -2219,11 +2295,21 @@ export function diffCatalogSnapshots(
     diagnostics,
   );
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
+  const { matchedViews, matchedMatviews } = compareViewsAndMatviews(
+    live,
+    reference,
+    isIgnored,
+    extraSeverity,
+    ignoreOwners,
+    diagnostics,
+  );
+  const matchedIndexOwners = new Set([...matchedRelations, ...matchedMatviews]);
+  const matchedTriggerAndRuleOwners = new Set([...matchedRelations, ...matchedViews]);
 
   const safeExtraColumns = compareColumns(
     live,
     reference,
-    matched,
+    matchedRelations,
     mode,
     extraSeverity,
     diagnostics,
@@ -2237,9 +2323,9 @@ export function diffCatalogSnapshots(
     extraSeverity,
     diagnostics,
   );
-  compareIndexes(live, reference, matchedRelations, extraSeverity, diagnostics);
-  compareTriggers(live, reference, matchedRelations, extraSeverity, diagnostics);
-  compareRules(live, reference, matchedRelations, diagnostics);
+  compareIndexes(live, reference, matchedIndexOwners, extraSeverity, diagnostics);
+  compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
+  compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
   compareFunctions(
     live,
@@ -2250,8 +2336,7 @@ export function diffCatalogSnapshots(
     ignoreOwners,
     diagnostics,
   );
-  compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
-  compareRolesAndAcls(live, reference, checkRoleSettings, diagnostics);
+  compareRolesAndAcls(live, reference, ignoreSchemas, checkRoleSettings, diagnostics);
   comparePrivileges(
     live,
     reference,

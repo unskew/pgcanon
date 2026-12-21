@@ -352,16 +352,19 @@ export async function introspectSchemaObjects(
             a.attgenerated::text AS attgenerated,
             a.attidentity::text AS attidentity,
             pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
-            coll.collname AS collation_name
+            CASE
+              WHEN a.attcollation = 0 THEN NULL
+              ELSE cn.nspname || '.' || coll.collname
+            END AS collation_name
        FROM pg_catalog.pg_attribute a
        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
        LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
+       LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
-        AND NOT c.relispartition
         AND a.attnum > 0
         AND NOT a.attisdropped
       ORDER BY n.nspname, c.relname, a.attnum`,
@@ -508,7 +511,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_am am ON am.oid = ic.relam
        JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
       WHERE ${userNs}
-        AND tc.relkind IN ('r', 'p')
+        AND tc.relkind IN ('r', 'p', 'm')
         AND tc.relpersistence <> 't'
       ORDER BY n.nspname, tc.relname, ic.relname`,
   );
@@ -551,7 +554,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, t.tgname`,
   );
 
-  // 9. Non-_RETURN rewrite rules on tables and child partitions (rules execute with table-owner rights)
+  // 9. Non-_RETURN rewrite rules on tables, partitions, and views (rules execute with relation-owner rights)
   const rulesRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -572,7 +575,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_class c ON c.oid = rw.ev_class
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p')
+        AND c.relkind IN ('r', 'p', 'v')
         AND c.relpersistence <> 't'
         AND rw.rulename <> '_RETURN'
       ORDER BY n.nspname, c.relname, rw.rulename`,

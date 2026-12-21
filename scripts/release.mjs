@@ -177,17 +177,16 @@ if (!headingRe.test(changelogText)) {
   process.exit(1);
 }
 
-let mutatedManifests = false;
-if (targetVersion !== undefined) {
-  for (const m of manifests) {
-    m.data.version = targetVersion;
-    writeFileSync(m.path, `${JSON.stringify(m.data, null, 2)}\n`, "utf8");
-    console.log(`Updated ${m.name} -> ${targetVersion}`);
-  }
-  mutatedManifests = true;
-}
-
+const writtenManifests = [];
 try {
+  if (targetVersion !== undefined) {
+    for (const m of manifests) {
+      m.data.version = targetVersion;
+      writtenManifests.push(m);
+      writeFileSync(m.path, `${JSON.stringify(m.data, null, 2)}\n`, "utf8");
+      console.log(`Updated ${m.name} -> ${targetVersion}`);
+    }
+  }
   run("pnpm", ["exec", "tsc", "-b", "--clean"]);
   run("pnpm", ["build"]);
   run("pnpm", ["typecheck"]);
@@ -197,9 +196,13 @@ try {
   }
   run("pnpm", ["-r", ...PUBLISH_FILTER_ARGS, "publish", "--dry-run", "--no-git-checks"]);
 } catch (err) {
-  if (mutatedManifests) {
-    for (const m of manifests) {
-      writeFileSync(m.path, m.raw, "utf8");
+  if (writtenManifests.length > 0) {
+    for (const m of writtenManifests) {
+      try {
+        writeFileSync(m.path, m.raw, "utf8");
+      } catch {
+        // Best-effort rollback for remaining manifests.
+      }
     }
     console.error("\nRelease gate failed; restored original package.json manifests.");
   }

@@ -4,9 +4,10 @@
  * otherwise starts an isolated ephemeral local PG 18 cluster cleanly stopped on teardown.
  */
 
-import { execFile as execFileCallback } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile as execFileCallback, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, rmSync } from "node:fs";
+import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,9 +159,12 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     // Let initdb execution below produce the standard PGCANON_PG18_BOOT diagnostic if binary is missing.
   }
 
-  const dataDir = await mkdtemp(join(tmpdir(), "pgcanon-pg18-"));
-  const logFile = join(dataDir, "postgres.log");
   const port = await reserveEphemeralPort();
+  const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-pg18-"));
+  const dataDir = join(rootDir, "data");
+  const logFile = join(rootDir, "postgres.log");
+  const pwFile = join(rootDir, ".initdb.pw");
+  const adminPassword = randomBytes(24).toString("hex");
   let startAttempted = false;
 
   const ensureServerStopped = async (): Promise<void> => {
@@ -182,23 +186,29 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
   };
 
   try {
-    await execFile(pgBin(binDir, "initdb"), [
-      "-D",
-      dataDir,
-      "-U",
-      "postgres",
-      "--auth=trust",
-      "--encoding=UTF8",
-      "--locale=C",
-      "--no-instructions",
-    ]);
+    await writeFile(pwFile, `${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      await execFile(pgBin(binDir, "initdb"), [
+        "-D",
+        dataDir,
+        "-U",
+        "postgres",
+        "--auth=scram-sha-256",
+        `--pwfile=${pwFile}`,
+        "--encoding=UTF8",
+        "--locale=C",
+        "--no-instructions",
+      ]);
+    } finally {
+      await unlink(pwFile).catch(() => {});
+    }
 
     const confOverrides = [
       "",
       "# pgcanon ephemeral PG 18 test cluster",
       "listen_addresses = '127.0.0.1'",
       `port = ${port}`,
-      `unix_socket_directories = '${dataDir.replaceAll("'", "''")}'`,
+      `unix_socket_directories = '${rootDir.replaceAll("'", "''")}'`,
       "max_connections = 200",
       "shared_buffers = '128MB'",
       "fsync = off",
@@ -211,15 +221,57 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     await writeFile(join(dataDir, "postgresql.auto.conf"), confOverrides, "utf8");
 
     // Mark startup dispatched BEFORE pg_ctl -w start so a wait timeout still
-    // terminates any background postmaster before removing dataDir.
+    // terminates any background postmaster before removing rootDir.
     startAttempted = true;
     await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
 
-    const adminUrl = `postgres://postgres@127.0.0.1:${port}/postgres`;
+    const adminUrl = `postgres://postgres:${adminPassword}@127.0.0.1:${port}/postgres`;
     const info = await verifyPg18Server(adminUrl);
 
     let stopped = false;
     let inFlightStop: Promise<void> | undefined;
+    const syncStopAndRemove = (): void => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
+      } catch {
+        // Best-effort emergency teardown on process exit.
+      }
+      try {
+        rmSync(rootDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort emergency teardown on process exit.
+      }
+    };
+    const onExit = (): void => {
+      syncStopAndRemove();
+    };
+    const onSigInt = (): void => {
+      syncStopAndRemove();
+      if (process.listenerCount("SIGINT") === 0) {
+        process.kill(process.pid, "SIGINT");
+      }
+    };
+    const onSigTerm = (): void => {
+      syncStopAndRemove();
+      if (process.listenerCount("SIGTERM") === 0) {
+        process.kill(process.pid, "SIGTERM");
+      }
+    };
+    process.once("exit", onExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
+
+    const detachExitHooks = (): void => {
+      process.off("exit", onExit);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+    };
+
     return {
       adminUrl,
       serverVersion: info.serverVersion,
@@ -228,6 +280,7 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
       dataDir,
       async stop(): Promise<void> {
         if (stopped) {
+          detachExitHooks();
           return;
         }
         if (inFlightStop !== undefined) {
@@ -235,8 +288,9 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
         }
         inFlightStop = (async () => {
           await ensureServerStopped();
-          await rm(dataDir, { recursive: true, force: true });
+          await rm(rootDir, { recursive: true, force: true });
           stopped = true;
+          detachExitHooks();
         })().finally(() => {
           inFlightStop = undefined;
         });
@@ -258,10 +312,10 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     }
     if (stopSucceeded) {
       try {
-        await rm(dataDir, { recursive: true, force: true });
+        await rm(rootDir, { recursive: true, force: true });
       } catch (rmErr) {
         cleanupErrors.push(
-          `rm dataDir failed: ${rmErr instanceof Error ? rmErr.message : String(rmErr)}`,
+          `rm rootDir failed: ${rmErr instanceof Error ? rmErr.message : String(rmErr)}`,
         );
       }
     }

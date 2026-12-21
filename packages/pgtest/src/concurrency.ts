@@ -146,12 +146,31 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
     },
   );
 
+  const formatEarlyResult = (value: unknown): string => {
+    try {
+      const seen = new WeakSet<object>();
+      const rendered = JSON.stringify(value, (_key, v: unknown) => {
+        if (typeof v === "bigint") return `${v}n`;
+        if (typeof v === "symbol") return v.toString();
+        if (typeof v === "object" && v !== null) {
+          if (seen.has(v)) return "[Circular]";
+          seen.add(v);
+        }
+        return v;
+      });
+      if (rendered === undefined) return String(value);
+      return rendered.length > 512 ? `${rendered.slice(0, 512)}…` : rendered;
+    } catch {
+      return String(value);
+    }
+  };
+
   const throwDidNotBlock = (): never => {
     throw new PgCanonInvariantError(
       "PGCANON_DID_NOT_BLOCK",
       earlyError !== undefined
         ? `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it failed early: ${earlyError instanceof Error ? earlyError.message : String(earlyError)}`
-        : `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it completed early with: ${JSON.stringify(earlyResult)}`,
+        : `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it completed early with: ${formatEarlyResult(earlyResult)}`,
       { cause: earlyError },
     );
   };

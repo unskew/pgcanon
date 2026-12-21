@@ -50,6 +50,17 @@ export type {
 export interface IntrospectCatalogRawOptions {
   readonly trackedRoles?: readonly string[] | undefined;
   readonly runtimeRoles?: readonly string[] | undefined;
+  /**
+   * Explicit opt-in permitting catalog introspection on an already-open caller
+   * `PgConnection` transaction whose isolation level is weaker than
+   * `REPEATABLE READ` (default `false`: fails closed so multi-query catalog
+   * reads never observe torn concurrent DDL).
+   */
+  readonly allowNonRepeatableSnapshot?: boolean | undefined;
+}
+
+export interface WithCatalogSessionOptions {
+  readonly allowNonRepeatableSnapshot?: boolean | undefined;
 }
 
 export const FALLBACK_TRACKED_ROLES: readonly RoleName[] = [
@@ -117,7 +128,9 @@ export async function assertPg18Connection(conn: PgConnection): Promise<number> 
 
 /** Verifies a `PgDriver` or `PgConnection` targets PostgreSQL 18+ (`>= 180000`). */
 export async function assertPg18Server(clientOrPool: PgDriver | PgConnection): Promise<number> {
-  return withCatalogSession(clientOrPool, (conn) => assertPg18Connection(conn));
+  return withCatalogSession(clientOrPool, (conn) => assertPg18Connection(conn), {
+    allowNonRepeatableSnapshot: true,
+  });
 }
 
 export async function runIntrospectionOnConn(
@@ -487,6 +500,7 @@ const SESSION_SAVEPOINT = "pgcanon_catalog_session";
 export async function withCatalogSession<T>(
   clientOrPool: PgDriver | PgConnection,
   fn: (conn: PgConnection) => Promise<T>,
+  options?: WithCatalogSessionOptions,
 ): Promise<T> {
   // REPEATABLE READ READ ONLY gives every catalog query a single coherent committed snapshot.
   const begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -519,6 +533,22 @@ export async function withCatalogSession<T>(
   }
   let result: T;
   try {
+    if (!ownTransaction && options?.allowNonRepeatableSnapshot !== true) {
+      const isoRes = await conn.query<{ readonly transaction_isolation: string }>(
+        "SELECT pg_catalog.current_setting('transaction_isolation') AS transaction_isolation",
+      );
+      const iso = (isoRes.rows[0]?.transaction_isolation ?? "").toLowerCase();
+      if (iso !== "repeatable read" && iso !== "serializable") {
+        throw new PgCanonInvariantError(
+          "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
+          `Cannot guarantee a coherent multi-query catalog snapshot inside an active "${iso || "unknown"}" transaction`,
+          {
+            remediation:
+              "Start the caller transaction with BEGIN ISOLATION LEVEL REPEATABLE READ, pass a PgDriver instead of an active PgConnection, or opt in explicitly with allowNonRepeatableSnapshot: true.",
+          },
+        );
+      }
+    }
     await conn.query("SET LOCAL search_path = pg_catalog");
     result = await fn(conn);
   } catch (err) {
@@ -552,5 +582,9 @@ export async function introspectCatalogRaw(
 ): Promise<CatalogSnapshot> {
   const runtime = options?.runtimeRoles ?? FALLBACK_RUNTIME_ROLES;
   const tracked = [...new Set([...(options?.trackedRoles ?? FALLBACK_TRACKED_ROLES), ...runtime])];
-  return withCatalogSession(clientOrPool, (conn) => runIntrospectionOnConn(conn, tracked, runtime));
+  return withCatalogSession(
+    clientOrPool,
+    (conn) => runIntrospectionOnConn(conn, tracked, runtime),
+    options?.allowNonRepeatableSnapshot === true ? { allowNonRepeatableSnapshot: true } : undefined,
+  );
 }

@@ -582,13 +582,17 @@ export function verifyOverlay(
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const diagnostics: VerifyDiagnostic[] = [];
 
-  const ignoredSchemas = new Set<string>([
-    ...(overlay.ignoreSchemas ?? []),
-    ...(options?.ignoreSchemas ?? []),
-  ]);
+  const ignoredSchemas = new Set<string>(
+    [...(overlay.ignoreSchemas ?? []), ...(options?.ignoreSchemas ?? [])].filter(
+      (s) => s !== "app",
+    ),
+  );
   const extraIgnoredTables = new Set<string>();
   for (const raw of options?.ignoreTables ?? []) {
-    extraIgnoredTables.add(raw.includes(".") ? raw : qualifiedName(defaultSchema, raw));
+    const qualified = raw.includes(".") ? raw : qualifiedName(defaultSchema, raw);
+    if (!BOOTSTRAP_SECRET_TABLES.has(qualified)) {
+      extraIgnoredTables.add(qualified);
+    }
   }
   const isOverlayClassificationIgnored = (schema: string, key: string): boolean =>
     ignoredSchemas.has(schema) ||

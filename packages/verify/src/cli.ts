@@ -120,8 +120,8 @@ Options:
   --admin-url <ADMIN_URL>   Admin connection URL or libpq key=value string used with --migrations (or PGCANON_ADMIN_URL)
   --overlay <path>          Optional JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
-  --ignore-schema <s1,s2>   Comma-separated schemas to exclude from catalog diff and overlay checks
-  --ignore-table <t1,t2>    Comma-separated tables to exclude (e.g. public._prisma_migrations)
+  --ignore-schema <s1,s2>   Comma-separated unmodeled schemas to exclude (never hides kernel "app" schema or explicitly declared overlay tables)
+  --ignore-table <t1,t2>    Comma-separated unmodeled tables to exclude (e.g. public._prisma_migrations; never hides kernel secret tables)
   --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
   --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
   --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)

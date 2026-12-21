@@ -68,6 +68,11 @@ export interface VerifyKernelContractOptions {
   readonly pinRoleSettings?: boolean;
   /** Allow `PUBLIC`, `app_web`, or `app_worker` to hold database-level `TEMPORARY` privilege (default `false`). */
   readonly allowRuntimeTempTables?: boolean;
+  /**
+   * Explicit opt-in permitting verification on an already-open caller `PgConnection`
+   * transaction with isolation weaker than `REPEATABLE READ` (default `false`).
+   */
+  readonly allowNonRepeatableSnapshot?: boolean;
 }
 
 export interface TenantEntrySqlOptions {
@@ -109,6 +114,12 @@ function assertCanonicalHelperSchema(schema: string | undefined, label: string):
     );
   }
   return s;
+}
+
+const LOWER_UNQUOTED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+
+function sqlIdent(ident: string): string {
+  return LOWER_UNQUOTED_IDENT_RE.test(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
 }
 
 function sqlLit(value: string): string {
@@ -192,7 +203,7 @@ function createPolicyIfNotExistsSql(
     "DO $$",
     "BEGIN",
     `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = ${sqlLit(schema)} AND tablename = ${sqlLit(table)} AND policyname = ${sqlLit(name)}) THEN`,
-    `    CREATE POLICY ${name} ON ${schema}.${table} ${policyBody};`,
+    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlIdent(schema)}.${sqlIdent(table)} ${policyBody};`,
     "  END IF;",
     "END",
     "$$;",
@@ -276,6 +287,259 @@ function seedSecretIfMissingSql(s: string, table: string, owner: string): string
   ].join("\n");
 }
 
+interface PinnedRoleSettingSpec {
+  readonly role: "app_web" | "app_worker" | "migrator";
+  readonly param: string;
+  readonly valueSql: string;
+  readonly canonical: string;
+  readonly expected: string;
+  readonly kind: "string" | "duration";
+}
+
+const KERNEL_PINNED_ROLE_SETTINGS: readonly PinnedRoleSettingSpec[] = [
+  {
+    role: "app_web",
+    param: "TimeZone",
+    valueSql: "'UTC'",
+    canonical: "TimeZone=UTC",
+    expected: "utc",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "DateStyle",
+    valueSql: "'ISO, YMD'",
+    canonical: "DateStyle=ISO, YMD",
+    expected: "iso, ymd",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "IntervalStyle",
+    valueSql: "'iso_8601'",
+    canonical: "IntervalStyle=iso_8601",
+    expected: "iso_8601",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "bytea_output",
+    valueSql: "'hex'",
+    canonical: "bytea_output=hex",
+    expected: "hex",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "standard_conforming_strings",
+    valueSql: "on",
+    canonical: "standard_conforming_strings=on",
+    expected: "on",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "extra_float_digits",
+    valueSql: "1",
+    canonical: "extra_float_digits=1",
+    expected: "1",
+    kind: "string",
+  },
+  {
+    role: "app_web",
+    param: "lock_timeout",
+    valueSql: "'3s'",
+    canonical: "lock_timeout=3s",
+    expected: "3s",
+    kind: "duration",
+  },
+  {
+    role: "app_web",
+    param: "statement_timeout",
+    valueSql: "'10s'",
+    canonical: "statement_timeout=10s",
+    expected: "10s",
+    kind: "duration",
+  },
+  {
+    role: "app_web",
+    param: "transaction_timeout",
+    valueSql: "'30s'",
+    canonical: "transaction_timeout=30s",
+    expected: "30s",
+    kind: "duration",
+  },
+  {
+    role: "app_web",
+    param: "idle_in_transaction_session_timeout",
+    valueSql: "'10s'",
+    canonical: "idle_in_transaction_session_timeout=10s",
+    expected: "10s",
+    kind: "duration",
+  },
+  {
+    role: "app_worker",
+    param: "TimeZone",
+    valueSql: "'UTC'",
+    canonical: "TimeZone=UTC",
+    expected: "utc",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "DateStyle",
+    valueSql: "'ISO, YMD'",
+    canonical: "DateStyle=ISO, YMD",
+    expected: "iso, ymd",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "IntervalStyle",
+    valueSql: "'iso_8601'",
+    canonical: "IntervalStyle=iso_8601",
+    expected: "iso_8601",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "bytea_output",
+    valueSql: "'hex'",
+    canonical: "bytea_output=hex",
+    expected: "hex",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "standard_conforming_strings",
+    valueSql: "on",
+    canonical: "standard_conforming_strings=on",
+    expected: "on",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "extra_float_digits",
+    valueSql: "1",
+    canonical: "extra_float_digits=1",
+    expected: "1",
+    kind: "string",
+  },
+  {
+    role: "app_worker",
+    param: "lock_timeout",
+    valueSql: "'5s'",
+    canonical: "lock_timeout=5s",
+    expected: "5s",
+    kind: "duration",
+  },
+  {
+    role: "app_worker",
+    param: "statement_timeout",
+    valueSql: "'30s'",
+    canonical: "statement_timeout=30s",
+    expected: "30s",
+    kind: "duration",
+  },
+  {
+    role: "app_worker",
+    param: "transaction_timeout",
+    valueSql: "'60s'",
+    canonical: "transaction_timeout=60s",
+    expected: "60s",
+    kind: "duration",
+  },
+  {
+    role: "app_worker",
+    param: "idle_in_transaction_session_timeout",
+    valueSql: "'15s'",
+    canonical: "idle_in_transaction_session_timeout=15s",
+    expected: "15s",
+    kind: "duration",
+  },
+  {
+    role: "migrator",
+    param: "TimeZone",
+    valueSql: "'UTC'",
+    canonical: "TimeZone=UTC",
+    expected: "utc",
+    kind: "string",
+  },
+  {
+    role: "migrator",
+    param: "DateStyle",
+    valueSql: "'ISO, YMD'",
+    canonical: "DateStyle=ISO, YMD",
+    expected: "iso, ymd",
+    kind: "string",
+  },
+  {
+    role: "migrator",
+    param: "IntervalStyle",
+    valueSql: "'iso_8601'",
+    canonical: "IntervalStyle=iso_8601",
+    expected: "iso_8601",
+    kind: "string",
+  },
+  {
+    role: "migrator",
+    param: "bytea_output",
+    valueSql: "'hex'",
+    canonical: "bytea_output=hex",
+    expected: "hex",
+    kind: "string",
+  },
+  {
+    role: "migrator",
+    param: "standard_conforming_strings",
+    valueSql: "on",
+    canonical: "standard_conforming_strings=on",
+    expected: "on",
+    kind: "string",
+  },
+  {
+    role: "migrator",
+    param: "extra_float_digits",
+    valueSql: "1",
+    canonical: "extra_float_digits=1",
+    expected: "1",
+    kind: "string",
+  },
+];
+
+const PG_DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+  us: 0.001,
+  ms: 1,
+  s: 1_000,
+  min: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+function parsePgDurationMs(raw: string): number | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  const m = /^(\d+(?:\.\d+)?)\s*(us|ms|s|min|h|d)?$/.exec(trimmed);
+  if (m === null || m[1] === undefined) return undefined;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num)) return undefined;
+  const unit = m[2] ?? "ms";
+  const mult = PG_DURATION_UNIT_MS[unit];
+  return mult === undefined ? undefined : num * mult;
+}
+
+function matchesPinnedRoleSetting(
+  spec: PinnedRoleSettingSpec,
+  actualRaw: string | undefined,
+): boolean {
+  if (actualRaw === undefined) return false;
+  if (spec.kind === "duration") {
+    const actualMs = parsePgDurationMs(actualRaw);
+    const expectedMs = parsePgDurationMs(spec.expected);
+    return actualMs !== undefined && expectedMs !== undefined && actualMs === expectedMs;
+  }
+  return actualRaw.trim().toLowerCase() === spec.expected;
+}
+
 function emitRolesAndSettingsSql(
   passwords: KernelBootstrapPasswords,
   searchBypass: boolean,
@@ -326,51 +590,13 @@ function emitRolesAndSettingsSql(
     }
   }
   if (pinRoleSettings) {
-    const pinnedSettings: readonly (readonly [string, string, string, string])[] = [
-      ["app_web", "TimeZone", "'UTC'", "TimeZone=UTC"],
-      ["app_web", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
-      ["app_web", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
-      ["app_web", "bytea_output", "'hex'", "bytea_output=hex"],
-      ["app_web", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
-      ["app_web", "extra_float_digits", "1", "extra_float_digits=1"],
-      ["app_web", "lock_timeout", "'3s'", "lock_timeout=3s"],
-      ["app_web", "statement_timeout", "'10s'", "statement_timeout=10s"],
-      ["app_web", "transaction_timeout", "'30s'", "transaction_timeout=30s"],
-      [
-        "app_web",
-        "idle_in_transaction_session_timeout",
-        "'10s'",
-        "idle_in_transaction_session_timeout=10s",
-      ],
-      ["app_worker", "TimeZone", "'UTC'", "TimeZone=UTC"],
-      ["app_worker", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
-      ["app_worker", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
-      ["app_worker", "bytea_output", "'hex'", "bytea_output=hex"],
-      ["app_worker", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
-      ["app_worker", "extra_float_digits", "1", "extra_float_digits=1"],
-      ["app_worker", "lock_timeout", "'5s'", "lock_timeout=5s"],
-      ["app_worker", "statement_timeout", "'30s'", "statement_timeout=30s"],
-      ["app_worker", "transaction_timeout", "'60s'", "transaction_timeout=60s"],
-      [
-        "app_worker",
-        "idle_in_transaction_session_timeout",
-        "'15s'",
-        "idle_in_transaction_session_timeout=15s",
-      ],
-      ["migrator", "TimeZone", "'UTC'", "TimeZone=UTC"],
-      ["migrator", "DateStyle", "'ISO, YMD'", "DateStyle=ISO, YMD"],
-      ["migrator", "IntervalStyle", "'iso_8601'", "IntervalStyle=iso_8601"],
-      ["migrator", "bytea_output", "'hex'", "bytea_output=hex"],
-      ["migrator", "standard_conforming_strings", "on", "standard_conforming_strings=on"],
-      ["migrator", "extra_float_digits", "1", "extra_float_digits=1"],
-    ];
     parts.push(
       "",
       "DO $$",
       "DECLARE",
       "  _attempt integer;",
       "BEGIN",
-      ...pinnedSettings.map(([role, param, valueSql, canonical]) =>
+      ...KERNEL_PINNED_ROLE_SETTINGS.map(({ role, param, valueSql, canonical }) =>
         roleSettingEnsureSql(role, param, valueSql, canonical),
       ),
       "END",
@@ -390,13 +616,14 @@ function emitSchemaBlockSql(
   if (schema === "public" && !managePublicSchema) {
     return ["-- Skipping public schema ownership/ACL changes (managePublicSchema=false)."];
   }
+  const qs = sqlIdent(schema);
   return [
     schema === "public"
       ? `ALTER SCHEMA public OWNER TO migrator;`
-      : `CREATE SCHEMA IF NOT EXISTS ${schema} AUTHORIZATION migrator;`,
-    `REVOKE ALL ON SCHEMA ${schema} FROM PUBLIC;`,
-    `GRANT USAGE ON SCHEMA ${schema} TO ${allRoles};`,
-    `GRANT CREATE ON SCHEMA ${schema} TO migrator;`,
+      : `CREATE SCHEMA IF NOT EXISTS ${qs} AUTHORIZATION migrator;`,
+    `REVOKE ALL ON SCHEMA ${qs} FROM PUBLIC;`,
+    `GRANT USAGE ON SCHEMA ${qs} TO ${allRoles};`,
+    `GRANT CREATE ON SCHEMA ${qs} TO migrator;`,
   ];
 }
 
@@ -594,11 +821,12 @@ function randomSecretExpr(): string {
 }
 
 function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boolean): string {
+  const qts = sqlIdent(ts);
   const systemAuditTableCheck = includeSystemTables
     ? [
         "    AND EXISTS (",
         "      SELECT 1",
-        `        FROM ${ts}.system_access_log l`,
+        `        FROM ${qts}.system_access_log l`,
         `       WHERE l.tenant_id = ${s}.current_tenant_id()`,
         `         AND l.id = ${s}.system_audit_id()`,
         `         AND l.actor = ${s}.system_actor()`,
@@ -860,6 +1088,7 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
 }
 
 function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
+  const qts = sqlIdent(ts);
   const tenantFk =
     tenantsTable !== undefined
       ? `\n    CONSTRAINT system_access_log_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
@@ -873,7 +1102,7 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "-- ---------------------------------------------------------------------------",
     "-- 5. System Audit Log & Idempotent Command Receipts",
     "-- ---------------------------------------------------------------------------",
-    `CREATE TABLE IF NOT EXISTS ${ts}.system_access_log (`,
+    `CREATE TABLE IF NOT EXISTS ${qts}.system_access_log (`,
     `  tenant_id uuid NOT NULL${tenantFk}`,
     "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
     "  xid xid8 NOT NULL,",
@@ -884,11 +1113,11 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "  entered_at timestamptz NOT NULL DEFAULT pg_catalog.now(),",
     "  PRIMARY KEY (tenant_id, id)",
     ");",
-    `CREATE INDEX IF NOT EXISTS idx_system_access_log_tenant_xid ON ${ts}.system_access_log (tenant_id, xid);`,
-    `CREATE INDEX IF NOT EXISTS idx_system_access_log_entered_at ON ${ts}.system_access_log (entered_at, id);`,
-    `COMMENT ON TABLE ${ts}.system_access_log IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=365';`,
+    `CREATE INDEX IF NOT EXISTS idx_system_access_log_tenant_xid ON ${qts}.system_access_log (tenant_id, xid);`,
+    `CREATE INDEX IF NOT EXISTS idx_system_access_log_entered_at ON ${qts}.system_access_log (entered_at, id);`,
+    `COMMENT ON TABLE ${qts}.system_access_log IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=365';`,
     "",
-    `CREATE TABLE IF NOT EXISTS ${ts}.command_receipts (`,
+    `CREATE TABLE IF NOT EXISTS ${qts}.command_receipts (`,
     `  tenant_id uuid NOT NULL${receiptFk}`,
     "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
     "  scope_kind text NOT NULL",
@@ -912,15 +1141,15 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "    tenant_id, scope_kind, principal_key, transition_name, idempotency_key",
     "  )",
     ");",
-    `CREATE INDEX IF NOT EXISTS idx_command_receipts_created_at ON ${ts}.command_receipts (created_at, id);`,
-    `COMMENT ON TABLE ${ts}.command_receipts IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=30';`,
+    `CREATE INDEX IF NOT EXISTS idx_command_receipts_created_at ON ${qts}.command_receipts (created_at, id);`,
+    `COMMENT ON TABLE ${qts}.command_receipts IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=30';`,
     "",
-    `REVOKE ALL ON TABLE ${ts}.system_access_log, ${ts}.command_receipts FROM PUBLIC;`,
-    `GRANT SELECT ON TABLE ${ts}.system_access_log TO app_worker;`,
-    `GRANT SELECT, INSERT ON TABLE ${ts}.system_access_log TO audit_writer;`,
-    `GRANT SELECT, DELETE ON TABLE ${ts}.system_access_log TO retention_owner, purge_owner;`,
-    `GRANT SELECT, INSERT ON TABLE ${ts}.command_receipts TO app_web, app_worker;`,
-    `GRANT SELECT, DELETE ON TABLE ${ts}.command_receipts TO retention_owner, purge_owner;`,
+    `REVOKE ALL ON TABLE ${qts}.system_access_log, ${qts}.command_receipts FROM PUBLIC;`,
+    `GRANT SELECT ON TABLE ${qts}.system_access_log TO app_worker;`,
+    `GRANT SELECT, INSERT ON TABLE ${qts}.system_access_log TO audit_writer;`,
+    `GRANT SELECT, DELETE ON TABLE ${qts}.system_access_log TO retention_owner, purge_owner;`,
+    `GRANT SELECT, INSERT ON TABLE ${qts}.command_receipts TO app_web, app_worker;`,
+    `GRANT SELECT, DELETE ON TABLE ${qts}.command_receipts TO retention_owner, purge_owner;`,
     "",
     `CREATE OR REPLACE FUNCTION ${s}.stamp_system_access_log_entered_at()`,
     "RETURNS trigger LANGUAGE plpgsql",
@@ -978,14 +1207,14 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "END;",
     "$$;",
     "",
-    `CREATE OR REPLACE TRIGGER system_access_log_stamp_entered_at BEFORE INSERT ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_system_access_log_entered_at();`,
-    `CREATE OR REPLACE TRIGGER system_access_log_forbid_update BEFORE UPDATE ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
-    `CREATE OR REPLACE TRIGGER system_access_log_forbid_truncate BEFORE TRUNCATE ON ${ts}.system_access_log FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
-    `CREATE OR REPLACE TRIGGER system_access_log_retention_delete BEFORE DELETE ON ${ts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.guard_system_access_log_retention_delete();`,
-    `CREATE OR REPLACE TRIGGER command_receipts_stamp_created_at BEFORE INSERT ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_command_receipt_created_at();`,
-    `CREATE OR REPLACE TRIGGER command_receipts_forbid_update BEFORE UPDATE ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
-    `CREATE OR REPLACE TRIGGER command_receipts_forbid_truncate BEFORE TRUNCATE ON ${ts}.command_receipts FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
-    `CREATE OR REPLACE TRIGGER command_receipts_retention_delete BEFORE DELETE ON ${ts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.guard_command_receipts_retention_delete();`,
+    `CREATE OR REPLACE TRIGGER system_access_log_stamp_entered_at BEFORE INSERT ON ${qts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_system_access_log_entered_at();`,
+    `CREATE OR REPLACE TRIGGER system_access_log_forbid_update BEFORE UPDATE ON ${qts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE OR REPLACE TRIGGER system_access_log_forbid_truncate BEFORE TRUNCATE ON ${qts}.system_access_log FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE OR REPLACE TRIGGER system_access_log_retention_delete BEFORE DELETE ON ${qts}.system_access_log FOR EACH ROW EXECUTE FUNCTION ${s}.guard_system_access_log_retention_delete();`,
+    `CREATE OR REPLACE TRIGGER command_receipts_stamp_created_at BEFORE INSERT ON ${qts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.stamp_command_receipt_created_at();`,
+    `CREATE OR REPLACE TRIGGER command_receipts_forbid_update BEFORE UPDATE ON ${qts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE OR REPLACE TRIGGER command_receipts_forbid_truncate BEFORE TRUNCATE ON ${qts}.command_receipts FOR EACH STATEMENT EXECUTE FUNCTION ${s}.forbid_mutation();`,
+    `CREATE OR REPLACE TRIGGER command_receipts_retention_delete BEFORE DELETE ON ${qts}.command_receipts FOR EACH ROW EXECUTE FUNCTION ${s}.guard_command_receipts_retention_delete();`,
     "",
     replaceOwnedFunctionSql(
       s,
@@ -1006,7 +1235,7 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
         `        = ${s}._system_audit_mac('tx', ${s}.system_audit_id(), ${s}.current_tenant_id(), ${s}.system_actor())`,
         "    AND EXISTS (",
         "      SELECT 1",
-        `        FROM ${ts}.system_access_log l`,
+        `        FROM ${qts}.system_access_log l`,
         `       WHERE l.tenant_id = ${s}.current_tenant_id()`,
         `         AND l.id = ${s}.system_audit_id()`,
         `         AND l.actor = ${s}.system_actor()`,
@@ -1035,11 +1264,11 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
         "    RAISE EXCEPTION 'p_batch_limit must be between 1 and 10000' USING ERRCODE = '22023';",
         "  END IF;",
         "  WITH doomed AS (",
-        `    SELECT tenant_id, id FROM ${ts}.system_access_log`,
+        `    SELECT tenant_id, id FROM ${qts}.system_access_log`,
         "     WHERE entered_at < pg_catalog.now() - interval '365 days'",
         "     ORDER BY entered_at ASC, id ASC LIMIT p_batch_limit",
         "  )",
-        `  DELETE FROM ${ts}.system_access_log l USING doomed`,
+        `  DELETE FROM ${qts}.system_access_log l USING doomed`,
         "   WHERE l.tenant_id = doomed.tenant_id AND l.id = doomed.id;",
         "  GET DIAGNOSTICS v_deleted = ROW_COUNT;",
         "  RETURN v_deleted;",
@@ -1064,11 +1293,11 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
         "    RAISE EXCEPTION 'p_batch_limit must be between 1 and 10000' USING ERRCODE = '22023';",
         "  END IF;",
         "  WITH doomed AS (",
-        `    SELECT tenant_id, id FROM ${ts}.command_receipts`,
+        `    SELECT tenant_id, id FROM ${qts}.command_receipts`,
         "     WHERE created_at < pg_catalog.now() - interval '30 days'",
         "     ORDER BY created_at ASC, id ASC LIMIT p_batch_limit",
         "  )",
-        `  DELETE FROM ${ts}.command_receipts r USING doomed`,
+        `  DELETE FROM ${qts}.command_receipts r USING doomed`,
         "   WHERE r.tenant_id = doomed.tenant_id AND r.id = doomed.id;",
         "  GET DIAGNOSTICS v_deleted = ROW_COUNT;",
         "  RETURN v_deleted;",
@@ -1077,10 +1306,10 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
       ].join("\n"),
     ),
     "",
-    `ALTER TABLE ${ts}.system_access_log ENABLE ROW LEVEL SECURITY;`,
-    `ALTER TABLE ${ts}.system_access_log FORCE ROW LEVEL SECURITY;`,
-    `ALTER TABLE ${ts}.command_receipts ENABLE ROW LEVEL SECURITY;`,
-    `ALTER TABLE ${ts}.command_receipts FORCE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${qts}.system_access_log ENABLE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${qts}.system_access_log FORCE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${qts}.command_receipts ENABLE ROW LEVEL SECURITY;`,
+    `ALTER TABLE ${qts}.command_receipts FORCE ROW LEVEL SECURITY;`,
     "",
     createPolicyIfNotExistsSql(
       ts,
@@ -1234,9 +1463,10 @@ function emitEntryFunctionsSql(
       ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${tenantsTable} t WHERE t.id = p_tenant_id) THEN`
       : "  IF p_tenant_id IS NULL THEN";
 
+  const qts = sqlIdent(ts);
   const issueBody = includeSystemTables
     ? [
-        `  INSERT INTO ${ts}.system_access_log (tenant_id, xid, actor, reason)`,
+        `  INSERT INTO ${qts}.system_access_log (tenant_id, xid, actor, reason)`,
         "  VALUES (p_tenant_id, pg_catalog.pg_current_xact_id(), v_actor, v_reason)",
         "  RETURNING id INTO v_audit_id;",
         "  RETURN QUERY",
@@ -1248,7 +1478,7 @@ function emitEntryFunctionsSql(
     ? [
         "  SELECT l.xid",
         "    INTO v_xid",
-        `    FROM ${ts}.system_access_log l`,
+        `    FROM ${qts}.system_access_log l`,
         "   WHERE l.tenant_id = p_tenant_id",
         "     AND l.id = p_audit_id",
         "     AND l.actor = v_actor",
@@ -1935,6 +2165,9 @@ export async function verifyKernelRuntimeContract(
   const pinRoleSettings = options?.pinRoleSettings ?? true;
   const allowRuntimeTempTables = options?.allowRuntimeTempTables ?? false;
 
+  const allowNonRepeatableSnapshot = options?.allowNonRepeatableSnapshot === true;
+  const qts = sqlIdent(ts);
+
   const diagnostics: VerifyDiagnostic[] = [];
   const push = (
     code: string,
@@ -1946,44 +2179,51 @@ export async function verifyKernelRuntimeContract(
     diagnostics.push({ severity: "error", category, code, object, message, remediationSql });
   };
 
-  await withCatalogSession(driverOrConn, async (conn) => {
-    const verRes = await conn.query<{ readonly version_num: string }>(
-      "SELECT pg_catalog.current_setting('server_version_num') AS version_num",
-    );
-    const verNum = Number.parseInt(verRes.rows[0]?.version_num ?? "0", 10);
-    if (!Number.isFinite(verNum) || verNum < 180_000) {
-      push(
-        "KERNEL_PG_VERSION",
-        "server:version",
-        `pgcanon requires PostgreSQL 18+, found server_version_num=${verNum}`,
-        "-- Upgrade cluster to PostgreSQL 18+",
-        "integrity",
+  await withCatalogSession(
+    driverOrConn,
+    async (conn) => {
+      const verRes = await conn.query<{ readonly version_num: string }>(
+        "SELECT pg_catalog.current_setting('server_version_num') AS version_num",
       );
-      return;
-    }
+      const verNum = Number.parseInt(verRes.rows[0]?.version_num ?? "0", 10);
+      if (!Number.isFinite(verNum) || verNum < 180_000) {
+        push(
+          "KERNEL_PG_VERSION",
+          "server:version",
+          `pgcanon requires PostgreSQL 18+, found server_version_num=${verNum}`,
+          "-- Upgrade cluster to PostgreSQL 18+",
+          "integrity",
+        );
+        return;
+      }
 
-    const expectedRoles = [
-      { name: "migrator", login: true, bypassRls: allowMigratorBypassRls, pinned: pinRoleSettings },
-      { name: "app_web", login: true, bypassRls: false, pinned: pinRoleSettings },
-      { name: "app_worker", login: true, bypassRls: false, pinned: pinRoleSettings },
-      { name: "invariant_owner", login: false, bypassRls: false, pinned: false },
-      { name: "audit_writer", login: false, bypassRls: false, pinned: false },
-      { name: "retention_owner", login: false, bypassRls: false, pinned: false },
-      { name: "purge_owner", login: false, bypassRls: false, pinned: false },
-      { name: "search_owner", login: false, bypassRls: allowSearchOwnerBypassRls, pinned: false },
-    ] as const;
+      const expectedRoles = [
+        {
+          name: "migrator",
+          login: true,
+          bypassRls: allowMigratorBypassRls,
+          pinned: pinRoleSettings,
+        },
+        { name: "app_web", login: true, bypassRls: false, pinned: pinRoleSettings },
+        { name: "app_worker", login: true, bypassRls: false, pinned: pinRoleSettings },
+        { name: "invariant_owner", login: false, bypassRls: false, pinned: false },
+        { name: "audit_writer", login: false, bypassRls: false, pinned: false },
+        { name: "retention_owner", login: false, bypassRls: false, pinned: false },
+        { name: "purge_owner", login: false, bypassRls: false, pinned: false },
+        { name: "search_owner", login: false, bypassRls: allowSearchOwnerBypassRls, pinned: false },
+      ] as const;
 
-    const rolesRes = await conn.query<{
-      readonly rolname: string;
-      readonly rolcanlogin: string;
-      readonly rolbypassrls: string;
-      readonly rolsuper: string;
-      readonly rolcreaterole: string;
-      readonly rolreplication: string;
-      readonly role_config: string | null;
-      readonly db_config: string | null;
-    }>(
-      `SELECT r.rolname,
+      const rolesRes = await conn.query<{
+        readonly rolname: string;
+        readonly rolcanlogin: string;
+        readonly rolbypassrls: string;
+        readonly rolsuper: string;
+        readonly rolcreaterole: string;
+        readonly rolreplication: string;
+        readonly role_config: string | null;
+        readonly db_config: string | null;
+      }>(
+        `SELECT r.rolname,
               r.rolcanlogin::text AS rolcanlogin,
               r.rolbypassrls::text AS rolbypassrls,
               r.rolsuper::text AS rolsuper,
@@ -1998,127 +2238,123 @@ export async function verifyKernelRuntimeContract(
            ON s1.setrole = r.oid
           AND s1.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
         WHERE r.rolname = ANY($1::text[])`,
-      [expectedRoles.map((r) => r.name)],
-    );
-    const liveRoles = new Map(rolesRes.rows.map((r) => [r.rolname, r]));
-    for (const want of expectedRoles) {
-      const have = liveRoles.get(want.name);
-      if (have === undefined) {
-        push(
-          "KERNEL_MISSING_ROLE",
-          `role:${want.name}`,
-          `Required kernel role "${want.name}" is missing`,
-          "-- Re-run emitKernelBootstrapSql()",
-        );
-        continue;
-      }
-      const login = parsePgBool(have.rolcanlogin);
-      const bypassRls = parsePgBool(have.rolbypassrls);
-      const isSuper = parsePgBool(have.rolsuper);
-      const createRole = parsePgBool(have.rolcreaterole);
-      const replication = parsePgBool(have.rolreplication);
-      if (
-        login !== want.login ||
-        bypassRls !== want.bypassRls ||
-        isSuper ||
-        createRole ||
-        replication
-      ) {
-        push(
-          "KERNEL_ROLE_FLAGS",
-          `role:${want.name}`,
-          `Kernel role "${want.name}" flags mismatch (login=${login}, bypassrls=${bypassRls}, super=${isSuper})`,
-          `ALTER ROLE ${want.name} WITH NOSUPERUSER NOCREATEROLE NOREPLICATION ${want.login ? "LOGIN" : "NOLOGIN"} ${want.bypassRls ? "BYPASSRLS" : "NOBYPASSRLS"};`,
-        );
-      }
-      if (want.pinned) {
-        // Per-database ALTER ROLE ... IN DATABASE ... SET overrides cluster-wide settings.
-        const cfg: Readonly<Record<string, string>> = {
-          ...parseRoleConfig(have.role_config),
-          ...parseRoleConfig(have.db_config),
-        };
-        for (const [k, v] of [
-          ["timezone", "utc"],
-          ["datestyle", "iso, ymd"],
-          ["intervalstyle", "iso_8601"],
-          ["bytea_output", "hex"],
-          ["standard_conforming_strings", "on"],
-        ] as const) {
-          if ((cfg[k] ?? "").toLowerCase() !== v) {
-            push(
-              "KERNEL_ROLE_SETTING",
-              `role:${want.name}.${k}`,
-              `Role "${want.name}" expected ${k}='${v}', got ${JSON.stringify(cfg[k] ?? null)}`,
-              `ALTER ROLE ${want.name} SET ${k} = '${v}';`,
-            );
+        [expectedRoles.map((r) => r.name)],
+      );
+      const liveRoles = new Map(rolesRes.rows.map((r) => [r.rolname, r]));
+      for (const want of expectedRoles) {
+        const have = liveRoles.get(want.name);
+        if (have === undefined) {
+          push(
+            "KERNEL_MISSING_ROLE",
+            `role:${want.name}`,
+            `Required kernel role "${want.name}" is missing`,
+            "-- Re-run emitKernelBootstrapSql()",
+          );
+          continue;
+        }
+        const login = parsePgBool(have.rolcanlogin);
+        const bypassRls = parsePgBool(have.rolbypassrls);
+        const isSuper = parsePgBool(have.rolsuper);
+        const createRole = parsePgBool(have.rolcreaterole);
+        const replication = parsePgBool(have.rolreplication);
+        if (
+          login !== want.login ||
+          bypassRls !== want.bypassRls ||
+          isSuper ||
+          createRole ||
+          replication
+        ) {
+          push(
+            "KERNEL_ROLE_FLAGS",
+            `role:${want.name}`,
+            `Kernel role "${want.name}" flags mismatch (login=${login}, bypassrls=${bypassRls}, super=${isSuper})`,
+            `ALTER ROLE ${want.name} WITH NOSUPERUSER NOCREATEROLE NOREPLICATION ${want.login ? "LOGIN" : "NOLOGIN"} ${want.bypassRls ? "BYPASSRLS" : "NOBYPASSRLS"};`,
+          );
+        }
+        if (want.pinned) {
+          // Per-database ALTER ROLE ... IN DATABASE ... SET overrides cluster-wide settings.
+          const cfg: Readonly<Record<string, string>> = {
+            ...parseRoleConfig(have.role_config),
+            ...parseRoleConfig(have.db_config),
+          };
+          for (const spec of KERNEL_PINNED_ROLE_SETTINGS) {
+            if (spec.role !== want.name) continue;
+            const k = spec.param.toLowerCase();
+            if (!matchesPinnedRoleSetting(spec, cfg[k])) {
+              push(
+                "KERNEL_ROLE_SETTING",
+                `role:${want.name}.${k}`,
+                `Role "${want.name}" expected ${spec.param}=${spec.valueSql}, got ${JSON.stringify(cfg[k] ?? null)}`,
+                `ALTER ROLE ${want.name} SET ${spec.param} = ${spec.valueSql};`,
+              );
+            }
           }
         }
       }
-    }
 
-    if (!allowRuntimeTempTables) {
-      const tempPrivRes = await conn.query<{
-        readonly public_temp: string;
-        readonly web_temp: string;
-        readonly worker_temp: string;
-      }>(
-        `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
+      if (!allowRuntimeTempTables) {
+        const tempPrivRes = await conn.query<{
+          readonly public_temp: string;
+          readonly web_temp: string;
+          readonly worker_temp: string;
+        }>(
+          `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
                 CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_web')
                   THEN pg_catalog.has_database_privilege('app_web', pg_catalog.current_database(), 'TEMP')::text
                   ELSE 'false' END AS web_temp,
                 CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_worker')
                   THEN pg_catalog.has_database_privilege('app_worker', pg_catalog.current_database(), 'TEMP')::text
                   ELSE 'false' END AS worker_temp`,
-      );
-      const tRow = tempPrivRes.rows[0];
-      if (parsePgBool(tRow?.public_temp ?? "f")) {
-        push(
-          "KERNEL_DATABASE_TEMP_GRANT",
-          "database:temp:public",
-          "Database grants TEMPORARY privilege to PUBLIC; pooled connections can create pg_temp tables that shadow real tables across tenant transactions",
-          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', pg_catalog.current_database()); END $$;",
         );
+        const tRow = tempPrivRes.rows[0];
+        if (parsePgBool(tRow?.public_temp ?? "f")) {
+          push(
+            "KERNEL_DATABASE_TEMP_GRANT",
+            "database:temp:public",
+            "Database grants TEMPORARY privilege to PUBLIC; pooled connections can create pg_temp tables that shadow real tables across tenant transactions",
+            "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', pg_catalog.current_database()); END $$;",
+          );
+        }
+        if (parsePgBool(tRow?.web_temp ?? "f")) {
+          push(
+            "KERNEL_DATABASE_TEMP_GRANT",
+            "database:temp:app_web",
+            "Runtime role app_web holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled tenant transactions",
+            "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web', pg_catalog.current_database()); END $$;",
+          );
+        }
+        if (parsePgBool(tRow?.worker_temp ?? "f")) {
+          push(
+            "KERNEL_DATABASE_TEMP_GRANT",
+            "database:temp:app_worker",
+            "Runtime role app_worker holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled transactions",
+            "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_worker', pg_catalog.current_database()); END $$;",
+          );
+        }
       }
-      if (parsePgBool(tRow?.web_temp ?? "f")) {
-        push(
-          "KERNEL_DATABASE_TEMP_GRANT",
-          "database:temp:app_web",
-          "Runtime role app_web holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled tenant transactions",
-          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web', pg_catalog.current_database()); END $$;",
-        );
-      }
-      if (parsePgBool(tRow?.worker_temp ?? "f")) {
-        push(
-          "KERNEL_DATABASE_TEMP_GRANT",
-          "database:temp:app_worker",
-          "Runtime role app_worker holds database TEMPORARY privilege; pg_temp tables can shadow real tables across pooled transactions",
-          "DO $$ BEGIN EXECUTE pg_catalog.format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_worker', pg_catalog.current_database()); END $$;",
-        );
-      }
-    }
 
-    const runtimeMembersRes = await conn.query<{
-      readonly member: string;
-      readonly granted: string;
-    }>(
-      `SELECT m.rolname AS member, g.rolname AS granted
+      const runtimeMembersRes = await conn.query<{
+        readonly member: string;
+        readonly granted: string;
+      }>(
+        `SELECT m.rolname AS member, g.rolname AS granted
          FROM pg_catalog.pg_auth_members am
          JOIN pg_catalog.pg_roles m ON m.oid = am.member
          JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
         WHERE m.rolname IN ('app_web', 'app_worker')
         ORDER BY m.rolname, g.rolname`,
-    );
-    for (const row of runtimeMembersRes.rows) {
-      push(
-        "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
-        `role_membership:${row.member}->${row.granted}`,
-        `Runtime role "${row.member}" must hold zero role memberships (member of "${row.granted}")`,
-        `REVOKE ${row.granted} FROM ${row.member};`,
       );
-    }
+      for (const row of runtimeMembersRes.rows) {
+        push(
+          "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
+          `role_membership:${row.member}->${row.granted}`,
+          `Runtime role "${row.member}" must hold zero role memberships (member of "${row.granted}")`,
+          `REVOKE ${row.granted} FROM ${row.member};`,
+        );
+      }
 
-    const aclRes = await conn.query<{ readonly public_exec: string }>(
-      `SELECT EXISTS (
+      const aclRes = await conn.query<{ readonly public_exec: string }>(
+        `SELECT EXISTS (
          SELECT 1
            FROM pg_catalog.pg_default_acl d
            JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
@@ -2128,34 +2364,34 @@ export async function verifyKernelRuntimeContract(
             AND a.grantee = 0
             AND a.privilege_type = 'EXECUTE'
        )::text AS public_exec`,
-    );
-    const hasMigratorAclRes = await conn.query<{ readonly exists: string }>(
-      `SELECT EXISTS (
+      );
+      const hasMigratorAclRes = await conn.query<{ readonly exists: string }>(
+        `SELECT EXISTS (
          SELECT 1 FROM pg_catalog.pg_default_acl d
            JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
           WHERE r.rolname = 'migrator' AND d.defaclobjtype = 'f'
        )::text AS exists`,
-    );
-    if (
-      !parsePgBool(hasMigratorAclRes.rows[0]?.exists ?? "f") ||
-      parsePgBool(aclRes.rows[0]?.public_exec ?? "f")
-    ) {
-      push(
-        "KERNEL_DEFAULT_ACL",
-        "default_acl:migrator.functions",
-        "Default privileges for migrator must revoke EXECUTE on functions from PUBLIC",
-        "ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
       );
-    }
+      if (
+        !parsePgBool(hasMigratorAclRes.rows[0]?.exists ?? "f") ||
+        parsePgBool(aclRes.rows[0]?.public_exec ?? "f")
+      ) {
+        push(
+          "KERNEL_DEFAULT_ACL",
+          "default_acl:migrator.functions",
+          "Default privileges for migrator must revoke EXECUTE on functions from PUBLIC",
+          "ALTER DEFAULT PRIVILEGES FOR ROLE migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
+        );
+      }
 
-    const existingTrackedNames = [...liveRoles.keys()];
-    const secretsRes = await conn.query<{
-      readonly relname: string;
-      readonly owner: string;
-      readonly public_priv: string;
-      readonly exposed_roles: string | null;
-    }>(
-      `SELECT c.relname,
+      const existingTrackedNames = [...liveRoles.keys()];
+      const secretsRes = await conn.query<{
+        readonly relname: string;
+        readonly owner: string;
+        readonly public_priv: string;
+        readonly exposed_roles: string | null;
+      }>(
+        `SELECT c.relname,
               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
               (
                 EXISTS (
@@ -2191,305 +2427,305 @@ export async function verifyKernelRuntimeContract(
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1::text
           AND c.relname = ANY($2::text[])`,
-      [s, ["_scope_secret", "_system_audit_secret"], existingTrackedNames],
-    );
-    const liveSecrets = new Map(secretsRes.rows.map((r) => [r.relname, r]));
-    for (const [tbl, expectedOwner] of [
-      ["_scope_secret", "invariant_owner"],
-      ["_system_audit_secret", "audit_writer"],
-    ] as const) {
-      const row = liveSecrets.get(tbl);
-      if (row === undefined) {
-        push(
-          "KERNEL_MISSING_SECRET_TABLE",
-          `table:${s}.${tbl}`,
-          `Missing owner-only secret table ${s}.${tbl}`,
-          "-- Re-run emitKernelBootstrapSql()",
-        );
-      } else {
-        const pubPriv = parsePgBool(row.public_priv);
-        const exposedRoles = parsePgTextArray(row.exposed_roles);
-        if (row.owner !== expectedOwner || pubPriv || exposedRoles.length > 0) {
+        [s, ["_scope_secret", "_system_audit_secret"], existingTrackedNames],
+      );
+      const liveSecrets = new Map(secretsRes.rows.map((r) => [r.relname, r]));
+      for (const [tbl, expectedOwner] of [
+        ["_scope_secret", "invariant_owner"],
+        ["_system_audit_secret", "audit_writer"],
+      ] as const) {
+        const row = liveSecrets.get(tbl);
+        if (row === undefined) {
           push(
-            "KERNEL_SECRET_TABLE_EXPOSED",
+            "KERNEL_MISSING_SECRET_TABLE",
             `table:${s}.${tbl}`,
-            `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
-            `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.join(", ")}` : ""};`,
+            `Missing owner-only secret table ${s}.${tbl}`,
+            "-- Re-run emitKernelBootstrapSql()",
           );
+        } else {
+          const pubPriv = parsePgBool(row.public_priv);
+          const exposedRoles = parsePgTextArray(row.exposed_roles);
+          if (row.owner !== expectedOwner || pubPriv || exposedRoles.length > 0) {
+            push(
+              "KERNEL_SECRET_TABLE_EXPOSED",
+              `table:${s}.${tbl}`,
+              `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
+              `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.join(", ")}` : ""};`,
+            );
+          }
         }
       }
-    }
 
-    const expectedFns: ExpectedBootstrapFunction[] = [
-      {
-        name: "scope_kind",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "current_tenant_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "current_user_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "current_actor_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "actor_role",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "invite_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "share_resource_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "system_actor",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "system_audit_id",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "canonical_instant",
-        argTypes: "timestamp with time zone",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "sha256_hex",
-        argTypes: "text",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: true,
-        appWorkerExec: true,
-      },
-      {
-        name: "forbid_mutation",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "rotate_scope_secrets",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "_rotate_web_scope_secret",
-        argTypes: "",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "_rotate_system_audit_secret",
-        argTypes: "",
-        owner: "audit_writer",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "_web_scope_mac",
-        argTypes: "",
-        owner: "invariant_owner",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "_system_audit_mac",
-        argTypes: "text, uuid, uuid, text",
-        owner: "audit_writer",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: false,
-      },
-      {
-        name: "web_scope_pinned",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-      {
-        name: "web_scope_proven",
-        argTypes: "",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: true,
-        appWorkerExec: false,
-      },
-      {
-        name: "system_entry_proven",
-        argTypes: "",
-        owner: "audit_writer",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-      {
-        name: "system_scope_pinned",
-        argTypes: "",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-      {
-        name: "enter_guest",
-        argTypes: "",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: true,
-        appWorkerExec: false,
-      },
-      {
-        name: "enter_actor",
-        argTypes: "uuid",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: true,
-        appWorkerExec: false,
-      },
-      {
-        name: "enter_worker",
-        argTypes: "text",
-        owner: "migrator",
-        securityDefiner: false,
-        checkSearchPath: false,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-      {
-        name: "issue_system_audit",
-        argTypes: "uuid, text, text",
-        owner: "audit_writer",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-      {
-        name: "attach_system_audit",
-        argTypes: "uuid, text, uuid, text",
-        owner: "audit_writer",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: false,
-        appWorkerExec: true,
-      },
-    ];
-    if (includeSystemTables) {
-      expectedFns.push(
+      const expectedFns: ExpectedBootstrapFunction[] = [
         {
-          name: "prune_system_access_log",
-          argTypes: "integer",
-          owner: "retention_owner",
+          name: "scope_kind",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "current_tenant_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "current_user_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "current_actor_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "actor_role",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "invite_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "share_resource_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "system_actor",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "system_audit_id",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "canonical_instant",
+          argTypes: "timestamp with time zone",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "sha256_hex",
+          argTypes: "text",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: true,
+          appWorkerExec: true,
+        },
+        {
+          name: "forbid_mutation",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "rotate_scope_secrets",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "_rotate_web_scope_secret",
+          argTypes: "",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "_rotate_system_audit_secret",
+          argTypes: "",
+          owner: "audit_writer",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "_web_scope_mac",
+          argTypes: "",
+          owner: "invariant_owner",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "_system_audit_mac",
+          argTypes: "text, uuid, uuid, text",
+          owner: "audit_writer",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: false,
+        },
+        {
+          name: "web_scope_pinned",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+        {
+          name: "web_scope_proven",
+          argTypes: "",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: true,
+          appWorkerExec: false,
+        },
+        {
+          name: "system_entry_proven",
+          argTypes: "",
+          owner: "audit_writer",
           securityDefiner: true,
           checkSearchPath: true,
           appWebExec: false,
           appWorkerExec: true,
         },
         {
-          name: "prune_command_receipts",
-          argTypes: "integer",
-          owner: "retention_owner",
+          name: "system_scope_pinned",
+          argTypes: "",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+        {
+          name: "enter_guest",
+          argTypes: "",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: true,
+          appWorkerExec: false,
+        },
+        {
+          name: "enter_actor",
+          argTypes: "uuid",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: true,
+          appWorkerExec: false,
+        },
+        {
+          name: "enter_worker",
+          argTypes: "text",
+          owner: "migrator",
+          securityDefiner: false,
+          checkSearchPath: false,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+        {
+          name: "issue_system_audit",
+          argTypes: "uuid, text, text",
+          owner: "audit_writer",
           securityDefiner: true,
           checkSearchPath: true,
           appWebExec: false,
           appWorkerExec: true,
         },
-      );
-    }
+        {
+          name: "attach_system_audit",
+          argTypes: "uuid, text, uuid, text",
+          owner: "audit_writer",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: false,
+          appWorkerExec: true,
+        },
+      ];
+      if (includeSystemTables) {
+        expectedFns.push(
+          {
+            name: "prune_system_access_log",
+            argTypes: "integer",
+            owner: "retention_owner",
+            securityDefiner: true,
+            checkSearchPath: true,
+            appWebExec: false,
+            appWorkerExec: true,
+          },
+          {
+            name: "prune_command_receipts",
+            argTypes: "integer",
+            owner: "retention_owner",
+            securityDefiner: true,
+            checkSearchPath: true,
+            appWebExec: false,
+            appWorkerExec: true,
+          },
+        );
+      }
 
-    const fnRes = await conn.query<{
-      readonly proname: string;
-      readonly identity_args: string;
-      readonly owner: string;
-      readonly prosecdef: string;
-      readonly proconfig: string | null;
-      readonly public_exec: string;
-      readonly web_exec: string;
-      readonly worker_exec: string;
-    }>(
-      `SELECT p.proname,
+      const fnRes = await conn.query<{
+        readonly proname: string;
+        readonly identity_args: string;
+        readonly owner: string;
+        readonly prosecdef: string;
+        readonly proconfig: string | null;
+        readonly public_exec: string;
+        readonly web_exec: string;
+        readonly worker_exec: string;
+      }>(
+        `SELECT p.proname,
               pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
               pg_catalog.pg_get_userbyid(p.proowner) AS owner,
               p.prosecdef::text AS prosecdef,
@@ -2503,101 +2739,101 @@ export async function verifyKernelRuntimeContract(
          FROM pg_catalog.pg_proc p
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = $1::text`,
-      [s],
-    );
-    const liveFns = new Map(fnRes.rows.map((f) => [`${f.proname}(${f.identity_args})`, f]));
-    // Validate optional tenant/user entrypoints whenever present on the live database.
-    for (const optionalEntry of [
-      {
-        name: "enter_user",
-        argTypes: "uuid",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: true,
-        appWorkerExec: false,
-      },
-      {
-        name: "enter_tenant_user",
-        argTypes: "uuid, uuid, text[]",
-        owner: "invariant_owner",
-        securityDefiner: true,
-        checkSearchPath: true,
-        appWebExec: true,
-        appWorkerExec: false,
-      },
-    ] satisfies ExpectedBootstrapFunction[]) {
-      if (liveFns.has(`${optionalEntry.name}(${optionalEntry.argTypes})`)) {
-        expectedFns.push(optionalEntry);
+        [s],
+      );
+      const liveFns = new Map(fnRes.rows.map((f) => [`${f.proname}(${f.identity_args})`, f]));
+      // Validate optional tenant/user entrypoints whenever present on the live database.
+      for (const optionalEntry of [
+        {
+          name: "enter_user",
+          argTypes: "uuid",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: true,
+          appWorkerExec: false,
+        },
+        {
+          name: "enter_tenant_user",
+          argTypes: "uuid, uuid, text[]",
+          owner: "invariant_owner",
+          securityDefiner: true,
+          checkSearchPath: true,
+          appWebExec: true,
+          appWorkerExec: false,
+        },
+      ] satisfies ExpectedBootstrapFunction[]) {
+        if (liveFns.has(`${optionalEntry.name}(${optionalEntry.argTypes})`)) {
+          expectedFns.push(optionalEntry);
+        }
       }
-    }
-    for (const want of expectedFns) {
-      const sig = `${want.name}(${want.argTypes})`;
-      const have = liveFns.get(sig);
-      if (have === undefined) {
-        push(
-          "KERNEL_MISSING_FUNCTION",
-          `function:${s}.${sig}`,
-          `Required kernel function ${s}.${sig} is missing`,
-          "-- Re-run emitKernelBootstrapSql()",
-          "integrity",
-        );
-        continue;
+      for (const want of expectedFns) {
+        const sig = `${want.name}(${want.argTypes})`;
+        const have = liveFns.get(sig);
+        if (have === undefined) {
+          push(
+            "KERNEL_MISSING_FUNCTION",
+            `function:${s}.${sig}`,
+            `Required kernel function ${s}.${sig} is missing`,
+            "-- Re-run emitKernelBootstrapSql()",
+            "integrity",
+          );
+          continue;
+        }
+        const pubExec = parsePgBool(have.public_exec);
+        const secDef = parsePgBool(have.prosecdef);
+        const webExec = parsePgBool(have.web_exec);
+        const workerExec = parsePgBool(have.worker_exec);
+        if (pubExec) {
+          push(
+            "KERNEL_PUBLIC_EXECUTE",
+            `function:${s}.${sig}`,
+            `Kernel function ${s}.${sig} grants EXECUTE to PUBLIC`,
+            `REVOKE ALL ON FUNCTION ${s}.${sig} FROM PUBLIC;`,
+          );
+        }
+        if (have.owner !== want.owner || secDef !== want.securityDefiner) {
+          push(
+            "KERNEL_FUNCTION_SECURITY",
+            `function:${s}.${sig}`,
+            `Kernel function ${s}.${sig} expected owner=${want.owner}/secdef=${want.securityDefiner}, got owner=${have.owner}/secdef=${secDef}`,
+            `ALTER FUNCTION ${s}.${sig} OWNER TO ${want.owner};`,
+          );
+        }
+        if (want.checkSearchPath && !safeSearchPath(have.proconfig, s)) {
+          push(
+            "KERNEL_FUNCTION_SEARCH_PATH",
+            `function:${s}.${sig}`,
+            `SECURITY DEFINER function ${s}.${sig} has an unsafe search_path`,
+            `ALTER FUNCTION ${s}.${sig} SET search_path = pg_catalog, ${s}, pg_temp;`,
+          );
+        }
+        if (want.appWebExec !== undefined && webExec !== want.appWebExec) {
+          push(
+            "KERNEL_FUNCTION_GRANT",
+            `function:${s}.${sig}:app_web`,
+            `Kernel function ${s}.${sig} app_web EXECUTE expected ${want.appWebExec}, got ${webExec}`,
+            `${want.appWebExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWebExec ? "TO" : "FROM"} app_web;`,
+          );
+        }
+        if (want.appWorkerExec !== undefined && workerExec !== want.appWorkerExec) {
+          push(
+            "KERNEL_FUNCTION_GRANT",
+            `function:${s}.${sig}:app_worker`,
+            `Kernel function ${s}.${sig} app_worker EXECUTE expected ${want.appWorkerExec}, got ${workerExec}`,
+            `${want.appWorkerExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWorkerExec ? "TO" : "FROM"} app_worker;`,
+          );
+        }
       }
-      const pubExec = parsePgBool(have.public_exec);
-      const secDef = parsePgBool(have.prosecdef);
-      const webExec = parsePgBool(have.web_exec);
-      const workerExec = parsePgBool(have.worker_exec);
-      if (pubExec) {
-        push(
-          "KERNEL_PUBLIC_EXECUTE",
-          `function:${s}.${sig}`,
-          `Kernel function ${s}.${sig} grants EXECUTE to PUBLIC`,
-          `REVOKE ALL ON FUNCTION ${s}.${sig} FROM PUBLIC;`,
-        );
-      }
-      if (have.owner !== want.owner || secDef !== want.securityDefiner) {
-        push(
-          "KERNEL_FUNCTION_SECURITY",
-          `function:${s}.${sig}`,
-          `Kernel function ${s}.${sig} expected owner=${want.owner}/secdef=${want.securityDefiner}, got owner=${have.owner}/secdef=${secDef}`,
-          `ALTER FUNCTION ${s}.${sig} OWNER TO ${want.owner};`,
-        );
-      }
-      if (want.checkSearchPath && !safeSearchPath(have.proconfig, s)) {
-        push(
-          "KERNEL_FUNCTION_SEARCH_PATH",
-          `function:${s}.${sig}`,
-          `SECURITY DEFINER function ${s}.${sig} has an unsafe search_path`,
-          `ALTER FUNCTION ${s}.${sig} SET search_path = pg_catalog, ${s}, pg_temp;`,
-        );
-      }
-      if (want.appWebExec !== undefined && webExec !== want.appWebExec) {
-        push(
-          "KERNEL_FUNCTION_GRANT",
-          `function:${s}.${sig}:app_web`,
-          `Kernel function ${s}.${sig} app_web EXECUTE expected ${want.appWebExec}, got ${webExec}`,
-          `${want.appWebExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWebExec ? "TO" : "FROM"} app_web;`,
-        );
-      }
-      if (want.appWorkerExec !== undefined && workerExec !== want.appWorkerExec) {
-        push(
-          "KERNEL_FUNCTION_GRANT",
-          `function:${s}.${sig}:app_worker`,
-          `Kernel function ${s}.${sig} app_worker EXECUTE expected ${want.appWorkerExec}, got ${workerExec}`,
-          `${want.appWorkerExec ? "GRANT" : "REVOKE"} EXECUTE ON FUNCTION ${s}.${sig} ${want.appWorkerExec ? "TO" : "FROM"} app_worker;`,
-        );
-      }
-    }
 
-    if (includeSystemTables) {
-      const sysTblRes = await conn.query<{
-        readonly relname: string;
-        readonly relrowsecurity: string;
-        readonly relforcerowsecurity: string;
-        readonly public_priv: string;
-      }>(
-        `SELECT c.relname,
+      if (includeSystemTables) {
+        const sysTblRes = await conn.query<{
+          readonly relname: string;
+          readonly relrowsecurity: string;
+          readonly relforcerowsecurity: string;
+          readonly public_priv: string;
+        }>(
+          `SELECT c.relname,
                 c.relrowsecurity::text AS relrowsecurity,
                 c.relforcerowsecurity::text AS relforcerowsecurity,
                 EXISTS (
@@ -2608,41 +2844,41 @@ export async function verifyKernelRuntimeContract(
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
           WHERE n.nspname = $1::text
             AND c.relname = ANY($2::text[])`,
-        [ts, ["system_access_log", "command_receipts"]],
-      );
-      const liveSys = new Map(sysTblRes.rows.map((r) => [r.relname, r]));
-      for (const tbl of ["system_access_log", "command_receipts"] as const) {
-        const row = liveSys.get(tbl);
-        if (row === undefined) {
-          push(
-            "KERNEL_MISSING_SYSTEM_TABLE",
-            `table:${ts}.${tbl}`,
-            `Required kernel table ${ts}.${tbl} is missing`,
-            "-- Re-run emitKernelBootstrapSql()",
-            "integrity",
-          );
-        } else {
-          const rls = parsePgBool(row.relrowsecurity);
-          const forced = parsePgBool(row.relforcerowsecurity);
-          const pubPriv = parsePgBool(row.public_priv);
-          if (!rls || !forced || pubPriv) {
+          [ts, ["system_access_log", "command_receipts"]],
+        );
+        const liveSys = new Map(sysTblRes.rows.map((r) => [r.relname, r]));
+        for (const tbl of ["system_access_log", "command_receipts"] as const) {
+          const row = liveSys.get(tbl);
+          if (row === undefined) {
             push(
-              "KERNEL_SYSTEM_TABLE_RLS",
+              "KERNEL_MISSING_SYSTEM_TABLE",
               `table:${ts}.${tbl}`,
-              `Kernel table ${ts}.${tbl} must enforce FORCE RLS with zero PUBLIC grants`,
-              `ALTER TABLE ${ts}.${tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${ts}.${tbl} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${ts}.${tbl} FROM PUBLIC;`,
+              `Required kernel table ${ts}.${tbl} is missing`,
+              "-- Re-run emitKernelBootstrapSql()",
+              "integrity",
             );
+          } else {
+            const rls = parsePgBool(row.relrowsecurity);
+            const forced = parsePgBool(row.relforcerowsecurity);
+            const pubPriv = parsePgBool(row.public_priv);
+            if (!rls || !forced || pubPriv) {
+              push(
+                "KERNEL_SYSTEM_TABLE_RLS",
+                `table:${ts}.${tbl}`,
+                `Kernel table ${ts}.${tbl} must enforce FORCE RLS with zero PUBLIC grants`,
+                `ALTER TABLE ${qts}.${tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qts}.${tbl} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qts}.${tbl} FROM PUBLIC;`,
+              );
+            }
           }
         }
-      }
 
-      const uqRes = await conn.query<{
-        readonly def: string;
-        readonly cols: string | null;
-        readonly validated: string;
-        readonly enforced: string;
-      }>(
-        `SELECT pg_catalog.pg_get_constraintdef(con.oid) AS def,
+        const uqRes = await conn.query<{
+          readonly def: string;
+          readonly cols: string | null;
+          readonly validated: string;
+          readonly enforced: string;
+        }>(
+          `SELECT pg_catalog.pg_get_constraintdef(con.oid) AS def,
                 (
                   SELECT pg_catalog.array_agg(a.attname ORDER BY u.ord)::text
                     FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
@@ -2658,34 +2894,36 @@ export async function verifyKernelRuntimeContract(
             AND c.relname = 'command_receipts'
             AND con.conname = 'command_receipts_idempotency_unique'
             AND con.contype = 'u'`,
-        [ts],
-      );
-      const uqRow = uqRes.rows[0];
-      const def = uqRow?.def ?? "";
-      const cols = parsePgTextArray(uqRow?.cols ?? null);
-      const expectedReceiptCols = [
-        "tenant_id",
-        "scope_kind",
-        "principal_key",
-        "transition_name",
-        "idempotency_key",
-      ];
-      const colsOk =
-        cols.length === expectedReceiptCols.length &&
-        expectedReceiptCols.every((c) => cols.includes(c));
-      const validOk =
-        uqRow !== undefined && parsePgBool(uqRow.validated) && parsePgBool(uqRow.enforced);
-      if (!validOk || !colsOk || !/UNIQUE\s+NULLS\s+NOT\s+DISTINCT/i.test(def)) {
-        push(
-          "KERNEL_RECEIPT_UNIQUE",
-          `constraint:${ts}.command_receipts_idempotency_unique`,
-          `command_receipts_idempotency_unique must be a validated, enforced UNIQUE NULLS NOT DISTINCT over (${expectedReceiptCols.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
-          "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT over all 5 identity columns",
-          "integrity",
+          [ts],
         );
+        const uqRow = uqRes.rows[0];
+        const def = uqRow?.def ?? "";
+        const cols = parsePgTextArray(uqRow?.cols ?? null);
+        const expectedReceiptCols = [
+          "tenant_id",
+          "scope_kind",
+          "principal_key",
+          "transition_name",
+          "idempotency_key",
+        ];
+        const colsOk =
+          cols.length === expectedReceiptCols.length &&
+          expectedReceiptCols.every((c) => cols.includes(c));
+        const validOk =
+          uqRow !== undefined && parsePgBool(uqRow.validated) && parsePgBool(uqRow.enforced);
+        if (!validOk || !colsOk || !/UNIQUE\s+NULLS\s+NOT\s+DISTINCT/i.test(def)) {
+          push(
+            "KERNEL_RECEIPT_UNIQUE",
+            `constraint:${ts}.command_receipts_idempotency_unique`,
+            `command_receipts_idempotency_unique must be a validated, enforced UNIQUE NULLS NOT DISTINCT over (${expectedReceiptCols.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
+            "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT over all 5 identity columns",
+            "integrity",
+          );
+        }
       }
-    }
-  });
+    },
+    allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : undefined,
+  );
 
   return { ok: diagnostics.length === 0, diagnostics };
 }

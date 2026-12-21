@@ -65,6 +65,11 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
    * automatically if `app._scope_secret` exists in the live snapshot.
    */
   readonly checkRuntimeContract?: boolean | "auto" | VerifyKernelContractOptions | undefined;
+  /**
+   * Explicit opt-in permitting introspection on an already-open caller `PgConnection`
+   * transaction with isolation weaker than `REPEATABLE READ` (default `false`).
+   */
+  readonly allowNonRepeatableSnapshot?: boolean | undefined;
 }
 
 export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
@@ -326,6 +331,7 @@ async function withEphemeralReferenceDb<T>(
   let hasCleanupError = false;
   let cleanupError: unknown;
   let result!: T;
+  let primaryError: unknown;
   try {
     await assertPg18Server(adminDriver);
 
@@ -426,7 +432,7 @@ async function withEphemeralReferenceDb<T>(
     }
   } catch (err) {
     hasPrimaryError = true;
-    throw err;
+    primaryError = err;
   } finally {
     if (created) {
       await adminDriver
@@ -450,6 +456,16 @@ async function withEphemeralReferenceDb<T>(
     } else {
       await adminDriver.close();
     }
+  }
+  if (hasPrimaryError && hasCleanupError) {
+    throw new PgCanonInvariantError(
+      "PGCANON_REFERENCE_CLEANUP_FAILED",
+      `Reference verification failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}) and dropping ephemeral reference database "${dbName}" also failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+      { cause: primaryError },
+    );
+  }
+  if (hasPrimaryError) {
+    throw primaryError;
   }
   if (hasCleanupError) {
     throw new PgCanonInvariantError(
@@ -479,6 +495,7 @@ export async function verifyAgainstReference(
   const introspectOpts = {
     ...(trackedRoles !== undefined ? { trackedRoles } : {}),
     ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
+    ...(options?.allowNonRepeatableSnapshot === true ? { allowNonRepeatableSnapshot: true } : {}),
   };
 
   // Upfront PG 18+ preflight on live before creating any ephemeral reference DB or replaying migrations.
@@ -489,6 +506,13 @@ export async function verifyAgainstReference(
     reference.kind === "driver"
       ? await (async () => {
           await assertPg18Server(reference.driver);
+          const [liveCluster, refCluster] = await Promise.all([
+            readClusterIdentity(liveDriverOrConn),
+            readClusterIdentity(reference.driver),
+          ]);
+          if (compareClusters(liveCluster, refCluster) === "same") {
+            clusterWarning = "same";
+          }
           return introspectCatalogRaw(reference.driver, introspectOpts);
         })()
       : await (async () => {
@@ -505,18 +529,20 @@ export async function verifyAgainstReference(
 
   const liveSnap = await introspectCatalogRaw(liveDriverOrConn, introspectOpts);
 
-  // Merge ignoreSchemas across CLI options and overlay.
+  // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
   const mergedIgnoreSchemas = [
     ...new Set([...(options?.ignoreSchemas ?? []), ...(options?.overlay?.ignoreSchemas ?? [])]),
-  ];
+  ].filter((s) => s !== "app");
 
-  // Never allow overlay ignoreTables / ignoreOverlayTables to silence catalog diffing on bootstrap secret tables!
-  const overlayCatalogIgnores = [...(options?.overlay?.ignoreTables ?? [])].filter(
-    (t) => !BOOTSTRAP_SECRET_TABLES.has(t),
-  );
+  // Never allow CLI or overlay ignoreTables to silence catalog diffing on bootstrap secret tables!
+  const normalizeIgnore = (raw: string): string =>
+    raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
   const mergedCatalogIgnoreTables = [
-    ...new Set([...(options?.ignoreTables ?? []), ...overlayCatalogIgnores]),
-  ];
+    ...new Set([
+      ...(options?.ignoreTables ?? []).map(normalizeIgnore),
+      ...(options?.overlay?.ignoreTables ?? []),
+    ]),
+  ].filter((t) => !BOOTSTRAP_SECRET_TABLES.has(t));
 
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...options,
