@@ -267,6 +267,35 @@ function roleEnsureSql(
   ].join("\n");
 }
 
+/** `NOLOGIN` definer owners plus `migrator`: the roles bootstrap must be able to act as. */
+const OWNER_ROLES = [
+  "migrator",
+  "invariant_owner",
+  "audit_writer",
+  "retention_owner",
+  "purge_owner",
+  "search_owner",
+] as const;
+
+/**
+ * PostgreSQL 16+ gives a non-superuser only `ADMIN` on roles it creates, not `SET`
+ * or `INHERIT`, so let the bootstrap admin act as each owner role. Runs on re-runs
+ * too, which repairs roles left behind by an earlier failed attempt.
+ */
+function ownerMembershipEnsureSql(): string {
+  return [
+    // The setting arrived together with per-grant SET/INHERIT options.
+    "  IF current_setting('createrole_self_grant', true) IS NOT NULL",
+    "     AND NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user) THEN",
+    `    FOREACH _owner IN ARRAY ARRAY[${OWNER_ROLES.map(sqlLit).join(", ")}]::text[] LOOP`,
+    "      IF NOT (pg_catalog.pg_has_role(_owner, 'SET') AND pg_catalog.pg_has_role(_owner, 'USAGE')) THEN",
+    "        EXECUTE pg_catalog.format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', _owner, current_user);",
+    "      END IF;",
+    "    END LOOP;",
+    "  END IF;",
+  ].join("\n");
+}
+
 function roleSettingEnsureSql(
   role: string,
   param: string,
@@ -676,6 +705,8 @@ function emitRolesAndSettingsSql(
   if (createRoles) {
     parts.push(
       "DO $$",
+      "DECLARE",
+      "  _owner text;",
       "BEGIN",
       "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
       roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator, rotatePasswords),
@@ -686,6 +717,7 @@ function emitRolesAndSettingsSql(
       roleEnsureSql("retention_owner", "NOLOGIN NOBYPASSRLS"),
       roleEnsureSql("purge_owner", "NOLOGIN NOBYPASSRLS"),
       roleEnsureSql("search_owner", searchFlags),
+      ownerMembershipEnsureSql(),
       "END",
       "$$;",
     );
@@ -757,14 +789,6 @@ function emitSchemasAndDefaultPrivilegesSql(
   if (s !== ts) {
     schemaBlocks.push("", ...emitSchemaBlockSql(s, allRoles, managePublicSchema));
   }
-  const fnOwners = [
-    "migrator",
-    "invariant_owner",
-    "audit_writer",
-    "retention_owner",
-    "purge_owner",
-    "search_owner",
-  ];
   const tempAclBlock = manageDatabaseTempAcl
     ? [
         "",
@@ -791,7 +815,7 @@ function emitSchemasAndDefaultPrivilegesSql(
     ...schemaBlocks,
     ...tempAclBlock,
     "",
-    ...fnOwners.map(
+    ...OWNER_ROLES.map(
       (owner) =>
         `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;`,
     ),
