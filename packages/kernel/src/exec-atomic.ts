@@ -28,6 +28,7 @@ import {
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
+  type ReceiptQueryObserver,
   type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
@@ -302,6 +303,13 @@ export async function atomic(
       return { status: "rejected", reason, metrics: { envelopeRoundTrips, bodyRoundTrips } };
     };
 
+    const receiptObserver: ReceiptQueryObserver = {
+      operation: sqlOpLabel,
+      onTrace: options?.onTrace,
+      onEnvelopeQuery: onEnvelope,
+      onBodyQuery: onBody,
+    };
+
     let activeStepConstraintMap: Readonly<Record<string, string>> | undefined;
     try {
       conn = await driver.connect();
@@ -364,8 +372,7 @@ export async function atomic(
         );
         const lookup = await lockAndLookupReceipt(conn, receiptDesc, decodeReplay, {
           preview: false,
-          onEnvelopeQuery: onEnvelope,
-          onBodyQuery: onBody,
+          observer: receiptObserver,
         });
         if (lookup.kind === "contended") {
           return await rollbackWith(
@@ -536,9 +543,8 @@ export async function atomic(
           conn,
           receiptDesc,
           fingerprint,
-          wire,
-          onBody,
           serializedOutcome,
+          receiptObserver,
         );
         receiptId = insertedReceipt.id;
         const canonicalWire = JSON.parse(insertedReceipt.outcomeJson) as readonly unknown[];

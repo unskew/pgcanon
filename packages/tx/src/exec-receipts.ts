@@ -3,15 +3,22 @@
  * kernel RFC 9562 UUIDv7 generator. Uses `pg_advisory_xact_lock` in `apply`
  * and non-blocking `pg_try_advisory_xact_lock` in `preview`, fingerprints via
  * pure canonical JSON + SHA-256, and restores exact codec types on replay.
+ * Every receipt query is traced, then counted, then sent (`sendReceiptQuery`).
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { canonicalJsonStringify, PgCanonInvariantError, type PgConnection } from "@pgcanon/core";
+import {
+  canonicalJsonStringify,
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgQueryResult,
+} from "@pgcanon/core";
 import {
   CANONICAL_FINGERPRINT_VERSION,
   quoteDoubleIdent,
   resolveReceiptStoreSpec,
 } from "@pgcanon/core/internal";
+import type { TraceEvent } from "./exec-scope.js";
 
 /** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
 export function mintUuidV7(nowMs = Date.now()): string {
@@ -79,14 +86,45 @@ export function receiptAdvisoryKey(desc: KernelReceiptDescriptor): string {
   ].join("|");
 }
 
+/** Where receipt queries report themselves, so traces and round-trip counts always agree. */
+export interface ReceiptQueryObserver {
+  readonly operation: string;
+  readonly onTrace: ((event: TraceEvent) => void) | undefined;
+  readonly onEnvelopeQuery: () => void;
+  readonly onBodyQuery: () => void;
+}
+
+/** Parameters are always redacted: they carry the idempotency key and the stored outcome. */
+async function sendReceiptQuery<TRow>(
+  conn: PgConnection,
+  observer: ReceiptQueryObserver,
+  phase: "envelope" | "body",
+  label: string,
+  sql: string,
+  params: readonly unknown[],
+): Promise<PgQueryResult<TRow>> {
+  observer.onTrace?.({
+    operation: observer.operation,
+    label: `${observer.operation}.${label}`,
+    sql,
+    redactedParams: params.map(() => "[REDACTED]"),
+    phase,
+  });
+  if (phase === "envelope") {
+    observer.onEnvelopeQuery();
+  } else {
+    observer.onBodyQuery();
+  }
+  return await conn.query<TRow>(sql, params);
+}
+
 export async function lockAndLookupReceipt<TValue>(
   conn: PgConnection,
   desc: KernelReceiptDescriptor,
   decodeWire: (wire: unknown) => TValue,
   options: {
     readonly preview: boolean;
-    readonly onEnvelopeQuery: () => void;
-    readonly onBodyQuery: () => void;
+    readonly observer: ReceiptQueryObserver;
     /** Optional precomputed fingerprint locked on attempt 0 to stay immutable across retries. */
     readonly precomputedFingerprint?: string | undefined;
   },
@@ -95,9 +133,13 @@ export async function lockAndLookupReceipt<TValue>(
     options.precomputedFingerprint ?? computeCommandFingerprint(desc.canonicalInput);
   const lockKey = receiptAdvisoryKey(desc);
 
-  options.onEnvelopeQuery();
+  const { observer } = options;
   if (options.preview) {
-    const tryRes = await conn.query<{ readonly acquired: string }>(
+    const tryRes = await sendReceiptQuery<{ readonly acquired: string }>(
+      conn,
+      observer,
+      "envelope",
+      "receipt_try_lock",
       `/* pgcanon:op=receipt.try_advisory_lock */
        SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))::text AS acquired`,
       [lockKey],
@@ -107,21 +149,28 @@ export async function lockAndLookupReceipt<TValue>(
       return { kind: "contended" };
     }
   } else {
-    await conn.query(
+    await sendReceiptQuery(
+      conn,
+      observer,
+      "envelope",
+      "receipt_lock",
       `/* pgcanon:op=receipt.advisory_lock */
        SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))`,
       [lockKey],
     );
   }
 
-  options.onBodyQuery();
-  const existing = await conn.query<{
+  const existing = await sendReceiptQuery<{
     readonly id: string;
     readonly command_fingerprint: string;
     readonly fingerprint_version: string;
     readonly outcome_schema_version: string;
     readonly outcome_json: string;
   }>(
+    conn,
+    observer,
+    "body",
+    "receipt_lookup",
     `/* pgcanon:op=receipt.lookup */
      SELECT
        id::text AS id,
@@ -198,13 +247,14 @@ export async function insertCommandReceiptWithCanonicalJson(
   conn: PgConnection,
   desc: KernelReceiptDescriptor,
   fingerprint: string,
-  wireOutcome: unknown,
-  onBodyQuery: () => void,
-  preSerializedJson?: string,
+  outcomeJson: string,
+  observer: ReceiptQueryObserver,
 ): Promise<InsertedCommandReceipt> {
-  const outcomeJson = preSerializedJson ?? serializeReceiptOutcome(wireOutcome);
-  onBodyQuery();
-  const res = await conn.query<{ readonly id: string; readonly outcome_json: string }>(
+  const res = await sendReceiptQuery<{ readonly id: string; readonly outcome_json: string }>(
+    conn,
+    observer,
+    "body",
+    "receipt_insert",
     `/* pgcanon:op=receipt.insert */
      INSERT INTO ${receiptTableSql(desc)} (
        tenant_id,
@@ -252,23 +302,4 @@ export async function insertCommandReceiptWithCanonicalJson(
     id: row.id,
     outcomeJson: typeof row.outcome_json === "string" ? row.outcome_json : outcomeJson,
   };
-}
-
-export async function insertCommandReceipt(
-  conn: PgConnection,
-  desc: KernelReceiptDescriptor,
-  fingerprint: string,
-  wireOutcome: unknown,
-  onBodyQuery: () => void,
-  preSerializedJson?: string,
-): Promise<string> {
-  const inserted = await insertCommandReceiptWithCanonicalJson(
-    conn,
-    desc,
-    fingerprint,
-    wireOutcome,
-    onBodyQuery,
-    preSerializedJson,
-  );
-  return inserted.id;
 }

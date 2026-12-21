@@ -997,6 +997,83 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     expect(wasDestroyed).toBe(true);
   });
 
+  it("emits exactly one onTrace event per counted round trip, with receipt parameters redacted", async () => {
+    harness = await openHarness("trace_parity");
+    const { web, worker } = harness;
+    const secretKey = "receipt-key-must-not-leak";
+    const run = async (opts: {
+      readonly key?: string;
+      readonly input?: number;
+      readonly preview?: boolean;
+      readonly system?: boolean;
+      readonly inside?: () => Promise<unknown>;
+    }) => {
+      const traces: ReadTraceEvent[] = [];
+      const { key } = opts;
+      const res = await withScope(
+        opts.system === true ? worker : web,
+        opts.system === true
+          ? asSystem("trace-bot", TENANT_A, "trace parity")
+          : asTenant(TENANT_A, USER_OWNER),
+        {
+          operation: "ws.traced",
+          output: outputShape({ id: codecs.uuid }),
+          idempotency:
+            key !== undefined ? () => ({ key, canonicalInput: { n: opts.input ?? 1 } }) : undefined,
+          preview: opts.preview ?? false,
+          independentTransaction: true,
+          onTrace: (e) => traces.push(e),
+        },
+        async (tx) => {
+          await tx.savepoint(() => tx.query("SELECT 1"));
+          await opts.inside?.();
+          return { id: PROP_A };
+        },
+      );
+      const count = (phase: string) => traces.filter((t) => t.phase === phase).length;
+      expect({ envelopeRoundTrips: count("envelope"), bodyRoundTrips: count("body") }).toEqual(
+        res.metrics,
+      );
+      const receipts = traces.filter((t) => t.sql.includes("op=receipt."));
+      for (const t of receipts) {
+        const placeholders = new Set(t.sql.match(/\$\d+/g)).size;
+        expect(t.redactedParams).toEqual(Array(placeholders).fill("[REDACTED]"));
+      }
+      expect(JSON.stringify(traces)).not.toContain(secretKey);
+      return [res.status, ...receipts.map((t) => t.label.replace("ws.traced.", ""))];
+    };
+
+    expect(await run({})).toEqual(["applied"]);
+    let contended: readonly string[] | undefined;
+    expect(
+      await run({
+        key: secretKey,
+        inside: async () => {
+          // The outer transaction still holds this key's advisory lock.
+          contended = await run({ key: secretKey, preview: true });
+        },
+      }),
+    ).toEqual(["applied", "receipt_lock", "receipt_lookup", "receipt_insert"]);
+    expect(contended).toEqual(["rejected", "receipt_try_lock"]);
+    expect(await run({ key: secretKey })).toEqual(["applied", "receipt_lock", "receipt_lookup"]);
+    expect(await run({ key: secretKey, input: 2 })).toEqual([
+      "rejected",
+      "receipt_lock",
+      "receipt_lookup",
+    ]);
+    expect(await run({ key: `${secretKey}-new`, preview: true })).toEqual([
+      "previewed",
+      "receipt_try_lock",
+      "receipt_lookup",
+    ]);
+    expect(await run({ key: secretKey, system: true })).toEqual([
+      "applied",
+      "receipt_lock",
+      "receipt_lookup",
+      "receipt_insert",
+    ]);
+  });
+
   it("redacts all body onTrace parameters across query, queryRaw, and pipeline", async () => {
     const traces: ReadTraceEvent[] = [];
     const mockDriver = makeMockDriver(async () => {

@@ -57,7 +57,7 @@ export interface ScopedTxPlan {
 /**
  * Diagnostic SQL trace event emitted for envelope and body queries.
  * Secret tokens (`asShareToken`, `withInvitation`, `attach_system_audit` proofs),
- * sensitive queue columns, and `lastError` payloads are replaced with `"[REDACTED]"`;
+ * sensitive queue columns, `lastError` payloads, and all receipt parameters are replaced with `"[REDACTED]"`;
  * non-secret structural identifiers (`tenantId`, `userId`, `actor`, `reason`) remain visible.
  */
 export interface TraceEvent {

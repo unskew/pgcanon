@@ -1723,11 +1723,26 @@ describe("Audit remediation: atomic isolation + shared receipts (D2) and receipt
       if (sql.includes("receipt.insert")) return { rows: [{ id: ID_B }], rowCount: 1 };
       return EMPTY;
     });
-    const first = await atomic(fake.driver, scope, [
-      [step as never, {}],
-      [rcStep as never, {}],
-    ]);
+    const receiptTraces: string[] = [];
+    const first = await atomic(
+      fake.driver,
+      scope,
+      [
+        [step as never, {}],
+        [rcStep as never, {}],
+      ],
+      {
+        onTrace: (e) => {
+          if (e.label.includes("receipt")) receiptTraces.push(`${e.phase}:${e.label}`);
+        },
+      },
+    );
     expect(first.status === "applied" && first.receiptId).toBe(ID_B);
+    expect(receiptTraces).toEqual([
+      "envelope:atomic:d2.keyed_k1:d2.rc_step.receipt_lock",
+      "body:atomic:d2.keyed_k1:d2.rc_step.receipt_lookup",
+      "body:atomic:d2.keyed_k1:d2.rc_step.receipt_insert",
+    ]);
     expect(fake.queries.some((q) => q.includes("receipt.advisory_lock"))).toBe(true);
     expect(fake.queries.some((q) => q.includes("receipt.lookup"))).toBe(true);
     expect(fake.queries.some((q) => q.includes("receipt.insert"))).toBe(true);

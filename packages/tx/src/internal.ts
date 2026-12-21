@@ -11,10 +11,10 @@ export type {
 } from "./exec-receipts.js";
 export {
   computeCommandFingerprint,
-  insertCommandReceipt,
   insertCommandReceiptWithCanonicalJson,
   lockAndLookupReceipt,
   mintUuidV7,
+  type ReceiptQueryObserver,
   receiptAdvisoryKey,
   serializeReceiptOutcome,
 } from "./exec-receipts.js";

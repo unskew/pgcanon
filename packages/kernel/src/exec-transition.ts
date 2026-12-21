@@ -24,6 +24,7 @@ import {
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
+  type ReceiptQueryObserver,
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
@@ -327,6 +328,12 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     const onBody = (): void => {
       bodyRoundTrips += 1;
     };
+    const receiptObserver: ReceiptQueryObserver = {
+      operation: transition.name,
+      onTrace: options?.onTrace,
+      onEnvelopeQuery: onEnvelope,
+      onBodyQuery: onBody,
+    };
 
     try {
       conn = await driver.connect();
@@ -419,7 +426,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           conn,
           receiptDesc,
           (w) => transition.output.fromWire(w) as TValue,
-          { preview: mode === "preview", onEnvelopeQuery: onEnvelope, onBodyQuery: onBody },
+          { preview: mode === "preview", observer: receiptObserver },
         );
         if (lookup.kind === "contended") {
           onEnvelope();
@@ -568,9 +575,8 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           conn,
           receiptDesc,
           fingerprint,
-          wireOutcome,
-          onBody,
           serializedOutcome,
+          receiptObserver,
         );
         receiptId = insertedReceipt.id;
         appliedValue = transition.output.fromWire(

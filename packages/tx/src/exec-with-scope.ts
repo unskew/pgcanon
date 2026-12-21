@@ -53,6 +53,7 @@ import {
   insertCommandReceiptWithCanonicalJson,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
+  type ReceiptQueryObserver,
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
@@ -1086,6 +1087,12 @@ export async function withScope<
   const onBody = (count = 1): void => {
     bodyRoundTrips += count;
   };
+  const receiptObserver: ReceiptQueryObserver = {
+    operation,
+    onTrace,
+    onEnvelopeQuery: onEnvelope,
+    onBodyQuery: () => onBody(),
+  };
   const commitUnknownResult = (
     overrideError?: PgCanonCommitUnknownError,
   ): WithScopeResult<TValue, TGuard, TConstraint> => ({
@@ -1207,8 +1214,7 @@ export async function withScope<
               (wire) => activeOutput.fromWire(wire),
               {
                 preview: isPreview,
-                onEnvelopeQuery: onEnvelope,
-                onBodyQuery: onBody,
+                observer: receiptObserver,
                 precomputedFingerprint: lockedIdempotency.fingerprint,
               },
             );
@@ -1534,9 +1540,8 @@ export async function withScope<
               trackedConn,
               receiptDesc,
               fingerprint,
-              wireValue,
-              onBody,
               serializedOutcome,
+              receiptObserver,
             );
             insertingReceipt = false;
             appliedValue = lockedOutputCodec.fromWire(JSON.parse(insertedReceipt.outcomeJson));

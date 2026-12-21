@@ -197,7 +197,7 @@ A scoped transaction takes one more round trip than a plain one, the same as set
 
 These were counted on the wire against PostgreSQL 18.7. `lockTimeoutMs` and `applicationName` add nothing, because they are sent with the scope entry. An idempotency receipt adds three on first use: a lock, a lookup, and an insert. A replayed request skips your callback and takes five in total. A retry repeats the transaction.
 
-Every result reports its own counts in `metrics`: `envelopeRoundTrips` for the transaction and scope, and `bodyRoundTrips` for your queries, savepoints, and the receipt lookup and insert.
+Every result reports its own counts in `metrics`: `envelopeRoundTrips` for the transaction and scope, and `bodyRoundTrips` for your queries, savepoints, and the receipt lookup and insert. `onTrace` receives an event for each statement sent, including the receipt queries, whose parameters are always redacted.
 
 ## Scope → PostgreSQL Entrypoint Matrix (`0.1.0`)
 
