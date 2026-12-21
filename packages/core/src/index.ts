@@ -8,6 +8,7 @@ export {
   CANONICAL_FINGERPRINT_VERSION,
   canonicalJsonStringify,
   compareCodePoints,
+  isValidGregorianDate,
   parsePgBigInt,
 } from "./canonical-json.js";
 export type {

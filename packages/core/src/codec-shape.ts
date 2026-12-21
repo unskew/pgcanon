@@ -185,7 +185,15 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
         `Expected array for shape.array, got ${typeof values}`,
       );
     }
-    return values.map((v, idx) => {
+    const out: FieldWire<TItem>[] = new Array<FieldWire<TItem>>(values.length);
+    for (let idx = 0; idx < values.length; idx += 1) {
+      if (!Object.hasOwn(values, idx)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_OUTPUT_SPARSE_ARRAY",
+          `Sparse array hole at shape.array[${idx}] is forbidden`,
+        );
+      }
+      const v = values[idx];
       if (v === null || v === undefined) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -193,10 +201,12 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
             `Non-nullable shape.array element [${idx}] received null/undefined`,
           );
         }
-        return null as FieldWire<TItem>;
+        out[idx] = null as FieldWire<TItem>;
+      } else {
+        out[idx] = codec.toWire(v) as FieldWire<TItem>;
       }
-      return codec.toWire(v) as FieldWire<TItem>;
-    });
+    }
+    return out;
   };
 
   const mapFromJson = (raw: unknown, isWire: boolean): readonly FieldValue<TItem>[] => {
@@ -206,7 +216,15 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
         `Expected JSON array for shape.array, got ${typeof raw}`,
       );
     }
-    return raw.map((v, idx) => {
+    const out: FieldValue<TItem>[] = new Array<FieldValue<TItem>>(raw.length);
+    for (let idx = 0; idx < raw.length; idx += 1) {
+      if (!Object.hasOwn(raw, idx)) {
+        throw new PgCanonInvariantError(
+          isWire ? "PGCANON_WIRE_SPARSE_ARRAY" : "PGCANON_JSON_SPARSE_ARRAY",
+          `Sparse array hole at shape.array[${idx}] is forbidden`,
+        );
+      }
+      const v: unknown = raw[idx];
       if (v === null || v === undefined) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -214,10 +232,12 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
             `Non-nullable shape.array element [${idx}] received null/undefined`,
           );
         }
-        return null as FieldValue<TItem>;
+        out[idx] = null as FieldValue<TItem>;
+      } else {
+        out[idx] = (isWire ? codec.fromWire(v) : codec.decodeJson(v)) as FieldValue<TItem>;
       }
-      return (isWire ? codec.fromWire(v) : codec.decodeJson(v)) as FieldValue<TItem>;
-    });
+    }
+    return out;
   };
 
   return defineCodec<readonly FieldValue<TItem>[], readonly FieldWire<TItem>[]>({

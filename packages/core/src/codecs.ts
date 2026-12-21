@@ -5,7 +5,7 @@
  * typed JSONB arrays, and identical decoding across top-level SQL and nested JSON.
  */
 
-import { assertCanonicalPgInstant, parsePgBigInt } from "./canonical-json.js";
+import { assertCanonicalPgInstant, isValidGregorianDate, parsePgBigInt } from "./canonical-json.js";
 import { PgCanonInvariantError } from "./errors.js";
 import type { PgInstant } from "./types.js";
 
@@ -501,12 +501,7 @@ function assertIsoDate(raw: string, code: string, label: string): string {
   const year = Number(m[1]);
   const month = Number(m[2]);
   const day = Number(m[3]);
-  const probe = new Date(Date.UTC(year, month - 1, day));
-  if (
-    probe.getUTCFullYear() !== year ||
-    probe.getUTCMonth() !== month - 1 ||
-    probe.getUTCDate() !== day
-  ) {
+  if (!isValidGregorianDate(year, month, day)) {
     throw new PgCanonInvariantError(
       code,
       `Invalid calendar date for ${label}: ${JSON.stringify(raw)}`,

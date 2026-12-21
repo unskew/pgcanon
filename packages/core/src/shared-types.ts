@@ -126,9 +126,21 @@ export type OverlayTableLifecycle =
   | {
       readonly kind: "queue";
       readonly claimable?: true | undefined;
-      /** Queue delivery mode: `"standard"` (default; `"appendOnly"` accepted as legacy alias) or `"coalescing"`. */
-      readonly mode?: "standard" | "appendOnly" | "coalescing" | undefined;
-      readonly revColumn?: string | undefined;
+      /** Queue delivery mode: `"standard"` (default; `"appendOnly"` accepted as legacy alias). */
+      readonly mode?: "standard" | "appendOnly" | undefined;
+      readonly revColumn?: undefined;
+      readonly leaseEpochColumn?: string | undefined;
+      readonly retentionDays?: number | undefined;
+      readonly ageColumn?: string | undefined;
+      readonly mutableDeliveryColumns?: readonly string[] | undefined;
+      readonly pruneFunction?: string | undefined;
+    }
+  | {
+      readonly kind: "queue";
+      readonly claimable?: true | undefined;
+      /** Coalescing work-queue mode (requires `revColumn` for revision-guarded completion). */
+      readonly mode: "coalescing";
+      readonly revColumn: string;
       readonly leaseEpochColumn?: string | undefined;
       readonly retentionDays?: number | undefined;
       readonly ageColumn?: string | undefined;

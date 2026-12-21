@@ -9,14 +9,58 @@ import type { PgInstant } from "./types.js";
 
 export const CANONICAL_FINGERPRINT_VERSION = 1;
 
-const CANONICAL_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const CANONICAL_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/;
 const PG_BIGINT_RE = /^-?\d+$/;
 
+/**
+ * Pure Gregorian calendar date validation for years `0001`–`9999` (avoids JS
+ * `Date.UTC` mapping years `0`–`99` into `1900`–`1999`).
+ */
+export function isValidGregorianDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) {
+    return false;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay =
+    month === 2
+      ? isLeap
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  return day <= maxDay;
+}
+
 export function assertCanonicalPgInstant(value: string, label = "PgInstant"): PgInstant {
-  if (!CANONICAL_INSTANT_RE.test(value)) {
+  const m = CANONICAL_INSTANT_RE.exec(value);
+  if (m === null) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_INSTANT",
       `Expected canonical ${label} (YYYY-MM-DDTHH:MM:SS.ffffffZ), got ${JSON.stringify(value)}`,
+    );
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    !isValidGregorianDate(year, month, day) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_INSTANT",
+      `Invalid calendar/clock value for ${label}: ${JSON.stringify(value)}`,
     );
   }
   return value;
@@ -65,7 +109,11 @@ function isPlainObject(value: object): boolean {
  *   are rejected instead of silently collapsing to `{}`.
  * - Rejects `undefined` inside arrays, sparse arrays, `NaN`/`±Infinity`, symbols, functions.
  */
-export function canonicalJsonStringify(value: unknown, path = "$"): string {
+function canonicalJsonStringifyInner(
+  value: unknown,
+  path: string,
+  ancestors: WeakSet<object>,
+): string {
   if (value === null) {
     return "null";
   }
@@ -90,6 +138,12 @@ export function canonicalJsonStringify(value: unknown, path = "$"): string {
         `Undefined value at ${path} is forbidden in canonical JSON`,
       );
     case "object": {
+      if (ancestors.has(value)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_CYCLIC_CANONICAL_JSON",
+          `Cyclic reference at ${path} is forbidden in canonical JSON`,
+        );
+      }
       if (Array.isArray(value)) {
         if (Object.getPrototypeOf(value) !== Array.prototype) {
           throw new PgCanonInvariantError(
@@ -97,17 +151,22 @@ export function canonicalJsonStringify(value: unknown, path = "$"): string {
             `Array subclass at ${path} is forbidden in canonical JSON`,
           );
         }
-        const items: string[] = [];
-        for (let idx = 0; idx < value.length; idx += 1) {
-          if (!Object.hasOwn(value, idx)) {
-            throw new PgCanonInvariantError(
-              "PGCANON_UNDEFINED_CANONICAL_JSON",
-              `Sparse array hole at ${path}[${idx}] is forbidden in canonical JSON`,
-            );
+        ancestors.add(value);
+        try {
+          const items: string[] = [];
+          for (let idx = 0; idx < value.length; idx += 1) {
+            if (!Object.hasOwn(value, idx)) {
+              throw new PgCanonInvariantError(
+                "PGCANON_UNDEFINED_CANONICAL_JSON",
+                `Sparse array hole at ${path}[${idx}] is forbidden in canonical JSON`,
+              );
+            }
+            items.push(canonicalJsonStringifyInner(value[idx], `${path}[${idx}]`, ancestors));
           }
-          items.push(canonicalJsonStringify(value[idx], `${path}[${idx}]`));
+          return `[${items.join(",")}]`;
+        } finally {
+          ancestors.delete(value);
         }
-        return `[${items.join(",")}]`;
       }
       if (!isPlainObject(value)) {
         const ctorName = (value as { readonly constructor?: { readonly name?: unknown } })
@@ -130,16 +189,23 @@ export function canonicalJsonStringify(value: unknown, path = "$"): string {
           `Object at ${path} uses reserved key "${BIGINT_TAG}" (would collide with the bigint tag)`,
         );
       }
-      const keys = Object.keys(record).sort(compareCodePoints);
-      const parts: string[] = [];
-      for (const key of keys) {
-        const prop = record[key];
-        if (prop === undefined) {
-          continue;
+      ancestors.add(value);
+      try {
+        const keys = Object.keys(record).sort(compareCodePoints);
+        const parts: string[] = [];
+        for (const key of keys) {
+          const prop = record[key];
+          if (prop === undefined) {
+            continue;
+          }
+          parts.push(
+            `${JSON.stringify(key)}:${canonicalJsonStringifyInner(prop, `${path}.${key}`, ancestors)}`,
+          );
         }
-        parts.push(`${JSON.stringify(key)}:${canonicalJsonStringify(prop, `${path}.${key}`)}`);
+        return `{${parts.join(",")}}`;
+      } finally {
+        ancestors.delete(value);
       }
-      return `{${parts.join(",")}}`;
     }
     default:
       throw new PgCanonInvariantError(
@@ -147,4 +213,8 @@ export function canonicalJsonStringify(value: unknown, path = "$"): string {
         `Unsupported value type "${typeof value}" at ${path}`,
       );
   }
+}
+
+export function canonicalJsonStringify(value: unknown, path = "$"): string {
+  return canonicalJsonStringifyInner(value, path, new WeakSet<object>());
 }

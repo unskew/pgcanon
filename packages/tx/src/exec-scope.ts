@@ -18,6 +18,7 @@ import {
   type PgStatement,
   type ScopeRuntimeContext,
   toSecurityBreachError,
+  UTF8,
 } from "@pgcanon/core";
 
 export const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
@@ -249,13 +250,29 @@ export async function prepareScopedTransaction(
   return { accessMode: requested, ticket };
 }
 
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (UTF8.encode(value).length <= maxBytes) return value;
+  let out = "";
+  let used = 0;
+  for (const ch of value) {
+    const chBytes = UTF8.encode(ch).length;
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
+
 export function buildApplicationNameStatement(
   operation: string,
   applicationName: string | boolean | undefined,
 ): { readonly label: string; readonly sql: string; readonly params: readonly unknown[] } | null {
   const safeOp = assertOperationLabel(operation);
   if (applicationName === undefined || applicationName === false) return null;
-  const resolved = (applicationName === true ? `pgcanon:${safeOp}` : applicationName).slice(0, 63);
+  const resolved = truncateUtf8Bytes(
+    applicationName === true ? `pgcanon:${safeOp}` : applicationName,
+    63,
+  );
   return {
     label: `${safeOp}.application_name`,
     sql: `${opComment(`${safeOp}.application_name`)} SELECT pg_catalog.set_config('application_name', $1::text, true)`,

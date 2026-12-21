@@ -40,6 +40,7 @@ import {
   type ReadTraceEvent,
   securityBreachToThrow,
 } from "./exec-scope.js";
+import { TxLeaseController } from "./tx-lifecycle.js";
 
 export interface QueueColumnDef {
   readonly codec: AnyPgCodec;
@@ -95,6 +96,22 @@ export interface QueueTableDescriptor<
   readonly _columnTypes?: TCols | undefined;
 }
 
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+
+type ExactSelectedKeys<TSelect extends readonly string[]> = TSelect extends readonly [
+  infer Head extends string,
+  ...infer Tail extends readonly string[],
+]
+  ? (IsUnion<Head> extends true ? never : Head) | ExactSelectedKeys<Tail>
+  : never;
+
+type MaybeSelectedKeys<TSelect extends readonly string[]> = TSelect extends readonly [
+  infer Head extends string,
+  ...infer Tail extends readonly string[],
+]
+  ? (IsUnion<Head> extends true ? Head : never) | MaybeSelectedKeys<Tail>
+  : TSelect[number];
+
 /** Decoded row type returned by `claimQueueBatch` for a `QueueTableDescriptor`. */
 export type ClaimedQueueRowOf<
   TCols extends OutputShapeSpec,
@@ -104,7 +121,20 @@ export type ClaimedQueueRowOf<
     ? Partial<Pick<OutputValueOf<TCols>, K>>
     : string extends K
       ? Partial<OutputValueOf<TCols>> & Readonly<Record<string, unknown>>
-      : Pick<OutputValueOf<TCols>, K>
+      : [Exclude<MaybeSelectedKeys<TSelect>, ExactSelectedKeys<TSelect>>] extends [never]
+        ? Pick<OutputValueOf<TCols>, ExactSelectedKeys<TSelect> & keyof OutputValueOf<TCols>>
+        : [ExactSelectedKeys<TSelect>] extends [never]
+          ? Partial<
+              Pick<OutputValueOf<TCols>, MaybeSelectedKeys<TSelect> & keyof OutputValueOf<TCols>>
+            >
+          : Pick<OutputValueOf<TCols>, ExactSelectedKeys<TSelect> & keyof OutputValueOf<TCols>> &
+              Partial<
+                Pick<
+                  OutputValueOf<TCols>,
+                  Exclude<MaybeSelectedKeys<TSelect>, ExactSelectedKeys<TSelect>> &
+                    keyof OutputValueOf<TCols>
+                >
+              >
   : OutputValueOf<TCols>;
 
 /** Typed primary-key map expected by `completeQueueItem` / `completeCoalescingItem`. */
@@ -412,9 +442,7 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
     envelopeRoundTrips += 1;
   };
   let conn: PgLeasedConnection | undefined;
-  let txOpen = false;
-  let commitSent = false;
-  let destroy = false;
+  const lease = new TxLeaseController();
 
   try {
     conn = await driver.connect();
@@ -424,8 +452,9 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
       onTrace,
     });
     onEnvelope();
+    lease.markBeginDispatched();
     await conn.query(`${opComment(op)} BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
-    txOpen = true;
+    lease.markBeginConfirmed();
 
     onEnvelope();
     const entry = await enterScopeOnConn(conn, scope, op, onTrace, plan.ticket);
@@ -445,9 +474,9 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
       decodeBeforeCommit !== undefined ? decodeBeforeCommit(rawRes) : (rawRes as unknown as TOut);
 
     onEnvelope();
-    commitSent = true;
+    lease.markCommitDispatched();
     const commitRes = await conn.query("COMMIT");
-    txOpen = false;
+    lease.markEnded();
     if (commitRes.command !== "COMMIT") {
       throw new PgCanonInvariantError(
         "PGCANON_UNEXPECTED_COMMIT_TAG",
@@ -458,28 +487,32 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   } catch (error) {
     const breach = securityBreachToThrow(error);
     if (breach !== undefined) {
-      destroy = true;
+      lease.markPoisoned();
       throw breach;
     }
     if (isConnectionLossError(error)) {
-      destroy = true;
-    } else if (commitSent) {
+      lease.markPoisoned();
+    } else if (lease.isCommitDispatched) {
       if (!isPgDatabaseError(error) || error.code === "25P03" || error.code === "25P04") {
-        destroy = true;
-      }
-      txOpen = false;
-    } else if (txOpen && conn !== undefined) {
-      if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
-        destroy = true;
+        lease.markPoisoned();
       } else {
-        await conn.query("ROLLBACK").catch(() => {
-          destroy = true;
+        lease.markEnded();
+      }
+    } else if (lease.isOpen && conn !== undefined) {
+      if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
+        lease.markPoisoned();
+      } else {
+        const activeConn = conn;
+        await lease.rollbackSafe(async () => {
+          await activeConn.query("ROLLBACK");
         });
       }
+    } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+      lease.markPoisoned();
     }
     throw error;
   } finally {
-    conn?.release(destroy);
+    conn?.release(lease.shouldDestroy());
   }
 }
 
@@ -643,7 +676,7 @@ export async function claimQueueBatch(
   const pkJoin = qPkCols.map((c) => `t.${c} = c.${c}`).join(" AND ");
   const setParts = [
     `${qStatusCol} = ${pProcessing}`,
-    `${qAvailCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pLease})`,
+    `${qAvailCol} = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => ${pLease})`,
     ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = ${qAttemptsCol} + 1`] : []),
     ...(qLeaseEpochCol !== undefined ? [`${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`] : []),
   ];
@@ -655,7 +688,7 @@ export async function claimQueueBatch(
     `  SELECT ${qPkCols.join(", ")}`,
     `    FROM ${qSchema}.${qTable}`,
     `   WHERE ${qStatusCol} IN (${pPending}, ${pProcessing})`,
-    `     AND ${qAvailCol} <= pg_catalog.now()`,
+    `     AND ${qAvailCol} <= pg_catalog.clock_timestamp()`,
     ...(qDeliveredAtCol !== undefined ? [`     AND ${qDeliveredAtCol} IS NULL`] : []),
     ...(pMaxAttempts !== undefined && qAttemptsCol !== undefined
       ? [`     AND ${qAttemptsCol} < ${pMaxAttempts}`]
@@ -788,12 +821,9 @@ export async function completeCoalescingItem(
 
   const revCol = assertSqlIdentifier(revColName, "revCol");
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
-  const availCol =
-    options.availableAtColumn !== undefined
-      ? assertSqlIdentifier(options.availableAtColumn, "availCol")
-      : tbl.columns["available_at"] !== undefined
-        ? "available_at"
-        : undefined;
+  // Resolve scheduling column consistently with claimQueueBatch (`"available_at"` default)
+  // so revision-mismatch requeues always clear the active lease deadline immediately.
+  const availCol = assertSqlIdentifier(options.availableAtColumn ?? "available_at", "availCol");
   const updatedAtCol =
     options.updatedAtColumn !== undefined
       ? assertSqlIdentifier(options.updatedAtColumn, "updatedAtCol")
@@ -909,14 +939,15 @@ export async function completeCoalescingItem(
     whereParts.push(`${qAttemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
   }
 
+  // Reset `attempts` to 0 on BOTH clean completion and revision-mismatch requeue:
+  // a newer revision (`revCol <> claimedRev`) has not yet been attempted, while
+  // monotonic `lease_epoch` remains the ABA fence across every claim/completion.
   const setParts = [
     `${qStatusCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
-    ...(qAttemptsCol !== undefined
-      ? [`${qAttemptsCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN 0 ELSE ${qAttemptsCol} END`]
-      : []),
+    ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = 0`] : []),
     ...(qAvailCol !== undefined
       ? [
-          `${qAvailCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${qAvailCol} ELSE pg_catalog.now() END`,
+          `${qAvailCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${qAvailCol} ELSE pg_catalog.clock_timestamp() END`,
         ]
       : []),
     ...(qUpdatedAtCol !== undefined ? [`${qUpdatedAtCol} = pg_catalog.now()`] : []),
@@ -1062,10 +1093,12 @@ export async function completeQueueItem(
   const isDone = nextStatus === doneStatus;
 
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
+  // Resolve scheduling column consistently with claimQueueBatch (`"available_at"` default)
+  // whenever retryDelaySeconds is explicitly requested or `"available_at"` is declared.
   const availCol =
     options.availableAtColumn !== undefined
       ? assertSqlIdentifier(options.availableAtColumn, "availCol")
-      : tbl.columns["available_at"] !== undefined
+      : tbl.columns["available_at"] !== undefined || options.retryDelaySeconds !== undefined
         ? "available_at"
         : undefined;
   const deliveredAtCol =
@@ -1190,7 +1223,9 @@ export async function completeQueueItem(
   }
   if (options.retryDelaySeconds !== undefined && qAvailCol !== undefined) {
     const pDelay = params.add(options.retryDelaySeconds, "double precision", false);
-    setParts.push(`${qAvailCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pDelay})`);
+    setParts.push(
+      `${qAvailCol} = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => ${pDelay})`,
+    );
   }
   if (options.lastErrorColumn !== undefined && options.lastError !== undefined) {
     const errCol = quoteDoubleIdent(assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol"));

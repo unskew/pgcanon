@@ -90,6 +90,8 @@ export type AnyScope =
   | GuestScope
   | ActorScope;
 
+const UUID_LITERAL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function assertNonEmpty(value: string, field: string): string {
   const trimmed = value.trim();
   if (trimmed === "") {
@@ -101,6 +103,17 @@ function assertNonEmpty(value: string, field: string): string {
   return trimmed;
 }
 
+/**
+ * Canonicalizes identity scope arguments (`tenantId`, `userId`, `actorId`):
+ * trims whitespace and lowercases valid UUID strings once at scope creation so
+ * receipt keys, system audit tickets, and lock parameters match PostgreSQL's
+ * lowercase `uuid::text` representation everywhere.
+ */
+function canonicalizeIdentityArg(value: string, field: string): string {
+  const trimmed = assertNonEmpty(value, field);
+  return UUID_LITERAL_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
 function brandScope<T extends object>(descriptor: T): T {
   const frozen = Object.freeze(descriptor);
   VALID_SCOPES.add(frozen);
@@ -108,7 +121,7 @@ function brandScope<T extends object>(descriptor: T): T {
 }
 
 export function asUser(userId: string): UserScope {
-  const cleanUserId = assertNonEmpty(userId, "userId");
+  const cleanUserId = canonicalizeIdentityArg(userId, "userId");
   return brandScope<UserScope>({
     kind: "user",
     roleTier: "app_web",
@@ -153,8 +166,8 @@ function createTenantScope<TRoles extends readonly string[] | undefined>(
 
 export function asTenant(tenantId: string, userId: string): TenantScope<undefined> {
   return createTenantScope(
-    assertNonEmpty(tenantId, "tenantId"),
-    assertNonEmpty(userId, "userId"),
+    canonicalizeIdentityArg(tenantId, "tenantId"),
+    canonicalizeIdentityArg(userId, "userId"),
     undefined,
   );
 }
@@ -177,7 +190,7 @@ export function asSystem(actor: string): WorkerScope {
       return brandScope<SystemTenantScope>({
         kind: "system",
         roleTier: "app_worker",
-        tenantId: assertNonEmpty(tenantId, "tenantId"),
+        tenantId: canonicalizeIdentityArg(tenantId, "tenantId"),
         actor: cleanActor,
         reason: assertNonEmpty(reason, "reason"),
       });
@@ -196,7 +209,7 @@ export function asActor(actorId: string): ActorScope {
   return brandScope<ActorScope>({
     kind: "actor",
     roleTier: "app_web",
-    actorId: assertNonEmpty(actorId, "actorId"),
+    actorId: canonicalizeIdentityArg(actorId, "actorId"),
   });
 }
 

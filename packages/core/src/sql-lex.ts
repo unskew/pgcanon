@@ -272,6 +272,16 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
     if (t1 === "UNIQUE" && t2 === "INDEX" && t3 === "CONCURRENTLY") return true;
   }
   if (t0 === "DROP" && t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
+  if (t0 === "ALTER" && t1 === "TABLE") {
+    const detachIdx = tokens.indexOf("DETACH", 2);
+    if (
+      detachIdx !== -1 &&
+      tokens[detachIdx + 1] === "PARTITION" &&
+      tokens.indexOf("CONCURRENTLY", detachIdx + 2) !== -1
+    ) {
+      return true;
+    }
+  }
   if (t0 === "REINDEX") {
     let idx = 1;
     if (tokens[idx] === "(") {

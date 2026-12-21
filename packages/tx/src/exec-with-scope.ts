@@ -58,6 +58,7 @@ import {
   securityBreachToThrow,
   type TxAccessMode,
 } from "./exec-scope.js";
+import { TxLeaseController } from "./tx-lifecycle.js";
 
 const MAX_RETRY_BACKOFF_MS = 50;
 
@@ -704,9 +705,7 @@ export async function withScope<
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     let conn: PgLeasedConnection | undefined;
-    let destroyOnRelease = false;
-    let txOpen = false;
-    let commitSent = false;
+    const lease = new TxLeaseController();
     let isKeyedIdempotent = false;
 
     try {
@@ -724,8 +723,9 @@ export async function withScope<
       const beginSql = `${opComment(beginLabel)} BEGIN ISOLATION LEVEL ${isolation} ${accessMode}`;
       traceEnvelope(`${beginLabel}.begin`, beginSql, []);
       onEnvelope();
+      lease.markBeginDispatched();
       await conn.query(beginSql);
-      txOpen = true;
+      lease.markBeginConfirmed();
 
       if (lockTimeoutMs !== undefined) {
         const timeoutSql = `${opComment(`${options.operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
@@ -752,8 +752,10 @@ export async function withScope<
         plan.ticket,
       );
       if (entry === null) {
-        await rollbackQuietly(conn, `${options.operation}.rollback`);
-        txOpen = false;
+        const activeConn = conn;
+        await lease.rollbackSafe(() =>
+          rollbackQuietly(activeConn, `${options.operation}.rollback`),
+        );
         return {
           status: "rejected",
           reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
@@ -762,8 +764,10 @@ export async function withScope<
       }
 
       if (!actorRoleSatisfiesRoles(options.requiredRoles, effectiveScope.kind, entry.actorRole)) {
-        await rollbackQuietly(conn, `${options.operation}.rollback`);
-        txOpen = false;
+        const activeConn = conn;
+        await lease.rollbackSafe(() =>
+          rollbackQuietly(activeConn, `${options.operation}.rollback`),
+        );
         return {
           status: "rejected",
           reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
@@ -820,8 +824,10 @@ export async function withScope<
           },
         );
         if (lookup.kind === "contended") {
-          await rollbackQuietly(conn, `${options.operation}.rollback`);
-          txOpen = false;
+          const activeConn = conn;
+          await lease.rollbackSafe(() =>
+            rollbackQuietly(activeConn, `${options.operation}.rollback`),
+          );
           return {
             status: "rejected",
             reason: commitUncertain
@@ -832,8 +838,12 @@ export async function withScope<
         }
         if (lookup.kind === "conflict") {
           commitUncertain = false;
-          await rollbackQuietly(conn, `${options.operation}.rollback`);
-          txOpen = false;
+          const activeConn = conn;
+          // Durable conflict is already confirmed; cleanup failure poisons the connection
+          // without altering the logical outcome.
+          await lease.rollbackSafe(() =>
+            rollbackQuietly(activeConn, `${options.operation}.rollback`),
+          );
           return {
             status: "rejected",
             reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
@@ -842,8 +852,12 @@ export async function withScope<
         }
         if (lookup.kind === "replay") {
           commitUncertain = false;
-          await rollbackQuietly(conn, `${options.operation}.rollback`);
-          txOpen = false;
+          const activeConn = conn;
+          // Durable committed receipt is already decoded; cleanup failure poisons the
+          // connection but NEVER downgrades a confirmed replay to ConnectionLost.
+          await lease.rollbackSafe(() =>
+            rollbackQuietly(activeConn, `${options.operation}.rollback`),
+          );
           return {
             status: "applied",
             value: lookup.value,
@@ -891,19 +905,19 @@ export async function withScope<
             if (item.status === "rejected") {
               const maybeBreach = securityBreachToThrow(item.reason);
               if (maybeBreach !== undefined) {
-                destroyOnRelease = true;
+                lease.markPoisoned();
                 drainedBreach ??= maybeBreach;
               } else if (
                 isConnectionLossError(item.reason) ||
                 (isPgDatabaseError(item.reason) && FATAL_TIMEOUT_CODES.has(item.reason.code ?? ""))
               ) {
-                destroyOnRelease = true;
+                lease.markPoisoned();
               }
             }
           }
           const breach = drainedBreach ?? guard.getFatalBreach();
           if (breach !== undefined) {
-            destroyOnRelease = true;
+            lease.markPoisoned();
             throw breach;
           }
           throw new PgCanonInvariantError(
@@ -914,7 +928,7 @@ export async function withScope<
         }
         const breach = guard.getFatalBreach();
         if (breach !== undefined) {
-          destroyOnRelease = true;
+          lease.markPoisoned();
           throw breach;
         }
       };
@@ -939,8 +953,10 @@ export async function withScope<
       }
 
       if (rejectedSignal !== undefined) {
-        await rollbackQuietly(conn, `${options.operation}.reject_rollback`);
-        txOpen = false;
+        const activeConn = conn;
+        await lease.rollbackSafe(() =>
+          rollbackQuietly(activeConn, `${options.operation}.reject_rollback`),
+        );
         return {
           status: "rejected",
           reason: commitUncertain
@@ -962,8 +978,10 @@ export async function withScope<
         traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
         onEnvelope();
         await conn.query(checkSql);
-        await rollbackQuietly(conn, `${options.operation}.preview_rollback`);
-        txOpen = false;
+        const activeConn = conn;
+        await lease.rollbackSafe(() =>
+          rollbackQuietly(activeConn, `${options.operation}.preview_rollback`),
+        );
         return {
           status: "previewed",
           value,
@@ -981,11 +999,11 @@ export async function withScope<
         );
       }
 
-      commitSent = true;
+      lease.markCommitDispatched();
       traceEnvelope(`${options.operation}.commit`, "COMMIT", []);
       onEnvelope();
       const commitRes = await conn.query("COMMIT");
-      txOpen = false;
+      lease.markEnded();
       assertCommitTag(commitRes, options.operation);
       commitUncertain = false;
 
@@ -998,8 +1016,7 @@ export async function withScope<
     } catch (error) {
       const breach = findInCauseChain(error, securityBreachToThrow);
       if (breach !== undefined) {
-        destroyOnRelease = true;
-        txOpen = false;
+        lease.markPoisoned();
         throw breach;
       }
 
@@ -1010,17 +1027,13 @@ export async function withScope<
         isPgCanonInvariantError(e) ? e : undefined,
       );
       if (invariant !== undefined) {
-        if (txOpen && conn !== undefined) {
-          if (destroyOnRelease) {
-            txOpen = false;
-          } else {
-            try {
-              await rollbackQuietly(conn, `${options.operation}.error_rollback`);
-            } catch {
-              destroyOnRelease = true;
-            }
-            txOpen = false;
-          }
+        if (lease.isOpen && conn !== undefined) {
+          const activeConn = conn;
+          await lease.rollbackSafe(() =>
+            rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
+          );
+        } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+          lease.markPoisoned();
         }
         throw invariant;
       }
@@ -1043,12 +1056,12 @@ export async function withScope<
       const connectionLost =
         findInCauseChain(error, (e) => (isConnectionLossError(e) ? true : undefined)) === true;
       if (connectionLost) {
-        destroyOnRelease = true;
-        txOpen = false;
-        if (commitSent) {
+        const wasCommitDispatched = lease.isCommitDispatched;
+        lease.markPoisoned();
+        if (wasCommitDispatched) {
           commitUncertain = true;
         }
-        if (!commitSent) {
+        if (!wasCommitDispatched) {
           if (attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
             continue;
@@ -1072,11 +1085,10 @@ export async function withScope<
 
       const pgError = findInCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined));
 
-      if (commitSent) {
+      if (lease.isCommitDispatched) {
         if (pgError === undefined) {
           commitUncertain = true;
-          destroyOnRelease = true;
-          txOpen = false;
+          lease.markPoisoned();
           if (isKeyedIdempotent && attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
             continue;
@@ -1089,25 +1101,23 @@ export async function withScope<
         }
         // PostgreSQL already aborted/rolled back a COMMIT that returned a SQLSTATE error.
         if (FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
-          destroyOnRelease = true;
-        }
-        txOpen = false;
-      }
-
-      if (txOpen) {
-        if (
-          destroyOnRelease ||
-          (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? ""))
-        ) {
-          destroyOnRelease = true;
+          lease.markPoisoned();
         } else {
-          try {
-            await rollbackQuietly(conn, `${options.operation}.error_rollback`);
-          } catch {
-            destroyOnRelease = true;
-          }
+          lease.markEnded();
         }
-        txOpen = false;
+      } else if (lease.isOpen) {
+        if (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
+          lease.markPoisoned();
+        } else {
+          const activeConn = conn;
+          await lease.rollbackSafe(() =>
+            rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
+          );
+        }
+      } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+        // Unacknowledged BEGIN (e.g. client-side query_timeout) or already-poisoned state:
+        // NEVER return a potentially open transaction to the pool.
+        lease.markPoisoned();
       }
 
       if (pgError !== undefined) {
@@ -1160,7 +1170,7 @@ export async function withScope<
 
       throw error;
     } finally {
-      conn?.release(destroyOnRelease);
+      conn?.release(lease.shouldDestroy());
     }
   }
 
