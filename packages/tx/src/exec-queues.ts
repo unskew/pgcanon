@@ -31,10 +31,12 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
   parsePgBigInt,
+  QUEUE_INTEGER_PG_TYPES,
   quoteDoubleIdent,
   type RoundTripMetrics,
   resolveOverlayTableKey,
   type SemanticOverlay,
+  safeReleaseConnection,
   type TableLifecycle,
   validateQueueColumnRoleDisjointness,
 } from "@pgcanon/core";
@@ -168,8 +170,6 @@ function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescri
   return "kind" in target && target.kind === "pgcanon.queue";
 }
 
-const INTEGER_QUEUE_PG_TYPES = new Set(["bigint", "int8", "integer", "int4", "smallint", "int2"]);
-
 function assertNonNullIntegerQueueColumn(
   columns: Readonly<Record<string, QueueColumnDef>>,
   colName: string,
@@ -192,7 +192,7 @@ function assertNonNullIntegerQueueColumn(
     );
   }
   const pgType = def.codec.pgType.toLowerCase();
-  if (!INTEGER_QUEUE_PG_TYPES.has(pgType)) {
+  if (!QUEUE_INTEGER_PG_TYPES.has(pgType)) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_SPEC",
       `Queue "${schema}.${name}" ${roleLabel} "${colName}" must use an integer/bigint codec, got "${def.codec.pgType}"`,
@@ -636,6 +636,7 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   redactedParams: readonly unknown[],
   onTrace: ((event: ReadTraceEvent) => void) | undefined,
   decodeBeforeCommit?: (res: PgQueryResult<TRow>) => TOut,
+  onReleaseError?: (error: unknown) => void,
 ): Promise<{ readonly res: TOut; readonly metrics: RoundTripMetrics }> {
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
@@ -713,7 +714,7 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
     }
     throw error;
   } finally {
-    conn?.release(lease.shouldDestroy());
+    safeReleaseConnection(conn, lease.shouldDestroy(), onReleaseError);
   }
 }
 
@@ -736,6 +737,7 @@ export interface ClaimQueueOptions {
   readonly selectColumns?: readonly string[];
   readonly orderByColumns?: readonly string[];
   readonly onTrace?: (event: ReadTraceEvent) => void;
+  readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
 export type ClaimDescriptorQueueOptions<
@@ -954,29 +956,42 @@ export async function claimQueueBatch(
   const { res: items, metrics } = await runQueueStatement<
     Readonly<Record<string, string | null>>,
     readonly Readonly<Record<string, unknown>>[]
-  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (res) =>
-    res.rows.map((raw) => {
-      const decoded: Record<string, unknown> = {};
-      for (const c of selectCols) {
-        const colDef = tbl.columns[c];
-        const v = raw[c];
-        if (v === null || v === undefined || colDef === undefined) {
-          if (enforceDescriptorNullability && colDef !== undefined && colDef.isNullable !== true) {
-            throw new PgCanonInvariantError(
-              "PGCANON_QUEUE_NULL_COLUMN",
-              `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
-              {
-                remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
-              },
-            );
+  >(
+    driver,
+    validScope,
+    op,
+    sql,
+    params.params,
+    params.redactedParams,
+    options.onTrace,
+    (res) =>
+      res.rows.map((raw) => {
+        const decoded: Record<string, unknown> = {};
+        for (const c of selectCols) {
+          const colDef = tbl.columns[c];
+          const v = raw[c];
+          if (v === null || v === undefined || colDef === undefined) {
+            if (
+              enforceDescriptorNullability &&
+              colDef !== undefined &&
+              colDef.isNullable !== true
+            ) {
+              throw new PgCanonInvariantError(
+                "PGCANON_QUEUE_NULL_COLUMN",
+                `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
+                {
+                  remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
+                },
+              );
+            }
+            decoded[c] = null;
+          } else {
+            decoded[c] = colDef.codec.decode(v);
           }
-          decoded[c] = null;
-        } else {
-          decoded[c] = colDef.codec.decode(v);
         }
-      }
-      return decoded;
-    }),
+        return decoded;
+      }),
+    options.onReleaseError,
   );
   return { items, metrics };
 }
@@ -1010,6 +1025,7 @@ export interface CompleteCoalescingOptions {
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
   readonly unsafeAllowUnfenced?: boolean | undefined;
   readonly onTrace?: (event: ReadTraceEvent) => void;
+  readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
 export type CompleteDescriptorCoalescingOptions<
@@ -1243,36 +1259,46 @@ export async function completeCoalescingItem(
       readonly was_requeued?: string | null;
     },
     DecodedCoalescing
-  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (raw) => {
-    const row = raw.rows[0];
-    if (row === undefined) {
-      return { found: false, requeued: false };
-    }
-    if (typeof row.status_after !== "string") {
-      throw new PgCanonInvariantError(
-        "PGCANON_QUEUE_NULL_COLUMN",
-        `Coalescing queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
-      );
-    }
-    if (typeof row.rev_after !== "string") {
-      throw new PgCanonInvariantError(
-        "PGCANON_QUEUE_NULL_COLUMN",
-        `Coalescing queue "${tbl.schema}.${tbl.name}.${revCol}" returned SQL NULL on completion`,
-      );
-    }
-    const revAfter = parsePgBigInt(row.rev_after, "rev_after");
-    const statusAfter = statusBinding.decode(row.status_after);
-    const requeued =
-      row.was_requeued !== undefined && row.was_requeued !== null
-        ? row.was_requeued === "t" || row.was_requeued === "true"
-        : statusAfter === pendingStatus;
-    return {
-      found: true,
-      statusAfter,
-      revAfter,
-      requeued,
-    };
-  });
+  >(
+    driver,
+    validScope,
+    op,
+    sql,
+    params.params,
+    params.redactedParams,
+    options.onTrace,
+    (raw) => {
+      const row = raw.rows[0];
+      if (row === undefined) {
+        return { found: false, requeued: false };
+      }
+      if (typeof row.status_after !== "string") {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_NULL_COLUMN",
+          `Coalescing queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
+        );
+      }
+      if (typeof row.rev_after !== "string") {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_NULL_COLUMN",
+          `Coalescing queue "${tbl.schema}.${tbl.name}.${revCol}" returned SQL NULL on completion`,
+        );
+      }
+      const revAfter = parsePgBigInt(row.rev_after, "rev_after");
+      const statusAfter = statusBinding.decode(row.status_after);
+      const requeued =
+        row.was_requeued !== undefined && row.was_requeued !== null
+          ? row.was_requeued === "t" || row.was_requeued === "true"
+          : statusAfter === pendingStatus;
+      return {
+        found: true,
+        statusAfter,
+        revAfter,
+        requeued,
+      };
+    },
+    options.onReleaseError,
+  );
   return { ...res, metrics };
 }
 
@@ -1311,6 +1337,7 @@ export interface CompleteQueueOptions {
   readonly lastErrorColumn?: string | undefined;
   readonly lastError?: string | null | undefined;
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+  readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
 export type CompleteDescriptorQueueOptions<
@@ -1619,37 +1646,47 @@ export async function completeQueueItem(
       readonly updated_at?: string | null;
     },
     DecodedComplete
-  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (raw) => {
-    const row = raw.rows[0];
-    if (row === undefined) {
-      return { updated: false };
-    }
-    if (typeof row.status_after !== "string") {
-      throw new PgCanonInvariantError(
-        "PGCANON_QUEUE_NULL_COLUMN",
-        `Queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
-      );
-    }
-    return {
-      updated: true,
-      statusAfter: statusBinding.decode(row.status_after),
-      ...(deliveredAtCol !== undefined
-        ? {
-            deliveredAt:
-              row.delivered_at === null || row.delivered_at === undefined
-                ? null
-                : assertCanonicalPgInstant(row.delivered_at, deliveredAtCol),
-          }
-        : {}),
-      ...(updatedAtCol !== undefined
-        ? {
-            updatedAt:
-              row.updated_at === null || row.updated_at === undefined
-                ? null
-                : assertCanonicalPgInstant(row.updated_at, updatedAtCol),
-          }
-        : {}),
-    };
-  });
+  >(
+    driver,
+    validScope,
+    op,
+    sql,
+    params.params,
+    params.redactedParams,
+    options.onTrace,
+    (raw) => {
+      const row = raw.rows[0];
+      if (row === undefined) {
+        return { updated: false };
+      }
+      if (typeof row.status_after !== "string") {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_NULL_COLUMN",
+          `Queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
+        );
+      }
+      return {
+        updated: true,
+        statusAfter: statusBinding.decode(row.status_after),
+        ...(deliveredAtCol !== undefined
+          ? {
+              deliveredAt:
+                row.delivered_at === null || row.delivered_at === undefined
+                  ? null
+                  : assertCanonicalPgInstant(row.delivered_at, deliveredAtCol),
+            }
+          : {}),
+        ...(updatedAtCol !== undefined
+          ? {
+              updatedAt:
+                row.updated_at === null || row.updated_at === undefined
+                  ? null
+                  : assertCanonicalPgInstant(row.updated_at, updatedAtCol),
+            }
+          : {}),
+      };
+    },
+    options.onReleaseError,
+  );
   return { ...res, metrics };
 }

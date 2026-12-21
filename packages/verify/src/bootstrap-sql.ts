@@ -21,7 +21,7 @@ import {
   type VerifyDiagnostic,
 } from "@pgcanon/core";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
-import { parsePgBool, parsePgTextArray } from "./catalog-types.js";
+import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
 
 export interface KernelBootstrapPasswords {
   readonly migrator?: string;
@@ -2733,6 +2733,7 @@ export async function verifyKernelRuntimeContract(
         readonly rolreplication: string;
         readonly role_config: string | null;
         readonly db_config: string | null;
+        readonly current_db: string;
       }>(
         `SELECT r.rolname,
               r.rolcanlogin::text AS rolcanlogin,
@@ -2741,7 +2742,8 @@ export async function verifyKernelRuntimeContract(
               r.rolcreaterole::text AS rolcreaterole,
               r.rolreplication::text AS rolreplication,
               s0.setconfig::text AS role_config,
-              s1.setconfig::text AS db_config
+              s1.setconfig::text AS db_config,
+              pg_catalog.current_database() AS current_db
          FROM pg_catalog.pg_roles r
          LEFT JOIN pg_catalog.pg_db_role_setting s0
            ON s0.setrole = r.oid AND s0.setdatabase = 0
@@ -2784,19 +2786,29 @@ export async function verifyKernelRuntimeContract(
         }
         if (want.pinned) {
           // Per-database ALTER ROLE ... IN DATABASE ... SET overrides cluster-wide settings.
+          const globalCfg = parseRoleConfig(have.role_config);
+          const dbCfg = parseRoleConfig(have.db_config);
           const cfg: Readonly<Record<string, string>> = {
-            ...parseRoleConfig(have.role_config),
-            ...parseRoleConfig(have.db_config),
+            ...globalCfg,
+            ...dbCfg,
           };
+          const qDb = quoteIdent(have.current_db);
           for (const spec of KERNEL_PINNED_ROLE_SETTINGS) {
             if (spec.role !== want.name) continue;
             const k = spec.param.toLowerCase();
             if (!matchesPinnedRoleSetting(spec, cfg[k])) {
+              const hasDbOverride = dbCfg[k] !== undefined;
+              const globalMatches = matchesPinnedRoleSetting(spec, globalCfg[k]);
+              const remediation = hasDbOverride
+                ? globalMatches
+                  ? `ALTER ROLE ${want.name} IN DATABASE ${qDb} RESET ${spec.param};`
+                  : `ALTER ROLE ${want.name} IN DATABASE ${qDb} RESET ${spec.param}; ALTER ROLE ${want.name} SET ${spec.param} = ${spec.valueSql};`
+                : `ALTER ROLE ${want.name} SET ${spec.param} = ${spec.valueSql};`;
               push(
                 "KERNEL_ROLE_SETTING",
                 `role:${want.name}.${k}`,
-                `Role "${want.name}" expected ${spec.param}=${spec.valueSql}, got ${JSON.stringify(cfg[k] ?? null)}`,
-                `ALTER ROLE ${want.name} SET ${spec.param} = ${spec.valueSql};`,
+                `Role "${want.name}" expected ${spec.param}=${spec.valueSql}, got ${JSON.stringify(cfg[k] ?? null)}${hasDbOverride ? ` (overridden in database "${have.current_db}")` : ""}`,
+                remediation,
               );
             }
           }

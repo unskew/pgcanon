@@ -15,8 +15,11 @@ import {
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
+  type CatalogConstraintTriggerInfo,
   type CatalogEnumInfo,
+  type CatalogExtensionInfo,
   type CatalogFunctionInfo,
+  type CatalogIdentitySequenceInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
@@ -596,6 +599,16 @@ function comparePartitions(
         remediationSql: `ALTER TABLE ${qTable(live.parentSchema, live.parentName)} DETACH PARTITION ${qt};`,
       });
     }
+    if (live.detachPending === true) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_DETACH_PENDING",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} of ${qualifiedName(live.parentSchema, live.parentName)} has an unfinished concurrent detach (pg_inherits.inhdetachpending=true) and is excluded from normal READ COMMITTED write routing`,
+        remediationSql: `ALTER TABLE ${qTable(live.parentSchema, live.parentName)} DETACH PARTITION ${qt} FINALIZE;`,
+      });
+    }
     if (
       live.persistence !== undefined &&
       ref.persistence !== undefined &&
@@ -740,6 +753,16 @@ function comparePartitions(
         });
         continue;
       }
+      if (part.detachPending === true) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "PARTITION_DETACH_PENDING",
+          object: `partition:${displayKey}`,
+          message: `Extra partition ${displayKey} of ${qualifiedName(part.parentSchema, part.parentName)} has an unfinished concurrent detach (pg_inherits.inhdetachpending=true) and is excluded from normal READ COMMITTED write routing`,
+          remediationSql: `ALTER TABLE ${qTable(part.parentSchema, part.parentName)} DETACH PARTITION ${qt} FINALIZE;`,
+        });
+      }
       const unprotected =
         !part.rlsEnabled ||
         !part.rlsForced ||
@@ -771,23 +794,108 @@ const PG_BUILTIN_MULTIWORD_TYPE = `(?:character\\s+varying|double\\s+precision|t
 const PG_SINGLE_CAST_TYPE = `(?:${PG_BUILTIN_MULTIWORD_TYPE}|(?:${PG_IDENT_PART}\\.)?${PG_IDENT_PART})${PG_TYPE_SUFFIX}`;
 const PG_BUILTIN_NUMERIC_CAST = `(?:pg_catalog\\.)?(?:smallint|integer|bigint|int2|int4|int8|numeric|decimal|real|float4|float8|double\\s+precision|oid)${PG_TYPE_SUFFIX}`;
 
-const PROVABLY_NON_NULL_DEFAULT_PATTERNS: readonly RegExp[] = [
-  // Single-quoted literal with at most one ::type cast (PG invokes typinput, which never returns NULL)
-  new RegExp(`^${PG_SINGLE_QUOTED_STR}(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i"),
-  // Numeric literal with optional built-in numeric cast
-  new RegExp(
-    `^(?:[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)|\\(\\s*[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)\\s*\\))(?:\\s*::\\s*${PG_BUILTIN_NUMERIC_CAST})?$`,
-    "i",
-  ),
-  // Boolean literal
-  /^(?:true|false)(?:\s*::\s*(?:pg_catalog\.)?bool(?:ean)?)?$/i,
-  // Empty array literal with cast
-  new RegExp(`^ARRAY\\s*\\[\\s*\\]\\s*::\\s*${PG_SINGLE_CAST_TYPE}$`, "i"),
-  // Built-in non-null timestamp / UUID generators (standalone nextval() sequences are
-  // intentionally NOT accepted as provably safe because sequences & USAGE grants are unverified)
-  /^(?:pg_catalog\.)?(?:now|clock_timestamp|statement_timestamp|transaction_timestamp|gen_random_uuid|uuidv4|uuidv7)\(\s*\)$/i,
-  /^(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)(?:\(\s*\d+\s*\))?$/i,
-];
+const STRING_LITERAL_DEFAULT_RE = new RegExp(
+  `^(${PG_SINGLE_QUOTED_STR})(?:\\s*::\\s*(${PG_SINGLE_CAST_TYPE}))?$`,
+  "i",
+);
+const NUMERIC_LITERAL_DEFAULT_RE = new RegExp(
+  `^(?:([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))|\\(\\s*([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))\\s*\\))(?:\\s*::\\s*(${PG_BUILTIN_NUMERIC_CAST}))?$`,
+  "i",
+);
+const BOOL_LITERAL_DEFAULT_RE = /^(?:true|false)(?:\s*::\s*(?:pg_catalog\.)?bool(?:ean)?)?$/i;
+const EMPTY_ARRAY_DEFAULT_RE = new RegExp(
+  `^ARRAY\\s*\\[\\s*\\]\\s*::\\s*(${PG_SINGLE_CAST_TYPE})$`,
+  "i",
+);
+const BUILTIN_TS_FN_DEFAULT_RE =
+  /^(?:(?:pg_catalog\.)?(?:now|clock_timestamp|statement_timestamp|transaction_timestamp)\(\s*\)|(?:CURRENT_TIMESTAMP|LOCALTIMESTAMP)(?:\(\s*\d+\s*\))?)$/i;
+const BUILTIN_DATE_FN_DEFAULT_RE = /^CURRENT_DATE$/i;
+const BUILTIN_TIME_FN_DEFAULT_RE = /^(?:CURRENT_TIME|LOCALTIME)(?:\(\s*\d+\s*\))?$/i;
+const BUILTIN_UUID_FN_DEFAULT_RE = /^(?:pg_catalog\.)?(?:gen_random_uuid|uuidv4|uuidv7)\(\s*\)$/i;
+
+function normalizePgTypeForDefaultCheck(rawType: string): string {
+  const collapsed = rawType
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^pg_catalog\./, "")
+    .replace(/\s*\(\s*/g, "(")
+    .replace(/\s*,\s*/g, ",")
+    .replace(/\s*\)\s*/g, ")")
+    .replace(/\s*\[\s*\]/g, "[]");
+  if (collapsed === "int2") return "smallint";
+  if (collapsed === "int4" || collapsed === "int") return "integer";
+  if (collapsed === "int8") return "bigint";
+  if (collapsed === "float4") return "real";
+  if (collapsed === "float8") return "double precision";
+  if (collapsed === "bool") return "boolean";
+  if (collapsed === "timestamptz") return "timestamp with time zone";
+  if (collapsed === "timetz") return "time with time zone";
+  if (collapsed === "varchar") return "character varying";
+  if (collapsed.startsWith("varchar(")) return `character varying${collapsed.slice(7)}`;
+  if (collapsed === "bpchar" || collapsed === "char") return "character";
+  if (collapsed.startsWith("char(")) return `character${collapsed.slice(4)}`;
+  if (collapsed.startsWith("decimal")) return `numeric${collapsed.slice(7)}`;
+  return collapsed;
+}
+
+const PG_INT2_MIN = -32_768n;
+const PG_INT2_MAX = 32_767n;
+const PG_INT4_MIN = -2_147_483_648n;
+const PG_INT4_MAX = 2_147_483_647n;
+const PG_INT8_MIN = -9_223_372_036_854_775_808n;
+const PG_INT8_MAX = 9_223_372_036_854_775_807n;
+const PG_OID_MAX = 4_294_967_295n;
+const PG_FLOAT4_MAX = 3.4028234663852886e38;
+
+function fitsNumericLiteralInType(literal: string, rawType: string): boolean {
+  const norm = normalizePgTypeForDefaultCheck(rawType);
+  const isExactInt = /^[+-]?\d+$/.test(literal);
+  if (norm === "smallint") {
+    if (!isExactInt) return false;
+    const v = BigInt(literal);
+    return v >= PG_INT2_MIN && v <= PG_INT2_MAX;
+  }
+  if (norm === "integer") {
+    if (!isExactInt) return false;
+    const v = BigInt(literal);
+    return v >= PG_INT4_MIN && v <= PG_INT4_MAX;
+  }
+  if (norm === "bigint") {
+    if (!isExactInt) return false;
+    const v = BigInt(literal);
+    return v >= PG_INT8_MIN && v <= PG_INT8_MAX;
+  }
+  if (norm === "oid") {
+    if (!isExactInt) return false;
+    const v = BigInt(literal);
+    return v >= 0n && v <= PG_OID_MAX;
+  }
+  if (norm === "real") {
+    const n = Number(literal);
+    return Number.isFinite(n) && Math.abs(n) <= PG_FLOAT4_MAX;
+  }
+  if (norm === "double precision") {
+    return Number.isFinite(Number(literal));
+  }
+  if (norm === "numeric") {
+    return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(literal);
+  }
+  const numSpec = /^numeric\((\d+)(?:,(\d+))?\)$/.exec(norm);
+  if (numSpec !== null) {
+    const precision = Number.parseInt(numSpec[1] ?? "0", 10);
+    const scale = Number.parseInt(numSpec[2] ?? "0", 10);
+    if (!Number.isSafeInteger(precision) || !Number.isSafeInteger(scale) || scale > precision) {
+      return false;
+    }
+    const unsigned = literal.replace(/^[+-]/, "");
+    const [intRaw = "", fracRaw = ""] = unsigned.split(".");
+    const intDigits = intRaw.replace(/^0+/, "");
+    const fracDigits = fracRaw.replace(/0+$/, "");
+    return intDigits.length <= precision - scale && fracDigits.length <= scale;
+  }
+  return false;
+}
 
 function stripBalancedOuterParens(raw: string): string {
   let s = raw.trim();
@@ -825,10 +933,119 @@ function stripBalancedOuterParens(raw: string): string {
   return s;
 }
 
-function isProvablyNonNullDefaultExpr(defaultExpr: string | null | undefined): boolean {
+function isProvablyNonNullDefaultExpr(
+  defaultExpr: string | null | undefined,
+  targetPgType?: string,
+): boolean {
   if (typeof defaultExpr !== "string" || defaultExpr.trim() === "") return false;
   const normalized = stripBalancedOuterParens(defaultExpr);
-  return PROVABLY_NON_NULL_DEFAULT_PATTERNS.some((re) => re.test(normalized));
+  const targetNorm =
+    targetPgType !== undefined ? normalizePgTypeForDefaultCheck(targetPgType) : undefined;
+
+  const numMatch = NUMERIC_LITERAL_DEFAULT_RE.exec(normalized);
+  if (numMatch !== null) {
+    const literal = numMatch[1] ?? numMatch[2];
+    const castType = numMatch[3];
+    if (literal === undefined) return false;
+    if (castType !== undefined && !fitsNumericLiteralInType(literal, castType)) {
+      return false;
+    }
+    if (targetNorm !== undefined && !fitsNumericLiteralInType(literal, targetNorm)) {
+      return false;
+    }
+    return true;
+  }
+
+  const strMatch = STRING_LITERAL_DEFAULT_RE.exec(normalized);
+  if (strMatch !== null) {
+    const rawQuoted = strMatch[1] ?? "''";
+    const strVal = rawQuoted.slice(1, -1).replaceAll("''", "'");
+    const castType = strMatch[2];
+    if (targetNorm === undefined) return true;
+    const castNorm = castType !== undefined ? normalizePgTypeForDefaultCheck(castType) : undefined;
+    const boundedStr = /^(?:character varying|character)\((\d+)\)$/.exec(targetNorm);
+    if (boundedStr !== null) {
+      const maxLen = Number.parseInt(boundedStr[1] ?? "0", 10);
+      const codePoints = Array.from(strVal).length;
+      if (codePoints > maxLen) return false;
+      return (
+        castNorm === undefined ||
+        castNorm === targetNorm ||
+        castNorm === "text" ||
+        castNorm === "character varying" ||
+        castNorm === "character" ||
+        castNorm === "bpchar"
+      );
+    }
+    if (targetNorm === "text" || targetNorm === "character varying") {
+      return (
+        castNorm === undefined ||
+        castNorm === "text" ||
+        castNorm === "character varying" ||
+        castNorm === "character" ||
+        castNorm === "bpchar"
+      );
+    }
+    // For non-string targets (uuid, date, timestamptz, jsonb, enums, etc.), require an explicit
+    // matching cast so PG already proved the literal via target typinput at DDL time.
+    return castNorm !== undefined && castNorm === targetNorm;
+  }
+
+  if (BOOL_LITERAL_DEFAULT_RE.test(normalized)) {
+    return targetNorm === undefined || targetNorm === "boolean";
+  }
+
+  const arrMatch = EMPTY_ARRAY_DEFAULT_RE.exec(normalized);
+  if (arrMatch !== null) {
+    const castType = arrMatch[1];
+    if (castType === undefined) return false;
+    return targetNorm === undefined || normalizePgTypeForDefaultCheck(castType) === targetNorm;
+  }
+
+  if (BUILTIN_TS_FN_DEFAULT_RE.test(normalized)) {
+    return (
+      targetNorm === undefined || /^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(targetNorm)
+    );
+  }
+  if (BUILTIN_DATE_FN_DEFAULT_RE.test(normalized)) {
+    return (
+      targetNorm === undefined ||
+      targetNorm === "date" ||
+      /^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(targetNorm)
+    );
+  }
+  if (BUILTIN_TIME_FN_DEFAULT_RE.test(normalized)) {
+    return targetNorm === undefined || /^time(?:\(\d+\))? with(?:out)? time zone$/.test(targetNorm);
+  }
+  if (BUILTIN_UUID_FN_DEFAULT_RE.test(normalized)) {
+    return targetNorm === undefined || targetNorm === "uuid" || targetNorm === "text";
+  }
+  return false;
+}
+
+function sameIdentitySequence(
+  a: CatalogIdentitySequenceInfo | null | undefined,
+  b: CatalogIdentitySequenceInfo | null | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return true;
+  if (a === null || b === null) return a === b;
+  return (
+    a.dataType === b.dataType &&
+    a.start === b.start &&
+    a.increment === b.increment &&
+    a.minValue === b.minValue &&
+    a.maxValue === b.maxValue &&
+    a.cache === b.cache &&
+    a.cycle === b.cycle &&
+    a.persistence === b.persistence
+  );
+}
+
+function formatIdentitySequenceSummary(
+  seq: CatalogIdentitySequenceInfo | null | undefined,
+): string {
+  if (seq === null || seq === undefined) return "null";
+  return `${seq.dataType} start=${seq.start} inc=${seq.increment} min=${seq.minValue} max=${seq.maxValue} cache=${seq.cache} cycle=${seq.cycle} persistence=${seq.persistence}`;
 }
 
 const PROVABLY_NULL_DEFAULT_RE = new RegExp(`^NULL(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i");
@@ -979,6 +1196,15 @@ function compareColumns(
         message: `Column ${colDisplay} identity kind drifted (live=${JSON.stringify(l.identity)}, reference=${JSON.stringify(r.identity)})`,
         remediationSql: `-- Align IDENTITY property for ${qt}.${qc} with reference migrations`,
       });
+    } else if (!sameIdentitySequence(l.identitySequence, r.identitySequence)) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "COLUMN_IDENTITY_DRIFT",
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} identity sequence configuration drifted (live=[${formatIdentitySequenceSummary(l.identitySequence)}], reference=[${formatIdentitySequenceSummary(r.identitySequence)}])`,
+        remediationSql: `-- Align identity sequence options (START/INCREMENT/MINVALUE/MAXVALUE/CACHE/CYCLE) on ${qt}.${qc} with reference migrations`,
+      });
     }
     if (
       l.collation !== undefined &&
@@ -1009,7 +1235,7 @@ function compareColumns(
       const isGenerated = col.generated || col.generatedKind === "s" || col.generatedKind === "v";
       const isIdentity = col.identity === "a" || col.identity === "d";
       const hasProvablyNonNullDefault =
-        col.hasDefault && !isGenerated && isProvablyNonNullDefaultExpr(col.defaultExpr);
+        col.hasDefault && !isGenerated && isProvablyNonNullDefaultExpr(col.defaultExpr, col.pgType);
       const hasProvablySafeNullableDefault =
         col.hasDefault &&
         !isGenerated &&
@@ -1798,7 +2024,9 @@ function compareExtraPartitionsOfMatchedRoots(
     }
 
     const strategy = resolveSubpartitionStrategy(part);
-    const children = (childrenByParent.get(partKey) ?? []).filter((c) => c.isForeign !== true);
+    const children = (childrenByParent.get(partKey) ?? []).filter(
+      (c) => c.isForeign !== true && c.detachPending !== true,
+    );
 
     if (strategy === "h") {
       const parsedBounds: { readonly modulus: number; readonly remainder: number }[] = [];
@@ -2027,6 +2255,19 @@ function compareExtraPartitionsOfMatchedRoots(
             object: `column:${colDisplay}`,
             message: `Extra partition ${pDisplay} column "${colName}" identity (${JSON.stringify(col.identity)}) differs from parent ${parentDisplay} (${JSON.stringify(pCol.identity)})`,
             remediationSql: `-- Align partition ${qt} column ${quoteIdent(colName)} identity with parent`,
+          });
+        } else if (
+          col.identitySequence !== null &&
+          pCol.identitySequence !== null &&
+          !sameIdentitySequence(col.identitySequence, pCol.identitySequence)
+        ) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "COLUMN_IDENTITY_DRIFT",
+            object: `column:${colDisplay}`,
+            message: `Extra partition ${pDisplay} column "${colName}" identity sequence configuration (${formatIdentitySequenceSummary(col.identitySequence)}) differs from parent ${parentDisplay} (${formatIdentitySequenceSummary(pCol.identitySequence)})`,
+            remediationSql: `-- Align identity sequence options on ${qt}.${quoteIdent(colName)} with parent`,
           });
         }
         if (
@@ -3018,6 +3259,208 @@ function compareRules(
   }
 }
 
+function constraintTriggerSignature(t: CatalogConstraintTriggerInfo): string {
+  return `${t.functionName}|${t.timing}|${t.level}|${t.events.join(",")}|deferrable=${t.deferrable}|initDeferred=${t.initDeferred}|enabled=${t.enabled}`;
+}
+
+/**
+ * Compares PostgreSQL internal constraint triggers (`pg_trigger.tgisinternal AND tgconstraint <> 0`,
+ * such as FK RI triggers on both referencing/referenced tables and deferrable UNIQUE/PK recheck
+ * triggers) using OID-free constraint/relation/operation signatures.
+ */
+function compareConstraintTriggers(
+  live: CatalogSnapshot,
+  ref: CatalogSnapshot,
+  matchedRelations: ReadonlySet<string>,
+  livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  matchedTables: ReadonlySet<string>,
+  out: VerifyDiagnostic[],
+): void {
+  if (live.constraintTriggers === undefined || ref.constraintTriggers === undefined) return;
+
+  const extraPartKeys = new Set<string>();
+  for (const [pKey, part] of livePartitions) {
+    if (refPartitions.has(pKey)) continue;
+    let curParentKey = tupleKey(part.parentSchema, part.parentName);
+    const seen = new Set<string>([pKey]);
+    while (!seen.has(curParentKey)) {
+      seen.add(curParentKey);
+      if (matchedTables.has(curParentKey) || refPartitions.has(curParentKey)) {
+        extraPartKeys.add(pKey);
+        break;
+      }
+      const parentPart = livePartitions.get(curParentKey);
+      if (parentPart === undefined) break;
+      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
+    }
+  }
+
+  const liveMatched = new Map<
+    string,
+    { readonly sample: CatalogConstraintTriggerInfo; readonly sigs: string[] }
+  >();
+  const refMatched = new Map<
+    string,
+    { readonly sample: CatalogConstraintTriggerInfo; readonly sigs: string[] }
+  >();
+
+  for (const t of ref.constraintTriggers) {
+    const trigRelKey = tupleKey(t.schema, t.table);
+    const conRelKey = tupleKey(t.constraintSchema, t.constraintTable);
+    if (!matchedRelations.has(trigRelKey) || !matchedRelations.has(conRelKey)) continue;
+    const gk = tupleKey(t.schema, t.table, t.constraintSchema, t.constraintTable, t.constraintName);
+    const entry = refMatched.get(gk) ?? { sample: t, sigs: [] };
+    entry.sigs.push(constraintTriggerSignature(t));
+    refMatched.set(gk, entry);
+  }
+
+  for (const t of live.constraintTriggers) {
+    const trigRelKey = tupleKey(t.schema, t.table);
+    const conRelKey = tupleKey(t.constraintSchema, t.constraintTable);
+    if (matchedRelations.has(trigRelKey) && matchedRelations.has(conRelKey)) {
+      const gk = tupleKey(
+        t.schema,
+        t.table,
+        t.constraintSchema,
+        t.constraintTable,
+        t.constraintName,
+      );
+      const entry = liveMatched.get(gk) ?? { sample: t, sigs: [] };
+      entry.sigs.push(constraintTriggerSignature(t));
+      liveMatched.set(gk, entry);
+      continue;
+    }
+    const touchesExtraPart =
+      (extraPartKeys.has(trigRelKey) &&
+        (extraPartKeys.has(conRelKey) || matchedRelations.has(conRelKey))) ||
+      (extraPartKeys.has(conRelKey) && matchedRelations.has(trigRelKey));
+    if (touchesExtraPart && t.enabled !== "O") {
+      const conDisplay = `${qualifiedName(t.constraintSchema, t.constraintTable)}.${t.constraintName}`;
+      const trigDisplay = qualifiedName(t.schema, t.table);
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "CONSTRAINT_TRIGGER_DRIFT",
+        object: `constraint:${conDisplay}`,
+        message: `Internal constraint trigger for ${conDisplay} on ${trigDisplay} has unexpected tgenabled="${t.enabled}" (expected "O")`,
+        remediationSql: `ALTER TABLE ${qTable(t.schema, t.table)} ENABLE TRIGGER ALL; -- restore internal triggers for constraint ${quoteIdent(t.constraintName)}`,
+      });
+    }
+  }
+
+  const allMatchedKeys = new Set([...refMatched.keys(), ...liveMatched.keys()]);
+  for (const gk of [...allMatchedKeys].sort()) {
+    const rEntry = refMatched.get(gk);
+    const lEntry = liveMatched.get(gk);
+    const rSigs = [...(rEntry?.sigs ?? [])].sort();
+    const lSigs = [...(lEntry?.sigs ?? [])].sort();
+    if (!sameStringArray(lSigs, rSigs)) {
+      const sample = rEntry?.sample ?? lEntry?.sample;
+      if (sample === undefined) continue;
+      const conDisplay = `${qualifiedName(sample.constraintSchema, sample.constraintTable)}.${sample.constraintName}`;
+      const trigDisplay = qualifiedName(sample.schema, sample.table);
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "CONSTRAINT_TRIGGER_DRIFT",
+        object: `constraint:${conDisplay}`,
+        message: `Internal constraint trigger execution state for ${conDisplay} on ${trigDisplay} drifted (live=[${lSigs.join("; ")}], reference=[${rSigs.join("; ")}])`,
+        remediationSql: `ALTER TABLE ${qTable(sample.schema, sample.table)} ENABLE TRIGGER ALL; -- verify internal triggers for constraint ${quoteIdent(sample.constraintName)}`,
+      });
+    }
+  }
+}
+
+/**
+ * Compares installed extensions (`pg_extension`) and their `deptype='e'` member inventories
+ * so `ALTER EXTENSION ... ADD TABLE/FUNCTION/...` can never hide user objects from verification.
+ */
+function compareExtensions(
+  live: CatalogSnapshot,
+  ref: CatalogSnapshot,
+  ignoreOwners: boolean,
+  out: VerifyDiagnostic[],
+): void {
+  if (live.extensions === undefined || ref.extensions === undefined) return;
+  const liveMap = new Map<string, CatalogExtensionInfo>(live.extensions.map((e) => [e.name, e]));
+  const refMap = new Map<string, CatalogExtensionInfo>(ref.extensions.map((e) => [e.name, e]));
+
+  for (const [name, r] of refMap) {
+    const l = liveMap.get(name);
+    if (l === undefined) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "MISSING_EXTENSION",
+        object: `extension:${name}`,
+        message: `Extension "${name}" (version ${r.version}) exists in reference catalog but is missing in live database`,
+        remediationSql: `CREATE EXTENSION ${quoteIdent(name)} WITH SCHEMA ${quoteIdent(r.schema)} VERSION ${sqlStringLiteral(r.version)};`,
+      });
+      continue;
+    }
+    if (l.version !== r.version || l.schema !== r.schema) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "EXTENSION_DRIFT",
+        object: `extension:${name}`,
+        message: `Extension "${name}" drifted (live version=${l.version}/schema=${l.schema}, reference version=${r.version}/schema=${r.schema})`,
+        remediationSql: `-- Align extension ${quoteIdent(name)} version/schema with reference migrations`,
+      });
+    }
+    if (!ignoreOwners && l.owner !== r.owner) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "EXTENSION_OWNER_DRIFT",
+        object: `extension:${name}`,
+        message: `Extension "${name}" owner drifted (live="${l.owner}", reference="${r.owner}")`,
+        remediationSql: `-- Align owner of extension ${quoteIdent(name)} to ${quoteIdent(r.owner)}`,
+      });
+    }
+    const refMembers = new Set(r.members);
+    const liveMembers = new Set(l.members);
+    for (const member of l.members) {
+      if (!refMembers.has(member)) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "EXTRA_EXTENSION_MEMBER",
+          object: `extension:${name}:${member}`,
+          message: `Extension "${name}" contains unexpected member ${member} not present in reference catalog (objects attached via ALTER EXTENSION ... ADD cannot bypass verification)`,
+          remediationSql: `-- Inspect and drop or detach unexpected member ${member} from extension ${quoteIdent(name)}`,
+        });
+      }
+    }
+    for (const member of r.members) {
+      if (!liveMembers.has(member)) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "MISSING_EXTENSION_MEMBER",
+          object: `extension:${name}:${member}`,
+          message: `Extension "${name}" is missing expected reference member ${member}`,
+          remediationSql: `-- Restore extension ${quoteIdent(name)} to match reference catalog`,
+        });
+      }
+    }
+  }
+
+  for (const [name, l] of liveMap) {
+    if (!refMap.has(name)) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "EXTRA_EXTENSION",
+        object: `extension:${name}`,
+        message: `Extension "${name}" (version ${l.version}, schema ${l.schema}) exists in live database but not in reference catalog`,
+        remediationSql: `DROP EXTENSION ${quoteIdent(name)};`,
+      });
+    }
+  }
+}
+
 function compareRolesAndAcls(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
@@ -3063,19 +3506,62 @@ function compareRolesAndAcls(
     if (checkRoleSettings) {
       const ls = normalizeRoleSettings(l.settings);
       const rs = normalizeRoleSettings(r.settings);
+      const lGlobal =
+        l.globalSettings !== undefined ? normalizeRoleSettings(l.globalSettings) : undefined;
+      const lDb =
+        l.databaseSettings !== undefined ? normalizeRoleSettings(l.databaseSettings) : undefined;
+      const rDb =
+        r.databaseSettings !== undefined ? normalizeRoleSettings(r.databaseSettings) : undefined;
+      const hasProvenance = lGlobal !== undefined || lDb !== undefined;
       const keys = new Set([...Object.keys(ls), ...Object.keys(rs)]);
       for (const k of [...keys].sort()) {
         if (ls[k] !== rs[k]) {
+          const qk = quoteIdent(k);
+          const refVal = rs[k];
+          let remediationSql: string;
+          let scopeNote = "";
+          if (hasProvenance) {
+            const hasLiveDbOverride = lDb?.[k] !== undefined;
+            const hasRefDbOverride = rDb?.[k] !== undefined;
+            if (hasLiveDbOverride || hasRefDbOverride) {
+              scopeNote =
+                live.currentDatabase !== undefined
+                  ? ` (per-database setting on "${live.currentDatabase}")`
+                  : " (per-database role setting)";
+              if (live.currentDatabase !== undefined) {
+                const qDb = quoteIdent(live.currentDatabase);
+                if (hasRefDbOverride && refVal !== undefined) {
+                  remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} SET ${qk} = ${sqlStringLiteral(refVal)};`;
+                } else if (hasLiveDbOverride && lGlobal?.[k] === refVal) {
+                  remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk};`;
+                } else {
+                  const globalFix =
+                    refVal !== undefined
+                      ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                      : `ALTER ROLE ${qr} RESET ${qk};`;
+                  remediationSql = hasLiveDbOverride
+                    ? `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk}; ${globalFix}`
+                    : globalFix;
+                }
+              } else {
+                remediationSql = `-- Update or reset the per-database setting ${qk} for role ${qr} (ALTER ROLE ${qr} IN DATABASE <db> RESET ${qk})`;
+              }
+            } else {
+              remediationSql =
+                refVal !== undefined
+                  ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  : `ALTER ROLE ${qr} RESET ${qk};`;
+            }
+          } else {
+            remediationSql = `-- Align effective setting ${qk} for role ${qr} (check both ALTER ROLE ${qr} SET and ALTER ROLE ${qr} IN DATABASE <db> SET; expected ${refVal !== undefined ? sqlStringLiteral(refVal) : "unset"})`;
+          }
           out.push({
             severity: "error",
             category: "security",
             code: "ROLE_SETTINGS_DRIFT",
             object: `role:${name}.${k}`,
-            message: `Role "${name}" setting "${k}" drifted (live=${JSON.stringify(ls[k] ?? null)}, reference=${JSON.stringify(rs[k] ?? null)})`,
-            remediationSql:
-              rs[k] !== undefined
-                ? `ALTER ROLE ${qr} SET ${quoteIdent(k)} = ${sqlStringLiteral(rs[k])};`
-                : `ALTER ROLE ${qr} RESET ${quoteIdent(k)};`,
+            message: `Role "${name}" setting "${k}" drifted (live=${JSON.stringify(ls[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})${scopeNote}`,
+            remediationSql,
           });
         }
       }
@@ -3585,10 +4071,54 @@ export function diffCatalogSnapshots(
   const checkComments = options?.checkComments ?? true;
   const checkRoleSettings = options?.checkRoleSettings ?? true;
 
-  const isIgnored = (schema: string, name: string): boolean => {
+  const baseIsIgnored = (schema: string, name: string): boolean => {
     const fq = qualifiedName(schema, name);
     if (protectedTables.has(fq)) return false;
     return ignoreSchemas.has(schema) || ignoreTables.has(fq);
+  };
+
+  // Fixed-point descendant protection: any partition or INHERITS child with a non-ignored
+  // direct or transitive ancestor is NEVER ignorable via child-side ignoreSchemas/ignoreTables.
+  const unignorableRelations = new Set<string>();
+  for (const t of [...live.tables, ...reference.tables]) {
+    if (!baseIsIgnored(t.schema, t.name)) {
+      unignorableRelations.add(tupleKey(t.schema, t.name));
+    }
+  }
+  for (const p of [...live.partitions, ...reference.partitions]) {
+    if (!baseIsIgnored(p.parentSchema, p.parentName)) {
+      unignorableRelations.add(tupleKey(p.parentSchema, p.parentName));
+    }
+  }
+  let closureChanged = true;
+  while (closureChanged) {
+    closureChanged = false;
+    for (const p of [...live.partitions, ...reference.partitions]) {
+      const parentKey = tupleKey(p.parentSchema, p.parentName);
+      const childKey = tupleKey(p.schema, p.name);
+      if (unignorableRelations.has(parentKey) && !unignorableRelations.has(childKey)) {
+        unignorableRelations.add(childKey);
+        closureChanged = true;
+      }
+    }
+    for (const t of [...live.tables, ...reference.tables]) {
+      if (t.inherits === undefined || t.inherits.length === 0) continue;
+      const childKey = tupleKey(t.schema, t.name);
+      if (unignorableRelations.has(childKey)) continue;
+      for (const rawParent of t.inherits) {
+        const parsed = parsePgQualifiedIdent(rawParent);
+        if (parsed !== undefined && unignorableRelations.has(tupleKey(parsed[0], parsed[1]))) {
+          unignorableRelations.add(childKey);
+          closureChanged = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const isIgnored = (schema: string, name: string): boolean => {
+    if (unignorableRelations.has(tupleKey(schema, name))) return false;
+    return baseIsIgnored(schema, name);
   };
 
   const liveTables = new Map<string, CatalogTableInfo>();
@@ -3602,6 +4132,7 @@ export function diffCatalogSnapshots(
 
   const diagnostics: VerifyDiagnostic[] = [];
   compareSchemas(live, reference, ignoreSchemas, extraSeverity, ignoreOwners, diagnostics);
+  compareExtensions(live, reference, ignoreOwners, diagnostics);
   compareEnums(live, reference, ignoreSchemas, mode, extraSeverity, diagnostics);
   const matched = new Set(
     compareTables(
@@ -3645,6 +4176,15 @@ export function diffCatalogSnapshots(
   );
   compareIndexes(live, reference, matchedIndexOwners, extraSeverity, diagnostics);
   compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
+  compareConstraintTriggers(
+    live,
+    reference,
+    matchedRelations,
+    livePartitions,
+    refPartitions,
+    matched,
+    diagnostics,
+  );
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
   compareInheritanceChildren(live, reference, matched, liveTables, isIgnored, diagnostics);

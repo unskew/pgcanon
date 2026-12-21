@@ -7,6 +7,7 @@
 
 import { assertCanonicalPgInstant, isValidGregorianDate, parsePgBigInt } from "./canonical-json.js";
 import { PgCanonInvariantError } from "./errors.js";
+import { assertPgTypeName } from "./sql-ident.js";
 import type { PgInstant } from "./types.js";
 
 /** Finite decimal string representation (rejecting NaN / ±Infinity by default). */
@@ -506,24 +507,6 @@ const tsvectorCodec = registerCodec<string, string>({
   fromWire: (w) => expectString(w, "PGCANON_WIRE_TSVECTOR", "wire.tsvector"),
 });
 
-const SAFE_PG_TYPE_RE =
-  /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])*$/i;
-const MULTI_WORD_PG_TYPE_RE =
-  /^(double precision|character varying|bit varying|timestamp with(out)? time zone|time with(out)? time zone)(\s*\(\s*\d+\s*\))?(\[\])*$/i;
-
-function assertCodecPgType(pgType: string, label: string): string {
-  if (
-    typeof pgType !== "string" ||
-    (!SAFE_PG_TYPE_RE.test(pgType) && !MULTI_WORD_PG_TYPE_RE.test(pgType))
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_PG_TYPE",
-      `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
-    );
-  }
-  return pgType;
-}
-
 const CODEC_HOOK_NAMES = [
   "sqlExpr",
   "sqlJsonExpr",
@@ -552,7 +535,7 @@ export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCode
       `defineCodec(spec) requires a non-empty name, got ${JSON.stringify(spec.name)}`,
     );
   }
-  const pgType = assertCodecPgType(spec.pgType, `defineCodec(${spec.name}).pgType`);
+  const pgType = assertPgTypeName(spec.pgType, `defineCodec(${spec.name}).pgType`);
   for (const hook of CODEC_HOOK_NAMES) {
     if (typeof spec[hook] !== "function") {
       throw new PgCanonInvariantError(
@@ -731,7 +714,7 @@ function createArrayCodec<TItem, TItemWire>(
       `codecs.array() supports 1D scalar codecs only; got array codec "${itemCodec.pgType}"`,
     );
   }
-  const pgType = assertCodecPgType(`${itemCodec.pgType}[]`, `codecs.array(${itemCodec.name})`);
+  const pgType = assertPgTypeName(`${itemCodec.pgType}[]`, `codecs.array(${itemCodec.name})`);
   const decodeCode = opts?.decodeCode ?? "PGCANON_INVALID_ARRAY";
   const jsonCode = opts?.jsonCode ?? "PGCANON_JSON_ARRAY";
   const wireCode = opts?.wireCode ?? "PGCANON_WIRE_ARRAY";
@@ -964,7 +947,7 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
   pgType: string,
   allowed: TValues,
 ): PgCodec<TValues[number], TValues[number]> {
-  const safeType = assertCodecPgType(pgType, "codecs.pgEnum.pgType");
+  const safeType = assertPgTypeName(pgType, "codecs.pgEnum.pgType");
   if (!Array.isArray(allowed) || allowed.length === 0) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_CODEC",

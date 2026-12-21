@@ -10,7 +10,9 @@ import type { PgConnection } from "@pgcanon/core";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
+  type CatalogConstraintTriggerInfo,
   type CatalogEnumInfo,
+  type CatalogExtensionInfo,
   type CatalogForeignChildInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
@@ -40,8 +42,10 @@ export interface CatalogObjectsPart {
   readonly constraints: readonly CatalogConstraintInfo[];
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
+  readonly constraintTriggers: readonly CatalogConstraintTriggerInfo[];
   readonly rules: readonly CatalogRuleInfo[];
   readonly enums: readonly CatalogEnumInfo[];
+  readonly extensions: readonly CatalogExtensionInfo[];
 }
 
 /** SQL predicate over a `pg_namespace` alias selecting user (non-system) schemas. */
@@ -230,7 +234,10 @@ export async function introspectSchemaObjects(
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
         AND NOT c.relispartition
-        AND ${notExtensionMember("c")}
+        AND (
+          ${notExtensionMember("c")}
+          OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = c.oid)
+        )
       ORDER BY n.nspname, c.relname`,
   );
 
@@ -252,6 +259,7 @@ export async function introspectSchemaObjects(
     readonly partition_key: string | null;
     readonly partition_strategy: string | null;
     readonly has_partition_expressions: string;
+    readonly detach_pending: string;
     readonly persistence: string;
   }>(
     `SELECT n.nspname,
@@ -278,6 +286,7 @@ export async function introspectSchemaObjects(
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
             pt.partstrat::text AS partition_strategy,
             (pt.partexprs IS NOT NULL)::text AS has_partition_expressions,
+            i.inhdetachpending::text AS detach_pending,
             c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -286,11 +295,10 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
        LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = c.oid
-      WHERE ${userNs}
+      WHERE (${userNs} OR ${userSchemaPredicate("pn")})
         AND c.relkind IN ('r', 'p', 'f')
         AND c.relispartition
         AND c.relpersistence <> 't'
-        AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname`,
     [runtimeRoles],
   );
@@ -421,6 +429,14 @@ export async function introspectSchemaObjects(
     readonly attidentity: string;
     readonly default_expr: string | null;
     readonly collation_name: string | null;
+    readonly seq_type: string | null;
+    readonly seq_start: string | null;
+    readonly seq_increment: string | null;
+    readonly seq_min: string | null;
+    readonly seq_max: string | null;
+    readonly seq_cache: string | null;
+    readonly seq_cycle: string | null;
+    readonly seq_persistence: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -434,13 +450,40 @@ export async function introspectSchemaObjects(
             CASE
               WHEN a.attcollation = 0 THEN NULL
               ELSE pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(coll.collname)
-            END AS collation_name
+            END AS collation_name,
+            idseq.seq_type,
+            idseq.seq_start,
+            idseq.seq_increment,
+            idseq.seq_min,
+            idseq.seq_max,
+            idseq.seq_cache,
+            idseq.seq_cycle,
+            idseq.seq_persistence
        FROM pg_catalog.pg_attribute a
        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
        LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
+       LEFT JOIN LATERAL (
+         SELECT pg_catalog.format_type(seq.seqtypid, NULL) AS seq_type,
+                seq.seqstart::text AS seq_start,
+                seq.seqincrement::text AS seq_increment,
+                seq.seqmin::text AS seq_min,
+                seq.seqmax::text AS seq_max,
+                seq.seqcache::text AS seq_cache,
+                seq.seqcycle::text AS seq_cycle,
+                sc.relpersistence::text AS seq_persistence
+           FROM pg_catalog.pg_depend dep
+           JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = dep.objid
+           JOIN pg_catalog.pg_class sc ON sc.oid = seq.seqrelid
+          WHERE dep.classid = 'pg_catalog.pg_class'::regclass
+            AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+            AND dep.refobjid = a.attrelid
+            AND dep.refobjsubid = a.attnum
+            AND dep.deptype = 'i'
+          LIMIT 1
+       ) idseq ON a.attidentity IN ('a', 'd')
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
@@ -724,8 +767,77 @@ export async function introspectSchemaObjects(
         AND c.relkind = 'f'
         AND NOT c.relispartition
         AND c.relpersistence <> 't'
-        AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname, pn.nspname, p.relname`,
+  );
+
+  // 12. Internal constraint triggers (FK RI triggers & deferrable UNIQUE/PK recheck triggers)
+  const constraintTriggersRes = await conn.query<{
+    readonly trigger_schema: string;
+    readonly trigger_table: string;
+    readonly constraint_schema: string;
+    readonly constraint_table: string;
+    readonly constraint_name: string;
+    readonly tgenabled: string;
+    readonly tgtype: string;
+    readonly tgdeferrable: string;
+    readonly tginitdeferred: string;
+    readonly func_name: string;
+  }>(
+    `SELECT n.nspname AS trigger_schema,
+            c.relname AS trigger_table,
+            cn.nspname AS constraint_schema,
+            cc.relname AS constraint_table,
+            con.conname AS constraint_name,
+            t.tgenabled::text AS tgenabled,
+            t.tgtype::int4::text AS tgtype,
+            t.tgdeferrable::text AS tgdeferrable,
+            t.tginitdeferred::text AS tginitdeferred,
+            fn.nspname || '.' || p.proname AS func_name
+       FROM pg_catalog.pg_trigger t
+       JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_constraint con ON con.oid = t.tgconstraint
+       JOIN pg_catalog.pg_class cc ON cc.oid = con.conrelid
+       JOIN pg_catalog.pg_namespace cn ON cn.oid = cc.relnamespace
+       JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+       JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
+      WHERE (${userNs} OR ${userSchemaPredicate("cn")})
+        AND c.relpersistence <> 't'
+        AND t.tgisinternal
+        AND t.tgconstraint <> 0
+      ORDER BY n.nspname, c.relname, cn.nspname, cc.relname, con.conname,
+               fn.nspname || '.' || p.proname, t.tgtype, t.tgenabled,
+               t.tgdeferrable, t.tginitdeferred`,
+  );
+
+  // 13. Installed extensions and their pg_depend (deptype = 'e') member inventories so
+  //     ALTER EXTENSION ... ADD TABLE/FUNCTION/... can never hide user objects from verification.
+  const extensionsRes = await conn.query<{
+    readonly extname: string;
+    readonly extversion: string;
+    readonly extschema: string;
+    readonly owner: string;
+    readonly members: string | null;
+  }>(
+    `SELECT e.extname,
+            e.extversion,
+            n.nspname AS extschema,
+            r.rolname AS owner,
+            (
+              SELECT pg_catalog.array_agg(
+                id.type || ':' || id.identity
+                ORDER BY id.type, id.identity
+              )::text
+                FROM pg_catalog.pg_depend d
+                CROSS JOIN LATERAL pg_catalog.pg_identify_object(d.classid, d.objid, d.objsubid) AS id
+               WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass
+                 AND d.refobjid = e.oid
+                 AND d.deptype = 'e'
+            ) AS members
+       FROM pg_catalog.pg_extension e
+       JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = e.extowner
+      ORDER BY e.extname`,
   );
 
   const mapPartitionStrategy = (raw: string | null): "r" | "l" | "h" | null => {
@@ -774,6 +886,7 @@ export async function introspectSchemaObjects(
       partitionKey: p.partition_key,
       partitionStrategy: mapPartitionStrategy(p.partition_strategy),
       hasPartitionExpressions: parsePgBool(p.has_partition_expressions),
+      detachPending: parsePgBool(p.detach_pending),
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
@@ -814,6 +927,25 @@ export async function introspectSchemaObjects(
       defaultExpr: c.default_expr,
       generatedKind: mapGeneratedKind(c.attgenerated),
       identity: mapIdentityKind(c.attidentity),
+      identitySequence:
+        c.seq_type !== null &&
+        c.seq_start !== null &&
+        c.seq_increment !== null &&
+        c.seq_min !== null &&
+        c.seq_max !== null &&
+        c.seq_cache !== null &&
+        c.seq_cycle !== null
+          ? {
+              dataType: c.seq_type,
+              start: c.seq_start,
+              increment: c.seq_increment,
+              minValue: c.seq_min,
+              maxValue: c.seq_max,
+              cache: c.seq_cache,
+              cycle: parsePgBool(c.seq_cycle),
+              persistence: c.seq_persistence === "u" ? ("u" as const) : ("p" as const),
+            }
+          : null,
       collation: c.collation_name,
     })),
     policies: policiesRes.rows.map((p) => ({
@@ -880,6 +1012,23 @@ export async function introspectSchemaObjects(
         parentTriggerName: t.parent_trigger_name,
       };
     }),
+    constraintTriggers: constraintTriggersRes.rows.map((t) => {
+      const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));
+      return {
+        schema: t.trigger_schema,
+        table: t.trigger_table,
+        constraintSchema: t.constraint_schema,
+        constraintTable: t.constraint_table,
+        constraintName: t.constraint_name,
+        enabled: t.tgenabled,
+        timing: decoded.timing,
+        level: decoded.level,
+        events: decoded.events,
+        deferrable: parsePgBool(t.tgdeferrable),
+        initDeferred: parsePgBool(t.tginitdeferred),
+        functionName: t.func_name,
+      };
+    }),
     rules: rulesRes.rows.map((rw) => ({
       schema: rw.nspname,
       table: rw.tablename,
@@ -893,6 +1042,13 @@ export async function introspectSchemaObjects(
       schema: e.nspname,
       name: e.typname,
       labels: parsePgTextArray(e.labels),
+    })),
+    extensions: extensionsRes.rows.map((e) => ({
+      name: e.extname,
+      version: e.extversion,
+      schema: e.extschema,
+      owner: e.owner,
+      members: parsePgTextArray(e.members),
     })),
   };
 }

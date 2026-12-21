@@ -55,6 +55,8 @@ export interface TxRunnerDefaults {
   readonly lockTimeoutMs?: number | undefined;
   /** Default SQL trace observer (sensitive tokens redacted). */
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+  /** Default diagnostic callback invoked if connection release throws after an outcome is established. */
+  readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
 export interface TxRunner {
@@ -130,6 +132,9 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
           : {}),
         ...(defaultReceipts !== undefined ? { receipts: defaultReceipts } : {}),
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...(defaults?.onReleaseError !== undefined
+          ? { onReleaseError: defaults.onReleaseError }
+          : {}),
         ...definedOptions,
       } as WithScopeOptions<TValue, TConstraint>;
       return withScope<TValue, TGuard, TConstraint>(driver, scope, merged, body);
@@ -156,6 +161,9 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
     }> {
       const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...(defaults?.onReleaseError !== undefined
+          ? { onReleaseError: defaults.onReleaseError }
+          : {}),
         ...omitUndefinedProps(options),
       } as ClaimDescriptorQueueOptions<TCols, TSelect>;
       return claimQueueBatch(driver, queue, merged);
@@ -167,6 +175,9 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
     ): Promise<CompleteQueueResult> {
       const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...(defaults?.onReleaseError !== undefined
+          ? { onReleaseError: defaults.onReleaseError }
+          : {}),
         ...omitUndefinedProps(options),
       } as CompleteDescriptorQueueOptions<TCols, TPk>;
       return completeQueueItem(driver, queue, merged);
@@ -178,6 +189,9 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
     ): Promise<CompleteCoalescingResult> {
       const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
+        ...(defaults?.onReleaseError !== undefined
+          ? { onReleaseError: defaults.onReleaseError }
+          : {}),
         ...omitUndefinedProps(options),
       } as CompleteDescriptorCoalescingOptions<TCols, TPk>;
       return completeCoalescingItem(driver, queue, merged);

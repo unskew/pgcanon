@@ -26,6 +26,7 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgDatabaseError,
+  safeReleaseConnection,
   toPrivilegeMisconfigError,
   validateStandardSchema,
 } from "@pgcanon/core";
@@ -520,7 +521,7 @@ async function runWithReadRetries<TValue>(
       }
       throw error;
     } finally {
-      conn.release(destroyOnRelease);
+      safeReleaseConnection(conn, destroyOnRelease);
     }
   }
 

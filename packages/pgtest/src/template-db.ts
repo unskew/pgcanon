@@ -11,6 +11,7 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
+  safeReleaseConnection,
 } from "@pgcanon/core";
 import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
@@ -169,7 +170,7 @@ async function withDbLifecycleLocks<T>(
             });
         }
       }
-      conn.release(destroy);
+      safeReleaseConnection(conn, destroy);
     }
   } finally {
     await driver.close().catch(() => {});

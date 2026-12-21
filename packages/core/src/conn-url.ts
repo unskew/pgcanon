@@ -15,6 +15,55 @@ export interface PgConnectionStringOverrides {
 
 const PG_URI_RE = /^postgres(?:ql)?:\/\//i;
 const LIBPQ_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PG_CONN_STR_REENCODE_TRIGGER_RE = / |%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i;
+
+/**
+ * Encodes a PostgreSQL database name for a `postgresql://` URI pathname and
+ * proves exact round-trip identity under `pg-connection-string`'s parser
+ * (`decodeURI(new URL(uri).pathname.slice(1))`).
+ *
+ * Fails closed (`PGCANON_UNREPRESENTABLE_DATABASE_NAME`) for names that
+ * `node-postgres`'s URI parser cannot decode identically (such as `.`, `..`,
+ * `?`, `#`, `\`, or literal `%XX` sequences).
+ */
+function encodePgUriDatabasePath(dbname: string): string {
+  if (dbname.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNREPRESENTABLE_DATABASE_NAME",
+      "Database name cannot be empty in a PostgreSQL connection URI",
+    );
+  }
+  const encoded = encodeURI(dbname);
+  let probeUrl: URL;
+  try {
+    probeUrl = new URL(`postgresql://probe.invalid/${encoded}`);
+  } catch (cause) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNREPRESENTABLE_DATABASE_NAME",
+      `Database name ${JSON.stringify(dbname)} cannot be represented faithfully in a node-postgres URI`,
+      { cause },
+    );
+  }
+  const parsedPath = probeUrl.pathname.slice(1);
+  let decoded: string;
+  try {
+    decoded = decodeURI(parsedPath);
+  } catch {
+    decoded = "";
+  }
+  if (
+    probeUrl.search !== "" ||
+    probeUrl.hash !== "" ||
+    PG_CONN_STR_REENCODE_TRIGGER_RE.test(probeUrl.pathname) ||
+    decoded !== dbname
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNREPRESENTABLE_DATABASE_NAME",
+      `Database name ${JSON.stringify(dbname)} cannot round-trip faithfully through node-postgres URI parsing (pg-connection-string decodes pathname with decodeURI); pass structured PgDriverConfig { database } instead`,
+    );
+  }
+  return `/${parsedPath}`;
+}
 
 interface LibpqEntry {
   readonly key: string;
@@ -149,7 +198,7 @@ function libpqEntriesToUri(entries: readonly LibpqEntry[]): string {
   }
 
   const path =
-    dbname !== undefined ? `/${encodeURIComponent(dbname)}` : useQueryCredentials ? "/" : "";
+    dbname !== undefined ? encodePgUriDatabasePath(dbname) : useQueryCredentials ? "/" : "";
   const qs = queryParams.toString();
   return `postgresql://${auth}${authority}${path}${qs.length > 0 ? `?${qs}` : ""}`;
 }
@@ -240,7 +289,7 @@ export function rewritePgConnectionString(
 
   if (overrides.database !== undefined) {
     deleteQueryParamsCaseInsensitive(url.searchParams, ["dbname", "database"]);
-    url.pathname = `/${encodeURIComponent(overrides.database)}`;
+    url.pathname = encodePgUriDatabasePath(overrides.database);
   }
   if (overrides.user !== undefined) {
     deleteQueryParamsCaseInsensitive(url.searchParams, ["user"]);

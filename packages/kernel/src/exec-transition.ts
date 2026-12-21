@@ -20,6 +20,7 @@ import {
   isConnectionLossError,
   isPgDatabaseError,
   PgCanonInvariantError,
+  safeReleaseConnection,
   toPrivilegeMisconfigError,
   validateStandardSchema,
 } from "@pgcanon/core";
@@ -712,7 +713,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       throw error;
     } finally {
-      conn?.release(destroyOnRelease);
+      safeReleaseConnection(conn, destroyOnRelease);
     }
   }
 
@@ -946,7 +947,7 @@ export async function can<TInput, TValue, TGuard extends string, TConstraint ext
     }
     throw error;
   } finally {
-    conn.release(destroyOnRelease);
+    safeReleaseConnection(conn, destroyOnRelease);
   }
 }
 

@@ -6,7 +6,7 @@
  */
 
 import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
-import { PgCanonInvariantError } from "@pgcanon/core";
+import { PgCanonInvariantError, safeReleaseConnection } from "@pgcanon/core";
 import { quoteIdent } from "@pgcanon/verify";
 import { validateGraph } from "./graph.js";
 import type { AnyTableDef, CounterAnchorInvariant, Graph } from "./types/graph-types.js";
@@ -144,7 +144,7 @@ async function withCounterSession<T>(
       await conn.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
-      conn.release(destroy);
+      safeReleaseConnection(conn, destroy);
     }
   }
 

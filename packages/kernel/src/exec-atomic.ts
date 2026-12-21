@@ -7,7 +7,6 @@
  * descriptors fail closed), and the traced `unsafeSql(...)` escape hatch.
  */
 
-import type { PgDriver, PgLeasedConnection } from "@pgcanon/core";
 import {
   type AnyScope,
   assertValidCodec,
@@ -17,6 +16,9 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgCodec,
+  type PgDriver,
+  type PgLeasedConnection,
+  safeReleaseConnection,
   validateStandardSchema,
 } from "@pgcanon/core";
 import {
@@ -639,7 +641,7 @@ export async function atomic(
       }
       throw error;
     } finally {
-      conn?.release(destroyOnRelease);
+      safeReleaseConnection(conn, destroyOnRelease);
     }
   }
 
@@ -790,6 +792,6 @@ export async function unsafeSql<TValue>(
     }
     throw error;
   } finally {
-    conn.release(destroyOnRelease);
+    safeReleaseConnection(conn, destroyOnRelease);
   }
 }

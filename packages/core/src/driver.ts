@@ -665,7 +665,25 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           const sessionGucPoisoned =
             reportedStandardConformingStrings !== undefined &&
             reportedStandardConformingStrings !== "on";
-          client.release(destroy || asyncFatalError !== undefined || sessionGucPoisoned);
+          const shouldDestroy = destroy || asyncFatalError !== undefined || sessionGucPoisoned;
+          try {
+            client.release(shouldDestroy);
+          } catch (releaseErr) {
+            if (shouldDestroy) {
+              // If an application pool `'release'` listener threw before pg-pool could
+              // remove/destroy a poisoned client, abort the raw socket directly so the
+              // tainted session cannot linger.
+              const raw = client as unknown as {
+                readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
+              };
+              try {
+                raw.connection?.stream?.destroy?.();
+              } catch {
+                // Best-effort abort.
+              }
+            }
+            throw releaseErr;
+          }
         },
       };
     },
@@ -726,6 +744,30 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   pool.on("error", () => {});
 
   return wrapPgPool(pool, true);
+}
+
+/**
+ * Non-throwing connection release boundary shared by transaction, queue, catalog,
+ * migration, and test executors so a throwing pool/driver `release()` hook (such
+ * as a synchronous `pg.Pool` `'release'` listener error) can never overwrite an
+ * already-established transaction outcome (`applied`, `replayed`, `CommitUnknown`,
+ * or primary error).
+ */
+export function safeReleaseConnection(
+  conn: PgLeasedConnection | undefined,
+  destroy: boolean,
+  onReleaseError?: (error: unknown) => void,
+): void {
+  if (conn === undefined) return;
+  try {
+    conn.release(destroy);
+  } catch (releaseError) {
+    try {
+      onReleaseError?.(releaseError);
+    } catch {
+      // Never allow cleanup diagnostic callbacks to mask an established outcome.
+    }
+  }
 }
 
 export interface SqlMigrationExecutionStep {
@@ -789,6 +831,6 @@ export async function executeSqlMigrationStep(
     await conn.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    conn.release(destroy);
+    safeReleaseConnection(conn, destroy);
   }
 }

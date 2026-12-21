@@ -12,6 +12,7 @@ import {
   type OverlayTableSpec,
   PgCanonInvariantError,
   type PolicyCommand,
+  QUEUE_INTEGER_PG_TYPES,
   resolveOverlayTableKey,
   resolveReceiptStoreSpec,
   type SemanticOverlay,
@@ -62,7 +63,6 @@ const DML_COMMANDS: readonly Exclude<PolicyCommand, "ALL">[] = [
   "DELETE",
 ];
 const WRITE_DML_COMMANDS: readonly Exclude<PolicyCommand, "ALL">[] = ["INSERT", "UPDATE", "DELETE"];
-const INTEGER_PG_TYPES = new Set(["bigint", "integer", "smallint", "int8", "int4", "int2"]);
 
 /**
  * Data-driven scope -> role -> required `pg_depend` proof function matrix shared
@@ -1326,7 +1326,10 @@ export function verifyOverlay(
           remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} SET NOT NULL;`,
         });
       }
-      if (opts?.requireInteger === true && !INTEGER_PG_TYPES.has(colInfo.pgType.toLowerCase())) {
+      if (
+        opts?.requireInteger === true &&
+        !QUEUE_INTEGER_PG_TYPES.has(colInfo.pgType.toLowerCase())
+      ) {
         diagnostics.push({
           severity: "error",
           category: "integrity",
@@ -1412,8 +1415,14 @@ export function verifyOverlay(
           }
         }
       }
-      if (tblSpec.lifecycle.leaseEpochColumn !== undefined) {
-        checkOverlayColumnExists(tblSpec.lifecycle.leaseEpochColumn, "queue.leaseEpochColumn", {
+      if (resolvedQueueRoles.leaseEpochColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.leaseEpochColumn, "queue.leaseEpochColumn", {
+          requireNotNull: true,
+          requireInteger: true,
+        });
+      }
+      if (resolvedQueueRoles.attemptsColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.attemptsColumn, "queue.attemptsColumn", {
           requireNotNull: true,
           requireInteger: true,
         });

@@ -37,6 +37,7 @@ import {
   resolveReceiptStoreSpec,
   type ScopeKind,
   type ScopeRuntimeContext,
+  safeReleaseConnection,
   type TransitionFailure,
   type TransitionIsolation,
   toPrivilegeMisconfigError,
@@ -148,6 +149,8 @@ export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   readonly receipts?: ReceiptStoreSpec | undefined;
   /** Optional SQL trace observer (sensitive tokens redacted). */
   readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
+  /** Optional diagnostic callback invoked if pooled connection release throws after an outcome is established. */
+  readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
 export interface ScopedTxContext<TGuard extends string = string> {
@@ -1170,8 +1173,10 @@ export async function withScope<
       }
 
       if (isPreview) {
+        let previewValue = value;
         if (options.output !== undefined) {
-          options.output.toWire(value);
+          const wireValue = options.output.toWire(value);
+          previewValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
         }
         const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
         traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
@@ -1183,16 +1188,23 @@ export async function withScope<
         );
         return {
           status: "previewed",
-          value,
+          value: previewValue,
           metrics: { envelopeRoundTrips, bodyRoundTrips },
         };
       }
 
+      let appliedValue = value;
       if (receiptDesc !== undefined && fingerprint !== undefined && options.output !== undefined) {
         const wireValue = options.output.toWire(value);
+        // Validate JSON wire round-trip BEFORE committing and return the exact same
+        // canonical decoded value on initial execution as on receipt replay.
+        appliedValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
         insertingReceipt = true;
         await insertCommandReceipt(trackedConn, receiptDesc, fingerprint, wireValue, onBody);
         insertingReceipt = false;
+      } else if (options.output !== undefined) {
+        const wireValue = options.output.toWire(value);
+        appliedValue = options.output.fromWire(JSON.parse(JSON.stringify(wireValue)));
       }
 
       traceEnvelope(`${options.operation}.commit`, "COMMIT", []);
@@ -1205,7 +1217,7 @@ export async function withScope<
 
       return {
         status: "applied",
-        value,
+        value: appliedValue,
         replayed: false,
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };
@@ -1417,7 +1429,7 @@ export async function withScope<
 
       throw error;
     } finally {
-      rawConn?.release(lease.shouldDestroy());
+      safeReleaseConnection(rawConn, lease.shouldDestroy(), options.onReleaseError);
     }
   }
 

@@ -8,12 +8,13 @@
  * structured index / sequential-scan / buffer metrics.
  */
 
-import type { PgDriver } from "@pgcanon/core";
 import {
   type AnyScope,
   assertValidScope,
   isConnectionLossError,
   PgCanonInvariantError,
+  type PgDriver,
+  safeReleaseConnection,
   validateStandardSchema,
 } from "@pgcanon/core";
 import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "@pgcanon/tx";
@@ -211,6 +212,6 @@ export async function explain<TParams, TOutput, TWire, TCard extends ProjectionC
     }
     throw error;
   } finally {
-    conn.release(destroy);
+    safeReleaseConnection(conn, destroy);
   }
 }

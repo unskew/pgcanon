@@ -14,6 +14,7 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type RoleName,
+  safeReleaseConnection,
 } from "@pgcanon/core";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
 import {
@@ -187,10 +188,12 @@ export async function runIntrospectionOnConn(
   const databaseSettings = parseRoleSettings(dbSettingsRes.rows[0]?.db_settings ?? null);
 
   const dbTempPrivRes = await conn.query<{
+    readonly current_db: string;
     readonly public_temp: string;
     readonly temp_roles: string | null;
   }>(
-    `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
+    `SELECT pg_catalog.current_database() AS current_db,
+            pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
@@ -198,6 +201,7 @@ export async function runIntrospectionOnConn(
             ) AS temp_roles`,
     [existingRuntime],
   );
+  const currentDatabase = dbTempPrivRes.rows[0]?.current_db;
   const tempRoleSet = new Set(parsePgTextArray(dbTempPrivRes.rows[0]?.temp_roles ?? null));
   const tempByRole: Record<string, boolean> = {};
   for (const role of existingRuntime) {
@@ -470,18 +474,25 @@ export async function runIntrospectionOnConn(
   }
 
   return {
+    ...(currentDatabase !== undefined ? { currentDatabase } : {}),
     ...objects,
     runtimeRoles: existingRuntime,
-    roles: rolesRes.rows.map((r) => ({
-      name: r.rolname,
-      login: parsePgBool(r.rolcanlogin),
-      bypassRls: parsePgBool(r.rolbypassrls),
-      superuser: parsePgBool(r.rolsuper),
-      createRole: parsePgBool(r.rolcreaterole),
-      createDb: parsePgBool(r.rolcreatedb),
-      replication: parsePgBool(r.rolreplication),
-      settings: { ...parseRoleSettings(r.role_settings), ...parseRoleSettings(r.db_settings) },
-    })),
+    roles: rolesRes.rows.map((r) => {
+      const globalSettings = parseRoleSettings(r.role_settings);
+      const roleDbSettings = parseRoleSettings(r.db_settings);
+      return {
+        name: r.rolname,
+        login: parsePgBool(r.rolcanlogin),
+        bypassRls: parsePgBool(r.rolbypassrls),
+        superuser: parsePgBool(r.rolsuper),
+        createRole: parsePgBool(r.rolcreaterole),
+        createDb: parsePgBool(r.rolcreatedb),
+        replication: parsePgBool(r.rolreplication),
+        settings: { ...globalSettings, ...roleDbSettings },
+        globalSettings,
+        databaseSettings: roleDbSettings,
+      };
+    }),
     runtimeMemberships,
     trackedMemberships,
     databaseSettings,
@@ -576,7 +587,7 @@ export async function withCatalogSession<T>(
       await conn.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
-      conn.release(destroy);
+      safeReleaseConnection(conn, destroy);
     }
   }
 

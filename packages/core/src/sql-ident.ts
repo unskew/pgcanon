@@ -79,8 +79,14 @@ const SAFE_PG_TYPE_RE =
 const MULTI_WORD_PG_TYPE_RE =
   /^(double precision|(character varying|bit varying)(\s*\(\s*\d+\s*\))?|(timestamp|time)(\s*\(\s*\d+\s*\))?\s+with(out)? time zone)(\[\])*$/i;
 
-/** Validates a PostgreSQL type name used in `$n::<type>` casts (e.g. `uuid`, `numeric(12,2)`, `text[]`). */
+/** Validates a PostgreSQL type name used in `$n::<type>` casts and `PgCodec.pgType` (e.g. `uuid`, `numeric(12,2)`, `timestamp(3) with time zone`, `text[]`). */
 export function assertPgTypeName(pgType: string, label: string): string {
+  if (typeof pgType !== "string") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PG_TYPE",
+      `Invalid PostgreSQL type name for ${label}: ${JSON.stringify(pgType)}`,
+    );
+  }
   if (SAFE_PG_TYPE_RE.test(pgType)) {
     const baseName = pgType.split(/[([\s]/, 1)[0] ?? "";
     for (const part of baseName.split(".")) {

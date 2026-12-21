@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   BOOTSTRAP_SECRET_TABLES,
@@ -119,27 +119,74 @@ export async function loadSqlMigrationsFromDir(
   dirPath: string,
 ): Promise<readonly ReferenceMigrationStep[]> {
   const entries = await readdir(dirPath, { withFileTypes: true });
+  const sqlFiles: string[] = [];
 
-  // Detect Prisma-style nested `<migration>/migration.sql` directories before filtering.
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const subEntries = await readdir(resolve(dirPath, entry.name)).catch((): string[] => []);
-    if (subEntries.includes("migration.sql")) {
+    const fullPath = resolve(dirPath, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      let targetStat: Awaited<ReturnType<typeof stat>>;
+      try {
+        targetStat = await stat(fullPath);
+      } catch (cause) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+          `Migration directory ${dirPath} contains broken or unreadable symlink "${entry.name}"`,
+          {
+            cause,
+            remediation:
+              "Fix or remove the broken symlink, or run your migration tool against a fresh PG 18 database and pass --ref-url.",
+          },
+        );
+      }
+      isDir = targetStat.isDirectory();
+      isFile = targetStat.isFile();
+      if (!isDir && !isFile && entry.name.endsWith(".sql")) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+          `Migration entry "${entry.name}" in ${dirPath} is not a regular file`,
+        );
+      }
+    } else if (!isDir && !isFile && entry.name.endsWith(".sql")) {
       throw new PgCanonInvariantError(
         "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
-        `Detected nested migration directory "${entry.name}/migration.sql" in ${dirPath}. Flat SQL loading does not replay nested tool layouts.`,
-        {
-          remediation:
-            "Run your migration tool (e.g. Prisma) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
-        },
+        `Migration entry "${entry.name}" in ${dirPath} is not a regular file`,
       );
+    }
+
+    // Detect Prisma-style nested `<migration>/migration.sql` directories (fail closed if unreadable).
+    if (isDir) {
+      let subEntries: string[];
+      try {
+        subEntries = await readdir(fullPath);
+      } catch (cause) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MIGRATION_DIR_UNREADABLE",
+          `Failed to inspect migration subdirectory "${entry.name}" in ${dirPath}`,
+          {
+            cause,
+            remediation:
+              "Ensure directory permissions allow inspection, or run your migration tool against a fresh PG 18 database and pass --ref-url.",
+          },
+        );
+      }
+      if (subEntries.includes("migration.sql")) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNSUPPORTED_MIGRATION_LAYOUT",
+          `Detected nested migration directory "${entry.name}/migration.sql" in ${dirPath}. Flat SQL loading does not replay nested tool layouts.`,
+          {
+            remediation:
+              "Run your migration tool (e.g. Prisma) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+          },
+        );
+      }
+    } else if (isFile && entry.name.endsWith(".sql")) {
+      sqlFiles.push(entry.name);
     }
   }
 
-  const sqlFiles = entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
-    .map((entry) => entry.name)
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  sqlFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   if (sqlFiles.length === 0) {
     throw new PgCanonInvariantError(

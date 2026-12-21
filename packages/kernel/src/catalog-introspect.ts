@@ -14,7 +14,12 @@
  * so `verifySchema` never trusts a self-snapshot of the database under test.
  */
 
-import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
+import {
+  type PgConnection,
+  type PgDriver,
+  type PgLeasedConnection,
+  safeReleaseConnection,
+} from "@pgcanon/core";
 import {
   CATALOG_SESSION_PIN_SQL,
   type CatalogColumnInfo,
@@ -138,7 +143,7 @@ async function withCatalogSession<T>(
       await conn.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
-      conn.release(destroy);
+      safeReleaseConnection(conn, destroy);
     }
   }
 

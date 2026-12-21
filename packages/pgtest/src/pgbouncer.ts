@@ -10,7 +10,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
+import {
+  createPgDriver,
+  PgCanonInvariantError,
+  type PgLeasedConnection,
+  rewritePgConnectionString,
+  safeReleaseConnection,
+} from "@pgcanon/core";
 
 export interface PgBouncerUserEntry {
   readonly username: string;
@@ -212,10 +218,15 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
     });
 
     const urlFor = (role: string, password: string): string =>
-      `postgres://${encodeURIComponent(role)}:${encodeURIComponent(password)}@127.0.0.1:${port}/${encodeURIComponent(options.database)}`;
+      rewritePgConnectionString(`postgres://127.0.0.1:${port}/postgres`, {
+        user: role,
+        password,
+        database: options.database,
+      });
 
-    // Poll until PgBouncer accepts a real SQL query through transaction pooling.
-    const probeUrl = urlFor(firstUser.username, firstUser.password);
+    // Poll until PgBouncer accepts a real SQL query through transaction pooling,
+    // bounding connection establishment, query execution, and cleanup strictly
+    // within a single 5-second absolute deadline.
     const deadline = Date.now() + 5_000;
     let ready = false;
     let lastError: unknown;
@@ -230,19 +241,36 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) break;
-      const attemptTimeoutMs = Math.max(50, Math.min(500, remainingMs));
+      const attemptTimeoutMs = Math.min(500, remainingMs);
       const probeDriver = createPgDriver({
-        connectionString: probeUrl,
+        host: "127.0.0.1",
+        port,
+        user: firstUser.username,
+        password: firstUser.password,
+        database: options.database,
         max: 1,
         connectionTimeoutMillis: attemptTimeoutMs,
         query_timeout: attemptTimeoutMs,
       });
+      let probeConn: PgLeasedConnection | undefined;
+      let timedOut = false;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const probePromise = probeDriver.query("SELECT 1");
+        const probePromise = (async () => {
+          const conn = await probeDriver.connect();
+          if (timedOut) {
+            safeReleaseConnection(conn, true);
+            return;
+          }
+          probeConn = conn;
+          await conn.query("SELECT 1");
+        })();
         probePromise.catch(() => {});
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
           deadlineTimer = setTimeout(() => {
+            timedOut = true;
+            safeReleaseConnection(probeConn, true);
+            probeConn = undefined;
             reject(
               new Error(`PgBouncer readiness probe exceeded remaining ${remainingMs}ms deadline`),
             );
@@ -254,6 +282,9 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
         break;
       } catch (err) {
         lastError = err;
+        timedOut = true;
+        safeReleaseConnection(probeConn, true);
+        probeConn = undefined;
         throwIfSpawnFailed();
         const sleepMs = Math.min(40, Math.max(0, deadline - Date.now()));
         if (sleepMs > 0) {
@@ -263,7 +294,22 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
         if (deadlineTimer !== undefined) {
           clearTimeout(deadlineTimer);
         }
-        await probeDriver.close().catch(() => {});
+        safeReleaseConnection(probeConn, true);
+        probeConn = undefined;
+        const closeBudgetMs = Math.max(0, deadline - Date.now());
+        if (closeBudgetMs > 0) {
+          let closeTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            probeDriver.close().catch(() => {}),
+            new Promise<void>((r) => {
+              closeTimer = setTimeout(r, closeBudgetMs);
+              closeTimer.unref?.();
+            }),
+          ]);
+          if (closeTimer !== undefined) clearTimeout(closeTimer);
+        } else {
+          void probeDriver.close().catch(() => {});
+        }
       }
     }
 

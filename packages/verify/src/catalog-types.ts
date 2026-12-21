@@ -61,6 +61,8 @@ export interface CatalogPartitionInfo {
   readonly partitionStrategy?: "r" | "l" | "h" | null | undefined;
   /** True when `pg_partitioned_table.partexprs IS NOT NULL` (sub-partition key contains expressions). */
   readonly hasPartitionExpressions?: boolean | undefined;
+  /** True when `pg_inherits.inhdetachpending` is true (unfinished `DETACH PARTITION CONCURRENTLY`). */
+  readonly detachPending?: boolean | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
 }
@@ -70,6 +72,26 @@ export interface CatalogForeignChildInfo {
   readonly name: string;
   readonly parentSchema: string;
   readonly parentName: string;
+}
+
+export interface CatalogExtensionInfo {
+  readonly name: string;
+  readonly version: string;
+  readonly schema: string;
+  readonly owner: string;
+  /** Sorted canonical `type:identity` member strings from `pg_identify_object` for `deptype = 'e'`. */
+  readonly members: readonly string[];
+}
+
+export interface CatalogIdentitySequenceInfo {
+  readonly dataType: string;
+  readonly start: string;
+  readonly increment: string;
+  readonly minValue: string;
+  readonly maxValue: string;
+  readonly cache: string;
+  readonly cycle: boolean;
+  readonly persistence: "p" | "u";
 }
 
 export interface CatalogEnumInfo {
@@ -125,6 +147,8 @@ export interface CatalogColumnInfo {
   readonly defaultExpr?: string | null | undefined;
   readonly generatedKind?: "" | "s" | "v" | undefined;
   readonly identity?: "" | "a" | "d" | undefined;
+  /** Declarative options of the owned identity sequence (`pg_sequence`, excluding mutable `last_value`). */
+  readonly identitySequence?: CatalogIdentitySequenceInfo | null | undefined;
   readonly collation?: string | null | undefined;
 }
 
@@ -207,6 +231,22 @@ export interface CatalogTriggerInfo {
   readonly parentTriggerName?: string | null | undefined;
 }
 
+/** Internal PostgreSQL constraint trigger execution state (OID-free, keyed by constraint & relation). */
+export interface CatalogConstraintTriggerInfo {
+  readonly schema: string;
+  readonly table: string;
+  readonly constraintSchema: string;
+  readonly constraintTable: string;
+  readonly constraintName: string;
+  readonly enabled: string;
+  readonly timing: "BEFORE" | "AFTER" | "INSTEAD OF";
+  readonly level: "ROW" | "STATEMENT";
+  readonly events: readonly TriggerEvent[];
+  readonly deferrable: boolean;
+  readonly initDeferred: boolean;
+  readonly functionName: string;
+}
+
 export interface CatalogRuleInfo {
   readonly schema: string;
   readonly table: string;
@@ -225,7 +265,12 @@ export interface CatalogRoleInfo {
   readonly createRole: boolean;
   readonly createDb: boolean;
   readonly replication: boolean;
+  /** Effective merged role settings (per-database overrides take precedence over global settings). */
   readonly settings: Readonly<Record<string, string>>;
+  /** Cluster-global `ALTER ROLE ... SET` entries (`pg_db_role_setting.setdatabase = 0`). */
+  readonly globalSettings?: Readonly<Record<string, string>> | undefined;
+  /** Current-database `ALTER ROLE ... IN DATABASE ... SET` entries (`setdatabase = current_database()`). */
+  readonly databaseSettings?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface CatalogRoleMembershipInfo {
@@ -295,6 +340,8 @@ export interface CatalogPrivilegeMatrix {
 }
 
 export interface CatalogSnapshot {
+  /** Database name returned by `pg_catalog.current_database()` during introspection. */
+  readonly currentDatabase?: string | undefined;
   /** Non-system schemas present in the database (extension/temp/toast schemas excluded). */
   readonly schemas: readonly string[];
   readonly schemaDetails?: readonly CatalogSchemaInfo[] | undefined;
@@ -311,10 +358,14 @@ export interface CatalogSnapshot {
   readonly constraints: readonly CatalogConstraintInfo[];
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
+  /** Internal constraint triggers (`pg_trigger.tgisinternal AND tgconstraint <> 0`) for FK / deferrable constraints. */
+  readonly constraintTriggers?: readonly CatalogConstraintTriggerInfo[] | undefined;
   /** Non-`_RETURN` rewrite rules on tables/partitions (`pg_catalog.pg_rewrite`). */
   readonly rules?: readonly CatalogRuleInfo[] | undefined;
   /** User-defined PostgreSQL enum types (`pg_type.typtype = 'e'`) and their ordered labels. */
   readonly enums?: readonly CatalogEnumInfo[] | undefined;
+  /** Installed extensions (`pg_extension`) and their `deptype='e'` member inventories. */
+  readonly extensions?: readonly CatalogExtensionInfo[] | undefined;
   readonly roles: readonly CatalogRoleInfo[];
   readonly runtimeMemberships: readonly CatalogRoleMembershipInfo[];
   readonly trackedMemberships?: readonly CatalogRoleMembershipInfo[] | undefined;

@@ -19,6 +19,16 @@ export const BOOTSTRAP_SECRET_TABLES: ReadonlySet<string> = new Set([
 export const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
 export const DEFAULT_RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";
 
+/** PostgreSQL integer types accepted for queue counters (`attempts`, `lease_epoch`, coalescing `revColumn`). */
+export const QUEUE_INTEGER_PG_TYPES: ReadonlySet<string> = new Set([
+  "smallint",
+  "integer",
+  "bigint",
+  "int2",
+  "int4",
+  "int8",
+]);
+
 export interface ResolvedReceiptStore {
   readonly table: string;
   readonly uniqueConstraint: string;

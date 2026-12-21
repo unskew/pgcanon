@@ -35,6 +35,7 @@ export {
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
   normalizeQueueMode,
+  QUEUE_INTEGER_PG_TYPES,
   resolveOverlayTableKey,
   resolveReceiptStoreSpec,
   validateOverlayLockOrder,
@@ -59,6 +60,7 @@ export {
   createPgDriver,
   executeSqlMigrationStep,
   fromPgPool,
+  safeReleaseConnection,
 } from "./driver.js";
 export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
