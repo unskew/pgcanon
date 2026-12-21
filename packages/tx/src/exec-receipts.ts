@@ -190,17 +190,23 @@ export function serializeReceiptOutcome(wireOutcome: unknown): string {
   return json;
 }
 
-export async function insertCommandReceipt(
+export interface InsertedCommandReceipt {
+  readonly id: string;
+  /** PostgreSQL's own canonical `outcome_json::text` (JSONB key order) for initial/replay parity. */
+  readonly outcomeJson: string;
+}
+
+export async function insertCommandReceiptWithCanonicalJson(
   conn: PgConnection,
   desc: KernelReceiptDescriptor,
   fingerprint: string,
   wireOutcome: unknown,
   onBodyQuery: () => void,
   preSerializedJson?: string,
-): Promise<string> {
+): Promise<InsertedCommandReceipt> {
   const outcomeJson = preSerializedJson ?? serializeReceiptOutcome(wireOutcome);
   onBodyQuery();
-  const res = await conn.query<{ readonly id: string }>(
+  const res = await conn.query<{ readonly id: string; readonly outcome_json: string }>(
     `/* pgcanon:op=receipt.insert */
      INSERT INTO ${receiptTableSql(desc)} (
        tenant_id,
@@ -224,7 +230,7 @@ export async function insertCommandReceipt(
        $8::int,
        $9::jsonb
      )
-     RETURNING id::text AS id`,
+     RETURNING id::text AS id, outcome_json::text AS outcome_json`,
     [
       desc.tenantId,
       desc.scopeKind,
@@ -237,12 +243,34 @@ export async function insertCommandReceipt(
       outcomeJson,
     ],
   );
-  const id = res.rows[0]?.id;
-  if (id === undefined) {
+  const row = res.rows[0];
+  if (row?.id === undefined) {
     throw new PgCanonInvariantError(
       "PGCANON_RECEIPT_INSERT_FAILED",
       "INSERT into command_receipts returned zero rows",
     );
   }
-  return id;
+  return {
+    id: row.id,
+    outcomeJson: typeof row.outcome_json === "string" ? row.outcome_json : outcomeJson,
+  };
+}
+
+export async function insertCommandReceipt(
+  conn: PgConnection,
+  desc: KernelReceiptDescriptor,
+  fingerprint: string,
+  wireOutcome: unknown,
+  onBodyQuery: () => void,
+  preSerializedJson?: string,
+): Promise<string> {
+  const inserted = await insertCommandReceiptWithCanonicalJson(
+    conn,
+    desc,
+    fingerprint,
+    wireOutcome,
+    onBodyQuery,
+    preSerializedJson,
+  );
+  return inserted.id;
 }

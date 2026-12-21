@@ -28,7 +28,7 @@ import {
   applyLocalApplicationName,
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
-  insertCommandReceipt,
+  insertCommandReceiptWithCanonicalJson,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
@@ -569,8 +569,8 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       if (receiptDesc !== undefined && fingerprint !== undefined) {
         const wireOutcome = transition.output.toWire(bodyOutcome.value as never);
         const serializedOutcome = serializeReceiptOutcome(wireOutcome);
-        appliedValue = transition.output.fromWire(JSON.parse(serializedOutcome)) as TValue;
-        receiptId = await insertCommandReceipt(
+        transition.output.fromWire(JSON.parse(serializedOutcome));
+        const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
           conn,
           receiptDesc,
           fingerprint,
@@ -578,6 +578,10 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           onBody,
           serializedOutcome,
         );
+        receiptId = insertedReceipt.id;
+        appliedValue = transition.output.fromWire(
+          JSON.parse(insertedReceipt.outcomeJson),
+        ) as TValue;
       }
 
       await options?.testHooks?.beforeCommit?.(hookCtx);

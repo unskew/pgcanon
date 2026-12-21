@@ -202,6 +202,7 @@ export async function introspectSchemaObjects(
     readonly relkind: string;
     readonly partition_key: string | null;
     readonly persistence: string;
+    readonly replica_identity: string;
     readonly inherits: string | null;
     readonly non_owner_grantees: string | null;
   }>(
@@ -216,6 +217,7 @@ export async function introspectSchemaObjects(
             c.relkind::text AS relkind,
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
             c.relpersistence::text AS persistence,
+            c.relreplident::text AS replica_identity,
             (
               SELECT pg_catalog.array_agg(
                 pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname)
@@ -261,6 +263,7 @@ export async function introspectSchemaObjects(
     readonly has_partition_expressions: string;
     readonly detach_pending: string;
     readonly persistence: string;
+    readonly replica_identity: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -287,7 +290,8 @@ export async function introspectSchemaObjects(
             pt.partstrat::text AS partition_strategy,
             (pt.partexprs IS NOT NULL)::text AS has_partition_expressions,
             i.inhdetachpending::text AS detach_pending,
-            c.relpersistence::text AS persistence
+            c.relpersistence::text AS persistence,
+            c.relreplident::text AS replica_identity
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -652,7 +656,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, con.conname`,
   );
 
-  // 7. Indexes (indisvalid AND indisready, key columns, access method, predicate, expressions, inheritance)
+  // 7. Indexes (indisvalid, indisready, indisreplident, key & INCLUDE columns, access method, predicate, expressions, inheritance)
   const indexesRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -660,8 +664,10 @@ export async function introspectSchemaObjects(
     readonly indisvalid: string;
     readonly indisready: string;
     readonly indisunique: string;
+    readonly indisreplident: string;
     readonly amname: string;
     readonly key_cols: string | null;
+    readonly include_cols: string | null;
     readonly predicate: string | null;
     readonly indexdef: string;
     readonly backs_constraint: string;
@@ -674,6 +680,7 @@ export async function introspectSchemaObjects(
             i.indisvalid::text AS indisvalid,
             i.indisready::text AS indisready,
             i.indisunique::text AS indisunique,
+            i.indisreplident::text AS indisreplident,
             am.amname,
             (
               SELECT pg_catalog.array_agg(COALESCE(a.attname, '') ORDER BY k.ord)::text
@@ -682,6 +689,13 @@ export async function introspectSchemaObjects(
                   ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
                WHERE k.ord <= i.indnkeyatts
             ) AS key_cols,
+            (
+              SELECT pg_catalog.array_agg(COALESCE(a.attname, '') ORDER BY k.ord)::text
+                FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                LEFT JOIN pg_catalog.pg_attribute a
+                  ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+               WHERE k.ord > i.indnkeyatts
+            ) AS include_cols,
             pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
             pg_catalog.pg_get_indexdef(i.indexrelid) AS indexdef,
             EXISTS (
@@ -922,6 +936,10 @@ export async function introspectSchemaObjects(
     if (raw === "r" || raw === "l" || raw === "h") return raw;
     return null;
   };
+  const mapReplicaIdentity = (raw: string | null): "d" | "n" | "f" | "i" => {
+    if (raw === "n" || raw === "f" || raw === "i") return raw;
+    return "d";
+  };
 
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
@@ -944,6 +962,7 @@ export async function introspectSchemaObjects(
       isPartitioned: t.relkind === "p",
       partitionKey: t.partition_key,
       persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
+      replicaIdentity: mapReplicaIdentity(t.replica_identity),
       inherits: parsePgTextArray(t.inherits),
       nonOwnerGrantees: parsePgTextArray(t.non_owner_grantees),
     })),
@@ -966,6 +985,7 @@ export async function introspectSchemaObjects(
       hasPartitionExpressions: parsePgBool(p.has_partition_expressions),
       detachPending: parsePgBool(p.detach_pending),
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
+      replicaIdentity: mapReplicaIdentity(p.replica_identity),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1070,11 +1090,13 @@ export async function introspectSchemaObjects(
       unique: parsePgBool(i.indisunique),
       method: i.amname,
       columns: parsePgTextArray(i.key_cols),
+      includeColumns: parsePgTextArray(i.include_cols),
       predicate: i.predicate,
       definition: i.indexdef,
       backsConstraint: parsePgBool(i.backs_constraint),
       hasExpressions: parsePgBool(i.has_expressions),
       isPartitionInherited: parsePgBool(i.is_partition_inherited),
+      isReplicaIdentity: parsePgBool(i.indisreplident),
     })),
     triggers: triggersRes.rows.map((t) => {
       const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));

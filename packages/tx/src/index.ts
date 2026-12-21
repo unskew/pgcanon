@@ -126,10 +126,15 @@ export {
   defineQueue,
   queueFromOverlay,
 } from "./exec-queues.js";
-export type { KernelReceiptDescriptor, KernelReceiptLookup } from "./exec-receipts.js";
+export type {
+  InsertedCommandReceipt,
+  KernelReceiptDescriptor,
+  KernelReceiptLookup,
+} from "./exec-receipts.js";
 export {
   computeCommandFingerprint,
   insertCommandReceipt,
+  insertCommandReceiptWithCanonicalJson,
   lockAndLookupReceipt,
   mintUuidV7,
   receiptAdvisoryKey,

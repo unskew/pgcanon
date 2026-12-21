@@ -89,19 +89,40 @@ export interface WaitBlockedOptions {
 
 const OBSERVER_TIMEOUT = Symbol("pgcanon.observerTimeout");
 
-async function queryWithRemainingTimeout<T>(
-  queryPromise: Promise<T>,
+async function raceWithTimeoutAndSettlement<T, TEarly>(
+  operationPromise: Promise<T>,
+  settledPromise: Promise<TEarly>,
   remainingMs: number,
-): Promise<T | typeof OBSERVER_TIMEOUT> {
-  // Suppress unhandled rejection if the underlying query fails after timeout wins the race.
-  queryPromise.catch(() => {});
+): Promise<T | TEarly | typeof OBSERVER_TIMEOUT> {
+  // Suppress unhandled rejection if the underlying operation fails after timeout or early settlement wins.
+  operationPromise.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      queryPromise,
+      settledPromise,
+      operationPromise,
       new Promise<typeof OBSERVER_TIMEOUT>((resolve) => {
         timer = setTimeout(() => resolve(OBSERVER_TIMEOUT), Math.max(1, remainingMs));
       }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function sleepOrEarlySettle<TEarly>(
+  sleepMs: number,
+  settledPromise: Promise<TEarly>,
+): Promise<TEarly | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), sleepMs);
+      }),
+      settledPromise,
     ]);
   } finally {
     if (timer !== undefined) {
@@ -175,6 +196,10 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
     );
   };
 
+  // Yield one microtask so an already-settled `racingPromise` fails immediately
+  // without issuing an observer query or arming any timer.
+  await Promise.resolve();
+
   while (Date.now() < deadline) {
     if (settledEarly) {
       throwDidNotBlock();
@@ -187,13 +212,8 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
       "SELECT pg_blocking_pids($1::int)::text AS blockers",
       [options.blockedPid],
     );
-    // Prevent unhandled rejection if settledPromise/timeout wins before queryPromise rejects.
-    queryPromise.catch(() => {});
 
-    const res = await Promise.race([
-      queryWithRemainingTimeout(queryPromise, remainingMs),
-      settledPromise,
-    ]);
+    const res = await raceWithTimeoutAndSettlement(queryPromise, settledPromise, remainingMs);
     if (res === EARLY_SETTLED) {
       return throwDidNotBlock();
     }
@@ -213,10 +233,7 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
 
     const sleepMs = Math.min(10, Math.max(0, deadline - Date.now()));
     if (sleepMs > 0) {
-      const slept = await Promise.race([
-        new Promise<void>((resolve) => setTimeout(resolve, sleepMs)),
-        settledPromise,
-      ]);
+      const slept = await sleepOrEarlySettle(sleepMs, settledPromise);
       if (slept === EARLY_SETTLED || settledEarly) {
         throwDidNotBlock();
       }

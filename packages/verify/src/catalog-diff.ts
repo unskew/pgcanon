@@ -277,6 +277,32 @@ function compareSchemas(
   }
 }
 
+function formatReplicaIdentitySql(mode: "d" | "n" | "f" | "i"): string {
+  switch (mode) {
+    case "n":
+      return "NOTHING";
+    case "f":
+      return "FULL";
+    case "i":
+      return "USING INDEX <index_name>";
+    default:
+      return "DEFAULT";
+  }
+}
+
+function formatReplicaIdentityLabel(mode: "d" | "n" | "f" | "i"): string {
+  switch (mode) {
+    case "n":
+      return "NOTHING";
+    case "f":
+      return "FULL";
+    case "i":
+      return "INDEX";
+    default:
+      return "DEFAULT";
+  }
+}
+
 function compareTables(
   liveSnap: CatalogSnapshot,
   refSnap: CatalogSnapshot,
@@ -424,6 +450,20 @@ function compareTables(
         object: `table:${displayKey}`,
         message: `Table ${displayKey} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
         remediationSql: `ALTER TABLE ${qt} SET ${targetVerb};`,
+      });
+    }
+    if (
+      live.replicaIdentity !== undefined &&
+      ref.replicaIdentity !== undefined &&
+      live.replicaIdentity !== ref.replicaIdentity
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "REPLICA_IDENTITY_DRIFT",
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} REPLICA IDENTITY drifted (live=${formatReplicaIdentityLabel(live.replicaIdentity)}, reference=${formatReplicaIdentityLabel(ref.replicaIdentity)})`,
+        remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(ref.replicaIdentity)};`,
       });
     }
     if (live.isPartitioned !== ref.isPartitioned) {
@@ -626,6 +666,20 @@ function comparePartitions(
       });
     }
     if (
+      live.replicaIdentity !== undefined &&
+      ref.replicaIdentity !== undefined &&
+      live.replicaIdentity !== ref.replicaIdentity
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} REPLICA IDENTITY drifted (live=${formatReplicaIdentityLabel(live.replicaIdentity)}, reference=${formatReplicaIdentityLabel(ref.replicaIdentity)})`,
+        remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(ref.replicaIdentity)};`,
+      });
+    }
+    if (
       live.isPartitioned !== undefined &&
       ref.isPartitioned !== undefined &&
       live.isPartitioned !== ref.isPartitioned
@@ -822,7 +876,8 @@ function normalizePgTypeForDefaultCheck(rawType: string): string {
     .replace(/^pg_catalog\./, "")
     .replace(/\s*\(\s*/g, "(")
     .replace(/\s*,\s*/g, ",")
-    .replace(/\s*\)\s*/g, ")")
+    .replace(/\s*\)/g, ")")
+    .replace(/\)\s*\[/g, ")[")
     .replace(/\s*\[\s*\]/g, "[]");
   if (collapsed === "int2") return "smallint";
   if (collapsed === "int4" || collapsed === "int") return "integer";
@@ -831,7 +886,11 @@ function normalizePgTypeForDefaultCheck(rawType: string): string {
   if (collapsed === "float8") return "double precision";
   if (collapsed === "bool") return "boolean";
   if (collapsed === "timestamptz") return "timestamp with time zone";
+  const tzPrec = /^timestamptz\((\d+)\)$/.exec(collapsed);
+  if (tzPrec !== null) return `timestamp(${tzPrec[1]}) with time zone`;
   if (collapsed === "timetz") return "time with time zone";
+  const ttzPrec = /^timetz\((\d+)\)$/.exec(collapsed);
+  if (ttzPrec !== null) return `time(${ttzPrec[1]}) with time zone`;
   if (collapsed === "varchar") return "character varying";
   if (collapsed.startsWith("varchar(")) return `character varying${collapsed.slice(7)}`;
   if (collapsed === "bpchar" || collapsed === "char") return "character";
@@ -1085,6 +1144,145 @@ function isProvablyNullDefaultExpr(defaultExpr: string | null | undefined): bool
   return PROVABLY_NULL_DEFAULT_RE.test(normalized);
 }
 
+function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
+  if (col.identity !== "a" && col.identity !== "d") return false;
+  const seq = col.identitySequence;
+  if (seq === undefined || seq === null) return false;
+  if (seq.persistence !== "p") return false;
+  try {
+    const start = BigInt(seq.start);
+    const inc = BigInt(seq.increment);
+    const min = BigInt(seq.minValue);
+    const max = BigInt(seq.maxValue);
+    if (inc === 0n || start < min || start > max || min > max) return false;
+    if (seq.cycle) {
+      return (max - min) / (inc > 0n ? inc : -inc) + 1n >= 1n;
+    }
+    const remaining = inc > 0n ? (max - start) / inc + 1n : (start - min) / -inc + 1n;
+    const minCapacity =
+      normalizePgTypeForDefaultCheck(seq.dataType) === "smallint" ? 32_767n : 1_000_000n;
+    return remaining >= minCapacity;
+  } catch {
+    return false;
+  }
+}
+
+const FIXED_INDEX_COLUMN_BYTES: Readonly<Record<string, number>> = {
+  boolean: 1,
+  smallint: 2,
+  integer: 4,
+  oid: 4,
+  real: 4,
+  date: 4,
+  xid: 4,
+  bigint: 8,
+  "double precision": 8,
+  xid8: 8,
+  money: 8,
+  pg_lsn: 8,
+  uuid: 16,
+  interval: 16,
+  point: 16,
+  inet: 24,
+  cidr: 24,
+  macaddr: 8,
+  macaddr8: 16,
+  line: 24,
+  circle: 24,
+  lseg: 32,
+  box: 32,
+};
+
+const MAX_PROVABLY_BOUNDED_INDEX_BYTES = 2000;
+
+function boundedColumnMaxBytes(
+  col: CatalogColumnInfo,
+  enumTypes: ReadonlySet<string>,
+): number | undefined {
+  if (col.isDomain === true) return undefined;
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  if (norm.endsWith("[]")) return undefined;
+  const fixed = FIXED_INDEX_COLUMN_BYTES[norm];
+  if (fixed !== undefined) return fixed;
+  if (/^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(norm)) return 8;
+  if (/^time(?:\(\d+\))? without time zone$/.test(norm)) return 8;
+  if (/^time(?:\(\d+\))? with time zone$/.test(norm)) return 12;
+  const numSpec = /^numeric\((\d+)(?:,(\d+))?\)$/.exec(norm);
+  if (numSpec !== null) {
+    const precision = Number.parseInt(numSpec[1] ?? "0", 10);
+    if (Number.isSafeInteger(precision) && precision > 0 && precision <= 100) {
+      return Math.ceil(precision / 2) + 8;
+    }
+    return undefined;
+  }
+  const strSpec = /^(?:character varying|character)\((\d+)\)$/.exec(norm);
+  if (strSpec !== null) {
+    const maxLen = Number.parseInt(strSpec[1] ?? "0", 10);
+    if (Number.isSafeInteger(maxLen) && maxLen > 0 && maxLen <= 255) {
+      return maxLen * 4 + 4;
+    }
+    return undefined;
+  }
+  // User-defined PostgreSQL enums are stored on disk as fixed 4-byte OIDs.
+  const rawLower = col.pgType.trim().toLowerCase().replaceAll('"', "");
+  if (enumTypes.has(rawLower) || enumTypes.has(norm)) {
+    return 4;
+  }
+  return undefined;
+}
+
+function isBoundedExtraIndex(
+  idx: CatalogIndexInfo,
+  colsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
+  enumTypes: ReadonlySet<string>,
+): { readonly safe: boolean; readonly detail?: string } {
+  if (idx.method !== "btree" && idx.method !== "hash") {
+    return {
+      safe: false,
+      detail: `access method "${idx.method}" has unverified per-entry write bounds`,
+    };
+  }
+  if (idx.includeColumns === undefined && /\bINCLUDE\s*\(/i.test(idx.definition)) {
+    return {
+      safe: false,
+      detail: "INCLUDE columns are not introspected and may contain unbounded values",
+    };
+  }
+  const relCols = colsByRel.get(tupleKey(idx.schema, idx.table));
+  if (relCols === undefined) {
+    return { safe: false, detail: "target relation columns unavailable for index-size check" };
+  }
+  const allCols = [...idx.columns, ...(idx.includeColumns ?? [])];
+  if (allCols.length === 0) {
+    return { safe: false, detail: "index declares no introspected column keys" };
+  }
+  let totalBytes = 0;
+  for (const colName of allCols) {
+    if (colName === "") {
+      return { safe: false, detail: "index contains an expression key" };
+    }
+    const col = relCols.get(colName);
+    if (col === undefined) {
+      return { safe: false, detail: `column "${colName}" metadata unavailable` };
+    }
+    const maxBytes = boundedColumnMaxBytes(col, enumTypes);
+    if (maxBytes === undefined) {
+      return {
+        safe: false,
+        detail: `indexed/INCLUDE column "${colName}" (${col.pgType}) is unbounded and can exceed PostgreSQL index tuple limits on existing writes`,
+      };
+    }
+    totalBytes += maxBytes;
+    if (totalBytes > MAX_PROVABLY_BOUNDED_INDEX_BYTES) {
+      return {
+        safe: false,
+        detail: `combined worst-case index tuple size (${totalBytes} bytes) exceeds safe B-tree bound (${MAX_PROVABLY_BOUNDED_INDEX_BYTES} bytes)`,
+      };
+    }
+  }
+  return { safe: true };
+}
+
 function isExpressionIndex(idx: CatalogIndexInfo): boolean {
   return (
     idx.hasExpressions === true || idx.columns.length === 0 || idx.columns.some((c) => c === "")
@@ -1263,6 +1461,7 @@ function compareColumns(
       // DEFAULT is an unverified expression.
       const isGenerated = col.generated || col.generatedKind === "s" || col.generatedKind === "v";
       const isIdentity = col.identity === "a" || col.identity === "d";
+      const hasSafeIdentity = isIdentity && hasSafeExtraIdentitySequence(col);
       const hasProvablyNonNullDefault =
         col.hasDefault && !isGenerated && isProvablyNonNullDefaultExpr(col.defaultExpr, col.pgType);
       const hasProvablySafeNullableDefault =
@@ -1287,7 +1486,8 @@ function compareColumns(
       const writeBreaking =
         isGenerated ||
         hasUnsafeDomain ||
-        (col.notNull && !hasProvablyNonNullDefault && !isIdentity) ||
+        (isIdentity && !hasSafeIdentity) ||
+        (col.notNull && !hasProvablyNonNullDefault && !hasSafeIdentity) ||
         hasUnsafeNullableDefault;
       if (!writeBreaking) {
         safeExtraColumns.add(cKey);
@@ -1302,12 +1502,17 @@ function compareColumns(
             ? `Extra generated column ${colDisplay} (${col.generatedKind === "v" ? "virtual" : "stored"}) evaluates an expression not in reference and may fail existing writes or reads`
             : hasUnsafeDomain
               ? `Extra column ${colDisplay} uses domain type ${col.pgType} with domain-level DEFAULT or constraints evaluated on INSERTs and may break existing writes`
-              : hasUnsafeNullableDefault
-                ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
-                : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
+              : isIdentity && !hasSafeIdentity
+                ? `Extra IDENTITY column ${colDisplay} has missing, unlogged, or low-capacity identity sequence configuration (${formatIdentitySequenceSummary(col.identitySequence)}) that may exhaust on existing INSERTs`
+                : hasUnsafeNullableDefault
+                  ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
+                  : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or high-capacity IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
-          ? isGenerated || hasUnsafeDomain || hasUnsafeNullableDefault
+          ? isGenerated ||
+            hasUnsafeDomain ||
+            hasUnsafeNullableDefault ||
+            (isIdentity && !hasSafeIdentity)
             ? `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)}; -- or deploy in exact mode after updating reference migrations`
             : `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a constant DEFAULT / drop column`
           : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
@@ -1441,6 +1646,7 @@ function compareConstraints(
   matchedRelations: ReadonlySet<string>,
   extraPartKeys: ReadonlySet<string>,
   safeExtraColumns: ReadonlySet<string>,
+  isIgnored: (schema: string, name: string) => boolean,
   mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
@@ -1611,41 +1817,85 @@ function compareConstraints(
           }
         }
       }
-      const writeBreaking = l.enforced && !isSafeExtraColNotNull && !isAcceptedPartitionClonedFk;
+      // In PostgreSQL 18, ANY newly added foreign key (including NOT ENFORCED) enters
+      // `pg_constraint` without `conenforced` filtering during `TRUNCATE` / `TRUNCATE CASCADE`,
+      // expanding cascading truncates or blocking truncates on the referenced table. Reject all
+      // extra FKs unless proven to be PostgreSQL's auto-generated partition clone of a matched FK.
+      const isIncompatibleNewFk = l.type === "f" && !isAcceptedPartitionClonedFk;
+      const writeBreaking =
+        isIncompatibleNewFk ||
+        (l.enforced && !isSafeExtraColNotNull && !isAcceptedPartitionClonedFk);
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_CONSTRAINT" : "EXTRA_CONSTRAINT",
         object: `constraint:${displayKey}`,
         message: writeBreaking
-          ? `Extra enforced constraint ${displayKey} (${l.definition}) exists in live database and may reject existing writes`
+          ? isIncompatibleNewFk && !l.enforced
+            ? `Extra NOT ENFORCED foreign key ${displayKey} (${l.definition}) exists in live database and expands TRUNCATE CASCADE / blocks TRUNCATE on the referenced table`
+            : `Extra enforced constraint ${displayKey} (${l.definition}) exists in live database and may reject existing writes`
           : `Extra constraint ${displayKey} (${l.definition}) exists in live database but not in reference catalog`,
         remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
       });
     }
   }
 
-  // Incoming foreign-key edge check: a live-only extra table referencing a matched relation
-  // (or an extra partition of one) restricts DELETE/UPDATE/TRUNCATE (in PG 18 even a NOT ENFORCED
-  // FK still blocks TRUNCATE on the referenced table) or adds cascade side effects on existing
-  // application tables, even when the referencing table itself is RLS-locked.
+  // Unified incoming foreign-key edge check across unmatched and ignored source tables:
+  // compare against equivalent FK edges in `ref.constraints` first so identical catalogs
+  // with `--ignore-schema`/`--ignore-table` never produce false positives, while failing
+  // closed on genuinely new or drifted incoming FKs (enforced or NOT ENFORCED) targeting
+  // any matched relation or extra partition of one.
+  const refFkEdgeSigs = new Set<string>();
+  for (const rc of ref.constraints) {
+    if (rc.type !== "f" || rc.refSchema === null || rc.refTable === null) continue;
+    refFkEdgeSigs.add(
+      tupleKey(
+        rc.schema,
+        rc.table,
+        rc.refSchema,
+        rc.refTable,
+        rc.columns.join(","),
+        rc.refColumns.join(","),
+        rc.deleteAction,
+        String(rc.enforced),
+        String(rc.deferrable),
+        String(rc.initDeferred),
+        rc.definition,
+      ),
+    );
+  }
   for (const l of live.constraints) {
     if (l.type !== "f" || l.refSchema === null || l.refTable === null) continue;
     const ownerKey = tupleKey(l.schema, l.table);
     if (matchedRelations.has(ownerKey) || extraPartKeys.has(ownerKey)) continue;
     const targetKey = tupleKey(l.refSchema, l.refTable);
     if (!matchedRelations.has(targetKey) && !extraPartKeys.has(targetKey)) continue;
+    const liveEdgeSig = tupleKey(
+      l.schema,
+      l.table,
+      l.refSchema,
+      l.refTable,
+      l.columns.join(","),
+      l.refColumns.join(","),
+      l.deleteAction,
+      String(l.enforced),
+      String(l.deferrable),
+      String(l.initDeferred),
+      l.definition,
+    );
+    if (refFkEdgeSigs.has(liveEdgeSig)) continue;
     const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
     const targetDisplay = qualifiedName(l.refSchema, l.refTable);
     const qt = qTable(l.schema, l.table);
+    const ownerPrefix = isIgnored(l.schema, l.table) ? "Ignored table" : "Live-only table";
     out.push({
       severity: "error",
       category: "integrity",
       code: "INCOMPATIBLE_EXTRA_CONSTRAINT",
       object: `constraint:${displayKey}`,
       message: l.enforced
-        ? `Live-only table ${qualifiedName(l.schema, l.table)} declares incoming enforced foreign key ${l.name} (${l.definition}) referencing matched relation ${targetDisplay}, which can block DELETE/UPDATE/TRUNCATE or trigger cascades on existing writes`
-        : `Live-only table ${qualifiedName(l.schema, l.table)} declares incoming NOT ENFORCED foreign key ${l.name} (${l.definition}) referencing matched relation ${targetDisplay}, which still blocks TRUNCATE on ${targetDisplay}`,
+        ? `${ownerPrefix} ${qualifiedName(l.schema, l.table)} declares new/drifted incoming enforced foreign key ${l.name} (${l.definition}) referencing verified relation ${targetDisplay}, which can block DELETE/UPDATE/TRUNCATE or trigger cascades`
+        : `${ownerPrefix} ${qualifiedName(l.schema, l.table)} declares new/drifted incoming NOT ENFORCED foreign key ${l.name} (${l.definition}) referencing verified relation ${targetDisplay}, which expands TRUNCATE CASCADE / blocks TRUNCATE on ${targetDisplay}`,
       remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
     });
   }
@@ -1662,6 +1912,8 @@ function compareIndexes(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
+  liveColsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
+  liveEnumTypes: ReadonlySet<string>,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
@@ -1680,8 +1932,16 @@ function compareIndexes(
     if (!l.valid || !l.ready) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const refIdx = refMap.get(iKey);
+      const bounded =
+        refIdx === undefined
+          ? isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes)
+          : { safe: true };
       const writeBreaking =
-        l.unique || refIdx?.unique === true || isExpressionIndex(l) || isPartialIndex(l);
+        l.unique ||
+        refIdx?.unique === true ||
+        isExpressionIndex(l) ||
+        isPartialIndex(l) ||
+        !bounded.safe;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
@@ -1723,6 +1983,22 @@ function compareIndexes(
         remediationSql: indexDropRemediation(l, ` ${r.definition};`),
       });
     }
+    if (
+      l.isReplicaIdentity !== undefined &&
+      r.isReplicaIdentity !== undefined &&
+      l.isReplicaIdentity !== r.isReplicaIdentity
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "INDEX_REPLICA_IDENTITY_DRIFT",
+        object: `index:${displayKey}`,
+        message: `Index ${displayKey} replica-identity selection drifted (live indisreplident=${l.isReplicaIdentity}, reference indisreplident=${r.isReplicaIdentity})`,
+        remediationSql: r.isReplicaIdentity
+          ? `ALTER TABLE ${qTable(r.schema, r.table)} REPLICA IDENTITY USING INDEX ${quoteIdent(r.name)};`
+          : `ALTER TABLE ${qTable(r.schema, r.table)} REPLICA IDENTITY DEFAULT;`,
+      });
+    }
   }
 
   for (const [iKey, l] of liveMap) {
@@ -1730,6 +2006,16 @@ function compareIndexes(
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const hasExpr = isExpressionIndex(l);
       const hasPred = isPartialIndex(l);
+      if (l.isReplicaIdentity === true) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "INDEX_REPLICA_IDENTITY_DRIFT",
+          object: `index:${displayKey}`,
+          message: `Extra index ${displayKey} is selected as REPLICA IDENTITY USING INDEX (not in reference catalog)`,
+          remediationSql: `ALTER TABLE ${qTable(l.schema, l.table)} REPLICA IDENTITY DEFAULT;`,
+        });
+      }
       if (l.unique) {
         out.push({
           severity: "error",
@@ -1755,14 +2041,26 @@ function compareIndexes(
           remediationSql: indexDropRemediation(l),
         });
       } else {
-        out.push({
-          severity: extraSeverity,
-          category: "integrity",
-          code: "EXTRA_INDEX",
-          object: `index:${displayKey}`,
-          message: `Extra index ${displayKey} exists in live database but not in reference catalog`,
-          remediationSql: indexDropRemediation(l),
-        });
+        const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
+        if (!bounded.safe) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra index ${displayKey} is not provably write-compatible (${bounded.detail ?? "unbounded entry size"})`,
+            remediationSql: indexDropRemediation(l),
+          });
+        } else {
+          out.push({
+            severity: extraSeverity,
+            category: "integrity",
+            code: "EXTRA_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra index ${displayKey} exists in live database but not in reference catalog`,
+            remediationSql: indexDropRemediation(l),
+          });
+        }
       }
     }
   }
@@ -2102,6 +2400,7 @@ function compareExtraPartitionsOfMatchedRoots(
   refTables: ReadonlyMap<string, CatalogTableInfo>,
   livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
   refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  liveEnumTypes: ReadonlySet<string>,
   mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
@@ -2355,26 +2654,43 @@ function compareExtraPartitionsOfMatchedRoots(
     const qt = qTable(part.schema, part.name);
 
     // 0a. Live-only partitions descending from a matched durable (LOGGED) relation must
-    //     preserve permanent persistence so writes routed into them remain crash-safe/replicated.
-    if (part.isForeign !== true && part.persistence === "u") {
+    //     preserve permanent persistence and replica identity so routed writes remain durable
+    //     and logically replicable.
+    if (part.isForeign !== true) {
       const matchedAncKey = findMatchedAncestorKey(part);
       const refAnc =
         matchedAncKey !== undefined
           ? (refTables.get(matchedAncKey) ?? refPartitions.get(matchedAncKey))
           : undefined;
-      const expectedPersistence = refAnc?.persistence ?? "p";
-      if (expectedPersistence === "p") {
-        const ancDisplay =
-          refAnc !== undefined
-            ? qualifiedName(refAnc.schema, refAnc.name)
-            : qualifiedName(part.parentSchema, part.parentName);
+      if (part.persistence === "u") {
+        const expectedPersistence = refAnc?.persistence ?? "p";
+        if (expectedPersistence === "p") {
+          const ancDisplay =
+            refAnc !== undefined
+              ? qualifiedName(refAnc.schema, refAnc.name)
+              : qualifiedName(part.parentSchema, part.parentName);
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "PARTITION_PERSISTENCE_DRIFT",
+            object: `partition:${pDisplay}`,
+            message: `Extra partition ${pDisplay} descending from durable relation ${ancDisplay} is UNLOGGED (relpersistence='u'); routed writes would not survive crashes or replicate`,
+            remediationSql: `ALTER TABLE ${qt} SET LOGGED;`,
+          });
+        }
+      }
+      if (
+        part.replicaIdentity !== undefined &&
+        refAnc?.replicaIdentity !== undefined &&
+        part.replicaIdentity !== refAnc.replicaIdentity
+      ) {
         out.push({
           severity: "error",
           category: "integrity",
-          code: "PARTITION_PERSISTENCE_DRIFT",
+          code: "PARTITION_REPLICA_IDENTITY_DRIFT",
           object: `partition:${pDisplay}`,
-          message: `Extra partition ${pDisplay} descending from durable relation ${ancDisplay} is UNLOGGED (relpersistence='u'); routed writes would not survive crashes or replicate`,
-          remediationSql: `ALTER TABLE ${qt} SET LOGGED;`,
+          message: `Extra partition ${pDisplay} REPLICA IDENTITY (${formatReplicaIdentityLabel(part.replicaIdentity)}) differs from matched ancestor (${formatReplicaIdentityLabel(refAnc.replicaIdentity)})`,
+          remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(refAnc.replicaIdentity)};`,
         });
       }
     }
@@ -2546,29 +2862,38 @@ function compareExtraPartitionsOfMatchedRoots(
         c.isLocal === false ||
         (c.isLocal === undefined && parentConSigs.has(constraintSignature(c)));
       if (!inheritedFromParent) {
-        const writeBreaking = c.enforced;
+        // Local FKs on extra partitions (even NOT ENFORCED) participate in TRUNCATE / TRUNCATE CASCADE.
+        const writeBreaking = c.enforced || c.type === "f";
         out.push({
           severity: writeBreaking ? "error" : extraSeverity,
           category: "integrity",
           code: writeBreaking ? "INCOMPATIBLE_EXTRA_CONSTRAINT" : "EXTRA_CONSTRAINT",
           object: `constraint:${displayKey}`,
           message: writeBreaking
-            ? `Extra partition ${pDisplay} declares local enforced constraint ${c.name} (${c.definition}) not inherited from parent and may reject parent-routed writes`
+            ? c.type === "f" && !c.enforced
+              ? `Extra partition ${pDisplay} declares local NOT ENFORCED foreign key ${c.name} (${c.definition}) not inherited from parent, which expands TRUNCATE CASCADE / blocks TRUNCATE on the referenced table`
+              : `Extra partition ${pDisplay} declares local enforced constraint ${c.name} (${c.definition}) not inherited from parent and may reject parent-routed writes`
             : `Extra partition ${pDisplay} declares local constraint ${c.name} (${c.definition}) not inherited from parent`,
           remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${qcon};`,
         });
       }
     }
 
-    // 3. Partition-local indexes (unique, expression, partial, invalid)
+    // 3. Partition-local indexes (unique, expression, partial, unbounded, invalid)
     const parentIdxSigs = new Set((idxsByRel.get(parentKey) ?? []).map(indexSignature));
     for (const idx of idxsByRel.get(pKey) ?? []) {
       const displayKey = `${pDisplay}.${idx.name}`;
       const hasExpr = isExpressionIndex(idx);
       const hasPred = isPartialIndex(idx);
+      const inheritedFromParent =
+        idx.isPartitionInherited === true ||
+        (idx.isPartitionInherited === undefined && parentIdxSigs.has(indexSignature(idx)));
+      const bounded = inheritedFromParent
+        ? { safe: true }
+        : isBoundedExtraIndex(idx, colsByRel, liveEnumTypes);
       if (!idx.valid || !idx.ready) {
         out.push({
-          severity: idx.unique || hasExpr || hasPred ? "error" : extraSeverity,
+          severity: idx.unique || hasExpr || hasPred || !bounded.safe ? "error" : extraSeverity,
           category: "integrity",
           code: "INVALID_INDEX",
           object: `index:${displayKey}`,
@@ -2576,9 +2901,6 @@ function compareExtraPartitionsOfMatchedRoots(
           remediationSql: indexDropRemediation(idx),
         });
       }
-      const inheritedFromParent =
-        idx.isPartitionInherited === true ||
-        (idx.isPartitionInherited === undefined && parentIdxSigs.has(indexSignature(idx)));
       if (!inheritedFromParent) {
         if (idx.unique) {
           out.push({
@@ -2602,6 +2924,15 @@ function compareExtraPartitionsOfMatchedRoots(
             code: "INCOMPATIBLE_EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra partition ${pDisplay} defines local ${kindDesc} index ${idx.name} evaluated on writes and may reject parent-routed INSERT/UPDATE statements`,
+            remediationSql: indexDropRemediation(idx),
+          });
+        } else if (!bounded.safe) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "INCOMPATIBLE_EXTRA_INDEX",
+            object: `index:${displayKey}`,
+            message: `Extra partition ${pDisplay} defines local index ${idx.name} that is not provably write-compatible (${bounded.detail ?? "unbounded entry size"})`,
             remediationSql: indexDropRemediation(idx),
           });
         } else {
@@ -4486,6 +4817,24 @@ export function diffCatalogSnapshots(
   const matchedIndexOwners = new Set([...matchedRelations, ...matchedMatviews]);
   const matchedTriggerAndRuleOwners = new Set([...matchedRelations, ...matchedViews]);
 
+  const liveColsByRel = new Map<string, Map<string, CatalogColumnInfo>>();
+  for (const c of live.columns) {
+    const rk = tupleKey(c.schema, c.table);
+    let map = liveColsByRel.get(rk);
+    if (map === undefined) {
+      map = new Map();
+      liveColsByRel.set(rk, map);
+    }
+    map.set(c.name, c);
+  }
+  const liveEnumTypes = new Set<string>();
+  for (const e of live.enums ?? []) {
+    liveEnumTypes.add(`${e.schema.toLowerCase()}.${e.name.toLowerCase()}`);
+    if (e.schema === "public") {
+      liveEnumTypes.add(e.name.toLowerCase());
+    }
+  }
+
   const safeExtraColumns = compareColumns(
     live,
     reference,
@@ -4500,11 +4849,20 @@ export function diffCatalogSnapshots(
     matchedRelations,
     extraPartKeys,
     safeExtraColumns,
+    isIgnored,
     mode,
     extraSeverity,
     diagnostics,
   );
-  compareIndexes(live, reference, matchedIndexOwners, extraSeverity, diagnostics);
+  compareIndexes(
+    live,
+    reference,
+    matchedIndexOwners,
+    liveColsByRel,
+    liveEnumTypes,
+    extraSeverity,
+    diagnostics,
+  );
   compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
   compareConstraintTriggers(live, reference, matchedRelations, extraPartKeys, mode, diagnostics);
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
@@ -4517,6 +4875,7 @@ export function diffCatalogSnapshots(
     refTables,
     livePartitions,
     refPartitions,
+    liveEnumTypes,
     mode,
     extraSeverity,
     diagnostics,

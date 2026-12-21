@@ -194,6 +194,12 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
       if (lifecycle.leaseEpochColumn !== undefined) {
         assertOverlayIdent(lifecycle.leaseEpochColumn, `tables[${key}].lifecycle.leaseEpochColumn`);
       }
+      if (normalizedMode === "coalescing" && lifecycle.attemptedRevColumn !== undefined) {
+        assertOverlayIdent(
+          lifecycle.attemptedRevColumn,
+          `tables[${key}].lifecycle.attemptedRevColumn`,
+        );
+      }
       if (lifecycle.ageColumn !== undefined) {
         assertOverlayIdent(lifecycle.ageColumn, `tables[${key}].lifecycle.ageColumn`);
       }
@@ -220,6 +226,8 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
       }
       validateQueueColumnRoleDisjointness(key, {
         revColumn: normalizedMode === "coalescing" ? lifecycle.revColumn : undefined,
+        attemptedRevColumn:
+          normalizedMode === "coalescing" ? lifecycle.attemptedRevColumn : undefined,
         leaseEpochColumn: lifecycle.leaseEpochColumn,
       });
       return;
@@ -1516,6 +1524,12 @@ export function verifyOverlay(
         deliveredAtColumn: tableCols?.has("delivered_at") ? "delivered_at" : undefined,
         updatedAtColumn: tableCols?.has("updated_at") ? "updated_at" : undefined,
         revColumn: normalizedQueueMode === "coalescing" ? tblSpec.lifecycle.revColumn : undefined,
+        attemptedRevColumn:
+          normalizedQueueMode === "coalescing"
+            ? ((tblSpec.lifecycle.mode === "coalescing"
+                ? tblSpec.lifecycle.attemptedRevColumn
+                : undefined) ?? (tableCols?.has("attempted_rev") ? "attempted_rev" : undefined))
+            : undefined,
         leaseEpochColumn:
           tblSpec.lifecycle.leaseEpochColumn ??
           (tableCols?.has("lease_epoch") ? "lease_epoch" : undefined),
@@ -1558,6 +1572,15 @@ export function verifyOverlay(
           requireNotNull: true,
           requireInteger: true,
         });
+      }
+      if (resolvedQueueRoles.attemptedRevColumn !== undefined) {
+        checkOverlayColumnExists(
+          resolvedQueueRoles.attemptedRevColumn,
+          "queue.attemptedRevColumn",
+          {
+            requireInteger: true,
+          },
+        );
       }
       if (resolvedQueueRoles.attemptsColumn !== undefined) {
         checkOverlayColumnExists(resolvedQueueRoles.attemptsColumn, "queue.attemptsColumn", {

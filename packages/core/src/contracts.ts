@@ -299,6 +299,7 @@ export interface QueueColumnRoles {
   readonly attemptsColumn?: string | undefined;
   readonly leaseEpochColumn?: string | undefined;
   readonly revColumn?: string | undefined;
+  readonly attemptedRevColumn?: string | undefined;
   readonly deliveredAtColumn?: string | undefined;
   readonly updatedAtColumn?: string | undefined;
   readonly lastErrorColumn?: string | undefined;
@@ -320,6 +321,7 @@ export function validateQueueColumnRoleDisjointness(
     ["attemptsColumn", roles.attemptsColumn],
     ["leaseEpochColumn", roles.leaseEpochColumn],
     ["revColumn", roles.revColumn],
+    ["attemptedRevColumn", roles.attemptedRevColumn],
     ["deliveredAtColumn", roles.deliveredAtColumn],
     ["updatedAtColumn", roles.updatedAtColumn],
     ["lastErrorColumn", roles.lastErrorColumn],

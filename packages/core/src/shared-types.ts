@@ -129,6 +129,7 @@ export type OverlayTableLifecycle =
       /** Queue delivery mode: `"standard"` (default; `"appendOnly"` accepted as legacy alias). */
       readonly mode?: "standard" | "appendOnly" | undefined;
       readonly revColumn?: undefined;
+      readonly attemptedRevColumn?: undefined;
       readonly leaseEpochColumn?: string | undefined;
       readonly retentionDays?: number | undefined;
       readonly ageColumn?: string | undefined;
@@ -141,6 +142,7 @@ export type OverlayTableLifecycle =
       /** Coalescing work-queue mode (requires `revColumn` for revision-guarded completion). */
       readonly mode: "coalescing";
       readonly revColumn: string;
+      readonly attemptedRevColumn?: string | undefined;
       readonly leaseEpochColumn?: string | undefined;
       readonly retentionDays?: number | undefined;
       readonly ageColumn?: string | undefined;

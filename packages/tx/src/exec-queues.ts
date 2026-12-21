@@ -77,6 +77,14 @@ export interface QueueTableSpec<
   /** Required when `mode === "coalescing"`. */
   readonly revColumn?: string | undefined;
   /**
+   * Optional integer column tracking which revision of `revColumn` the current
+   * `attempts` count belongs to (auto-detected if `"attempted_rev"` is declared
+   * in `columns` on a coalescing queue). Required when combining `mode: "coalescing"`
+   * with `maxAttempts` so a worker crashing after exhausting attempts on an older
+   * revision can never strand newly enqueued revisions.
+   */
+  readonly attemptedRevColumn?: string | undefined;
+  /**
    * Optional monotonic bigint lease-generation column incremented on every claim
    * and NEVER reset on completion (eliminates ABA lease collisions in coalescing
    * queues when `attempts` resets to `0`). Auto-detected if `"lease_epoch"` is
@@ -95,6 +103,7 @@ export interface QueueTableDescriptor<
   readonly primaryKey: TPk;
   readonly columns: Readonly<Record<string, QueueColumnDef>>;
   readonly leaseEpochColumn?: string | undefined;
+  readonly attemptedRevColumn?: string | undefined;
   readonly lifecycle:
     | { readonly kind: "queue"; readonly mode?: "standard" | undefined }
     | { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string };
@@ -157,6 +166,7 @@ export interface QueueTableLike {
   readonly primaryKey: readonly string[];
   readonly columns: Readonly<Record<string, QueueColumnDef>>;
   readonly leaseEpochColumn?: string | undefined;
+  readonly attemptedRevColumn?: string | undefined;
   readonly lifecycle: TableLifecycle | QueueTableDescriptor["lifecycle"];
 }
 
@@ -170,13 +180,14 @@ function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescri
   return "kind" in target && target.kind === "pgcanon.queue";
 }
 
-function assertNonNullIntegerQueueColumn(
+function assertIntegerQueueColumn(
   columns: Readonly<Record<string, QueueColumnDef>>,
   colName: string,
   roleLabel: string,
   schema: string,
   name: string,
   missingCode: string,
+  allowNullable = false,
 ): void {
   const def = Object.hasOwn(columns, colName) ? columns[colName] : undefined;
   if (def === undefined) {
@@ -185,7 +196,7 @@ function assertNonNullIntegerQueueColumn(
       `Queue "${schema}.${name}" ${roleLabel} "${colName}" must be declared in columns`,
     );
   }
-  if (def.isNullable === true) {
+  if (!allowNullable && def.isNullable === true) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_SPEC",
       `Queue "${schema}.${name}" ${roleLabel} "${colName}" cannot be nullable`,
@@ -200,6 +211,17 @@ function assertNonNullIntegerQueueColumn(
   }
 }
 
+function assertNonNullIntegerQueueColumn(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string,
+  roleLabel: string,
+  schema: string,
+  name: string,
+  missingCode: string,
+): void {
+  assertIntegerQueueColumn(columns, colName, roleLabel, schema, name, missingCode, false);
+}
+
 function validateResolvedQueueRoles(
   tableLabel: string,
   columns: Readonly<Record<string, QueueColumnDef>>,
@@ -209,6 +231,7 @@ function validateResolvedQueueRoles(
     readonly attemptsColumn?: string | undefined;
     readonly leaseEpochColumn?: string | undefined;
     readonly revColumn?: string | undefined;
+    readonly attemptedRevColumn?: string | undefined;
     readonly deliveredAtColumn?: string | undefined;
     readonly updatedAtColumn?: string | undefined;
     readonly lastErrorColumn?: string | undefined;
@@ -246,6 +269,17 @@ function validateResolvedQueueRoles(
       schema,
       name,
       "PGCANON_NOT_COALESCING_QUEUE",
+    );
+  }
+  if (roles.attemptedRevColumn !== undefined) {
+    assertIntegerQueueColumn(
+      columns,
+      roles.attemptedRevColumn,
+      "attemptedRevColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+      true,
     );
   }
 }
@@ -464,12 +498,44 @@ export function defineQueue<
     );
   }
 
+  let attemptedRevColumn: string | undefined;
+  if (spec.attemptedRevColumn !== undefined) {
+    if (mode !== "coalescing") {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Queue "${schema}.${name}" cannot specify attemptedRevColumn when mode is "standard"`,
+      );
+    }
+    attemptedRevColumn = assertSqlIdentifier(spec.attemptedRevColumn, "queue.attemptedRevColumn");
+    assertIntegerQueueColumn(
+      columns,
+      attemptedRevColumn,
+      "attemptedRevColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+      true,
+    );
+  } else if (mode === "coalescing" && Object.hasOwn(columns, "attempted_rev")) {
+    attemptedRevColumn = "attempted_rev";
+    assertIntegerQueueColumn(
+      columns,
+      attemptedRevColumn,
+      "attemptedRevColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+      true,
+    );
+  }
+
   validateResolvedQueueRoles(`${schema}.${name}`, columns, {
     statusColumn: Object.hasOwn(columns, "status") ? "status" : undefined,
     availableAtColumn: Object.hasOwn(columns, "available_at") ? "available_at" : undefined,
     attemptsColumn: Object.hasOwn(columns, "attempts") ? "attempts" : undefined,
     leaseEpochColumn,
     revColumn: revCol,
+    attemptedRevColumn,
     updatedAtColumn: Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined,
     deliveredAtColumn: Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined,
   });
@@ -481,6 +547,7 @@ export function defineQueue<
     primaryKey: Object.freeze([...spec.primaryKey]) as unknown as TPk,
     columns: Object.freeze(columns),
     ...(leaseEpochColumn !== undefined ? { leaseEpochColumn } : {}),
+    ...(attemptedRevColumn !== undefined ? { attemptedRevColumn } : {}),
     lifecycle,
   }) as QueueTableDescriptor<TCols, TPk>;
 }
@@ -524,6 +591,8 @@ export function queueFromOverlay<
 
   const overlayLeaseEpoch =
     "leaseEpochColumn" in entry.lifecycle ? entry.lifecycle.leaseEpochColumn : undefined;
+  const overlayAttemptedRev =
+    "attemptedRevColumn" in entry.lifecycle ? entry.lifecycle.attemptedRevColumn : undefined;
   const normalizedMode = normalizeQueueMode(entry.lifecycle.mode, qualifiedKey);
 
   return defineQueue({
@@ -537,6 +606,7 @@ export function queueFromOverlay<
       ? {
           mode: "coalescing" as const,
           revColumn: (entry.lifecycle as { readonly revColumn: string }).revColumn,
+          ...(overlayAttemptedRev !== undefined ? { attemptedRevColumn: overlayAttemptedRev } : {}),
         }
       : { mode: "standard" as const }),
   });
@@ -728,6 +798,17 @@ export interface ClaimQueueOptions {
   readonly attemptsColumn?: string;
   /** Monotonic bigint lease-generation column incremented on every claim (auto-detected if `"lease_epoch"` exists). */
   readonly leaseEpochColumn?: string | undefined;
+  /**
+   * Revision-tracking column for coalescing queues (`attempted_rev` auto-detected when declared).
+   * When present, `claimQueueBatch` resets `attempts = 1` whenever `attempted_rev IS DISTINCT FROM revColumn`
+   * so newly enqueued revisions are never stranded by a prior revision exhausting `maxAttempts`.
+   */
+  readonly attemptedRevColumn?: string | undefined;
+  /**
+   * Explicit opt-out allowing `maxAttempts` on a coalescing queue without `attemptedRevColumn`
+   * (only safe if every enqueue `ON CONFLICT DO UPDATE` atomically resets `attempts = 0`).
+   */
+  readonly unsafeAllowRevisionBlindMaxAttempts?: boolean | undefined;
   /** Excludes rows whose `attempts` count has reached or exceeded this cap (dead-letter cutoff). */
   readonly maxAttempts?: bigint | number | undefined;
   readonly pendingStatus?: string;
@@ -842,16 +923,48 @@ export async function claimQueueBatch(
     "revColumn" in tbl.lifecycle
       ? tbl.lifecycle.revColumn
       : undefined;
+  const attemptedRevCol =
+    options.attemptedRevColumn !== undefined
+      ? assertSqlIdentifier(options.attemptedRevColumn, "attemptedRevCol")
+      : tbl.attemptedRevColumn !== undefined
+        ? assertSqlIdentifier(tbl.attemptedRevColumn, "attemptedRevCol")
+        : coalescingRevCol !== undefined && tbl.columns["attempted_rev"] !== undefined
+          ? "attempted_rev"
+          : undefined;
+  if (attemptedRevCol !== undefined && coalescingRevCol === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_SPEC",
+      `claimQueueBatch("${tbl.name}") cannot specify attemptedRevColumn on a non-coalescing queue`,
+    );
+  }
+  if (
+    coalescingRevCol !== undefined &&
+    maxAttemptsBigInt !== undefined &&
+    attemptedRevCol === undefined &&
+    options.unsafeAllowRevisionBlindMaxAttempts !== true
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_COALESCING_REQUIRES_ATTEMPTED_REV",
+      `claimQueueBatch("${tbl.name}") combines coalescing mode with maxAttempts without an attempted_rev / attemptedRevColumn; a worker crashing after exhausting attempts on an older revision would strand newer revisions (add attempted_rev, or pass unsafeAllowRevisionBlindMaxAttempts: true if every enqueue resets attempts = 0)`,
+    );
+  }
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
     leaseEpochColumn: leaseEpochCol,
     revColumn: coalescingRevCol,
+    attemptedRevColumn: attemptedRevCol,
     deliveredAtColumn: deliveredAtCol,
   });
-  const pendingStatus = options.pendingStatus ?? "pending";
-  const processingStatus = options.processingStatus ?? "processing";
+  const pendingStatus = assertNonEmptyQueueStatus(
+    options.pendingStatus ?? "pending",
+    "pendingStatus",
+  );
+  const processingStatus = assertNonEmptyQueueStatus(
+    options.processingStatus ?? "processing",
+    "processingStatus",
+  );
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
   if (options.orderByColumns !== undefined && options.orderByColumns.length === 0) {
     throw new PgCanonInvariantError(
@@ -882,6 +995,12 @@ export async function claimQueueBatch(
   const qAvailCol = quoteDoubleIdent(availCol);
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
+  const qRevCol =
+    coalescingRevCol !== undefined
+      ? quoteDoubleIdent(assertSqlIdentifier(coalescingRevCol, "revCol"))
+      : undefined;
+  const qAttemptedRevCol =
+    attemptedRevCol !== undefined ? quoteDoubleIdent(attemptedRevCol) : undefined;
   const qDeliveredAtCol =
     deliveredAtCol !== undefined ? quoteDoubleIdent(deliveredAtCol) : undefined;
   const qPkCols = pkCols.map((c) => quoteDoubleIdent(c));
@@ -922,10 +1041,22 @@ export async function claimQueueBatch(
   const pLimit = params.add(options.limit, "integer", false);
 
   const pkJoin = qPkCols.map((c) => `t.${c} = c.${c}`).join(" AND ");
+  const hasRevisionAwareAttempts =
+    qAttemptsCol !== undefined && qAttemptedRevCol !== undefined && qRevCol !== undefined;
   const setParts = [
     `${qStatusCol} = ${pProcessing}`,
     `${qAvailCol} = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => ${pLease})`,
-    ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = ${qAttemptsCol} + 1`] : []),
+    ...(hasRevisionAwareAttempts
+      ? [
+          `${qAttemptsCol} = CASE WHEN ${qAttemptedRevCol} IS DISTINCT FROM ${qRevCol} THEN 1 ELSE ${qAttemptsCol} + 1 END`,
+          `${qAttemptedRevCol} = ${qRevCol}`,
+        ]
+      : [
+          ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = ${qAttemptsCol} + 1`] : []),
+          ...(qAttemptedRevCol !== undefined && qRevCol !== undefined
+            ? [`${qAttemptedRevCol} = ${qRevCol}`]
+            : []),
+        ]),
     ...(qLeaseEpochCol !== undefined ? [`${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`] : []),
   ];
 
@@ -939,7 +1070,11 @@ export async function claimQueueBatch(
     `     AND ${qAvailCol} <= pg_catalog.clock_timestamp()`,
     ...(qDeliveredAtCol !== undefined ? [`     AND ${qDeliveredAtCol} IS NULL`] : []),
     ...(pMaxAttempts !== undefined && qAttemptsCol !== undefined
-      ? [`     AND ${qAttemptsCol} < ${pMaxAttempts}`]
+      ? hasRevisionAwareAttempts
+        ? [
+            `     AND (${qAttemptsCol} < ${pMaxAttempts} OR ${qAttemptedRevCol} IS DISTINCT FROM ${qRevCol})`,
+          ]
+        : [`     AND ${qAttemptsCol} < ${pMaxAttempts}`]
       : []),
     `   ORDER BY ${qOrderCols.map((c) => `${c} ASC`).join(", ")}`,
     `   LIMIT ${pLimit}`,

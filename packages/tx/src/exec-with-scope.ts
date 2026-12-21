@@ -44,7 +44,7 @@ import {
 } from "@pgcanon/core";
 import {
   computeCommandFingerprint,
-  insertCommandReceipt,
+  insertCommandReceiptWithCanonicalJson,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   serializeReceiptOutcome,
@@ -828,6 +828,18 @@ export async function withScope<
     }
   }
 
+  // Snapshot all caller-owned option fields upfront before any async boundary so
+  // mutating a shared options object mid-execution can never drop `output`, disable
+  // receipt insertion before COMMIT, or alter retry/trace/role behavior mid-flight.
+  const operation = options.operation;
+  const outputCodec = options.output;
+  const idempotencyFn = options.idempotency;
+  const requiredRoles =
+    options.requiredRoles !== undefined ? [...options.requiredRoles] : undefined;
+  const applicationName = options.applicationName;
+  const onTrace = options.onTrace;
+  const onReleaseError = options.onReleaseError;
+
   const receiptStore = resolveReceiptStoreSpec(options.receipts);
   const receiptDot = receiptStore.table.indexOf(".");
   const receiptSchemaName = receiptDot === -1 ? "public" : receiptStore.table.slice(0, receiptDot);
@@ -837,14 +849,14 @@ export async function withScope<
   if (!Number.isInteger(maxRetries) || maxRetries < 0) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_MAX_RETRIES",
-      `withScope("${options.operation}") maxRetries must be a non-negative integer, got ${String(maxRetries)}`,
+      `withScope("${operation}") maxRetries must be a non-negative integer, got ${String(maxRetries)}`,
     );
   }
   const lockTimeoutMs = options.lockTimeoutMs ?? (isPreview ? 500 : undefined);
   if (lockTimeoutMs !== undefined && (!Number.isInteger(lockTimeoutMs) || lockTimeoutMs <= 0)) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_LOCK_TIMEOUT",
-      `withScope("${options.operation}") lockTimeoutMs must be a positive integer, got ${String(lockTimeoutMs)}`,
+      `withScope("${operation}") lockTimeoutMs must be a positive integer, got ${String(lockTimeoutMs)}`,
     );
   }
 
@@ -853,13 +865,14 @@ export async function withScope<
   let systemTicket: SystemAuditTicket | undefined;
   let commitUncertain = false;
   let lastContendedCode: "40001" | "40P01" | "55P03" | "23505" = "40001";
-  // Lock resolved idempotency identity + canonical fingerprint on first evaluation so retries
-  // (especially after an uncertain commit) can never switch keys, inputs, or disable idempotency.
+  // Lock resolved idempotency identity, canonical fingerprint, AND output codec on first
+  // evaluation so retries or caller options mutation can never skip receipt insertion.
   let lockedIdempotency:
     | {
         readonly hasIdempotency: true;
         readonly desc: KernelReceiptDescriptor;
         readonly fingerprint: string;
+        readonly output: NonNullable<typeof outputCodec>;
       }
     | { readonly hasIdempotency: false }
     | undefined;
@@ -871,8 +884,8 @@ export async function withScope<
     bodyRoundTrips += 1;
   };
   const traceEnvelope = (label: string, sql: string, redactedParams: readonly unknown[]): void => {
-    options.onTrace?.({
-      operation: options.operation,
+    onTrace?.({
+      operation,
       label,
       sql,
       redactedParams,
@@ -903,15 +916,15 @@ export async function withScope<
       rawConn = await driver.connect();
       trackedConn = wrapTrackedConnection(rawConn, dbOriginErrors);
 
-      const plan = await prepareScopedTransaction(trackedConn, effectiveScope, options.operation, {
+      const plan = await prepareScopedTransaction(trackedConn, effectiveScope, operation, {
         readOnly: accessMode === "READ ONLY",
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,
-        onTrace: options.onTrace,
+        onTrace,
       });
       systemTicket = plan.ticket;
 
-      const beginLabel = `${options.operation}${isPreview ? ".preview" : ""}`;
+      const beginLabel = `${operation}${isPreview ? ".preview" : ""}`;
       const beginSql = `${opComment(beginLabel)} BEGIN ISOLATION LEVEL ${isolation} ${accessMode}`;
       traceEnvelope(`${beginLabel}.begin`, beginSql, []);
       onEnvelope();
@@ -922,34 +935,26 @@ export async function withScope<
       lease.markBeginConfirmed();
 
       if (lockTimeoutMs !== undefined) {
-        const timeoutSql = `${opComment(`${options.operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
+        const timeoutSql = `${opComment(`${operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
         const timeoutParams = [`${lockTimeoutMs}ms`];
-        traceEnvelope(`${options.operation}.lock_timeout`, timeoutSql, timeoutParams);
+        traceEnvelope(`${operation}.lock_timeout`, timeoutSql, timeoutParams);
         onEnvelope();
         await trackedConn.query(timeoutSql, timeoutParams);
       }
 
-      await applyLocalApplicationName(
-        trackedConn,
-        options.operation,
-        options.applicationName,
-        onEnvelope,
-        options.onTrace,
-      );
+      await applyLocalApplicationName(trackedConn, operation, applicationName, onEnvelope, onTrace);
 
       onEnvelope();
       const entry: ScopeEntryResult | null = await enterScopeOnConn(
         trackedConn,
         effectiveScope,
-        options.operation,
-        options.onTrace,
+        operation,
+        onTrace,
         plan.ticket,
       );
       if (entry === null) {
         const activeConn = trackedConn;
-        await lease.rollbackSafe(() =>
-          rollbackQuietly(activeConn, `${options.operation}.rollback`),
-        );
+        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
         return {
           status: "rejected",
           reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
@@ -957,11 +962,9 @@ export async function withScope<
         };
       }
 
-      if (!actorRoleSatisfiesRoles(options.requiredRoles, effectiveScope.kind, entry.actorRole)) {
+      if (!actorRoleSatisfiesRoles(requiredRoles, effectiveScope.kind, entry.actorRole)) {
         const activeConn = trackedConn;
-        await lease.rollbackSafe(() =>
-          rollbackQuietly(activeConn, `${options.operation}.rollback`),
-        );
+        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
         return {
           status: "rejected",
           reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
@@ -971,45 +974,46 @@ export async function withScope<
 
       let receiptDesc: KernelReceiptDescriptor | undefined;
       let fingerprint: string | undefined;
+      let lockedOutputCodec: NonNullable<typeof outputCodec> | undefined;
       if (lockedIdempotency === undefined) {
-        const idem = options.idempotency?.({
+        const idem = idempotencyFn?.({
           scope: effectiveScope,
           runtime: entry.runtimeContext,
         });
         if (idem !== undefined) {
-          if (options.output === undefined) {
+          if (outputCodec === undefined) {
             throw new PgCanonInvariantError(
               "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
-              `withScope("${options.operation}") specified idempotency without a canonical output codec shape`,
+              `withScope("${operation}") specified idempotency without a canonical output codec shape`,
             );
           }
           const desc = toReceiptDescriptor(
             effectiveScope,
             entry.runtimeContext,
-            options.operation,
+            operation,
             idem,
             receiptStore,
           );
           const fp = computeCommandFingerprint(desc.canonicalInput);
-          lockedIdempotency = { hasIdempotency: true, desc, fingerprint: fp };
+          lockedIdempotency = {
+            hasIdempotency: true,
+            desc,
+            fingerprint: fp,
+            output: outputCodec,
+          };
         } else {
           lockedIdempotency = { hasIdempotency: false };
         }
       }
       if (lockedIdempotency.hasIdempotency) {
-        const outputCodec = options.output;
-        if (outputCodec === undefined) {
-          throw new PgCanonInvariantError(
-            "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
-            `withScope("${options.operation}") specified idempotency without a canonical output codec shape`,
-          );
-        }
+        const activeOutput = lockedIdempotency.output;
+        lockedOutputCodec = activeOutput;
         isKeyedIdempotent = true;
         receiptDesc = lockedIdempotency.desc;
         const lookup = await lockAndLookupReceipt(
           trackedConn,
           receiptDesc,
-          (wire) => outputCodec.fromWire(wire),
+          (wire) => activeOutput.fromWire(wire),
           {
             preview: isPreview,
             onEnvelopeQuery: onEnvelope,
@@ -1062,12 +1066,7 @@ export async function withScope<
         fingerprint = lockedIdempotency.fingerprint;
       }
 
-      const guard = createGuardedConnection(
-        trackedConn,
-        options.operation,
-        onBody,
-        options.onTrace,
-      );
+      const guard = createGuardedConnection(trackedConn, operation, onBody, onTrace);
       let latchedReject:
         | { readonly guard: string; readonly detail?: string | undefined }
         | undefined;
@@ -1175,17 +1174,18 @@ export async function withScope<
 
       if (isPreview) {
         let previewValue = value;
-        if (options.output !== undefined) {
-          const serializedOutcome = serializeReceiptOutcome(options.output.toWire(value));
-          previewValue = options.output.fromWire(JSON.parse(serializedOutcome));
+        const previewCodec = lockedOutputCodec ?? outputCodec;
+        if (previewCodec !== undefined) {
+          const serializedOutcome = serializeReceiptOutcome(previewCodec.toWire(value));
+          previewValue = previewCodec.fromWire(JSON.parse(serializedOutcome));
         }
         const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
-        traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
+        traceEnvelope(`${operation}.preview_constraints`, checkSql, []);
         onEnvelope();
         await trackedConn.query(checkSql);
         const activeConn = trackedConn;
         await lease.rollbackSafe(() =>
-          rollbackQuietly(activeConn, `${options.operation}.preview_rollback`),
+          rollbackQuietly(activeConn, `${operation}.preview_rollback`),
         );
         return {
           status: "previewed",
@@ -1195,15 +1195,21 @@ export async function withScope<
       }
 
       let appliedValue = value;
-      if (receiptDesc !== undefined && fingerprint !== undefined && options.output !== undefined) {
-        const wireValue = options.output.toWire(value);
-        // Serialize ONCE into an immutable JSON string, decode initial return value from that
-        // exact string, and bind the same string to the receipt insert so initial and replayed
-        // outputs are guaranteed identical even for custom output codecs.
+      if (receiptDesc !== undefined && fingerprint !== undefined) {
+        if (lockedOutputCodec === undefined) {
+          throw new PgCanonInvariantError(
+            "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
+            `withScope("${operation}") entered keyed idempotency path without a locked output codec`,
+          );
+        }
+        const wireValue = lockedOutputCodec.toWire(value);
+        // Serialize ONCE, validate decode before inserting, persist into JSONB, and decode the
+        // returned canonical `outcome_json::text` so initial execution and receipt replay match
+        // PostgreSQL's exact JSONB representation (including key ordering) with zero extra RTTs.
         const serializedOutcome = serializeReceiptOutcome(wireValue);
-        appliedValue = options.output.fromWire(JSON.parse(serializedOutcome));
+        lockedOutputCodec.fromWire(JSON.parse(serializedOutcome));
         insertingReceipt = true;
-        await insertCommandReceipt(
+        const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
           trackedConn,
           receiptDesc,
           fingerprint,
@@ -1212,17 +1218,18 @@ export async function withScope<
           serializedOutcome,
         );
         insertingReceipt = false;
-      } else if (options.output !== undefined) {
-        const serializedOutcome = serializeReceiptOutcome(options.output.toWire(value));
-        appliedValue = options.output.fromWire(JSON.parse(serializedOutcome));
+        appliedValue = lockedOutputCodec.fromWire(JSON.parse(insertedReceipt.outcomeJson));
+      } else if (outputCodec !== undefined) {
+        const serializedOutcome = serializeReceiptOutcome(outputCodec.toWire(value));
+        appliedValue = outputCodec.fromWire(JSON.parse(serializedOutcome));
       }
 
-      traceEnvelope(`${options.operation}.commit`, "COMMIT", []);
+      traceEnvelope(`${operation}.commit`, "COMMIT", []);
       onEnvelope();
       lease.markCommitDispatched();
       const commitRes = await trackedConn.query("COMMIT");
       lease.markEnded();
-      assertCommitTag(commitRes, options.operation);
+      assertCommitTag(commitRes, operation);
       commitUncertain = false;
 
       return {
@@ -1439,7 +1446,7 @@ export async function withScope<
 
       throw error;
     } finally {
-      safeReleaseConnection(rawConn, lease.shouldDestroy(), options.onReleaseError);
+      safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
     }
   }
 

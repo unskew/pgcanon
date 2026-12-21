@@ -32,6 +32,8 @@ export interface CatalogTableInfo {
   readonly partitionKey?: string | null | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
+  /** Replica identity mode from `pg_class.relreplident` (`"d"` default, `"n"` nothing, `"f"` full, `"i"` index). */
+  readonly replicaIdentity?: "d" | "n" | "f" | "i" | undefined;
   /** Ordinary (non-partition) inheritance parent relations (`quote_ident(schema).quote_ident(table)`) ordered by `pg_inherits.inhseqno`. */
   readonly inherits?: readonly string[] | undefined;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
@@ -65,6 +67,8 @@ export interface CatalogPartitionInfo {
   readonly detachPending?: boolean | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
+  /** Replica identity mode from `pg_class.relreplident` (`"d"` default, `"n"` nothing, `"f"` full, `"i"` index). */
+  readonly replicaIdentity?: "d" | "n" | "f" | "i" | undefined;
 }
 
 export interface CatalogForeignChildInfo {
@@ -212,6 +216,8 @@ export interface CatalogIndexInfo {
   readonly method: string;
   /** Key columns in order (`""` for expression keys; INCLUDE columns excluded). */
   readonly columns: readonly string[];
+  /** Non-key `INCLUDE` columns in order (`pg_index.indkey` entries past `indnkeyatts`). */
+  readonly includeColumns?: readonly string[] | undefined;
   /** Deparsed partial-index predicate, or null. */
   readonly predicate: string | null;
   readonly definition: string;
@@ -220,6 +226,8 @@ export interface CatalogIndexInfo {
   readonly hasExpressions?: boolean | undefined;
   /** True when the index is attached to a parent partitioned index via `pg_inherits`. */
   readonly isPartitionInherited?: boolean | undefined;
+  /** True when `pg_index.indisreplident` marks this index as the relation's `REPLICA IDENTITY USING INDEX`. */
+  readonly isReplicaIdentity?: boolean | undefined;
 }
 
 export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";

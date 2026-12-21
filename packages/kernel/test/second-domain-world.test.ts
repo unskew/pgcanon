@@ -1538,6 +1538,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 2,
+        unsafeAllowRevisionBlindMaxAttempts: true,
       });
       expect(claimed.items).toHaveLength(1);
       const item = claimed.items[0];

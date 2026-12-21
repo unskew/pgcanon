@@ -632,6 +632,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 1,
+        unsafeAllowRevisionBlindMaxAttempts: true,
       });
       expect(claim1.items).toHaveLength(1);
       const item1 = claim1.items[0];
@@ -657,6 +658,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 1,
+        unsafeAllowRevisionBlindMaxAttempts: true,
       });
       expect(claim2.items).toHaveLength(1);
       expect(claim2.items[0]?.dirty_rev).toBe(2n);

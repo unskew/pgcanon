@@ -25,7 +25,7 @@ import {
   applyLocalApplicationName,
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
-  insertCommandReceipt,
+  insertCommandReceiptWithCanonicalJson,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
@@ -530,9 +530,9 @@ export async function atomic(
       if (receiptDesc !== undefined && fingerprint !== undefined) {
         const wire = values.map((v, i) => steps[i]?.[0].output.toWire(v as never));
         const serializedOutcome = serializeReceiptOutcome(wire);
-        const parsedWire = JSON.parse(serializedOutcome) as readonly unknown[];
-        appliedValues = parsedWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
-        receiptId = await insertCommandReceipt(
+        const preParsedWire = JSON.parse(serializedOutcome) as readonly unknown[];
+        preParsedWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
+        const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
           conn,
           receiptDesc,
           fingerprint,
@@ -540,6 +540,9 @@ export async function atomic(
           onBody,
           serializedOutcome,
         );
+        receiptId = insertedReceipt.id;
+        const canonicalWire = JSON.parse(insertedReceipt.outcomeJson) as readonly unknown[];
+        appliedValues = canonicalWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
       }
 
       commitSent = true;
