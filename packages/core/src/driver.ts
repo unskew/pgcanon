@@ -258,7 +258,15 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
   return client as unknown as PgClientLike;
 }
 
+export type PgTxStatus = "I" | "T" | "E";
+
 export interface PgLeasedConnection extends PgConnection {
+  /**
+   * Optional PostgreSQL wire-protocol `ReadyForQuery` transaction status indicator
+   * (`"I"` idle, `"T"` in transaction block, `"E"` failed transaction block)
+   * observed directly from server frames without extra round trips.
+   */
+  txStatus?(): PgTxStatus | undefined;
   release(destroy?: boolean): void;
 }
 
@@ -475,11 +483,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     };
     client.on("error", onClientError);
 
-    // Observe server-pushed PostgreSQL ParameterStatus ('S') frames with zero extra
-    // round-trips so session-persisted `standard_conforming_strings = off` (e.g. via
-    // `set_config('standard_conforming_strings', 'off', false)` or inside PL/pgSQL)
-    // always destroys the pooled connection on release instead of poisoning later leases.
+    // Observe server-pushed PostgreSQL ParameterStatus ('S') and ReadyForQuery ('Z')
+    // frames with zero extra round-trips so session-persisted `standard_conforming_strings = off`
+    // and unclosed transactions (`'T'`/`'E'`) are detected directly from PostgreSQL's wire state.
     let reportedStandardConformingStrings: string | undefined;
+    let lastReadyForQueryStatus: PgTxStatus | undefined;
     const wireConn = (
       client as unknown as {
         readonly connection?: {
@@ -499,10 +507,21 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         reportedStandardConformingStrings = rec.parameterValue.toLowerCase();
       }
     };
+    const onReadyForQuery = (msg: unknown): void => {
+      if (typeof msg !== "object" || msg === null) return;
+      const status = (msg as { readonly status?: unknown }).status;
+      if (status === "I" || status === "T" || status === "E") {
+        lastReadyForQueryStatus = status;
+      }
+    };
     wireConn?.on?.("parameterStatus", onParamStatus);
+    wireConn?.on?.("readyForQuery", onReadyForQuery);
 
     let released = false;
     return {
+      txStatus(): PgTxStatus | undefined {
+        return lastReadyForQueryStatus;
+      },
       async query<TRow = Record<string, unknown>>(
         sql: string,
         params?: readonly unknown[],
@@ -655,8 +674,10 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         client.off("error", onClientError);
         if (wireConn?.off !== undefined) {
           wireConn.off("parameterStatus", onParamStatus);
+          wireConn.off("readyForQuery", onReadyForQuery);
         } else {
           wireConn?.removeListener?.("parameterStatus", onParamStatus);
+          wireConn?.removeListener?.("readyForQuery", onReadyForQuery);
         }
         const sessionGucPoisoned =
           reportedStandardConformingStrings !== undefined &&
@@ -739,12 +760,14 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     ): Promise<PgQueryResult<TRow>> {
       assertNoUndefinedParams(params, sql);
       const conn = await connect();
-      let destroy = false;
+      let destroy = true;
       try {
-        return await conn.query<TRow>(sql, params);
-      } catch (err) {
-        destroy = true;
-        throw err;
+        const res = await conn.query<TRow>(sql, params);
+        // Only return a one-shot connection to the pool when PostgreSQL's wire
+        // ReadyForQuery indicator confirms idle ('I') state; unmatched BEGIN or
+        // unverified transaction state destroys the connection cleanly.
+        destroy = conn.txStatus !== undefined ? conn.txStatus() !== "I" : false;
+        return res;
       } finally {
         safeReleaseConnection(conn, destroy);
       }
@@ -752,12 +775,10 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
 
     async execScript(sql: string): Promise<void> {
       const conn = await connect();
-      let destroy = false;
+      let destroy = true;
       try {
         await conn.query(sql);
-      } catch (err) {
-        destroy = true;
-        throw err;
+        destroy = conn.txStatus !== undefined ? conn.txStatus() !== "I" : false;
       } finally {
         safeReleaseConnection(conn, destroy);
       }
@@ -895,8 +916,10 @@ async function hasPartitionedMigrationUtilityTarget(
  *
  * Mode resolution BEFORE statement 0:
  * - `"statement-by-statement"`: executes each top-level statement in autocommit
- *   mode, throwing `PGCANON_MIGRATION_PARTIALLY_APPLIED` if statement `i > 0` fails.
- * - `"transactional"`: executes the full script once via Simple Query Protocol.
+ *   mode, throwing `PGCANON_MIGRATION_PARTIALLY_APPLIED` if a statement fails
+ *   after prior statements have committed (tracking explicit `BEGIN`/`COMMIT`
+ *   and `ReadyForQuery` status so rolled-back explicit blocks report 0 commits).
+ * - `"transactional"`: executes the full script once verbatim via Simple Query Protocol.
  * - `"auto"` (default):
  *   1. Scripts with explicit `BEGIN`/`COMMIT` run via Simple Query Protocol as written.
  *   2. Scripts with unconditionally non-transactional DDL (`VACUUM`, `CREATE/DROP INDEX
@@ -914,26 +937,62 @@ async function hasPartitionedMigrationUtilityTarget(
  * `SAVEPOINT` -> `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`) and always disposes
  * the dedicated migration connection so session state never leaks back to a pool.
  */
-function classifyStatementTxBoundary(stmt: string): "begin" | "commit" | "rollback" | "other" {
-  const tokens = lexSqlStatementTokens(stmt, 4);
+type StatementTxBoundaryKind =
+  | "begin"
+  | "commit"
+  | "commit_and_chain"
+  | "rollback"
+  | "rollback_and_chain"
+  | "prepared_finish"
+  | "other";
+
+function hasAndChainSuffix(
+  tokens: readonly { readonly kind: string; readonly upper: string }[],
+): boolean {
+  for (let i = 1; i < tokens.length - 1; i += 1) {
+    if (
+      tokens[i]?.kind === "word" &&
+      tokens[i]?.upper === "AND" &&
+      tokens[i + 1]?.kind === "word" &&
+      tokens[i + 1]?.upper === "CHAIN"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
+  const tokens = lexSqlStatementTokens(stmt, 8);
   const t0 = tokens[0];
   const t1 = tokens[1];
   if (t0?.kind !== "word") return "other";
-  if (
-    t0.upper === "BEGIN" ||
-    (t0.upper === "START" && t1?.kind === "word" && t1.upper === "TRANSACTION")
-  ) {
+  const w0 = t0.upper;
+  const w1 = t1?.kind === "word" ? t1.upper : undefined;
+
+  if (w0 === "BEGIN" || (w0 === "START" && w1 === "TRANSACTION")) {
     return "begin";
   }
-  if (
-    t0.upper === "COMMIT" ||
-    t0.upper === "END" ||
-    (t0.upper === "PREPARE" && t1?.kind === "word" && t1.upper === "TRANSACTION")
-  ) {
+  if ((w0 === "COMMIT" || w0 === "ROLLBACK") && w1 === "PREPARED") {
+    return "prepared_finish";
+  }
+  if (w0 === "COMMIT" || w0 === "END") {
+    return hasAndChainSuffix(tokens) ? "commit_and_chain" : "commit";
+  }
+  if (w0 === "PREPARE" && w1 === "TRANSACTION") {
     return "commit";
   }
-  if (t0.upper === "ROLLBACK" || t0.upper === "ABORT") {
-    return "rollback";
+  if (w0 === "ROLLBACK") {
+    // `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name` stays inside the active transaction.
+    for (let i = 1; i < tokens.length; i += 1) {
+      if (tokens[i]?.kind === "word" && tokens[i]?.upper === "TO") {
+        return "other";
+      }
+    }
+    return hasAndChainSuffix(tokens) ? "rollback_and_chain" : "rollback";
+  }
+  if (w0 === "ABORT") {
+    return hasAndChainSuffix(tokens) ? "rollback_and_chain" : "rollback";
   }
   return "other";
 }
@@ -942,14 +1001,19 @@ export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
-  const plan = planMigrationStatements(step.sql);
+  // In explicit `"transactional"` mode, never pre-parse or split the SQL — pass
+  // the script verbatim to PostgreSQL's Simple Query Protocol.
+  const plan =
+    step.executionMode === "transactional" ? undefined : planMigrationStatements(step.sql);
   const conn = await driver.connect();
   try {
     let splitStatements = false;
     if (step.executionMode === "statement-by-statement") {
       splitStatements = true;
-    } else if (step.executionMode !== "transactional") {
-      if (plan.hasExplicitTxControl) {
+    } else if (plan !== undefined) {
+      if (plan.hasNonTxDirective) {
+        splitStatements = true;
+      } else if (plan.hasExplicitTxControl) {
         splitStatements = false;
       } else if (plan.hasUnconditionalNonTx) {
         splitStatements = true;
@@ -971,7 +1035,7 @@ export async function executeSqlMigrationStep(
       }
     }
 
-    if (splitStatements) {
+    if (splitStatements && plan !== undefined) {
       const stmts = plan.statements;
       let inExplicitTx = false;
       let committedStatements = 0;
@@ -992,17 +1056,31 @@ export async function executeSqlMigrationStep(
           }
           throw stmtErr;
         }
-        if (txKind === "begin") {
+        const serverTxStatus = conn.txStatus?.();
+        if (txKind === "prepared_finish") {
+          committedStatements += 1;
+        } else if (txKind === "commit_and_chain") {
+          if (inExplicitTx) committedStatements += 1;
+          inExplicitTx = true;
+        } else if (txKind === "rollback_and_chain") {
           inExplicitTx = true;
         } else if (txKind === "commit") {
-          if (inExplicitTx) {
-            inExplicitTx = false;
-            committedStatements += 1;
-          }
+          if (inExplicitTx) committedStatements += 1;
+          inExplicitTx = false;
         } else if (txKind === "rollback") {
           inExplicitTx = false;
+        } else if (txKind === "begin") {
+          inExplicitTx = true;
+        } else if (serverTxStatus !== undefined) {
+          if (serverTxStatus === "I") {
+            committedStatements += 1;
+          }
         } else if (!inExplicitTx) {
           committedStatements += 1;
+        }
+        // Synchronize with PostgreSQL's authoritative wire ReadyForQuery status whenever available.
+        if (serverTxStatus !== undefined) {
+          inExplicitTx = serverTxStatus !== "I";
         }
       }
     } else {
@@ -1013,7 +1091,7 @@ export async function executeSqlMigrationStep(
           try {
             Object.defineProperty(err, "hint", {
               value:
-                "Split non-transactional DDL (such as partitioned REINDEX/CLUSTER or VACUUM) into its own migration file, schema-qualify targets when setting search_path, or pass executionMode: 'statement-by-statement'.",
+                "Split non-transactional DDL (such as partitioned REINDEX/CLUSTER or VACUUM) into its own migration file, add a `-- pgcanon: non-transactional` header comment, schema-qualify targets when setting search_path, or pass executionMode: 'statement-by-statement'.",
               configurable: true,
               enumerable: true,
             });

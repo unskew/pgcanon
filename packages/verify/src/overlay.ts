@@ -32,6 +32,7 @@ import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogFunctionInfo,
+  type CatalogIndexInfo,
   type CatalogPolicyInfo,
   type CatalogSnapshot,
   type CatalogTriggerInfo,
@@ -583,8 +584,16 @@ export function defineOverlay(rawSpec: SemanticOverlaySpec): SemanticOverlay {
           `tables[${key}].primaryKey must be a non-empty array of column identifiers when provided`,
         );
       }
+      const seenPkCols = new Set<string>();
       for (const col of tblSpec.primaryKey) {
         assertOverlayIdent(col, `tables[${key}].primaryKey`);
+        if (seenPkCols.has(col)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_INVALID_OVERLAY_TABLE",
+            `tables[${key}].primaryKey contains duplicate column "${col}"`,
+          );
+        }
+        seenPkCols.add(col);
       }
     }
     for (const col of tblSpec.sensitive ?? []) {
@@ -962,6 +971,13 @@ export function verifyOverlay(
     list.push(c);
     constraintsByTable.set(key, list);
   }
+  const indexesByTable = new Map<string, CatalogIndexInfo[]>();
+  for (const idx of snapshot.indexes) {
+    const key = qualifiedName(idx.schema, idx.table);
+    const list = indexesByTable.get(key) ?? [];
+    list.push(idx);
+    indexesByTable.set(key, list);
+  }
   const triggersByTable = new Map<string, CatalogTriggerInfo[]>();
   for (const t of snapshot.triggers) {
     const key = qualifiedName(t.schema, t.table);
@@ -1161,6 +1177,7 @@ export function verifyOverlay(
 
     const pols = policiesByTable.get(key) ?? [];
     const cons = constraintsByTable.get(key) ?? [];
+    const idxs = indexesByTable.get(key) ?? [];
     const trigs = triggersByTable.get(key) ?? [];
     let checkedForceRls = false;
     let checkedPermissive = false;
@@ -1662,8 +1679,76 @@ export function verifyOverlay(
     };
 
     if (tblSpec.primaryKey !== undefined) {
-      for (const pkCol of tblSpec.primaryKey) {
-        checkOverlayColumnExists(pkCol, "table.primaryKey", { requireNotNull: true });
+      const pkCols = tblSpec.primaryKey;
+      const seenPkCols = new Set<string>();
+      let hasDuplicatePkCol = false;
+      let allPkColsExistAndNotNull = pkCols.length > 0;
+      for (const pkCol of pkCols) {
+        if (seenPkCols.has(pkCol)) {
+          hasDuplicatePkCol = true;
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "INVALID_OVERLAY_PRIMARY_KEY",
+            object: `table:${key}`,
+            message: `Overlay primaryKey on ${key} contains duplicate column "${pkCol}"`,
+            remediationSql: `-- Remove duplicate column ${quoteIdent(pkCol)} from overlay tables[${JSON.stringify(key)}].primaryKey`,
+          });
+          continue;
+        }
+        seenPkCols.add(pkCol);
+        const colInfo = tableCols?.get(pkCol);
+        if (colInfo === undefined) {
+          allPkColsExistAndNotNull = false;
+          checkOverlayColumnExists(pkCol, "table.primaryKey");
+        } else if (!colInfo.notNull) {
+          allPkColsExistAndNotNull = false;
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "INVALID_OVERLAY_PRIMARY_KEY",
+            object: `column:${key}.${pkCol}`,
+            message: `Overlay primaryKey column ${key}.${pkCol} must be NOT NULL`,
+            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(pkCol)} SET NOT NULL;`,
+          });
+        }
+      }
+      if (!hasDuplicatePkCol && allPkColsExistAndNotNull) {
+        const sameColumnSet = (cols: readonly string[]): boolean => {
+          if (cols.length !== seenPkCols.size) return false;
+          const u = new Set(cols);
+          if (u.size !== seenPkCols.size) return false;
+          for (const col of seenPkCols) {
+            if (!u.has(col)) return false;
+          }
+          return true;
+        };
+        const backedByConstraint = cons.some(
+          (c) =>
+            (c.type === "p" || (c.type === "u" && c.validated && c.enforced)) &&
+            sameColumnSet(c.columns),
+        );
+        const backedByUniqueIndex = idxs.some(
+          (i) =>
+            i.unique &&
+            i.valid &&
+            i.ready &&
+            i.predicate === null &&
+            i.hasExpressions !== true &&
+            i.columns.length > 0 &&
+            i.columns.every((c) => c !== "") &&
+            sameColumnSet(i.columns),
+        );
+        if (!backedByConstraint && !backedByUniqueIndex) {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "INVALID_OVERLAY_PRIMARY_KEY",
+            object: `table:${key}`,
+            message: `Overlay primaryKey (${pkCols.join(", ")}) on ${key} does not match the table's PRIMARY KEY or a valid non-partial UNIQUE index`,
+            remediationSql: `-- Align overlay tables[${JSON.stringify(key)}].primaryKey with ${qt}'s PRIMARY KEY or add a UNIQUE index on (${pkCols.map(quoteIdent).join(", ")})`,
+          });
+        }
       }
     }
     if (

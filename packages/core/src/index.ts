@@ -79,6 +79,7 @@ export type {
   PgRawQueryConfig,
   PgRawQueryResult,
   PgStatement,
+  PgTxStatus,
   SqlMigrationExecutionStep,
 } from "./driver.js";
 export {

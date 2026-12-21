@@ -1442,7 +1442,8 @@ function hasSafeExtraColumnStorage(col: CatalogColumnInfo): boolean {
     return true;
   }
   // EXTENDED ('x'), MAIN ('m'), and EXTERNAL ('e') all permit out-of-line TOAST storage
-  // (bounded above at 18 bytes per column by `checkTableAdditiveTupleWidth`).
+  // (bounded above at 24 bytes `MAXALIGN(TOAST_POINTER_SIZE)` + `typalign` padding by
+  // `checkTableAdditiveTupleWidth`).
   return true;
 }
 
@@ -1524,12 +1525,36 @@ function isUnboundedPlainMatchedVarlena(
   return true;
 }
 
+/**
+ * Worst-case inline byte advance of a post-TOAST varlena column (`EXTENDED`/`MAIN`/`EXTERNAL`).
+ * Known short payloads (`payload + 1 <= 24`) pack into a 1-byte unaligned header; arbitrary
+ * or >= 24-byte values can compress into a 4-byte-header inline datum up to `24` bytes
+ * (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`), which requires `typalign` alignment
+ * (at least 4 bytes for every PostgreSQL varlena type, up to 8 bytes for `double`/`int8[]`).
+ */
+function postToastVarlenaInlineOffset(
+  offset: number,
+  col: CatalogColumnInfo,
+  knownPayloadBytes?: number,
+): number {
+  if (knownPayloadBytes !== undefined && knownPayloadBytes + 1 <= PG_MAX_UNTOASTED_INLINE_BYTES) {
+    return offset + knownPayloadBytes + 1;
+  }
+  const align = Math.max(4, resolveColumnAlignmentBytes(col));
+  return alignUpBytes(offset, align) + PG_MAX_UNTOASTED_INLINE_BYTES;
+}
+
+interface PlainPayloadOverride {
+  readonly colName: string;
+  readonly payloadBytes: number;
+}
+
 function estimateSingleInsertShapeInlineBytes(
   physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
   shapeMode: InsertRowShapeMode,
-  skipUnboundedPlainMatched = false,
   maxHeapTupleBytes = 8160,
+  plainPayloadOverride?: PlainPayloadOverride,
 ): number {
   let hasProvablyNull = false;
   for (const col of physicalCols) {
@@ -1564,10 +1589,11 @@ function estimateSingleInsertShapeInlineBytes(
     if (!populated) continue;
 
     if (
-      skipUnboundedPlainMatched &&
+      plainPayloadOverride !== undefined &&
       isMatched &&
-      isUnboundedPlainMatchedVarlena(col, maxHeapTupleBytes)
+      col.name === plainPayloadOverride.colName
     ) {
+      offset = varlenaInlineOffset(offset, plainPayloadOverride.payloadBytes);
       continue;
     }
 
@@ -1596,8 +1622,7 @@ function estimateSingleInsertShapeInlineBytes(
             : fixedVarlenaPayload;
         offset = varlenaInlineOffset(offset, payload);
       } else {
-        // Post-TOAST bound: inline short datum (<= 24B) or externalized TOAST pointer (<= 24B).
-        offset += Math.min(PG_MAX_UNTOASTED_INLINE_BYTES, fixedVarlenaPayload + 1);
+        offset = postToastVarlenaInlineOffset(offset, col, fixedVarlenaPayload);
       }
       continue;
     }
@@ -1611,11 +1636,12 @@ function estimateSingleInsertShapeInlineBytes(
             // Bounded `varchar(n)` with `STORAGE PLAIN` (UTF-8 worst-case: 4 bytes/char).
             offset = varlenaInlineOffset(offset, varcharMax * 4);
           } else {
-            offset += PG_MAX_UNTOASTED_INLINE_BYTES;
+            offset = postToastVarlenaInlineOffset(offset, col);
           }
         } else {
-          // Any EXTENDED/MAIN/EXTERNAL varlena stays <= 24B (`MAXALIGN(TOAST_POINTER_SIZE)`).
-          offset += PG_MAX_UNTOASTED_INLINE_BYTES;
+          // Any EXTENDED/MAIN/EXTERNAL varlena stays <= 24B (`MAXALIGN(TOAST_POINTER_SIZE)`)
+          // plus `typalign` alignment padding for compressed 4-byte-header inline values.
+          offset = postToastVarlenaInlineOffset(offset, col);
         }
       } else {
         // Minimal valid value for matched varlena column without default is a 1-byte short header.
@@ -1629,7 +1655,8 @@ function estimateSingleInsertShapeInlineBytes(
     // width without running PostgreSQL type input functions. For ALL other varlena types
     // (`integer[]`, `jsonb`, `numeric`, `bytea`, `tsvector`, domains, expressions, etc.),
     // use PostgreSQL's 24-byte post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)`)
-    // so neither 19–24 byte inline datums nor wide non-text defaults can slip past.
+    // plus `typalign` alignment padding so neither compressed inline datums nor wide
+    // non-text defaults can slip past.
     const litBytes = isPlainStringVarlenaType(col)
       ? measureQuotedDefaultBytes(col.defaultExpr)
       : undefined;
@@ -1641,26 +1668,67 @@ function estimateSingleInsertShapeInlineBytes(
         offset += maxHeapTupleBytes + 1;
       }
     } else if (litBytes !== undefined) {
-      offset += Math.min(PG_MAX_UNTOASTED_INLINE_BYTES, litBytes + 1);
+      offset = postToastVarlenaInlineOffset(offset, col, litBytes);
     } else {
-      offset += PG_MAX_UNTOASTED_INLINE_BYTES;
+      offset = postToastVarlenaInlineOffset(offset, col);
     }
   }
   return alignUpBytes(offset, 8);
 }
 
 /**
+ * Computes the exact maximum byte payload fitting `<= maxHeapTupleBytes` in a
+ * matched `STORAGE PLAIN` column at its real physical position & alignment.
+ * Returns `-1` if even a 0-byte payload overflows the heap tuple limit.
+ */
+function maxFittingPlainPayloadBytes(
+  physicalCols: readonly CatalogColumnInfo[],
+  refColNames: ReadonlySet<string>,
+  shapeMode: InsertRowShapeMode,
+  targetColName: string,
+  upperPayloadBytes: number,
+  maxHeapTupleBytes: number,
+): number {
+  const minSize = estimateSingleInsertShapeInlineBytes(
+    physicalCols,
+    refColNames,
+    shapeMode,
+    maxHeapTupleBytes,
+    { colName: targetColName, payloadBytes: 0 },
+  );
+  if (minSize > maxHeapTupleBytes) return -1;
+  let lo = 0;
+  let hi = upperPayloadBytes;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const sz = estimateSingleInsertShapeInlineBytes(
+      physicalCols,
+      refColNames,
+      shapeMode,
+      maxHeapTupleBytes,
+      { colName: targetColName, payloadBytes: mid },
+    );
+    if (sz <= maxHeapTupleBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+/**
  * Evaluates sound physical heap tuple widths across four existing INSERT shapes
  * using real `pg_type.typalign`, `character(n)`/`bit(n)` padding, and PostgreSQL's
- * 18-byte post-TOAST inline bound (`TOAST_POINTER_SIZE` in `heaptoast.c`):
+ * 24-byte post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`):
  * 1. Minimal named-column INSERT (matched `NOT NULL` + extra non-null defaults),
  * 2. Default-populated INSERT (matched non-null defaults + extra non-null defaults),
  * 3. Full matched-column minimal INSERT (all matched columns populated; flagged if
  *    reference fit `<= maxHeapTupleBytes` and live exceeds it),
  * 4. Full matched-column post-TOAST INSERT (all matched columns holding arbitrary
  *    values after TOASTing; flagged if reference fit `<= maxHeapTupleBytes` and
- *    live exceeds it, OR if any matched unbounded `STORAGE PLAIN` column loses
- *    inline headroom due to extra column/null-bitmap overhead).
+ *    live exceeds it, OR if any matched unbounded `STORAGE PLAIN` column loses even
+ *    1 byte of maximum storable payload at its real physical position/alignment).
  */
 function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
@@ -1679,70 +1747,79 @@ function checkTableAdditiveTupleWidth(
     livePhysical,
     refColNames,
     "minimalNotNull",
-    false,
     maxHeapTupleBytes,
   );
   const liveDefaults = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "matchedDefaults",
-    false,
     maxHeapTupleBytes,
   );
   const refAllMatched = estimateSingleInsertShapeInlineBytes(
     refPhysical,
     refColNames,
     "allMatchedPopulated",
-    false,
     maxHeapTupleBytes,
   );
   const liveAllMatched = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "allMatchedPopulated",
-    false,
     maxHeapTupleBytes,
   );
   const refAllPostToast = estimateSingleInsertShapeInlineBytes(
     refPhysical,
     refColNames,
     "allMatchedPostToast",
-    false,
     maxHeapTupleBytes,
   );
   const liveAllPostToast = estimateSingleInsertShapeInlineBytes(
     livePhysical,
     refColNames,
     "allMatchedPostToast",
-    false,
     maxHeapTupleBytes,
   );
 
-  // If the reference table contains an unbounded matched `STORAGE PLAIN` varlena column
-  // (e.g. `payload text STORAGE PLAIN`), ANY positive growth in inline overhead from
-  // extra columns or null-bitmap expansion shrinks the maximum storable payload and
-  // breaks previously valid large-row INSERTs.
-  const hasUnboundedPlain = refPhysical.some((c) =>
-    isUnboundedPlainMatchedVarlena(c, maxHeapTupleBytes),
-  );
+  // For each matched unbounded `STORAGE PLAIN` varlena column (e.g. `payload text STORAGE PLAIN`),
+  // evaluate its exact maximum fitting payload at its actual physical position & alignment in
+  // both reference and live tables. Even a 1-byte trailing addition (such as `flag boolean
+  // DEFAULT false`) or null-bitmap growth that shrinks `refMaxPayload` breaks previously valid
+  // large-row INSERTs and is flagged immediately.
   let lostPlainHeadroomBytes = 0;
-  if (hasUnboundedPlain) {
-    const refOverhead = estimateSingleInsertShapeInlineBytes(
-      refPhysical,
-      refColNames,
-      "allMatchedPostToast",
-      true,
-      maxHeapTupleBytes,
-    );
-    const liveOverhead = estimateSingleInsertShapeInlineBytes(
-      livePhysical,
-      refColNames,
-      "allMatchedPostToast",
-      true,
-      maxHeapTupleBytes,
-    );
-    if (liveOverhead > refOverhead) {
-      lostPlainHeadroomBytes = liveOverhead - refOverhead;
+  for (const col of refPhysical) {
+    if (!isUnboundedPlainMatchedVarlena(col, maxHeapTupleBytes)) continue;
+    const bpcharChars = extractFixedCharPaddingBytes(col);
+    const varcharMax = extractVarcharMaxChars(col);
+    const upperPayloadBytes =
+      bpcharChars !== undefined
+        ? Math.min(maxHeapTupleBytes, bpcharChars * 4)
+        : varcharMax !== undefined
+          ? Math.min(maxHeapTupleBytes, varcharMax * 4)
+          : maxHeapTupleBytes;
+    const modes: readonly InsertRowShapeMode[] = col.notNull
+      ? ["minimalNotNull", "allMatchedPopulated", "allMatchedPostToast"]
+      : ["allMatchedPopulated", "allMatchedPostToast"];
+    for (const mode of modes) {
+      const refMax = maxFittingPlainPayloadBytes(
+        refPhysical,
+        refColNames,
+        mode,
+        col.name,
+        upperPayloadBytes,
+        maxHeapTupleBytes,
+      );
+      if (refMax < 0) continue;
+      const liveMax = maxFittingPlainPayloadBytes(
+        livePhysical,
+        refColNames,
+        mode,
+        col.name,
+        upperPayloadBytes,
+        maxHeapTupleBytes,
+      );
+      if (liveMax < refMax) {
+        lostPlainHeadroomBytes = Math.max(lostPlainHeadroomBytes, refMax - Math.max(0, liveMax));
+      }
     }
   }
   const plainHeadroomRegressed = lostPlainHeadroomBytes > 0;

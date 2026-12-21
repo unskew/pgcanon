@@ -71,11 +71,19 @@ type FieldWire<TField> = [TField] extends [undefined]
         : never;
 
 export type OutputValueOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec as K extends string ? K : never]: FieldValue<TSpec[K]>;
+  readonly [K in keyof TSpec as K extends string
+    ? K
+    : K extends number
+      ? `${K}`
+      : never]: FieldValue<TSpec[K]>;
 };
 
 export type OutputWireOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec as K extends string ? K : never]: FieldWire<TSpec[K]>;
+  readonly [K in keyof TSpec as K extends string
+    ? K
+    : K extends number
+      ? `${K}`
+      : never]: FieldWire<TSpec[K]>;
 };
 
 export interface CodecObjectShape<TSpec extends OutputShapeSpec = OutputShapeSpec> {

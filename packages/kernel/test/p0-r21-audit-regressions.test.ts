@@ -710,6 +710,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
                 keys: [{ bounds: "(2,2),(1,1)" }, { bounds: "(4,4),(3,3)" }],
                 keyCodecs: { bounds: boxCodec },
                 orderBy: ["name"],
+                orderByCodecs: { name: codecs.text },
                 returning: { name: codecs.text },
               },
             ],

@@ -372,9 +372,11 @@ export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementTok
     }
     if (seg.kind === "string") {
       const inner = seg.text.slice(1, -1).replaceAll("''", "'").trim();
-      if (inner.length > 0 && inner.length <= 8) {
-        out.push({ kind: "string", raw: seg.text, upper: inner.toUpperCase() });
-      }
+      out.push({
+        kind: "string",
+        raw: inner.length <= 64 ? seg.text : "''",
+        upper: inner.length <= 64 ? inner.toUpperCase() : "",
+      });
       continue;
     }
     if (seg.kind !== "code") continue;
@@ -593,7 +595,6 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
 }
 
 const ADVISORY_LOCK_FN_RE = /\bpg_(?:try_)?advisory_(?:xact_)?lock(?:_shared)?\b/i;
-const SET_CONFIG_SEARCH_PATH_RE = /\bset_config\s*\(\s*'search_path'\s*,/i;
 
 export interface CatalogDependentNonTxTarget {
   readonly target: string;
@@ -603,6 +604,7 @@ export interface CatalogDependentNonTxTarget {
 
 export interface MigrationExecutionPlan {
   readonly statements: readonly string[];
+  readonly hasNonTxDirective: boolean;
   readonly hasExplicitTxControl: boolean;
   readonly hasTransactionScopedOrAdvisorySql: boolean;
   readonly hasUnconditionalNonTx: boolean;
@@ -611,38 +613,148 @@ export interface MigrationExecutionPlan {
   readonly hasSameScriptPartitionedUtility: boolean;
 }
 
+interface ParsedRelationIdentity {
+  readonly schema: string | null;
+  readonly name: string;
+}
+
+function parseCanonicalRelationIdentity(target: string): ParsedRelationIdentity {
+  const parts: string[] = [];
+  let cur = "";
+  let inQuote = false;
+  for (let i = 0; i < target.length; i += 1) {
+    const ch = target[i];
+    if (ch === '"') {
+      if (inQuote && target[i + 1] === '"') {
+        cur += '""';
+        i += 1;
+      } else {
+        inQuote = !inQuote;
+        cur += ch;
+      }
+    } else if (ch === "." && !inQuote) {
+      parts.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) parts.push(cur);
+  const normParts = parts.map((p) => {
+    if (p.startsWith('"') && p.endsWith('"') && p.length >= 2) {
+      return p.slice(1, -1).replaceAll('""', '"');
+    }
+    return p.toLowerCase();
+  });
+  if (normParts.length >= 2) {
+    return {
+      schema: normParts[normParts.length - 2] ?? null,
+      name: normParts[normParts.length - 1] ?? "",
+    };
+  }
+  return { schema: null, name: normParts[0] ?? "" };
+}
+
+function inspectSetConfigCallsInStatement(stmt: string): {
+  readonly setsSearchPath: boolean;
+  readonly hasLocalSetConfig: boolean;
+} {
+  // Fast precheck before scanning all tokens in a statement.
+  if (!/\bset_config\b/i.test(stmt)) {
+    return { setsSearchPath: false, hasLocalSetConfig: false };
+  }
+  let setsSearchPath = false;
+  let hasLocalSetConfig = false;
+  const tokens = lexSqlStatementTokens(stmt, Number.MAX_SAFE_INTEGER);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (
+      ((tok?.kind === "word" && tok.upper === "SET_CONFIG") ||
+        (tok?.kind === "ident" && canonicalizeTargetForComparison(tok.raw) === "set_config")) &&
+      tokens[i + 1]?.kind === "punct" &&
+      tokens[i + 1]?.raw === "("
+    ) {
+      // Collect top-level comma-separated argument token slices inside `set_config(...)`.
+      const argSlices: SqlStatementToken[][] = [[]];
+      let depth = 1;
+      let j = i + 2;
+      while (j < tokens.length && depth > 0) {
+        const cur = tokens[j];
+        if (cur === undefined) break;
+        if (cur.kind === "punct" && cur.raw === "(") {
+          depth += 1;
+          argSlices[argSlices.length - 1]?.push(cur);
+        } else if (cur.kind === "punct" && cur.raw === ")") {
+          depth -= 1;
+          if (depth > 0) {
+            argSlices[argSlices.length - 1]?.push(cur);
+          }
+        } else if (depth === 1 && cur.kind === "punct" && cur.raw === ",") {
+          argSlices.push([]);
+        } else {
+          argSlices[argSlices.length - 1]?.push(cur);
+        }
+        j += 1;
+      }
+      const arg0 = argSlices[0] ?? [];
+      if (arg0.length === 1 && arg0[0]?.kind === "string") {
+        if (arg0[0].upper === "SEARCH_PATH") {
+          setsSearchPath = true;
+        }
+      } else {
+        // Dynamic/non-literal parameter name: conservatively treat as possibly modifying search_path.
+        setsSearchPath = true;
+      }
+      const arg2 = argSlices[2] ?? [];
+      const isProvablySessionWide =
+        arg2.length === 1 &&
+        (arg2[0]?.kind === "word" || arg2[0]?.kind === "string") &&
+        PG_FALSE_LITERALS.has(arg2[0].upper);
+      if (!isProvablySessionWide) {
+        // Transaction-local (`is_local = true`) or dynamically-scoped `set_config` depends on
+        // remaining inside the enclosing transaction block.
+        hasLocalSetConfig = true;
+      }
+    }
+  }
+  return { setsSearchPath, hasLocalSetConfig };
+}
+
 function extractCreatedPartitionedTableTarget(stmt: string): string | undefined {
-  // Fast check before scanning all tokens of a large CREATE TABLE statement.
-  const tokens = lexSqlStatementTokens(stmt, 512);
+  // Fast head check (first 16 tokens) before running an unbounded scan on wide CREATE TABLEs.
+  const head = lexSqlStatementTokens(stmt, 16);
   let idx = 0;
-  if (tokens[idx]?.kind !== "word" || tokens[idx]?.upper !== "CREATE") return undefined;
+  if (head[idx]?.kind !== "word" || head[idx]?.upper !== "CREATE") return undefined;
   idx += 1;
   while (
-    tokens[idx]?.kind === "word" &&
-    (tokens[idx]?.upper === "GLOBAL" ||
-      tokens[idx]?.upper === "LOCAL" ||
-      tokens[idx]?.upper === "TEMP" ||
-      tokens[idx]?.upper === "TEMPORARY" ||
-      tokens[idx]?.upper === "UNLOGGED")
+    head[idx]?.kind === "word" &&
+    (head[idx]?.upper === "GLOBAL" ||
+      head[idx]?.upper === "LOCAL" ||
+      head[idx]?.upper === "TEMP" ||
+      head[idx]?.upper === "TEMPORARY" ||
+      head[idx]?.upper === "UNLOGGED")
   ) {
     idx += 1;
   }
-  if (tokens[idx]?.kind !== "word" || tokens[idx]?.upper !== "TABLE") return undefined;
+  if (head[idx]?.kind !== "word" || head[idx]?.upper !== "TABLE") return undefined;
   idx += 1;
   if (
-    tokens[idx]?.kind === "word" &&
-    tokens[idx]?.upper === "IF" &&
-    tokens[idx + 1]?.kind === "word" &&
-    tokens[idx + 1]?.upper === "NOT" &&
-    tokens[idx + 2]?.kind === "word" &&
-    tokens[idx + 2]?.upper === "EXISTS"
+    head[idx]?.kind === "word" &&
+    head[idx]?.upper === "IF" &&
+    head[idx + 1]?.kind === "word" &&
+    head[idx + 1]?.upper === "NOT" &&
+    head[idx + 2]?.kind === "word" &&
+    head[idx + 2]?.upper === "EXISTS"
   ) {
     idx += 3;
   }
-  const target = readQualifiedTarget(tokens, idx);
-  if (target === undefined) return undefined;
+  const headTarget = readQualifiedTarget(head, idx);
+  if (headTarget === undefined) return undefined;
+
+  // Complete unbounded structured scan so wide tables (200+ columns) are never truncated.
+  const tokens = lexSqlStatementTokens(stmt, Number.MAX_SAFE_INTEGER);
   let depth = 0;
-  for (let i = target.nextIdx; i < tokens.length; i += 1) {
+  for (let i = headTarget.nextIdx; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (tok === undefined) continue;
     if (tok.kind === "punct" && tok.raw === "(") depth += 1;
@@ -654,7 +766,7 @@ function extractCreatedPartitionedTableTarget(stmt: string): string | undefined 
       tokens[i + 1]?.kind === "word" &&
       tokens[i + 1]?.upper === "BY"
     ) {
-      return target.target;
+      return headTarget.target;
     }
   }
   return undefined;
@@ -708,12 +820,20 @@ function extractCatalogDependentTargetFromStatement(
  * single PostgreSQL-faithful statement tokenizer (`lexSqlStatementTokens`).
  */
 export function planMigrationStatements(sql: string): MigrationExecutionPlan {
+  let hasNonTxDirective = false;
+  for (const seg of lexSqlSegments(sql)) {
+    if (seg.kind === "comment" && NON_TX_DIRECTIVE_RE.test(seg.text)) {
+      hasNonTxDirective = true;
+      break;
+    }
+  }
   const statements = splitTopLevelSqlStatements(sql);
   let hasExplicitTxControl = false;
   let hasTransactionScopedOrAdvisorySql = false;
   let hasUnconditionalNonTx = false;
   let setsSearchPath = false;
-  const createdPartitioned = new Set<string>();
+  const createdPartitionedQualified = new Set<string>();
+  const createdPartitionedUnqualified = new Set<string>();
   const catalogDependentTargets: CatalogDependentNonTxTarget[] = [];
   let hasSameScriptPartitionedUtility = false;
 
@@ -726,9 +846,13 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
       if (ADVISORY_LOCK_FN_RE.test(seg.text)) {
         hasTransactionScopedOrAdvisorySql = true;
       }
-      if (SET_CONFIG_SEARCH_PATH_RE.test(seg.text)) {
-        setsSearchPath = true;
-      }
+    }
+    const setCfg = inspectSetConfigCallsInStatement(stmt);
+    if (setCfg.setsSearchPath) {
+      setsSearchPath = true;
+    }
+    if (setCfg.hasLocalSetConfig) {
+      hasTransactionScopedOrAdvisorySql = true;
     }
 
     const tokens = lexSqlStatementTokens(stmt, 16);
@@ -780,11 +904,11 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
 
     const createdPart = extractCreatedPartitionedTableTarget(stmt);
     if (createdPart !== undefined) {
-      const canon = canonicalizeTargetForComparison(createdPart);
-      createdPartitioned.add(canon);
-      const dot = canon.indexOf(".");
-      if (dot !== -1) {
-        createdPartitioned.add(canon.slice(dot + 1));
+      const parsedCreated = parseCanonicalRelationIdentity(createdPart);
+      if (parsedCreated.schema !== null) {
+        createdPartitionedQualified.add(`${parsedCreated.schema}\0${parsedCreated.name}`);
+      } else {
+        createdPartitionedUnqualified.add(parsedCreated.name);
       }
     }
 
@@ -795,11 +919,15 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
         isQualified: depTarget.isQualified,
         statementIndex: i,
       });
-      const canonTarget = canonicalizeTargetForComparison(depTarget.target);
-      const bareTarget = canonTarget.includes(".")
-        ? canonTarget.slice(canonTarget.indexOf(".") + 1)
-        : canonTarget;
-      if (createdPartitioned.has(canonTarget) || createdPartitioned.has(bareTarget)) {
+      const parsedTarget = parseCanonicalRelationIdentity(depTarget.target);
+      // Never conflate two differently qualified schemas (e.g. `a.items` vs `b.items`):
+      // schema-qualified targets match ONLY the exact same schema + name, while unqualified
+      // targets match unqualified creations only when `search_path` has not been mutated.
+      if (parsedTarget.schema !== null) {
+        if (createdPartitionedQualified.has(`${parsedTarget.schema}\0${parsedTarget.name}`)) {
+          hasSameScriptPartitionedUtility = true;
+        }
+      } else if (!setsSearchPath && createdPartitionedUnqualified.has(parsedTarget.name)) {
         hasSameScriptPartitionedUtility = true;
       }
     }
@@ -807,6 +935,7 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
 
   return {
     statements,
+    hasNonTxDirective,
     hasExplicitTxControl,
     hasTransactionScopedOrAdvisorySql,
     hasUnconditionalNonTx,
@@ -862,16 +991,6 @@ export function hasExplicitTransactionControl(sql: string): boolean {
  * literals, quoted identifiers, and dollar-quoted bodies do not trigger splitting.
  */
 export function requiresNonTransactionalExecution(sql: string): boolean {
-  const segments = lexSqlSegments(sql);
-  for (const seg of segments) {
-    if (seg.kind === "comment" && NON_TX_DIRECTIVE_RE.test(seg.text)) {
-      return true;
-    }
-  }
-  for (const stmt of splitTopLevelSqlStatements(sql)) {
-    if (statementRequiresNonTransactionalExecution(stmt)) {
-      return true;
-    }
-  }
-  return false;
+  const plan = planMigrationStatements(sql);
+  return plan.hasNonTxDirective || plan.hasUnconditionalNonTx;
 }
