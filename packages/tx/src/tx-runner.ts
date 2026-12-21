@@ -91,10 +91,21 @@ export interface TxRunner {
   ): Promise<CompleteCoalescingResult>;
 }
 
+function omitUndefinedProps<T extends object>(source: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out as Partial<T>;
+}
+
 /**
  * Creates a frozen, lightweight service runner pre-binding `driver` and common
  * defaults (`overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`,
- * `lockTimeoutMs`, `onTrace`). Per-call options always override runner defaults.
+ * `lockTimeoutMs`, `onTrace`). Per-call defined options always override runner
+ * defaults; explicit `undefined` properties preserve runner defaults.
  */
 export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
   const defaultOverlay = defaults?.overlay;
@@ -109,7 +120,8 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       options: WithScopeOptions<TValue, TConstraint>,
       body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
     ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
-      const merged: WithScopeOptions<TValue, TConstraint> = {
+      const definedOptions = omitUndefinedProps(options);
+      const merged = {
         ...(defaults?.isolation !== undefined ? { isolation: defaults.isolation } : {}),
         ...(defaults?.maxRetries !== undefined ? { maxRetries: defaults.maxRetries } : {}),
         ...(defaults?.lockTimeoutMs !== undefined ? { lockTimeoutMs: defaults.lockTimeoutMs } : {}),
@@ -118,8 +130,8 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
           : {}),
         ...(defaultReceipts !== undefined ? { receipts: defaultReceipts } : {}),
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...options,
-      };
+        ...definedOptions,
+      } as WithScopeOptions<TValue, TConstraint>;
       return withScope<TValue, TGuard, TConstraint>(driver, scope, merged, body);
     },
 
@@ -142,10 +154,10 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
       readonly metrics: RoundTripMetrics;
     }> {
-      const merged: ClaimDescriptorQueueOptions<TCols, TSelect> = {
+      const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...options,
-      };
+        ...omitUndefinedProps(options),
+      } as ClaimDescriptorQueueOptions<TCols, TSelect>;
       return claimQueueBatch(driver, queue, merged);
     },
 
@@ -153,10 +165,10 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       queue: QueueTableDescriptor<TCols, TPk>,
       options: CompleteDescriptorQueueOptions<TCols, TPk>,
     ): Promise<CompleteQueueResult> {
-      const merged: CompleteDescriptorQueueOptions<TCols, TPk> = {
+      const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...options,
-      };
+        ...omitUndefinedProps(options),
+      } as CompleteDescriptorQueueOptions<TCols, TPk>;
       return completeQueueItem(driver, queue, merged);
     },
 
@@ -164,10 +176,10 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       queue: QueueTableDescriptor<TCols, TPk>,
       options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
     ): Promise<CompleteCoalescingResult> {
-      const merged: CompleteDescriptorCoalescingOptions<TCols, TPk> = {
+      const merged = {
         ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...options,
-      };
+        ...omitUndefinedProps(options),
+      } as CompleteDescriptorCoalescingOptions<TCols, TPk>;
       return completeCoalescingItem(driver, queue, merged);
     },
   });

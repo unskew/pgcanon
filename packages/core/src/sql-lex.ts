@@ -146,8 +146,9 @@ export function lexSqlSegments(sql: string): readonly SqlSegment[] {
 }
 
 const SQL_CODE_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_$]*|;/g;
-const NON_TRANSACTIONAL_SQL_RE =
-  /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY|REINDEX\s+(?:INDEX|TABLE|SCHEMA|DATABASE|SYSTEM)\s+CONCURRENTLY|VACUUM|ALTER\s+SYSTEM|CREATE\s+(?:DATABASE|TABLESPACE)|DROP\s+(?:DATABASE|TABLESPACE)|DISCARD\s+ALL)\b/i;
+const STATEMENT_HEAD_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_$]*|[()]/g;
+const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
+const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
 
 /**
  * Splits a SQL script into individual top-level statements using
@@ -245,17 +246,71 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   return statements;
 }
 
+function statementRequiresNonTransactionalExecution(stmt: string): boolean {
+  const tokens: string[] = [];
+  for (const seg of lexSqlSegments(stmt)) {
+    if (seg.kind !== "code") continue;
+    for (const match of seg.text.matchAll(STATEMENT_HEAD_TOKEN_RE)) {
+      tokens.push(match[0].toUpperCase());
+      if (tokens.length >= 24) break;
+    }
+    if (tokens.length >= 24) break;
+  }
+  const t0 = tokens[0];
+  const t1 = tokens[1];
+  const t2 = tokens[2];
+  const t3 = tokens[3];
+  if (t0 === undefined) return false;
+  if (t0 === "VACUUM") return true;
+  if (t0 === "ALTER" && t1 === "SYSTEM") return true;
+  if (t0 === "DISCARD" && t1 === "ALL") return true;
+  if ((t0 === "CREATE" || t0 === "DROP") && (t1 === "DATABASE" || t1 === "TABLESPACE")) {
+    return true;
+  }
+  if (t0 === "CREATE") {
+    if (t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
+    if (t1 === "UNIQUE" && t2 === "INDEX" && t3 === "CONCURRENTLY") return true;
+  }
+  if (t0 === "DROP" && t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
+  if (t0 === "REINDEX") {
+    let idx = 1;
+    if (tokens[idx] === "(") {
+      let depth = 1;
+      idx += 1;
+      while (idx < tokens.length && depth > 0) {
+        if (tokens[idx] === "(") depth += 1;
+        else if (tokens[idx] === ")") depth -= 1;
+        else if (tokens[idx] === "CONCURRENTLY") return true;
+        idx += 1;
+      }
+    }
+    if (REINDEX_TARGETS.has(tokens[idx] ?? "") && tokens[idx + 1] === "CONCURRENTLY") {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Returns true if the SQL script contains a top-level statement that PostgreSQL
  * forbids inside an implicit multi-statement transaction block (such as
- * `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`,
- * `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE|TABLESPACE`, or `DISCARD ALL`).
- * Comments, string literals, quoted identifiers, and dollar-quoted bodies are ignored.
+ * `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`,
+ * `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE|TABLESPACE`, or `DISCARD ALL`),
+ * or carries an explicit `-- pgcanon: non-transactional` directive comment.
+ * Identifiers/aliases inside other statements (e.g. `SELECT 1 AS vacuum`), string
+ * literals, quoted identifiers, and dollar-quoted bodies do not trigger splitting.
  */
 export function requiresNonTransactionalExecution(sql: string): boolean {
-  const codeOnly = lexSqlSegments(sql)
-    .filter((s) => s.kind === "code")
-    .map((s) => s.text)
-    .join(" ");
-  return NON_TRANSACTIONAL_SQL_RE.test(codeOnly);
+  const segments = lexSqlSegments(sql);
+  for (const seg of segments) {
+    if (seg.kind === "comment" && NON_TX_DIRECTIVE_RE.test(seg.text)) {
+      return true;
+    }
+  }
+  for (const stmt of splitTopLevelSqlStatements(sql)) {
+    if (statementRequiresNonTransactionalExecution(stmt)) {
+      return true;
+    }
+  }
+  return false;
 }

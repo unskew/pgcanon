@@ -27,6 +27,14 @@ export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
 export type { PgConnectionStringOverrides } from "./conn-url.js";
 export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
+export type { ResolvedReceiptStore } from "./contracts.js";
+export {
+  BOOTSTRAP_SECRET_TABLES,
+  CANONICAL_APP_SCHEMA,
+  DEFAULT_RECEIPT_TABLE,
+  DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
+  resolveReceiptStoreSpec,
+} from "./contracts.js";
 export type {
   FromPgPoolOptions,
   PgClientLike,

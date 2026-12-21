@@ -100,9 +100,11 @@ export type ClaimedQueueRowOf<
   TCols extends OutputShapeSpec,
   TSelect extends readonly string[] | undefined = undefined,
 > = TSelect extends readonly (infer K extends keyof TCols & string)[]
-  ? string extends K
-    ? Partial<OutputValueOf<TCols>> & Readonly<Record<string, unknown>>
-    : Pick<OutputValueOf<TCols>, K>
+  ? number extends TSelect["length"]
+    ? Partial<Pick<OutputValueOf<TCols>, K>>
+    : string extends K
+      ? Partial<OutputValueOf<TCols>> & Readonly<Record<string, unknown>>
+      : Pick<OutputValueOf<TCols>, K>
   : OutputValueOf<TCols>;
 
 /** Typed primary-key map expected by `completeQueueItem` / `completeCoalescingItem`. */
@@ -394,7 +396,7 @@ function assertQueueTable(
  * ticket), `COMMIT` tag verification, and connection poisoning rules (`PGCxx`,
  * fatal timeouts and connection loss always destroy the connection).
  */
-async function runQueueStatement<TRow>(
+async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   driver: PgDriver,
   scope: AnyScope,
   op: string,
@@ -402,7 +404,8 @@ async function runQueueStatement<TRow>(
   params: readonly unknown[],
   redactedParams: readonly unknown[],
   onTrace: ((event: ReadTraceEvent) => void) | undefined,
-): Promise<{ readonly res: PgQueryResult<TRow>; readonly metrics: RoundTripMetrics }> {
+  decodeBeforeCommit?: (res: PgQueryResult<TRow>) => TOut,
+): Promise<{ readonly res: TOut; readonly metrics: RoundTripMetrics }> {
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {
@@ -435,7 +438,11 @@ async function runQueueStatement<TRow>(
 
     bodyRoundTrips += 1;
     onTrace?.({ operation: op, label: op, sql, redactedParams, phase: "body" });
-    const res = await conn.query<TRow>(sql, params);
+    const rawRes = await conn.query<TRow>(sql, params);
+    // Decode and validate returned rows BEFORE committing so codec or nullability
+    // errors roll back the lease cleanly instead of stranding rows in `processing`.
+    const decoded =
+      decodeBeforeCommit !== undefined ? decodeBeforeCommit(rawRes) : (rawRes as unknown as TOut);
 
     onEnvelope();
     commitSent = true;
@@ -447,7 +454,7 @@ async function runQueueStatement<TRow>(
         `COMMIT for "${op}" answered command tag ${JSON.stringify(commitRes.command ?? null)}`,
       );
     }
-    return { res, metrics: { envelopeRoundTrips, bodyRoundTrips } };
+    return { res: decoded, metrics: { envelopeRoundTrips, bodyRoundTrips } };
   } catch (error) {
     const breach = securityBreachToThrow(error);
     if (breach !== undefined) {
@@ -600,6 +607,17 @@ export async function claimQueueBatch(
   );
   const selectCols = options.selectColumns ?? Object.keys(tbl.columns);
 
+  const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
+  const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
+  const qStatusCol = quoteDoubleIdent(statusCol);
+  const qAvailCol = quoteDoubleIdent(availCol);
+  const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
+  const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
+  const qDeliveredAtCol =
+    deliveredAtCol !== undefined ? quoteDoubleIdent(deliveredAtCol) : undefined;
+  const qPkCols = pkCols.map((c) => quoteDoubleIdent(c));
+  const qOrderCols = orderCols.map((c) => quoteDoubleIdent(c));
+
   const returningParts = selectCols.map((c) => {
     const colDef = tbl.columns[c];
     if (colDef === undefined) {
@@ -608,7 +626,7 @@ export async function claimQueueBatch(
         `Unknown column "${tbl.name}.${c}"`,
       );
     }
-    const ident = assertSqlIdentifier(c, "retCol");
+    const ident = quoteDoubleIdent(assertSqlIdentifier(c, "retCol"));
     return `${colDef.codec.sqlExpr(`t.${ident}`)} AS ${quoteDoubleIdent(c)}`;
   });
 
@@ -622,67 +640,65 @@ export async function claimQueueBatch(
   const pLease = params.add(options.leaseSeconds, "double precision", false);
   const pLimit = params.add(options.limit, "integer", false);
 
-  const pkJoin = pkCols.map((c) => `t.${c} = c.${c}`).join(" AND ");
+  const pkJoin = qPkCols.map((c) => `t.${c} = c.${c}`).join(" AND ");
   const setParts = [
-    `${statusCol} = ${pProcessing}`,
-    `${availCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pLease})`,
-    ...(attemptsCol !== undefined ? [`${attemptsCol} = ${attemptsCol} + 1`] : []),
-    ...(leaseEpochCol !== undefined ? [`${leaseEpochCol} = ${leaseEpochCol} + 1`] : []),
+    `${qStatusCol} = ${pProcessing}`,
+    `${qAvailCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pLease})`,
+    ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = ${qAttemptsCol} + 1`] : []),
+    ...(qLeaseEpochCol !== undefined ? [`${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`] : []),
   ];
 
   const op = `queue.claim.${tbl.name}`;
   const sql = [
     opComment(op),
     `WITH claimed AS (`,
-    `  SELECT ${pkCols.join(", ")}`,
-    `    FROM ${tbl.schema}.${tbl.name}`,
-    `   WHERE ${statusCol} IN (${pPending}, ${pProcessing})`,
-    `     AND ${availCol} <= pg_catalog.now()`,
-    ...(deliveredAtCol !== undefined ? [`     AND ${deliveredAtCol} IS NULL`] : []),
-    ...(pMaxAttempts !== undefined ? [`     AND ${attemptsCol} < ${pMaxAttempts}`] : []),
-    `   ORDER BY ${orderCols.map((c) => `${c} ASC`).join(", ")}`,
+    `  SELECT ${qPkCols.join(", ")}`,
+    `    FROM ${qSchema}.${qTable}`,
+    `   WHERE ${qStatusCol} IN (${pPending}, ${pProcessing})`,
+    `     AND ${qAvailCol} <= pg_catalog.now()`,
+    ...(qDeliveredAtCol !== undefined ? [`     AND ${qDeliveredAtCol} IS NULL`] : []),
+    ...(pMaxAttempts !== undefined && qAttemptsCol !== undefined
+      ? [`     AND ${qAttemptsCol} < ${pMaxAttempts}`]
+      : []),
+    `   ORDER BY ${qOrderCols.map((c) => `${c} ASC`).join(", ")}`,
     `   LIMIT ${pLimit}`,
     `     FOR NO KEY UPDATE SKIP LOCKED`,
     `)`,
-    `UPDATE ${tbl.schema}.${tbl.name} t`,
+    `UPDATE ${qSchema}.${qTable} t`,
     `   SET ${setParts.join(", ")}`,
     `  FROM claimed c`,
     ` WHERE ${pkJoin}`,
     `RETURNING ${returningParts.join(", ")}`,
   ].join("\n");
 
-  const { res, metrics } = await runQueueStatement<Readonly<Record<string, string | null>>>(
-    driver,
-    validScope,
-    op,
-    sql,
-    params.params,
-    params.redactedParams,
-    options.onTrace,
-  );
   const enforceDescriptorNullability = isQueueTableDescriptor(target);
-  const items = res.rows.map((raw) => {
-    const decoded: Record<string, unknown> = {};
-    for (const c of selectCols) {
-      const colDef = tbl.columns[c];
-      const v = raw[c];
-      if (v === null || v === undefined || colDef === undefined) {
-        if (enforceDescriptorNullability && colDef !== undefined && colDef.isNullable !== true) {
-          throw new PgCanonInvariantError(
-            "PGCANON_QUEUE_NULL_COLUMN",
-            `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
-            {
-              remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
-            },
-          );
+  const { res: items, metrics } = await runQueueStatement<
+    Readonly<Record<string, string | null>>,
+    readonly Readonly<Record<string, unknown>>[]
+  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (res) =>
+    res.rows.map((raw) => {
+      const decoded: Record<string, unknown> = {};
+      for (const c of selectCols) {
+        const colDef = tbl.columns[c];
+        const v = raw[c];
+        if (v === null || v === undefined || colDef === undefined) {
+          if (enforceDescriptorNullability && colDef !== undefined && colDef.isNullable !== true) {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_NULL_COLUMN",
+              `Queue column "${tbl.schema}.${tbl.name}.${c}" returned SQL NULL but was not declared with nullableField(...)`,
+              {
+                remediation: `Wrap "${c}" in nullableField(...) inside defineQueue / queueFromOverlay if SQL NULL is valid.`,
+              },
+            );
+          }
+          decoded[c] = null;
+        } else {
+          decoded[c] = colDef.codec.decode(v);
         }
-        decoded[c] = null;
-      } else {
-        decoded[c] = colDef.codec.decode(v);
       }
-    }
-    return decoded;
-  });
+      return decoded;
+    }),
+  );
   return { items, metrics };
 }
 
@@ -831,6 +847,11 @@ export async function completeCoalescingItem(
       "PGCANON_MISSING_LEASE_FENCE",
       `completeCoalescingItem on "${tbl.name}" requires expectedLeaseEpoch because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
     );
+  } else if (leaseEpochCol === undefined && options.unsafeAllowUnfenced !== true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MISSING_LEASE_FENCE",
+      `completeCoalescingItem on "${tbl.name}" requires a monotonic lease_epoch column (leaseEpochColumn) because attempts resets to 0 on done and can collide across claim cycles (add lease_epoch + pass expectedLeaseEpoch, or pass unsafeAllowUnfenced: true explicitly)`,
+    );
   }
   if (options.expectedAttempts !== undefined) {
     if (!Number.isInteger(options.expectedAttempts) || options.expectedAttempts < 0) {
@@ -845,29 +866,20 @@ export async function completeCoalescingItem(
         `Queue table "${tbl.name}" has no attempts column to fence completion on`,
       );
     }
-  } else if (
-    attemptsCol !== undefined &&
-    expectedLeaseEpochBigInt === undefined &&
-    options.unsafeAllowUnfenced !== true
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_MISSING_LEASE_FENCE",
-      `completeCoalescingItem on "${tbl.name}" requires expectedAttempts because column "${attemptsCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
-    );
-  } else if (
-    leaseEpochCol === undefined &&
-    attemptsCol === undefined &&
-    options.unsafeAllowUnfenced !== true
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_MISSING_LEASE_FENCE",
-      `completeCoalescingItem on "${tbl.name}" cannot fence completion because neither lease_epoch nor attempts is declared (add a lease_epoch column or pass unsafeAllowUnfenced: true explicitly)`,
-    );
   }
 
   const doneStatus = options.doneStatus ?? "done";
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
+
+  const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
+  const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
+  const qRevCol = quoteDoubleIdent(revCol);
+  const qStatusCol = quoteDoubleIdent(statusCol);
+  const qAvailCol = availCol !== undefined ? quoteDoubleIdent(availCol) : undefined;
+  const qUpdatedAtCol = updatedAtCol !== undefined ? quoteDoubleIdent(updatedAtCol) : undefined;
+  const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
+  const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
   const params = new ParamCollector();
   const pClaimedRev = params.add(options.claimedRev.toString(), "bigint", false);
@@ -885,38 +897,38 @@ export async function completeCoalescingItem(
       );
     }
     const pKey = params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive);
-    whereParts.push(`${assertSqlIdentifier(pkCol, "pkKey")} = ${pKey}`);
+    whereParts.push(`${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${pKey}`);
   }
-  whereParts.push(`${statusCol} = ${params.add(processingStatus, "text", false)}`);
-  if (expectedLeaseEpochBigInt !== undefined && leaseEpochCol !== undefined) {
+  whereParts.push(`${qStatusCol} = ${params.add(processingStatus, "text", false)}`);
+  if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${leaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
     );
   }
-  if (options.expectedAttempts !== undefined && attemptsCol !== undefined) {
-    whereParts.push(`${attemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  if (options.expectedAttempts !== undefined && qAttemptsCol !== undefined) {
+    whereParts.push(`${qAttemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
   }
 
   const setParts = [
-    `${statusCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
-    ...(attemptsCol !== undefined
-      ? [`${attemptsCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN 0 ELSE ${attemptsCol} END`]
+    `${qStatusCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
+    ...(qAttemptsCol !== undefined
+      ? [`${qAttemptsCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN 0 ELSE ${qAttemptsCol} END`]
       : []),
-    ...(availCol !== undefined
+    ...(qAvailCol !== undefined
       ? [
-          `${availCol} = CASE WHEN ${revCol} = ${pClaimedRev} THEN ${availCol} ELSE pg_catalog.now() END`,
+          `${qAvailCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${qAvailCol} ELSE pg_catalog.now() END`,
         ]
       : []),
-    ...(updatedAtCol !== undefined ? [`${updatedAtCol} = pg_catalog.now()`] : []),
+    ...(qUpdatedAtCol !== undefined ? [`${qUpdatedAtCol} = pg_catalog.now()`] : []),
   ];
 
   const op = `queue.complete_coalescing.${tbl.name}`;
   const sql = [
     opComment(op),
-    `UPDATE ${tbl.schema}.${tbl.name}`,
+    `UPDATE ${qSchema}.${qTable}`,
     `   SET ${setParts.join(",\n       ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
-    `RETURNING ${statusCol}::text AS status_after, ${revCol}::text AS rev_after`,
+    `RETURNING ${qStatusCol}::text AS status_after, ${qRevCol}::text AS rev_after`,
   ].join("\n");
 
   const { res, metrics } = await runQueueStatement<{
@@ -1158,20 +1170,30 @@ export async function completeQueueItem(
   }
   const processingStatus = options.processingStatus ?? "processing";
 
+  const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
+  const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
+  const qStatusCol = quoteDoubleIdent(statusCol);
+  const qAvailCol = availCol !== undefined ? quoteDoubleIdent(availCol) : undefined;
+  const qDeliveredAtCol =
+    deliveredAtCol !== undefined ? quoteDoubleIdent(deliveredAtCol) : undefined;
+  const qUpdatedAtCol = updatedAtCol !== undefined ? quoteDoubleIdent(updatedAtCol) : undefined;
+  const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
+  const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
+
   const params = new ParamCollector();
-  const setParts = [`${statusCol} = ${params.add(nextStatus, "text", false)}`];
-  if (isDone && deliveredAtCol !== undefined) {
-    setParts.push(`${deliveredAtCol} = pg_catalog.now()`);
+  const setParts = [`${qStatusCol} = ${params.add(nextStatus, "text", false)}`];
+  if (isDone && qDeliveredAtCol !== undefined) {
+    setParts.push(`${qDeliveredAtCol} = pg_catalog.now()`);
   }
-  if (updatedAtCol !== undefined) {
-    setParts.push(`${updatedAtCol} = pg_catalog.now()`);
+  if (qUpdatedAtCol !== undefined) {
+    setParts.push(`${qUpdatedAtCol} = pg_catalog.now()`);
   }
-  if (options.retryDelaySeconds !== undefined && availCol !== undefined) {
+  if (options.retryDelaySeconds !== undefined && qAvailCol !== undefined) {
     const pDelay = params.add(options.retryDelaySeconds, "double precision", false);
-    setParts.push(`${availCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pDelay})`);
+    setParts.push(`${qAvailCol} = pg_catalog.now() + pg_catalog.make_interval(secs => ${pDelay})`);
   }
   if (options.lastErrorColumn !== undefined && options.lastError !== undefined) {
-    const errCol = assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol");
+    const errCol = quoteDoubleIdent(assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol"));
     setParts.push(`${errCol} = ${params.add(options.lastError, "text", false)}`);
   }
 
@@ -1186,31 +1208,33 @@ export async function completeQueueItem(
       );
     }
     whereParts.push(
-      `${assertSqlIdentifier(pkCol, "pkKey")} = ${params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive)}`,
+      `${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive)}`,
     );
   }
-  whereParts.push(`${statusCol} = ${params.add(processingStatus, "text", false)}`);
-  if (expectedLeaseEpochBigInt !== undefined && leaseEpochCol !== undefined) {
+  whereParts.push(`${qStatusCol} = ${params.add(processingStatus, "text", false)}`);
+  if (expectedLeaseEpochBigInt !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${leaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
     );
   }
-  if (options.expectedAttempts !== undefined && attemptsCol !== undefined) {
-    whereParts.push(`${attemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  if (options.expectedAttempts !== undefined && qAttemptsCol !== undefined) {
+    whereParts.push(`${qAttemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
   }
 
   const returningParts = [
-    `${statusCol}::text AS status_after`,
-    ...(deliveredAtCol !== undefined
-      ? [`app.canonical_instant(${deliveredAtCol}) AS delivered_at`]
+    `${qStatusCol}::text AS status_after`,
+    ...(qDeliveredAtCol !== undefined
+      ? [`app.canonical_instant(${qDeliveredAtCol}) AS delivered_at`]
       : []),
-    ...(updatedAtCol !== undefined ? [`app.canonical_instant(${updatedAtCol}) AS updated_at`] : []),
+    ...(qUpdatedAtCol !== undefined
+      ? [`app.canonical_instant(${qUpdatedAtCol}) AS updated_at`]
+      : []),
   ];
 
   const op = `queue.complete.${tbl.name}`;
   const sql = [
     opComment(op),
-    `UPDATE ${tbl.schema}.${tbl.name}`,
+    `UPDATE ${qSchema}.${qTable}`,
     `   SET ${setParts.join(", ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
     `RETURNING ${returningParts.join(", ")}`,

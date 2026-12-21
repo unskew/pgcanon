@@ -95,15 +95,67 @@ function assertFiniteNumeric(raw: string): PgNumeric {
   return raw;
 }
 
-function parsePgInt32(raw: string, label: string): number {
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isSafeInteger(parsed) || String(parsed) !== raw.trim()) {
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+const INT16_MIN = -32768;
+const INT16_MAX = 32767;
+
+function assertIntInRange(
+  raw: unknown,
+  min: number,
+  max: number,
+  code: string,
+  label: string,
+): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < min || raw > max) {
     throw new PgCanonInvariantError(
-      "PGCANON_INVALID_INTEGER",
-      `Expected integer string for ${label}, got ${JSON.stringify(raw)}`,
+      code,
+      `Expected ${label} integer in [${min}, ${max}], got ${String(raw)}`,
+    );
+  }
+  return Object.is(raw, -0) ? 0 : raw;
+}
+
+function parsePgIntInRange(
+  raw: string,
+  min: number,
+  max: number,
+  code: string,
+  label: string,
+): number {
+  const trimmed = raw.trim();
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || String(parsed) !== trimmed || parsed < min || parsed > max) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected ${label} integer string in [${min}, ${max}], got ${JSON.stringify(raw)}`,
     );
   }
   return parsed;
+}
+
+function assertSafeCountNumber(raw: unknown, code: string, label: string): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected non-negative safe integer for ${label}, got ${String(raw)}`,
+    );
+  }
+  return Object.is(raw, -0) ? 0 : raw;
+}
+
+function assertBigIntValue(raw: unknown, code: string, label: string): bigint {
+  if (typeof raw !== "bigint") {
+    throw new PgCanonInvariantError(code, `Expected bigint for ${label}, got ${typeof raw}`);
+  }
+  return raw;
+}
+
+function assertBooleanValue(raw: unknown, code: string, label: string): boolean {
+  if (typeof raw !== "boolean") {
+    throw new PgCanonInvariantError(code, `Expected boolean for ${label}, got ${typeof raw}`);
+  }
+  return raw;
 }
 
 function parseSafeCount(raw: string): number {
@@ -131,8 +183,8 @@ const uuidCodec = registerCodec<string, string>({
   sqlJsonExpr: (c) => `${c}::text`,
   decode: (raw) => raw,
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_UUID", "uuid"),
-  encode: (v) => v,
-  toWire: (v) => v,
+  encode: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
+  toWire: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
   fromWire: (w) => expectString(w, "PGCANON_WIRE_UUID", "wire.uuid"),
 });
 
@@ -143,8 +195,8 @@ const textCodec = registerCodec<string, string>({
   sqlJsonExpr: (c) => c,
   decode: (raw) => raw,
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TEXT", "text"),
-  encode: (v) => v,
-  toWire: (v) => v,
+  encode: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
+  toWire: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
   fromWire: (w) => expectString(w, "PGCANON_WIRE_TEXT", "wire.text"),
 });
 
@@ -153,20 +205,20 @@ const integerCodec = registerCodec<number, number>({
   pgType: "integer",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => c,
-  decode: (raw) => parsePgInt32(raw, "integer"),
+  decode: (raw) =>
+    parsePgIntInRange(raw, INT32_MIN, INT32_MAX, "PGCANON_INVALID_INTEGER", "integer"),
   decodeJson: (raw) => {
-    if (typeof raw === "number" && Number.isInteger(raw)) return raw;
-    if (typeof raw === "string") return parsePgInt32(raw, "integer");
+    if (typeof raw === "number") {
+      return assertIntInRange(raw, INT32_MIN, INT32_MAX, "PGCANON_JSON_INT", "integer");
+    }
+    if (typeof raw === "string") {
+      return parsePgIntInRange(raw, INT32_MIN, INT32_MAX, "PGCANON_JSON_INT", "integer");
+    }
     throw new PgCanonInvariantError("PGCANON_JSON_INT", `Expected integer, got ${typeof raw}`);
   },
-  encode: (v) => v,
-  toWire: (v) => v,
-  fromWire: (w) => {
-    if (typeof w !== "number" || !Number.isInteger(w)) {
-      throw new PgCanonInvariantError("PGCANON_WIRE_INT", "Expected integer number on wire");
-    }
-    return w;
-  },
+  encode: (v) => assertIntInRange(v, INT32_MIN, INT32_MAX, "PGCANON_INVALID_INTEGER", "integer"),
+  toWire: (v) => assertIntInRange(v, INT32_MIN, INT32_MAX, "PGCANON_INVALID_INTEGER", "integer"),
+  fromWire: (w) => assertIntInRange(w, INT32_MIN, INT32_MAX, "PGCANON_WIRE_INT", "wire.integer"),
 });
 
 const smallintCodec = registerCodec<number, number>({
@@ -174,23 +226,24 @@ const smallintCodec = registerCodec<number, number>({
   pgType: "smallint",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => c,
-  decode: (raw) => parsePgInt32(raw, "smallint"),
+  decode: (raw) =>
+    parsePgIntInRange(raw, INT16_MIN, INT16_MAX, "PGCANON_INVALID_INTEGER", "smallint"),
   decodeJson: (raw) => {
-    if (typeof raw === "number" && Number.isInteger(raw)) return raw;
-    if (typeof raw === "string") return parsePgInt32(raw, "smallint");
+    if (typeof raw === "number") {
+      return assertIntInRange(raw, INT16_MIN, INT16_MAX, "PGCANON_JSON_SMALLINT", "smallint");
+    }
+    if (typeof raw === "string") {
+      return parsePgIntInRange(raw, INT16_MIN, INT16_MAX, "PGCANON_JSON_SMALLINT", "smallint");
+    }
     throw new PgCanonInvariantError(
       "PGCANON_JSON_SMALLINT",
       `Expected smallint, got ${typeof raw}`,
     );
   },
-  encode: (v) => v,
-  toWire: (v) => v,
-  fromWire: (w) => {
-    if (typeof w !== "number" || !Number.isInteger(w)) {
-      throw new PgCanonInvariantError("PGCANON_WIRE_SMALLINT", "Expected smallint number on wire");
-    }
-    return w;
-  },
+  encode: (v) => assertIntInRange(v, INT16_MIN, INT16_MAX, "PGCANON_INVALID_SMALLINT", "smallint"),
+  toWire: (v) => assertIntInRange(v, INT16_MIN, INT16_MAX, "PGCANON_INVALID_SMALLINT", "smallint"),
+  fromWire: (w) =>
+    assertIntInRange(w, INT16_MIN, INT16_MAX, "PGCANON_WIRE_SMALLINT", "wire.smallint"),
 });
 
 const bigintCodec = registerCodec<bigint, string>({
@@ -200,8 +253,8 @@ const bigintCodec = registerCodec<bigint, string>({
   sqlJsonExpr: (c) => `${c}::text`,
   decode: (raw) => parsePgBigInt(raw, "bigint"),
   decodeJson: (raw) => parsePgBigInt(expectString(raw, "PGCANON_JSON_BIGINT", "bigint"), "bigint"),
-  encode: (v) => v.toString(),
-  toWire: (v) => v.toString(),
+  encode: (v) => assertBigIntValue(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
+  toWire: (v) => assertBigIntValue(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
   fromWire: (w) =>
     parsePgBigInt(expectString(w, "PGCANON_WIRE_BIGINT", "wire.bigint"), "wire.bigint"),
 });
@@ -267,23 +320,11 @@ const countNumberCodec = registerCodec<number, number>({
   decode: (raw) => parseSafeCount(raw),
   decodeJson: (raw) => {
     if (typeof raw === "string") return parseSafeCount(raw);
-    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) return raw;
-    throw new PgCanonInvariantError(
-      "PGCANON_JSON_COUNT_NUMBER",
-      `Expected string or safe integer count, got ${typeof raw}`,
-    );
+    return assertSafeCountNumber(raw, "PGCANON_JSON_COUNT_NUMBER", "countNumber");
   },
-  encode: (v) => v,
-  toWire: (v) => v,
-  fromWire: (w) => {
-    if (typeof w !== "number" || !Number.isSafeInteger(w) || w < 0) {
-      throw new PgCanonInvariantError(
-        "PGCANON_WIRE_COUNT_NUMBER",
-        "Expected non-negative safe integer count on wire",
-      );
-    }
-    return w;
-  },
+  encode: (v) => assertSafeCountNumber(v, "PGCANON_INVALID_COUNT_NUMBER", "countNumber"),
+  toWire: (v) => assertSafeCountNumber(v, "PGCANON_INVALID_COUNT_NUMBER", "countNumber"),
+  fromWire: (w) => assertSafeCountNumber(w, "PGCANON_WIRE_COUNT_NUMBER", "wire.countNumber"),
 });
 
 const booleanCodec = registerCodec<boolean, boolean>({
@@ -299,18 +340,10 @@ const booleanCodec = registerCodec<boolean, boolean>({
       `Unexpected PostgreSQL boolean literal: ${JSON.stringify(raw)}`,
     );
   },
-  decodeJson: (raw) => {
-    if (typeof raw === "boolean") return raw;
-    throw new PgCanonInvariantError("PGCANON_JSON_BOOL", `Expected boolean, got ${typeof raw}`);
-  },
-  encode: (v) => v,
-  toWire: (v) => v,
-  fromWire: (w) => {
-    if (typeof w !== "boolean") {
-      throw new PgCanonInvariantError("PGCANON_WIRE_BOOL", "Expected boolean on wire");
-    }
-    return w;
-  },
+  decodeJson: (raw) => assertBooleanValue(raw, "PGCANON_JSON_BOOL", "boolean"),
+  encode: (v) => assertBooleanValue(v, "PGCANON_INVALID_BOOLEAN", "boolean"),
+  toWire: (v) => assertBooleanValue(v, "PGCANON_INVALID_BOOLEAN", "boolean"),
+  fromWire: (w) => assertBooleanValue(w, "PGCANON_WIRE_BOOL", "wire.boolean"),
 });
 
 const timestamptzCodec = registerCodec<PgInstant, PgInstant>({
@@ -364,8 +397,8 @@ const xid8Codec = registerCodec<string, string>({
   sqlJsonExpr: (c) => `${c}::text`,
   decode: (raw) => raw,
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_XID8", "xid8"),
-  encode: (v) => v,
-  toWire: (v) => v,
+  encode: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
+  toWire: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
   fromWire: (w) => expectString(w, "PGCANON_WIRE_XID8", "wire.xid8"),
 });
 
@@ -376,8 +409,8 @@ const tsvectorCodec = registerCodec<string, string>({
   sqlJsonExpr: (c) => `${c}::text`,
   decode: (raw) => raw,
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TSVECTOR", "tsvector"),
-  encode: (v) => v,
-  toWire: (v) => v,
+  encode: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
+  toWire: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
   fromWire: (w) => expectString(w, "PGCANON_WIRE_TSVECTOR", "wire.tsvector"),
 });
 

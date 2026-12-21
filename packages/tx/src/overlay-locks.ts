@@ -111,13 +111,25 @@ export type AcquiredLockResultFor<TLock> = TLock extends OverlayAdvisoryLockRequ
       }
     : TLock extends {
           readonly kind: "rows";
+          readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
           readonly keyCodecs: infer TKeys extends Readonly<Record<string, AnyPgCodec>>;
         }
-      ? {
-          readonly kind: "rows";
-          readonly table: string;
-          readonly rows: readonly (OutputValueOf<TKeys> & Readonly<Record<string, unknown>>)[];
-        }
+      ? string extends keyof TKeyObj
+        ? {
+            readonly kind: "rows";
+            readonly table: string;
+            readonly rows: readonly (Partial<OutputValueOf<TKeys>> &
+              Readonly<Record<string, unknown>>)[];
+          }
+        : {
+            readonly kind: "rows";
+            readonly table: string;
+            readonly rows: readonly (Pick<
+              OutputValueOf<TKeys>,
+              keyof TKeyObj & keyof TKeys & string
+            > &
+              Readonly<Record<string, unknown>>)[];
+          }
       : AcquiredLockResult;
 
 /** Tuple-preserving decoded results array returned by `acquireLocks`. */
@@ -428,7 +440,7 @@ export function compileOverlayLock(
     (scope.kind === "tenant" || scope.kind === "system" || scope.kind === "invite") &&
     runtimeTenantId !== undefined;
   const tenantKey =
-    tableOverlay?.scope.kind === "tenant"
+    tableOverlay?.scope.kind === "tenant" || tableOverlay?.scope.kind === "sink"
       ? (tableOverlay.scope.tenantKey ?? "tenant_id")
       : "tenant_id";
 
@@ -753,7 +765,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const strength = rowLock.strength ?? "FOR NO KEY UPDATE";
     const tableOverlay = overlay?.tables.get(qualified);
     const tenantKey =
-      tableOverlay?.scope.kind === "tenant"
+      tableOverlay?.scope.kind === "tenant" || tableOverlay?.scope.kind === "sink"
         ? (tableOverlay.scope.tenantKey ?? "tenant_id")
         : "tenant_id";
     const shouldEnforceTenant =
@@ -819,13 +831,32 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const mergedKeys = members.flatMap((m) => m.item.lock.keys);
     const mergedKeyCodecs: Record<string, AnyPgCodec> = {};
     const mergedReturning: Record<string, OutputShapeField> = {};
+    const unwrapCodec = (field: OutputShapeField): AnyPgCodec =>
+      "kind" in field && field.kind === "outputField" ? field.codec : (field as AnyPgCodec);
     for (const m of members) {
-      for (const [col, codec] of Object.entries(m.item.lock.keyCodecs)) {
+      for (const col of m.keyCols) {
+        const codec = Object.hasOwn(m.item.lock.keyCodecs, col)
+          ? m.item.lock.keyCodecs[col]
+          : codecs.uuid;
+        if (codec === undefined) continue;
+        const prevKeyCodec = mergedKeyCodecs[col];
+        if (prevKeyCodec !== undefined && prevKeyCodec !== codec) {
+          throw new PgCanonInvariantError(
+            "PGCANON_SPLIT_TABLE_LOCK",
+            `Conflicting multi-request keyCodecs on "${qualified}.${col}": same-table merged requests must use identical codecs for shared key columns.`,
+          );
+        }
         mergedKeyCodecs[col] = codec;
       }
       for (const [col, codec] of Object.entries(m.compiled.returnCodecs)) {
         const isNullable = m.compiled.returnNullable?.[col] === true;
         const prev = mergedReturning[col];
+        if (prev !== undefined && unwrapCodec(prev) !== codec) {
+          throw new PgCanonInvariantError(
+            "PGCANON_SPLIT_TABLE_LOCK",
+            `Conflicting multi-request return codecs on "${qualified}.${col}": same-table merged requests must use identical codecs for shared returned columns.`,
+          );
+        }
         const prevNullable =
           prev !== undefined && "kind" in prev && prev.kind === "outputField" && prev.nullable;
         mergedReturning[col] =
@@ -833,8 +864,16 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       }
       // Ensure every key column is selected so rows can be fanned back out cleanly.
       for (const col of m.keyCols) {
-        if (!Object.hasOwn(mergedReturning, col)) {
-          mergedReturning[col] = mergedKeyCodecs[col] ?? codecs.uuid;
+        const keyCodec = mergedKeyCodecs[col] ?? codecs.uuid;
+        const existingRet = mergedReturning[col];
+        if (existingRet !== undefined && unwrapCodec(existingRet) !== keyCodec) {
+          throw new PgCanonInvariantError(
+            "PGCANON_SPLIT_TABLE_LOCK",
+            `Conflicting keyCodec and returning codec on "${qualified}.${col}" during multi-request lock merge.`,
+          );
+        }
+        if (existingRet === undefined) {
+          mergedReturning[col] = keyCodec;
         }
       }
     }

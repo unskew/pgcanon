@@ -8,7 +8,10 @@ import {
   type AnyScope,
   assertCanonicalPgInstant,
   assertNever,
+  assertOperationLabel,
+  assertValidScope,
   isSecurityBreachError,
+  opComment,
   PgCanonInvariantError,
   type PgConnection,
   type PgInstant,
@@ -75,23 +78,24 @@ export function securityBreachToThrow(error: unknown): PgCanonInvariantError | u
  * Used to compile single-statement `READ ONLY` pipelined queries up front.
  */
 export function buildPreEntryRuntimeContext(scope: AnyScope): ScopeRuntimeContext | null {
-  switch (scope.kind) {
+  const validScope = assertValidScope(scope);
+  switch (validScope.kind) {
     case "user":
-      return { userId: scope.userId };
+      return { userId: validScope.userId };
     case "tenant":
-      return { tenantId: scope.tenantId, userId: scope.userId };
+      return { tenantId: validScope.tenantId, userId: validScope.userId };
     case "worker":
-      return { actor: scope.actor };
+      return { actor: validScope.actor };
     case "guest":
       return {};
     case "actor":
-      return { actor: scope.actorId, userId: scope.actorId };
+      return { actor: validScope.actorId, userId: validScope.actorId };
     case "share":
     case "invite":
     case "system":
       return null;
     default:
-      return assertNever(scope);
+      return assertNever(validScope);
   }
 }
 
@@ -106,30 +110,43 @@ export async function issueSystemAuditTicket(
   onEnvelopeQuery: () => void,
   onTrace?: (event: ReadTraceEvent) => void,
 ): Promise<SystemAuditTicket> {
-  const sql = `/* pgcanon:op=${operation}.issue_system_audit */
+  const validScope = assertValidScope(scope);
+  if (validScope.kind !== "system") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE",
+      `issueSystemAuditTicket requires a branded system scope, got "${validScope.kind}"`,
+    );
+  }
+  const safeOp = assertOperationLabel(operation);
+  const sql = `${opComment(`${safeOp}.issue_system_audit`)}
          SELECT audit_id::text AS audit_id, proof
            FROM app.issue_system_audit($1::uuid, $2::text, $3::text)`;
   onTrace?.({
-    operation,
-    label: `${operation}.issue_system_audit`,
+    operation: safeOp,
+    label: `${safeOp}.issue_system_audit`,
     sql,
-    redactedParams: [scope.tenantId, scope.actor, scope.reason],
+    redactedParams: [validScope.tenantId, validScope.actor, validScope.reason],
     phase: "envelope",
   });
   onEnvelopeQuery();
   const res = await conn.query<{ readonly audit_id: string; readonly proof: string }>(sql, [
-    scope.tenantId,
-    scope.actor,
-    scope.reason,
+    validScope.tenantId,
+    validScope.actor,
+    validScope.reason,
   ]);
   const row = res.rows[0];
   if (row === undefined || typeof row.audit_id !== "string" || typeof row.proof !== "string") {
     throw new PgCanonInvariantError(
       "PGCANON_SYSTEM_AUDIT_NOT_ISSUED",
-      `app.issue_system_audit returned no audit ticket for operation "${operation}"`,
+      `app.issue_system_audit returned no audit ticket for operation "${safeOp}"`,
     );
   }
-  return { tenantId: scope.tenantId, actor: scope.actor, auditId: row.audit_id, proof: row.proof };
+  return {
+    tenantId: validScope.tenantId,
+    actor: validScope.actor,
+    auditId: row.audit_id,
+    proof: row.proof,
+  };
 }
 
 /**
@@ -144,21 +161,29 @@ export async function enterSystemScopeWithAudit(
   operation: string,
   onTrace?: (event: ReadTraceEvent) => void,
 ): Promise<ScopeEntryResult | null> {
-  if (ticket.tenantId !== scope.tenantId || ticket.actor !== scope.actor) {
+  const validScope = assertValidScope(scope);
+  if (validScope.kind !== "system") {
     throw new PgCanonInvariantError(
-      "PGCANON_SYSTEM_AUDIT_MISMATCH",
-      `System audit ticket does not match scope (tenant/actor) for operation "${operation}"`,
+      "PGCANON_INVALID_SCOPE",
+      `enterSystemScopeWithAudit requires a branded system scope, got "${validScope.kind}"`,
     );
   }
-  const sql = `/* pgcanon:op=${operation}.attach_system_audit */
+  const safeOp = assertOperationLabel(operation);
+  if (ticket.tenantId !== validScope.tenantId || ticket.actor !== validScope.actor) {
+    throw new PgCanonInvariantError(
+      "PGCANON_SYSTEM_AUDIT_MISMATCH",
+      `System audit ticket does not match scope (tenant/actor) for operation "${safeOp}"`,
+    );
+  }
+  const sql = `${opComment(`${safeOp}.attach_system_audit`)}
          SELECT app.canonical_instant(pg_catalog.transaction_timestamp()) AS now_utc,
                 a.tenant_id::text AS tenant_id,
                 a.actor AS actor,
                 a.audit_id::text AS audit_id
            FROM app.attach_system_audit($1::uuid, $2::text, $3::uuid, $4::text) AS a`;
   onTrace?.({
-    operation,
-    label: `${operation}.attach_system_audit`,
+    operation: safeOp,
+    label: `${safeOp}.attach_system_audit`,
     sql,
     redactedParams: [ticket.tenantId, ticket.actor, ticket.auditId, "[REDACTED]"],
     phase: "envelope",
@@ -183,7 +208,7 @@ export async function enterSystemScopeWithAudit(
   }
   return {
     nowUtc: assertCanonicalPgInstant(row.now_utc, "attach_system_audit.now_utc"),
-    runtimeContext: { tenantId: scope.tenantId, actor: scope.actor },
+    runtimeContext: { tenantId: validScope.tenantId, actor: validScope.actor },
     auditId: row.audit_id,
   };
 }
@@ -205,8 +230,10 @@ export async function prepareScopedTransaction(
     readonly onTrace?: ((event: ReadTraceEvent) => void) | undefined;
   },
 ): Promise<ScopedTxPlan> {
+  const validScope = assertValidScope(scope);
+  const safeOp = assertOperationLabel(operation);
   const requested: TxAccessMode = options.readOnly ? "READ ONLY" : "READ WRITE";
-  if (scope.kind !== "system") {
+  if (validScope.kind !== "system") {
     return { accessMode: requested };
   }
   if (options.ticket !== undefined) {
@@ -214,8 +241,8 @@ export async function prepareScopedTransaction(
   }
   const ticket = await issueSystemAuditTicket(
     conn,
-    scope,
-    operation,
+    validScope,
+    safeOp,
     options.onEnvelopeQuery,
     options.onTrace,
   );
@@ -226,14 +253,12 @@ export function buildApplicationNameStatement(
   operation: string,
   applicationName: string | boolean | undefined,
 ): { readonly label: string; readonly sql: string; readonly params: readonly unknown[] } | null {
+  const safeOp = assertOperationLabel(operation);
   if (applicationName === undefined || applicationName === false) return null;
-  const resolved = (applicationName === true ? `pgcanon:${operation}` : applicationName).slice(
-    0,
-    63,
-  );
+  const resolved = (applicationName === true ? `pgcanon:${safeOp}` : applicationName).slice(0, 63);
   return {
-    label: `${operation}.application_name`,
-    sql: `/* pgcanon:op=${operation}.application_name */ SELECT pg_catalog.set_config('application_name', $1::text, true)`,
+    label: `${safeOp}.application_name`,
+    sql: `${opComment(`${safeOp}.application_name`)} SELECT pg_catalog.set_config('application_name', $1::text, true)`,
     params: [resolved],
   };
 }
@@ -245,10 +270,11 @@ export async function applyLocalApplicationName(
   onEnvelopeQuery: () => void,
   onTrace?: (event: ReadTraceEvent) => void,
 ): Promise<void> {
-  const stmt = buildApplicationNameStatement(operation, applicationName);
+  const safeOp = assertOperationLabel(operation);
+  const stmt = buildApplicationNameStatement(safeOp, applicationName);
   if (stmt === null) return;
   onTrace?.({
-    operation,
+    operation: safeOp,
     label: stmt.label,
     sql: stmt.sql,
     redactedParams: stmt.params,
@@ -267,15 +293,23 @@ export function buildScopeEntryStatement(
   scope: Exclude<AnyScope, { readonly kind: "system" }>,
   operation: string,
 ): PreparedScopeEntryStatement {
-  switch (scope.kind) {
+  const validScope = assertValidScope(scope);
+  if (validScope.kind === "system") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE",
+      "buildScopeEntryStatement does not accept system scopes; use issueSystemAuditTicket + enterSystemScopeWithAudit",
+    );
+  }
+  const safeOp = assertOperationLabel(operation);
+  switch (validScope.kind) {
     case "user":
       return {
-        label: `${operation}.enter_user`,
-        sql: `/* pgcanon:op=${operation}.enter_user */
+        label: `${safeOp}.enter_user`,
+        sql: `${opComment(`${safeOp}.enter_user`)}
          SELECT now_utc, user_id::text AS user_id
            FROM app.enter_user($1::uuid)`,
-        params: [scope.userId],
-        redactedParams: [scope.userId],
+        params: [validScope.userId],
+        redactedParams: [validScope.userId],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_user.now_utc"),
           runtimeContext: { userId: String(row["user_id"] ?? "") },
@@ -284,29 +318,29 @@ export function buildScopeEntryStatement(
 
     case "tenant":
       return {
-        label: `${operation}.enter_tenant_user`,
-        sql: `/* pgcanon:op=${operation}.enter_tenant_user */
+        label: `${safeOp}.enter_tenant_user`,
+        sql: `${opComment(`${safeOp}.enter_tenant_user`)}
          SELECT now_utc, actor_role
            FROM app.enter_tenant_user($1::uuid, $2::uuid, $3::text[])`,
-        params: [scope.tenantId, scope.userId, scope.requiredRoles ?? null],
-        redactedParams: [scope.tenantId, scope.userId, scope.requiredRoles ?? null],
+        params: [validScope.tenantId, validScope.userId, validScope.requiredRoles ?? null],
+        redactedParams: [validScope.tenantId, validScope.userId, validScope.requiredRoles ?? null],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(
             String(row["now_utc"] ?? ""),
             "enter_tenant_user.now_utc",
           ),
-          runtimeContext: { tenantId: scope.tenantId, userId: scope.userId },
+          runtimeContext: { tenantId: validScope.tenantId, userId: validScope.userId },
           actorRole: String(row["actor_role"] ?? ""),
         }),
       };
 
     case "share":
       return {
-        label: `${operation}.enter_share_token`,
-        sql: `/* pgcanon:op=${operation}.enter_share_token */
+        label: `${safeOp}.enter_share_token`,
+        sql: `${opComment(`${safeOp}.enter_share_token`)}
          SELECT now_utc, tenant_id::text AS tenant_id, resource_id::text AS resource_id
            FROM app.enter_share_token($1::text)`,
-        params: [scope.token],
+        params: [validScope.token],
         redactedParams: ["[REDACTED]"],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(
@@ -322,12 +356,12 @@ export function buildScopeEntryStatement(
 
     case "invite":
       return {
-        label: `${operation}.enter_invitation`,
-        sql: `/* pgcanon:op=${operation}.enter_invitation */
+        label: `${safeOp}.enter_invitation`,
+        sql: `${opComment(`${safeOp}.enter_invitation`)}
          SELECT now_utc, tenant_id::text AS tenant_id, invitation_id::text AS invitation_id
            FROM app.enter_invitation($1::uuid, $2::text)`,
-        params: [scope.userId, scope.token],
-        redactedParams: [scope.userId, "[REDACTED]"],
+        params: [validScope.userId, validScope.token],
+        redactedParams: [validScope.userId, "[REDACTED]"],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(
             String(row["now_utc"] ?? ""),
@@ -335,7 +369,7 @@ export function buildScopeEntryStatement(
           ),
           runtimeContext: {
             tenantId: String(row["tenant_id"] ?? ""),
-            userId: scope.userId,
+            userId: validScope.userId,
             inviteId: String(row["invitation_id"] ?? ""),
           },
         }),
@@ -343,21 +377,21 @@ export function buildScopeEntryStatement(
 
     case "worker":
       return {
-        label: `${operation}.enter_worker`,
-        sql: `/* pgcanon:op=${operation}.enter_worker */
+        label: `${safeOp}.enter_worker`,
+        sql: `${opComment(`${safeOp}.enter_worker`)}
          SELECT now_utc FROM app.enter_worker($1::text)`,
-        params: [scope.actor],
-        redactedParams: [scope.actor],
+        params: [validScope.actor],
+        redactedParams: [validScope.actor],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_worker.now_utc"),
-          runtimeContext: { actor: scope.actor },
+          runtimeContext: { actor: validScope.actor },
         }),
       };
 
     case "guest":
       return {
-        label: `${operation}.enter_guest`,
-        sql: `/* pgcanon:op=${operation}.enter_guest */
+        label: `${safeOp}.enter_guest`,
+        sql: `${opComment(`${safeOp}.enter_guest`)}
          SELECT now_utc FROM app.enter_guest()`,
         params: [],
         redactedParams: [],
@@ -369,19 +403,19 @@ export function buildScopeEntryStatement(
 
     case "actor":
       return {
-        label: `${operation}.enter_actor`,
-        sql: `/* pgcanon:op=${operation}.enter_actor */
+        label: `${safeOp}.enter_actor`,
+        sql: `${opComment(`${safeOp}.enter_actor`)}
          SELECT now_utc FROM app.enter_actor($1::uuid)`,
-        params: [scope.actorId],
-        redactedParams: [scope.actorId],
+        params: [validScope.actorId],
+        redactedParams: [validScope.actorId],
         decodeRow: (row) => ({
           nowUtc: assertCanonicalPgInstant(String(row["now_utc"] ?? ""), "enter_actor.now_utc"),
-          runtimeContext: { actor: scope.actorId, userId: scope.actorId },
+          runtimeContext: { actor: validScope.actorId, userId: validScope.actorId },
         }),
       };
 
     default:
-      return assertNever(scope);
+      return assertNever(validScope);
   }
 }
 
@@ -392,19 +426,21 @@ export async function enterScopeOnConn(
   onTrace?: (event: ReadTraceEvent) => void,
   systemTicket?: SystemAuditTicket,
 ): Promise<ScopeEntryResult | null> {
-  if (scope.kind === "system") {
+  const validScope = assertValidScope(scope);
+  const safeOp = assertOperationLabel(operation);
+  if (validScope.kind === "system") {
     if (systemTicket === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_SYSTEM_AUDIT_MISSING",
-        `Operation "${operation}" attempted to enter system scope without a pre-committed audit ticket from app.issue_system_audit`,
+        `Operation "${safeOp}" attempted to enter system scope without a pre-committed audit ticket from app.issue_system_audit`,
       );
     }
-    return await enterSystemScopeWithAudit(conn, scope, systemTicket, operation, onTrace);
+    return await enterSystemScopeWithAudit(conn, validScope, systemTicket, safeOp, onTrace);
   }
 
-  const stmt = buildScopeEntryStatement(scope, operation);
+  const stmt = buildScopeEntryStatement(validScope, safeOp);
   onTrace?.({
-    operation,
+    operation: safeOp,
     label: stmt.label,
     sql: stmt.sql,
     redactedParams: stmt.redactedParams,

@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   CANONICAL_FINGERPRINT_VERSION,
   canonicalJsonStringify,
+  DEFAULT_RECEIPT_TABLE,
   PgCanonInvariantError,
   type PgConnection,
 } from "@pgcanon/core";
@@ -48,7 +49,6 @@ export interface KernelReceiptDescriptor {
   readonly table?: string | undefined;
 }
 
-const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
 const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 
 function receiptTable(desc: KernelReceiptDescriptor): string {

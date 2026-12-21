@@ -22,6 +22,12 @@ export interface PgQueryResult<TRow = Record<string, unknown>> {
    * it make every commit fail closed with `PGCANON_UNEXPECTED_COMMIT_TAG`.
    */
   readonly command?: string | undefined;
+  /**
+   * Populated when a multi-statement Simple Query script returns multiple
+   * PostgreSQL results; top-level `rows`/`rowCount`/`command` reflect the
+   * final statement result.
+   */
+  readonly results?: readonly PgQueryResult<TRow>[] | undefined;
 }
 
 export interface PgRawQueryConfig {
@@ -34,6 +40,7 @@ export interface PgRawQueryConfig {
 
 export interface PgRawQueryResult<TRow = unknown> extends PgQueryResult<TRow> {
   readonly fields?: readonly unknown[] | undefined;
+  readonly results?: readonly PgRawQueryResult<TRow>[] | undefined;
 }
 
 export interface PgStatement {
@@ -50,6 +57,8 @@ export interface PgConnection {
     config: PgRawQueryConfig,
     params?: readonly unknown[],
   ): Promise<PgRawQueryResult<TRow>>;
+  /** Executes a parameterless multi-statement SQL script via Simple Query protocol. */
+  execScript?(sql: string): Promise<void>;
   pipeline?(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]>;
 }
 
@@ -82,8 +91,13 @@ export function asPgClient(conn: PgConnection): PgClientLike {
     async query(
       sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
       params?: readonly unknown[] | ((err: Error, res: unknown) => void),
+      ...extraArgs: readonly unknown[]
     ): Promise<pg.QueryResult<Record<string, unknown>>> {
-      if (typeof params === "function") {
+      if (
+        typeof sqlOrConfig === "function" ||
+        typeof params === "function" ||
+        extraArgs.some((arg) => typeof arg === "function")
+      ) {
         throw new PgCanonInvariantError(
           "PGCANON_RAW_QUERY_UNSUPPORTED",
           "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
@@ -196,6 +210,8 @@ export interface PgDriver {
     sql: string,
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
+  /** Executes a parameterless multi-statement SQL script via Simple Query protocol. */
+  execScript?(sql: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -257,6 +273,60 @@ function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: st
   }
 }
 
+function normalizeSinglePgResult<TRow>(result: pg.QueryResult): PgQueryResult<TRow> {
+  return {
+    rows: (result.rows ?? []) as readonly TRow[],
+    rowCount: result.rowCount ?? null,
+    command: result.command,
+  };
+}
+
+function normalizePgQueryResult<TRow>(
+  raw: pg.QueryResult | readonly pg.QueryResult[],
+): PgQueryResult<TRow> {
+  if (!Array.isArray(raw)) {
+    return normalizeSinglePgResult<TRow>(raw as pg.QueryResult);
+  }
+  const normalized = (raw as readonly pg.QueryResult[]).map((item) =>
+    normalizeSinglePgResult<TRow>(item),
+  );
+  const last = normalized[normalized.length - 1];
+  return {
+    rows: last?.rows ?? [],
+    rowCount: last?.rowCount ?? null,
+    command: last?.command ?? "",
+    results: normalized,
+  };
+}
+
+function normalizeSinglePgRawResult<TRow>(result: pg.QueryResult): PgRawQueryResult<TRow> {
+  return {
+    rows: (result.rows ?? []) as readonly TRow[],
+    rowCount: result.rowCount ?? null,
+    command: result.command,
+    fields: result.fields,
+  };
+}
+
+function normalizePgRawQueryResult<TRow>(
+  raw: pg.QueryResult | readonly pg.QueryResult[],
+): PgRawQueryResult<TRow> {
+  if (!Array.isArray(raw)) {
+    return normalizeSinglePgRawResult<TRow>(raw as pg.QueryResult);
+  }
+  const normalized = (raw as readonly pg.QueryResult[]).map((item) =>
+    normalizeSinglePgRawResult<TRow>(item),
+  );
+  const last = normalized[normalized.length - 1];
+  return {
+    rows: last?.rows ?? [],
+    rowCount: last?.rowCount ?? null,
+    command: last?.command ?? "",
+    fields: last?.fields ?? [],
+    results: normalized,
+  };
+}
+
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   return {
     async connect(): Promise<PgLeasedConnection> {
@@ -290,11 +360,28 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           assertNoUndefinedParams(params, sql);
           try {
             const result = await client.query(buildRawTextQueryConfig(sql, params));
-            return {
-              rows: result.rows as readonly TRow[],
-              rowCount: result.rowCount,
-              command: result.command,
-            };
+            return normalizePgQueryResult<TRow>(
+              result as pg.QueryResult | readonly pg.QueryResult[],
+            );
+          } catch (error) {
+            if (asyncFatalError !== undefined) {
+              throw asyncFatalError;
+            }
+            throw error;
+          }
+        },
+        async execScript(sql: string): Promise<void> {
+          if (released) {
+            throw new PgCanonInvariantError(
+              "PGCANON_RELEASED_CONNECTION",
+              "Attempted to execute SQL script on an already released PgLeasedConnection.",
+            );
+          }
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
+          try {
+            await client.query(buildRawTextQueryConfig(sql, undefined));
           } catch (error) {
             if (asyncFatalError !== undefined) {
               throw asyncFatalError;
@@ -328,12 +415,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
               effectiveParams === undefined
                 ? await client.query(queryConfig)
                 : await client.query(queryConfig, [...effectiveParams]);
-            return {
-              rows: result.rows as readonly TRow[],
-              rowCount: result.rowCount,
-              command: result.command,
-              fields: result.fields,
-            };
+            return normalizePgRawQueryResult<TRow>(
+              result as pg.QueryResult | readonly pg.QueryResult[],
+            );
           } catch (error) {
             if (asyncFatalError !== undefined) {
               throw asyncFatalError;
@@ -372,11 +456,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
             if (item.status === "rejected") {
               throw item.reason;
             }
-            out.push({
-              rows: item.value.rows,
-              rowCount: item.value.rowCount,
-              command: item.value.command,
-            });
+            out.push(
+              normalizePgQueryResult(item.value as pg.QueryResult | readonly pg.QueryResult[]),
+            );
           }
           return out;
         },
@@ -397,11 +479,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     ): Promise<PgQueryResult<TRow>> {
       assertNoUndefinedParams(params, sql);
       const result = await pool.query(buildRawTextQueryConfig(sql, params));
-      return {
-        rows: result.rows as readonly TRow[],
-        rowCount: result.rowCount,
-        command: result.command,
-      };
+      return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
+    },
+
+    async execScript(sql: string): Promise<void> {
+      await pool.query(buildRawTextQueryConfig(sql, undefined));
     },
 
     async close(): Promise<void> {

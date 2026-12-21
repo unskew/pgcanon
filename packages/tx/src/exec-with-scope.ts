@@ -32,7 +32,9 @@ import {
   type PgRawQueryResult,
   type PgStatement,
   type ReceiptStoreSpec,
+  type ResolvedReceiptStore,
   type RoundTripMetrics,
+  resolveReceiptStoreSpec,
   type ScopeKind,
   type ScopeRuntimeContext,
   type TransitionFailure,
@@ -57,10 +59,6 @@ import {
   type TxAccessMode,
 } from "./exec-scope.js";
 
-const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
-const RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";
-const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
-const PLAIN_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const MAX_RETRY_BACKOFF_MS = 50;
 
 const REJECT_SIGNAL = Symbol("pgcanon/with-scope-reject");
@@ -205,32 +203,6 @@ export type WithScopeResult<
       readonly reason: WithScopeFailure<TGuard, TConstraint>;
       readonly metrics: RoundTripMetrics;
     };
-
-interface ResolvedReceiptStore {
-  readonly table: string;
-  readonly uniqueConstraint: string;
-}
-
-function resolveReceiptStoreSpec(declared: ReceiptStoreSpec | undefined): ResolvedReceiptStore {
-  if (declared === undefined) {
-    return { table: DEFAULT_RECEIPT_TABLE, uniqueConstraint: RECEIPT_UNIQUE_CONSTRAINT };
-  }
-  const table = declared.table ?? DEFAULT_RECEIPT_TABLE;
-  const uniqueConstraint = declared.uniqueConstraint ?? RECEIPT_UNIQUE_CONSTRAINT;
-  if (typeof table !== "string" || !QUALIFIED_TABLE_RE.test(table)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_STORE",
-      `Receipt table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
-    );
-  }
-  if (typeof uniqueConstraint !== "string" || !PLAIN_IDENT_RE.test(uniqueConstraint)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_STORE",
-      `Receipt uniqueConstraint must be a lower-case identifier, got ${JSON.stringify(uniqueConstraint)}`,
-    );
-  }
-  return { table, uniqueConstraint };
-}
 
 function assertCommitTag(res: PgQueryResult<unknown>, operation: string): void {
   if (res.command !== "COMMIT") {

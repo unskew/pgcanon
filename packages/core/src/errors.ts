@@ -111,8 +111,11 @@ export function isSecurityBreachError(error: unknown): error is PgDatabaseError 
   return isPgDatabaseError(error) && error.code?.startsWith("PGC") === true;
 }
 
-/** Wraps a `PGCxx` database error into the thrown kernel invariant error. */
+/** Wraps a `PGCxx` database error into the thrown kernel invariant error (idempotent). */
 export function toSecurityBreachError(error: PgDatabaseError): PgCanonInvariantError {
+  if (isPgCanonInvariantError(error)) {
+    return error;
+  }
   const code = error.code ?? "PGC00";
   return new PgCanonInvariantError(
     code,

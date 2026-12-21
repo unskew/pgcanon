@@ -129,36 +129,97 @@ function libpqEntriesToUri(entries: readonly LibpqEntry[]): string {
     }
   }
 
+  const useQueryCredentials = host === undefined || host.startsWith("/");
   let auth = "";
-  if (user !== undefined || password !== undefined) {
-    auth = `${encodeURIComponent(user ?? "")}${password !== undefined ? `:${encodeURIComponent(password)}` : ""}@`;
-  }
-
   let authority = "";
-  if (host?.startsWith("/")) {
-    // Unix socket directory path: pass via query param so pg-connection-string preserves it cleanly.
-    queryParams.set("host", host);
+  if (host === undefined || host.startsWith("/")) {
+    // Unix socket paths and hostless libpq strings cannot carry authority credentials in
+    // WHATWG URLs (`postgresql://user@/db` throws ERR_INVALID_URL). Pass them as query
+    // parameters, which both WHATWG URL and node-postgres (`pg-connection-string`) accept.
+    if (host !== undefined) queryParams.set("host", host);
     if (port !== undefined) queryParams.set("port", port);
+    if (user !== undefined) queryParams.set("user", user);
+    if (password !== undefined) queryParams.set("password", password);
   } else {
-    const formattedHost =
-      host === undefined ? "" : host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    if (user !== undefined || password !== undefined) {
+      auth = `${encodeURIComponent(user ?? "")}${password !== undefined ? `:${encodeURIComponent(password)}` : ""}@`;
+    }
+    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
     authority = `${formattedHost}${port !== undefined ? `:${port}` : ""}`;
   }
 
-  const path = dbname !== undefined ? `/${encodeURIComponent(dbname)}` : "";
+  const path =
+    dbname !== undefined ? `/${encodeURIComponent(dbname)}` : useQueryCredentials ? "/" : "";
   const qs = queryParams.toString();
   return `postgresql://${auth}${authority}${path}${qs.length > 0 ? `?${qs}` : ""}`;
+}
+
+const EMPTY_HOST_WITH_AUTH_RE = /^(postgres(?:ql)?:\/\/)([^/?#@]*)@(\/|\?|$)(.*)$/i;
+
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function hasQueryParamCaseInsensitive(params: URLSearchParams, targetLower: string): boolean {
+  for (const key of params.keys()) {
+    if (key.toLowerCase() === targetLower) return true;
+  }
+  return false;
+}
+
+function deleteQueryParamsCaseInsensitive(
+  params: URLSearchParams,
+  targetsLower: readonly string[],
+): void {
+  const targetSet = new Set(targetsLower);
+  const toDelete: string[] = [];
+  for (const key of params.keys()) {
+    if (targetSet.has(key.toLowerCase())) {
+      toDelete.push(key);
+    }
+  }
+  for (const key of toDelete) {
+    params.delete(key);
+  }
+}
+
+function normalizePgUri(uri: string): string {
+  const emptyHostMatch = EMPTY_HOST_WITH_AUTH_RE.exec(uri);
+  if (emptyHostMatch === null) {
+    return uri;
+  }
+  const scheme = emptyHostMatch[1] ?? "postgresql://";
+  const userInfo = emptyHostMatch[2] ?? "";
+  const sep = emptyHostMatch[3] ?? "";
+  const rest = emptyHostMatch[4] ?? "";
+  const baseUri = `${scheme}${sep === "" ? "/" : `${sep}${rest}`}`;
+  const url = new URL(baseUri);
+
+  const colonIdx = userInfo.indexOf(":");
+  const rawUser = colonIdx === -1 ? userInfo : userInfo.slice(0, colonIdx);
+  const rawPassword = colonIdx === -1 ? undefined : userInfo.slice(colonIdx + 1);
+  if (rawUser.length > 0 && !hasQueryParamCaseInsensitive(url.searchParams, "user")) {
+    url.searchParams.set("user", safeDecodeUriComponent(rawUser));
+  }
+  if (rawPassword !== undefined && !hasQueryParamCaseInsensitive(url.searchParams, "password")) {
+    url.searchParams.set("password", safeDecodeUriComponent(rawPassword));
+  }
+  return url.toString();
 }
 
 /**
  * Normalizes either a PostgreSQL URI (`postgres://...` / `postgresql://...`) or
  * a libpq keyword=value string (`host=... port=... dbname=...`) into a
- * `node-postgres`-compatible PostgreSQL URI.
+ * `node-postgres`- and WHATWG-`URL`-compatible PostgreSQL URI.
  */
 export function normalizePgConnectionString(connStr: string): string {
   const trimmed = connStr.trim();
   if (PG_URI_RE.test(trimmed)) {
-    return trimmed;
+    return normalizePgUri(trimmed);
   }
   return libpqEntriesToUri(parseLibpqConnString(trimmed));
 }
@@ -166,7 +227,8 @@ export function normalizePgConnectionString(connStr: string): string {
 /**
  * Rewrites `database`, `user`, and/or `password` on either a PostgreSQL URI
  * (`postgres://...` / `postgresql://...`) or a libpq keyword=value string
- * (`host=... port=... dbname=...`), returning a canonical PostgreSQL URI.
+ * (`host=... port=... dbname=...`), removing superseded query parameters so
+ * `node-postgres` (`pg-connection-string`) always honors the overridden values.
  */
 export function rewritePgConnectionString(
   baseConnStr: string,
@@ -174,14 +236,27 @@ export function rewritePgConnectionString(
 ): string {
   const normalized = normalizePgConnectionString(baseConnStr);
   const url = new URL(normalized);
+  const hasHost = url.hostname.length > 0;
+
   if (overrides.database !== undefined) {
+    deleteQueryParamsCaseInsensitive(url.searchParams, ["dbname", "database"]);
     url.pathname = `/${encodeURIComponent(overrides.database)}`;
   }
   if (overrides.user !== undefined) {
-    url.username = encodeURIComponent(overrides.user);
+    deleteQueryParamsCaseInsensitive(url.searchParams, ["user"]);
+    if (hasHost) {
+      url.username = encodeURIComponent(overrides.user);
+    } else {
+      url.searchParams.set("user", overrides.user);
+    }
   }
   if (overrides.password !== undefined) {
-    url.password = encodeURIComponent(overrides.password);
+    deleteQueryParamsCaseInsensitive(url.searchParams, ["password"]);
+    if (hasHost) {
+      url.password = encodeURIComponent(overrides.password);
+    } else {
+      url.searchParams.set("password", overrides.password);
+    }
   }
   return url.toString();
 }

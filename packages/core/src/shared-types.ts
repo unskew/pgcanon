@@ -22,18 +22,18 @@ export type ScopeKind =
 export type TableScope =
   | {
       readonly kind: "tenant";
-      readonly tenantKey?: "tenant_id" | "id";
+      readonly tenantKey?: "tenant_id" | "id" | (string & {});
       readonly memberUserBridge?: boolean;
       readonly tokenPolicy?: "invite" | "share";
       readonly polymorphicReceipts?: boolean;
     }
   | {
       readonly kind: "principal";
-      readonly userKey: "id";
+      readonly userKey: "id" | "user_id" | (string & {});
       readonly coMemberHelper?: string;
     }
   | { readonly kind: "system" }
-  | { readonly kind: "sink" }
+  | { readonly kind: "sink"; readonly tenantKey?: "tenant_id" | (string & {}) | undefined }
   | { readonly kind: "global"; readonly public: boolean }
   | { readonly kind: "world"; readonly readPolicy: "public" | "custom" };
 
