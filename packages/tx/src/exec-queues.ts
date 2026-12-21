@@ -19,6 +19,7 @@ import {
   assertValidScope,
   isConnectionLossError,
   isPgDatabaseError,
+  normalizeQueueMode,
   type OutputShapeField,
   type OutputShapeSpec,
   type OutputValueOf,
@@ -32,6 +33,7 @@ import {
   parsePgBigInt,
   quoteDoubleIdent,
   type RoundTripMetrics,
+  resolveOverlayTableKey,
   type SemanticOverlay,
   type TableLifecycle,
   validateQueueColumnRoleDisjointness,
@@ -407,7 +409,9 @@ export function defineQueue<
     }
   }
 
-  const mode = spec.mode ?? "standard";
+  const mode = normalizeQueueMode(spec.mode, `${schema}.${name}`, {
+    allowLegacyAppendOnly: false,
+  });
   let lifecycle: QueueTableDescriptor["lifecycle"];
   let revCol: string | undefined;
   if (mode === "coalescing") {
@@ -427,7 +431,7 @@ export function defineQueue<
       "PGCANON_NOT_COALESCING_QUEUE",
     );
     lifecycle = Object.freeze({ kind: "queue", mode: "coalescing", revColumn: revCol });
-  } else if (mode === "standard") {
+  } else {
     if (spec.revColumn !== undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_QUEUE_SPEC",
@@ -435,11 +439,6 @@ export function defineQueue<
       );
     }
     lifecycle = Object.freeze({ kind: "queue", mode: "standard" });
-  } else {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_QUEUE_SPEC",
-      `Queue "${schema}.${name}" has invalid mode: ${JSON.stringify(mode)}`,
-    );
   }
 
   let leaseEpochColumn: string | undefined;
@@ -503,7 +502,7 @@ export function queueFromOverlay<
   },
 ): QueueTableDescriptor<TCols, TPk> {
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
-  const qualifiedKey = tableName.includes(".") ? tableName : `${defaultSchema}.${tableName}`;
+  const qualifiedKey = resolveOverlayTableKey(tableName, defaultSchema, "queueFromOverlay.table");
   const entry = overlay.tables.get(qualifiedKey);
   if (entry === undefined) {
     throw new PgCanonInvariantError(
@@ -525,6 +524,7 @@ export function queueFromOverlay<
 
   const overlayLeaseEpoch =
     "leaseEpochColumn" in entry.lifecycle ? entry.lifecycle.leaseEpochColumn : undefined;
+  const normalizedMode = normalizeQueueMode(entry.lifecycle.mode, qualifiedKey);
 
   return defineQueue({
     schema,
@@ -533,8 +533,11 @@ export function queueFromOverlay<
     columns: spec.columns,
     ...(sensitive !== undefined && sensitive.length > 0 ? { sensitive } : {}),
     ...(overlayLeaseEpoch !== undefined ? { leaseEpochColumn: overlayLeaseEpoch } : {}),
-    ...(entry.lifecycle.mode === "coalescing"
-      ? { mode: "coalescing" as const, revColumn: entry.lifecycle.revColumn }
+    ...(normalizedMode === "coalescing"
+      ? {
+          mode: "coalescing" as const,
+          revColumn: (entry.lifecycle as { readonly revColumn: string }).revColumn,
+        }
       : { mode: "standard" as const }),
   });
 }

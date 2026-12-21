@@ -630,89 +630,75 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       );
       expect(explicitNullArrRes.rows[0]?.v).toBe("t");
 
-      // 2. Opus M1: pg_read_all_data, pg_write_all_data, indirect admin inheritance, and secret-table RLS
-      await liveDriver.execScript?.(`
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_reporting') THEN
-            CREATE ROLE r7_reporting LOGIN NOBYPASSRLS PASSWORD 'r7_pw';
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_etl') THEN
-            CREATE ROLE r7_etl LOGIN NOBYPASSRLS PASSWORD 'r7_pw';
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_mgadmin') THEN
-            CREATE ROLE r7_mgadmin NOLOGIN NOBYPASSRLS;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_rogue') THEN
-            CREATE ROLE r7_rogue NOLOGIN NOBYPASSRLS;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_owner') THEN
-            CREATE ROLE r7_owner NOLOGIN NOBYPASSRLS;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_ops') THEN
-            CREATE ROLE r7_ops NOLOGIN NOBYPASSRLS;
-          END IF;
-        END $$;
-        GRANT pg_read_all_data TO r7_reporting;
-        GRANT pg_write_all_data TO r7_etl;
-        GRANT invariant_owner, audit_writer TO r7_mgadmin WITH ADMIN OPTION;
-        GRANT r7_mgadmin TO r7_rogue;
-      `);
-
-      // Defense in depth: non-forced zero-policy RLS hides ALL rows from pg_read_all_data & pg_write_all_data!
-      const reportingDrv = createPgDriver({
-        connectionString: liveClone.urlFor("r7_reporting", "r7_pw"),
-        max: 1,
-      });
-      const etlDrv = createPgDriver({
-        connectionString: liveClone.urlFor("r7_etl", "r7_pw"),
-        max: 1,
-      });
+      // 2. Opus M1: pg_read_all_data, pg_write_all_data, indirect admin inheritance, and secret-table RLS.
+      //    Run inside a rolled-back transaction so cluster-global role memberships never leak to parallel test files.
+      const m1Conn = await liveDriver.connect();
       try {
-        const readRows = await reportingDrv.query("SELECT id FROM app._scope_secret");
+        await m1Conn.query("BEGIN");
+        await m1Conn.query(`
+          CREATE ROLE r7_reporting LOGIN NOBYPASSRLS PASSWORD 'r7_pw';
+          CREATE ROLE r7_etl LOGIN NOBYPASSRLS PASSWORD 'r7_pw';
+          CREATE ROLE r7_mgadmin NOLOGIN NOBYPASSRLS;
+          CREATE ROLE r7_rogue NOLOGIN NOBYPASSRLS;
+          GRANT pg_read_all_data TO r7_reporting;
+          GRANT pg_write_all_data TO r7_etl;
+          GRANT invariant_owner, audit_writer TO r7_mgadmin WITH ADMIN OPTION;
+          GRANT r7_mgadmin TO r7_rogue;
+        `);
+
+        // Defense in depth: non-forced zero-policy RLS hides ALL rows from pg_read_all_data & pg_write_all_data!
+        await m1Conn.query("SET LOCAL ROLE r7_reporting");
+        const readRows = await m1Conn.query("SELECT id FROM app._scope_secret");
         expect(readRows.rows).toEqual([]);
-        const updRes = await etlDrv.query(
+        await m1Conn.query("RESET ROLE");
+
+        await m1Conn.query("SET LOCAL ROLE r7_etl");
+        const updRes = await m1Conn.query(
           "UPDATE app._scope_secret SET secret = pg_catalog.decode(repeat('ab', 32), 'hex')",
         );
         expect(updRes.rowCount).toBe(0);
+        await m1Conn.query("RESET ROLE");
+
+        // verifyKernelRuntimeContract catches r7_reporting, r7_etl, AND r7_rogue even when r7_mgadmin is allowlisted!
+        const m1Contract = await verifyKernelRuntimeContract(m1Conn, {
+          allowedRoleMembers: ["r7_mgadmin"],
+          allowNonRepeatableSnapshot: true,
+        });
+        expect(m1Contract.ok).toBe(false);
+        const m1Exposed = m1Contract.diagnostics.find(
+          (d) => d.code === "KERNEL_SECRET_TABLE_EXPOSED" && d.object === "table:app._scope_secret",
+        );
+        expect(m1Exposed?.message).toContain("r7_reporting");
+        expect(m1Exposed?.message).toContain("r7_etl");
+        expect(m1Exposed?.message).toContain("r7_rogue");
+        expect(m1Exposed?.message).not.toContain("r7_mgadmin");
+        expect(
+          m1Contract.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object === "role_membership:r7_rogue->invariant_owner",
+          ),
+        ).toBe(true);
+        expect(
+          m1Contract.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object === "role_membership:r7_mgadmin->invariant_owner",
+          ),
+        ).toBe(false);
+        await m1Conn.query("ROLLBACK");
       } finally {
-        await reportingDrv.close();
-        await etlDrv.close();
+        m1Conn.release();
       }
 
-      // verifyKernelRuntimeContract catches r7_reporting, r7_etl, AND r7_rogue even when r7_mgadmin is allowlisted!
-      const m1Contract = await verifyKernelRuntimeContract(liveDriver, {
-        allowedRoleMembers: ["r7_mgadmin"],
-      });
-      expect(m1Contract.ok).toBe(false);
-      const m1Exposed = m1Contract.diagnostics.find(
-        (d) => d.code === "KERNEL_SECRET_TABLE_EXPOSED" && d.object === "table:app._scope_secret",
-      );
-      expect(m1Exposed?.message).toContain("r7_reporting");
-      expect(m1Exposed?.message).toContain("r7_etl");
-      expect(m1Exposed?.message).toContain("r7_rogue");
-      expect(m1Exposed?.message).not.toContain("r7_mgadmin");
-      expect(
-        m1Contract.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object === "role_membership:r7_rogue->invariant_owner",
-        ),
-      ).toBe(true);
-      expect(
-        m1Contract.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object === "role_membership:r7_mgadmin->invariant_owner",
-        ),
-      ).toBe(false);
-
-      // Clean up M1 roles before testing RLS-disable & L1
+      // Standalone non-kernel role for partition-owner drift check below (never touches kernel memberships)
       await liveDriver.execScript?.(`
-        REVOKE pg_read_all_data FROM r7_reporting;
-        REVOKE pg_write_all_data FROM r7_etl;
-        REVOKE r7_mgadmin FROM r7_rogue;
-        REVOKE invariant_owner, audit_writer FROM r7_mgadmin;
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r7_owner') THEN
+            CREATE ROLE r7_owner NOLOGIN NOBYPASSRLS;
+          END IF;
+        END $$;
       `);
 
       // Secret-table RLS tamper caught by KERNEL_SECRET_TABLE_RLS
@@ -763,16 +749,21 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         callerConn.release();
       }
 
-      // 5. Opus L2: multi-grantor pg_auth_members aggregates via bool_or deterministically
-      await liveDriver.execScript?.(`
-        GRANT r7_owner TO r7_mgadmin WITH ADMIN OPTION;
-        GRANT r7_owner TO r7_ops WITH INHERIT FALSE, SET FALSE;
-        GRANT r7_owner TO r7_ops WITH ADMIN OPTION, INHERIT TRUE, SET TRUE GRANTED BY r7_mgadmin;
-      `);
+      // 5. Opus L2: multi-grantor pg_auth_members aggregates via bool_or deterministically (rolled back)
+      const multiConn = await liveDriver.connect();
       try {
-        const multiSnap = await introspectCatalogRaw(liveDriver, {
+        await multiConn.query("BEGIN");
+        await multiConn.query(`
+          CREATE ROLE r7_mgadmin NOLOGIN NOBYPASSRLS;
+          CREATE ROLE r7_ops NOLOGIN NOBYPASSRLS;
+          GRANT r7_owner TO r7_mgadmin WITH ADMIN OPTION;
+          GRANT r7_owner TO r7_ops WITH INHERIT FALSE, SET FALSE;
+          GRANT r7_owner TO r7_ops WITH ADMIN OPTION, INHERIT TRUE, SET TRUE GRANTED BY r7_mgadmin;
+        `);
+        const multiSnap = await introspectCatalogRaw(multiConn, {
           trackedRoles: ["r7_owner", "r7_ops"],
           runtimeRoles: [],
+          allowNonRepeatableSnapshot: true,
         });
         const mRow = multiSnap.trackedMemberships?.find(
           (m) => m.member === "r7_ops" && m.granted === "r7_owner",
@@ -781,12 +772,9 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expect(mRow?.adminOption).toBe(true);
         expect(mRow?.inheritOption).toBe(true);
         expect(mRow?.setOption).toBe(true);
+        await multiConn.query("ROLLBACK");
       } finally {
-        await liveDriver.execScript?.(`
-          REVOKE r7_owner FROM r7_ops GRANTED BY r7_mgadmin;
-          REVOKE r7_owner FROM r7_ops;
-          REVOKE r7_owner FROM r7_mgadmin;
-        `);
+        multiConn.release();
       }
 
       // 6. Astra H2 + M7: overlay-declared table drift survives ignoreSchemas=["public"] & ignoreTables=["public.items"],
@@ -956,14 +944,8 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     } finally {
       await liveDriver
         .execScript?.(`
-          REVOKE pg_read_all_data FROM r7_reporting;
-          REVOKE pg_write_all_data FROM r7_etl;
-          REVOKE r7_mgadmin FROM r7_rogue;
-          REVOKE invariant_owner, audit_writer FROM r7_mgadmin;
-          REVOKE r7_owner FROM r7_ops;
-          REVOKE r7_owner FROM r7_mgadmin;
           ALTER TABLE public.r7_events_p1 OWNER TO migrator;
-          DROP ROLE IF EXISTS r7_reporting, r7_etl, r7_rogue, r7_ops, r7_mgadmin, r7_owner;
+          DROP ROLE IF EXISTS r7_owner;
         `)
         .catch(() => {});
       await liveDriver.close();

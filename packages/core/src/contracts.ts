@@ -93,22 +93,51 @@ function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function qualifyOverlayLockTable(rawTable: string, defaultSchema: string): string {
+/**
+ * Pure shared table-identity resolver used identically by `defineOverlay`,
+ * `verifyOverlay`, `validateOverlayLockOrder`, `planOverlayLockOrder`,
+ * `compileOverlayLock`, and `queueFromOverlay`.
+ *
+ * Resolution rules (strict, never fuzzy-matching across schemas):
+ * 1. Qualified `"schema.table"` validates both identifiers and returns `"schema.table"`.
+ * 2. Unqualified `"table"` always qualifies strictly against `defaultSchema` (`"<defaultSchema>.<table>"`).
+ */
+export function resolveOverlayTableKey(
+  rawTable: string,
+  defaultSchema = "public",
+  label = "table",
+): string {
   if (rawTable.includes(".")) {
     const parts = rawTable.split(".");
     if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_IDENTIFIER",
-        `Invalid qualified table identifier in overlay lockOrder: ${JSON.stringify(rawTable)}`,
+        `Invalid qualified table identifier for ${label}: ${JSON.stringify(rawTable)}`,
       );
     }
-    const schema = assertSqlIdentifier(parts[0], "lockOrder.schema");
-    const table = assertSqlIdentifier(parts[1], "lockOrder.table");
+    const schema = assertSqlIdentifier(parts[0], `${label}.schema`);
+    const table = assertSqlIdentifier(parts[1], `${label}.table`);
     return `${schema}.${table}`;
   }
-  const schema = assertSqlIdentifier(defaultSchema, "lockOrder.schema");
-  const table = assertSqlIdentifier(rawTable, "lockOrder.table");
+  const schema = assertSqlIdentifier(defaultSchema, `${label}.schema`);
+  const table = assertSqlIdentifier(rawTable, `${label}.table`);
   return `${schema}.${table}`;
+}
+
+function formatUndeclaredTableHint(
+  rawTable: string,
+  resolved: string,
+  declaredKeys: ReadonlySet<string>,
+): string {
+  if (rawTable.includes(".")) return "";
+  const suffixMatches = [...declaredKeys]
+    .filter((k) => {
+      const dot = k.indexOf(".");
+      return dot !== -1 && k.slice(dot + 1) === rawTable;
+    })
+    .sort(compareCodeUnits);
+  if (suffixMatches.length === 0) return "";
+  return ` (resolved "${rawTable}" to "${resolved}"; did you mean ${suffixMatches.map((m) => JSON.stringify(m)).join(" / ")} or setting defaultSchema?)`;
 }
 
 /**
@@ -118,9 +147,10 @@ function qualifyOverlayLockTable(rawTable: string, defaultSchema: string): strin
  *
  * Shared by `defineOverlay` (definition-time validation), `verifyOverlay`, and
  * `planOverlayLockOrder` (execution-time lock ordering). Throws
- * `PGCANON_LOCK_ORDER_CYCLE` on explicit `lockOrder` self-loops/cycles and
- * `PGCANON_LOCK_ORDER_CONFLICT` when `counterOnAnchor` edges contradict
- * `lockOrder` or form a cycle.
+ * `PGCANON_UNKNOWN_TABLE` when an overlay with declared tables references an
+ * undeclared table in `lockOrder` or `counterOnAnchor`, `PGCANON_LOCK_ORDER_CYCLE`
+ * on explicit `lockOrder` self-loops/cycles, and `PGCANON_LOCK_ORDER_CONFLICT`
+ * when `counterOnAnchor` edges contradict `lockOrder` or form a cycle.
  */
 export function validateOverlayLockOrder(
   spec: SemanticOverlaySpec,
@@ -137,15 +167,31 @@ export function validateOverlayLockOrder(
     }
   };
 
+  const declaredKeys = new Set<string>();
   if (knownTables !== undefined) {
     for (const key of knownTables.keys()) {
+      declaredKeys.add(key);
       ensureNode(key);
     }
   } else {
     for (const rawKey of Object.keys(spec.tables)) {
-      ensureNode(qualifyOverlayLockTable(rawKey, defaultSchema));
+      const qualified = resolveOverlayTableKey(rawKey, defaultSchema, "overlay.tables");
+      declaredKeys.add(qualified);
+      ensureNode(qualified);
     }
   }
+
+  const resolveDeclared = (rawTable: string, label: string): string => {
+    const resolved = resolveOverlayTableKey(rawTable, defaultSchema, label);
+    if (declaredKeys.size > 0 && !declaredKeys.has(resolved)) {
+      const hint = formatUndeclaredTableHint(rawTable, resolved, declaredKeys);
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_TABLE",
+        `Overlay ${label} references undeclared table "${resolved}"${hint}`,
+      );
+    }
+    return resolved;
+  };
 
   const canReach = (start: string, target: string): boolean => {
     const visited = new Set<string>();
@@ -188,8 +234,8 @@ export function validateOverlayLockOrder(
 
   // Priority 1: Explicit overlay.spec.lockOrder [before, after] pairs (fail closed on cycle).
   for (const [before, after] of spec.lockOrder ?? []) {
-    const from = qualifyOverlayLockTable(before, defaultSchema);
-    const to = qualifyOverlayLockTable(after, defaultSchema);
+    const from = resolveDeclared(before, "lockOrder");
+    const to = resolveDeclared(after, "lockOrder");
     addEdge(from, to, "PGCANON_LOCK_ORDER_CYCLE");
   }
 
@@ -197,8 +243,8 @@ export function validateOverlayLockOrder(
   const anchorEdges: { readonly from: string; readonly to: string }[] = [];
   for (const inv of spec.invariants ?? []) {
     if (inv.kind !== "counterOnAnchor") continue;
-    const from = qualifyOverlayLockTable(inv.anchorTable, defaultSchema);
-    const to = qualifyOverlayLockTable(inv.sourceTable, defaultSchema);
+    const from = resolveDeclared(inv.anchorTable, `invariants[${inv.name}].anchorTable`);
+    const to = resolveDeclared(inv.sourceTable, `invariants[${inv.name}].sourceTable`);
     if (from !== to) anchorEdges.push({ from, to });
   }
   anchorEdges.sort((a, b) => compareCodeUnits(a.from, b.from) || compareCodeUnits(a.to, b.to));
@@ -279,4 +325,30 @@ export function validateQueueColumnRoleDisjointness(
     }
     seen.set(col, role);
   }
+}
+
+/**
+ * Pure shared exhaustive queue delivery-mode validator used identically by
+ * `defineOverlay`, `verifyOverlay`, `defineQueue`, and `queueFromOverlay`.
+ *
+ * Accepts `"standard"` (default), `"coalescing"`, and (unless disabled) the
+ * documented legacy `"appendOnly"` alias normalized to `"standard"`. Rejects
+ * every unknown or misspelled mode with `PGCANON_INVALID_QUEUE_SPEC`.
+ */
+export function normalizeQueueMode(
+  mode: unknown,
+  tableLabel: string,
+  options?: { readonly allowLegacyAppendOnly?: boolean },
+): "standard" | "coalescing" {
+  if (mode === undefined || mode === "standard") return "standard";
+  if (mode === "coalescing") return "coalescing";
+  if (mode === "appendOnly" && options?.allowLegacyAppendOnly !== false) return "standard";
+  const allowed =
+    options?.allowLegacyAppendOnly === false
+      ? '"standard" or "coalescing"'
+      : '"standard", "coalescing", or legacy "appendOnly"';
+  throw new PgCanonInvariantError(
+    "PGCANON_INVALID_QUEUE_SPEC",
+    `Queue "${tableLabel}" has invalid mode: ${JSON.stringify(mode)} (expected ${allowed})`,
+  );
 }

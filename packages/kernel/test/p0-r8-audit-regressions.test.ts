@@ -572,84 +572,83 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_sec_live");
     const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
     const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
-    const rolesCreated = ["r8_mgadmin", "r8_ops", "r8_direct"];
 
     try {
-      // 1. Opus M1: ADMIN-only membership (INHERIT FALSE, SET FALSE, ADMIN TRUE) on allowlisted admin AND directly on secret owner
-      await liveDriver.execScript?.(`
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'r8_mgadmin') THEN
-            CREATE ROLE r8_mgadmin LOGIN PASSWORD 'r8_pw';
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'r8_ops') THEN
-            CREATE ROLE r8_ops LOGIN PASSWORD 'r8_pw';
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'r8_direct') THEN
-            CREATE ROLE r8_direct LOGIN PASSWORD 'r8_pw';
-          END IF;
-        END $$;
-        GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r8_mgadmin WITH ADMIN OPTION;
-        GRANT r8_mgadmin TO r8_ops WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-        GRANT invariant_owner TO r8_direct WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-      `);
+      // 1. Opus M1: ADMIN-only membership (INHERIT FALSE, SET FALSE, ADMIN TRUE) on allowlisted admin AND directly on secret owner.
+      //    Execute inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test workers.
+      const m1Conn = await liveDriver.connect();
+      try {
+        await m1Conn.query("BEGIN");
+        await m1Conn.query(`
+          CREATE ROLE r8_mgadmin LOGIN PASSWORD 'r8_pw';
+          CREATE ROLE r8_ops LOGIN PASSWORD 'r8_pw';
+          CREATE ROLE r8_direct LOGIN PASSWORD 'r8_pw';
+          GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r8_mgadmin WITH ADMIN OPTION;
+          GRANT r8_mgadmin TO r8_ops WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+          GRANT invariant_owner TO r8_direct WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+        `);
 
-      const contractM1 = await verifyKernelRuntimeContract(liveDriver, {
-        allowedRoleMembers: ["r8_mgadmin"],
-      });
-      expect(contractM1.ok).toBe(false);
-      expect(
-        contractM1.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object === "role_membership:r8_ops->invariant_owner",
-        ),
-      ).toBe(true);
-      expect(
-        contractM1.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object === "role_membership:r8_ops->migrator",
-        ),
-      ).toBe(true);
-      expect(
-        contractM1.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object === "role_membership:r8_direct->invariant_owner",
-        ),
-      ).toBe(true);
-      expect(
-        contractM1.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-            d.object.startsWith("role_membership:r8_mgadmin->"),
-        ),
-      ).toBe(false);
+        const contractM1 = await verifyKernelRuntimeContract(m1Conn, {
+          allowedRoleMembers: ["r8_mgadmin"],
+          allowNonRepeatableSnapshot: true,
+        });
+        expect(contractM1.ok).toBe(false);
+        expect(
+          contractM1.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object === "role_membership:r8_ops->invariant_owner",
+          ),
+        ).toBe(true);
+        expect(
+          contractM1.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object === "role_membership:r8_ops->migrator",
+          ),
+        ).toBe(true);
+        expect(
+          contractM1.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object === "role_membership:r8_direct->invariant_owner",
+          ),
+        ).toBe(true);
+        expect(
+          contractM1.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+              d.object.startsWith("role_membership:r8_mgadmin->"),
+          ),
+        ).toBe(false);
 
-      // Catalog diff MUST ALSO flag `r8_ops -> r8_mgadmin` and `r8_direct -> invariant_owner` when r8_mgadmin is allowlisted!
-      const liveSnapM1 = await introspectCatalogRaw(liveDriver);
-      const refSnapM1 = {
-        ...liveSnapM1,
-        trackedMemberships: (liveSnapM1.trackedMemberships ?? []).filter(
-          (m) => m.member !== "r8_mgadmin" && m.member !== "r8_ops" && m.member !== "r8_direct",
-        ),
-      };
-      const diffM1 = diffCatalogSnapshots(liveSnapM1, refSnapM1, {
-        allowedRoleMembers: ["r8_mgadmin"],
-      });
-      expect(diffM1.ok).toBe(false);
-      expect(
-        diffM1.errors.some(
-          (e) => e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_ops->r8_mgadmin",
-        ),
-      ).toBe(true);
-      expect(
-        diffM1.errors.some(
-          (e) =>
-            e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_direct->invariant_owner",
-        ),
-      ).toBe(true);
+        // Catalog diff MUST ALSO flag `r8_ops -> r8_mgadmin` and `r8_direct -> invariant_owner` when r8_mgadmin is allowlisted!
+        const liveSnapM1 = await introspectCatalogRaw(m1Conn, { allowNonRepeatableSnapshot: true });
+        const refSnapM1 = {
+          ...liveSnapM1,
+          trackedMemberships: (liveSnapM1.trackedMemberships ?? []).filter(
+            (m) => m.member !== "r8_mgadmin" && m.member !== "r8_ops" && m.member !== "r8_direct",
+          ),
+        };
+        const diffM1 = diffCatalogSnapshots(liveSnapM1, refSnapM1, {
+          allowedRoleMembers: ["r8_mgadmin"],
+        });
+        expect(diffM1.ok).toBe(false);
+        expect(
+          diffM1.errors.some(
+            (e) => e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_ops->r8_mgadmin",
+          ),
+        ).toBe(true);
+        expect(
+          diffM1.errors.some(
+            (e) =>
+              e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_direct->invariant_owner",
+          ),
+        ).toBe(true);
+        await m1Conn.query("ROLLBACK");
+      } finally {
+        m1Conn.release();
+      }
 
       // CLI --allow-member rejects tracked kernel roles immediately
       let cliErr = "";
@@ -671,13 +670,6 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       );
       expect(badAllowExit).toBe(2);
       expect(cliErr).toContain('Tracked or kernel role "migrator"');
-
-      // Clean up temporary grants before next checks
-      await liveDriver.execScript?.(`
-        REVOKE r8_mgadmin FROM r8_ops;
-        REVOKE invariant_owner FROM r8_direct;
-        REVOKE migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner FROM r8_mgadmin;
-      `);
 
       // 2. Opus L1: exact Round 8 string-literal CASE bypass rejected by pg_node_tree AST walker
       await liveDriver.execScript?.(`
@@ -791,9 +783,6 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ),
       ).toBe(true);
     } finally {
-      for (const r of rolesCreated) {
-        await liveDriver.execScript?.(`DROP ROLE IF EXISTS ${r};`).catch(() => {});
-      }
       await Promise.allSettled([refDriver.close(), liveDriver.close()]);
       await Promise.allSettled([refClone.drop(), liveClone.drop()]);
     }

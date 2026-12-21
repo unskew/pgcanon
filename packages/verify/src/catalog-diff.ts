@@ -783,12 +783,8 @@ const PROVABLY_NON_NULL_DEFAULT_PATTERNS: readonly RegExp[] = [
   /^(?:true|false)(?:\s*::\s*(?:pg_catalog\.)?bool(?:ean)?)?$/i,
   // Empty array literal with cast
   new RegExp(`^ARRAY\\s*\\[\\s*\\]\\s*::\\s*${PG_SINGLE_CAST_TYPE}$`, "i"),
-  // Sequence nextval('seq'::regclass)
-  new RegExp(
-    `^(?:pg_catalog\\.)?nextval\\(\\s*${PG_SINGLE_QUOTED_STR}(?:\\s*::\\s*(?:pg_catalog\\.)?regclass)?\\s*\\)$`,
-    "i",
-  ),
-  // Built-in non-null timestamp / UUID generators
+  // Built-in non-null timestamp / UUID generators (standalone nextval() sequences are
+  // intentionally NOT accepted as provably safe because sequences & USAGE grants are unverified)
   /^(?:pg_catalog\.)?(?:now|clock_timestamp|statement_timestamp|transaction_timestamp|gen_random_uuid|uuidv4|uuidv7)\(\s*\)$/i,
   /^(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)(?:\(\s*\d+\s*\))?$/i,
 ];
@@ -1464,14 +1460,214 @@ function triggerSignature(t: CatalogTriggerInfo): string {
   ]);
 }
 
+const SIMPLE_PARTITION_KEY_ITEM = `${PG_IDENT_PART}(?:\\s+COLLATE\\s+(?:${PG_IDENT_PART}\\.)?${PG_IDENT_PART})?(?:\\s+(?:${PG_IDENT_PART}\\.)?${PG_IDENT_PART})?`;
+const SIMPLE_PARTITION_KEY_RE = new RegExp(
+  `^(?:RANGE|LIST|HASH)\\s*\\(\\s*${SIMPLE_PARTITION_KEY_ITEM}(?:\\s*,\\s*${SIMPLE_PARTITION_KEY_ITEM})*\\s*\\)$`,
+  "i",
+);
+const HASH_PARTITION_BOUND_RE =
+  /^FOR\s+VALUES\s+WITH\s*\(\s*(?:modulus\s+(\d+)\s*,\s*remainder\s+(\d+)|remainder\s+(\d+)\s*,\s*modulus\s+(\d+))\s*\)$/i;
+const MAX_HASH_COVERAGE_LCM = 4096;
+
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcmInt(a: number, b: number): number {
+  if (a === 0 || b === 0) return 0;
+  return (a / gcdInt(a, b)) * b;
+}
+
+function resolveSubpartitionStrategy(part: CatalogPartitionInfo): "r" | "l" | "h" | undefined {
+  if (
+    part.partitionStrategy === "r" ||
+    part.partitionStrategy === "l" ||
+    part.partitionStrategy === "h"
+  ) {
+    return part.partitionStrategy;
+  }
+  const key = part.partitionKey?.trim().toUpperCase();
+  if (key === undefined) return undefined;
+  if (/^HASH(?:\s|\()/.test(key)) return "h";
+  if (/^LIST(?:\s|\()/.test(key)) return "l";
+  if (/^RANGE(?:\s|\()/.test(key)) return "r";
+  return undefined;
+}
+
+function subpartitionHasExpressions(part: CatalogPartitionInfo): boolean {
+  if (part.hasPartitionExpressions !== undefined) {
+    return part.hasPartitionExpressions;
+  }
+  const key = part.partitionKey?.trim();
+  if (key === undefined || key === "") return true;
+  return !SIMPLE_PARTITION_KEY_RE.test(key);
+}
+
+function parseHashPartitionBound(
+  bound: string | null | undefined,
+): { readonly modulus: number; readonly remainder: number } | undefined {
+  if (typeof bound !== "string") return undefined;
+  const match = HASH_PARTITION_BOUND_RE.exec(bound.trim());
+  if (match === null) return undefined;
+  const modStr = match[1] ?? match[4];
+  const remStr = match[2] ?? match[3];
+  if (modStr === undefined || remStr === undefined) return undefined;
+  const modulus = Number.parseInt(modStr, 10);
+  const remainder = Number.parseInt(remStr, 10);
+  if (
+    !Number.isSafeInteger(modulus) ||
+    modulus < 1 ||
+    !Number.isSafeInteger(remainder) ||
+    remainder < 0 ||
+    remainder >= modulus
+  ) {
+    return undefined;
+  }
+  return { modulus, remainder };
+}
+
+function readPgIdentSegment(
+  raw: string,
+  start: number,
+): { readonly ident: string; readonly nextIndex: number } | undefined {
+  if (start >= raw.length) return undefined;
+  if (raw[start] === '"') {
+    let out = "";
+    let i = start + 1;
+    while (i < raw.length) {
+      if (raw[i] === '"') {
+        if (raw[i + 1] === '"') {
+          out += '"';
+          i += 2;
+          continue;
+        }
+        return { ident: out, nextIndex: i + 1 };
+      }
+      out += raw[i];
+      i += 1;
+    }
+    return undefined;
+  }
+  let i = start;
+  while (i < raw.length && raw[i] !== ".") {
+    i += 1;
+  }
+  if (i === start) return undefined;
+  return { ident: raw.slice(start, i), nextIndex: i };
+}
+
+function parsePgQualifiedIdent(raw: string): readonly [string, string] | undefined {
+  const first = readPgIdentSegment(raw, 0);
+  if (first === undefined || raw[first.nextIndex] !== ".") return undefined;
+  const second = readPgIdentSegment(raw, first.nextIndex + 1);
+  if (second === undefined || second.nextIndex !== raw.length) return undefined;
+  return [first.ident, second.ident];
+}
+
+/**
+ * Verifies that no non-partition foreign table (`relkind='f'`) or live-only local
+ * table attaches to a verified table via PostgreSQL `INHERITS`, since parent queries
+ * and DML include child rows without the parent's PK, unique indexes, FKs, or triggers.
+ */
+function compareInheritanceChildren(
+  live: CatalogSnapshot,
+  reference: CatalogSnapshot,
+  matchedTables: ReadonlySet<string>,
+  liveTables: ReadonlyMap<string, CatalogTableInfo>,
+  isIgnored: (schema: string, name: string) => boolean,
+  out: VerifyDiagnostic[],
+): void {
+  const allLiveTables = new Map<string, CatalogTableInfo>();
+  for (const t of live.tables) {
+    allLiveTables.set(tupleKey(t.schema, t.name), t);
+  }
+  const allRefTableKeys = new Set<string>();
+  for (const t of reference.tables) {
+    allRefTableKeys.add(tupleKey(t.schema, t.name));
+  }
+
+  const findMatchedAncestor = (
+    startParents: readonly (readonly [string, string])[],
+  ): CatalogTableInfo | undefined => {
+    const visited = new Set<string>();
+    const queue = [...startParents];
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (next === undefined) break;
+      const [schema, name] = next;
+      const key = tupleKey(schema, name);
+      if (visited.has(key)) continue;
+      visited.add(key);
+      if (matchedTables.has(key)) {
+        return liveTables.get(key) ?? allLiveTables.get(key);
+      }
+      const parentTbl = allLiveTables.get(key);
+      if (parentTbl?.inherits !== undefined) {
+        for (const grand of parentTbl.inherits) {
+          const parsed = parsePgQualifiedIdent(grand);
+          if (parsed !== undefined) queue.push(parsed);
+        }
+      }
+    }
+    return undefined;
+  };
+
+  for (const fc of live.foreignInheritanceChildren ?? []) {
+    const parentIgnored = isIgnored(fc.parentSchema, fc.parentName);
+    const matchedAnc = findMatchedAncestor([[fc.parentSchema, fc.parentName]]);
+    if (parentIgnored && matchedAnc === undefined) continue;
+    const childDisplay = qualifiedName(fc.schema, fc.name);
+    const parentDisplay = qualifiedName(fc.parentSchema, fc.parentName);
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "FOREIGN_INHERITANCE_CHILD",
+      object: `table:${childDisplay}`,
+      message: `Foreign table ${childDisplay} inherits from ${parentDisplay} via INHERITS; reads and writes through ${parentDisplay} reach an external server bypassing local primary keys, foreign keys, and triggers`,
+      remediationSql: `ALTER FOREIGN TABLE ${qTable(fc.schema, fc.name)} NO INHERIT ${qTable(fc.parentSchema, fc.parentName)};`,
+    });
+  }
+
+  for (const tbl of live.tables) {
+    const tKey = tupleKey(tbl.schema, tbl.name);
+    if (allRefTableKeys.has(tKey)) continue;
+    if (tbl.inherits === undefined || tbl.inherits.length === 0) continue;
+    const parentPairs = tbl.inherits
+      .map(parsePgQualifiedIdent)
+      .filter((pair): pair is readonly [string, string] => pair !== undefined);
+    if (parentPairs.length === 0) continue;
+    const matchedAnc = findMatchedAncestor(parentPairs);
+    if (matchedAnc === undefined) continue;
+    const childDisplay = qualifiedName(tbl.schema, tbl.name);
+    const ancDisplay = qualifiedName(matchedAnc.schema, matchedAnc.name);
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "INCOMPATIBLE_EXTRA_INHERITANCE_CHILD",
+      object: `table:${childDisplay}`,
+      message: `Extra table ${childDisplay} inherits from verified table ${ancDisplay} via INHERITS; parent reads and writes include ${childDisplay} rows without the parent's primary key, unique indexes, foreign keys, or triggers`,
+      remediationSql: `ALTER TABLE ${qTable(tbl.schema, tbl.name)} NO INHERIT ${qTable(matchedAnc.schema, matchedAnc.name)};`,
+    });
+  }
+}
+
 /**
  * Inspects live-only (`EXTRA_PARTITION`) descendants of matched partition roots so
  * compatible mode never misses partition-local constraints, unique/expression/partial
- * indexes, enabled triggers, column tightenings, rules, or policies that can break
- * writes routed through the matched parent table.
+ * indexes, enabled triggers, disabled inherited triggers, column tightenings, incomplete
+ * or expression-keyed sub-partitions, rules, or policies that can break writes routed
+ * through the matched parent table.
  */
 function compareExtraPartitionsOfMatchedRoots(
   live: CatalogSnapshot,
+  reference: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
   livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
   refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
@@ -1544,6 +1740,14 @@ function compareExtraPartitionsOfMatchedRoots(
     list.push(t);
     trgsByRel.set(rk, list);
   }
+  const refTrgsByRel = new Map<string, CatalogTriggerInfo[]>();
+  for (const t of reference.triggers) {
+    const rk = tupleKey(t.schema, t.table);
+    if (!allRelevantKeys.has(rk)) continue;
+    const list = refTrgsByRel.get(rk) ?? [];
+    list.push(t);
+    refTrgsByRel.set(rk, list);
+  }
 
   const rulesByRel = new Map<string, CatalogRuleInfo[]>();
   for (const rw of live.rules ?? []) {
@@ -1570,21 +1774,145 @@ function compareExtraPartitionsOfMatchedRoots(
     list.push(part);
     childrenByParent.set(pk, list);
   }
-  const hasCompleteLeafDefaultRouting = (
-    partKey: string,
+  const checkSubpartitionRouting = (
+    part: CatalogPartitionInfo,
     visited: Set<string> = new Set(),
-  ): boolean => {
-    if (visited.has(partKey)) return false;
-    visited.add(partKey);
-    const children = childrenByParent.get(partKey) ?? [];
-    for (const child of children) {
-      if (child.isForeign === true) continue;
-      if (child.partitionBound?.trim().toUpperCase() === "DEFAULT") {
-        if (child.isPartitioned !== true) return true;
-        if (hasCompleteLeafDefaultRouting(tupleKey(child.schema, child.name), visited)) return true;
-      }
+  ): {
+    readonly ok: boolean;
+    readonly kind: "expr" | "hash" | "default" | "unknown";
+    readonly detail?: string;
+  } => {
+    const partKey = tupleKey(part.schema, part.name);
+    if (visited.has(partKey)) {
+      return { ok: false, kind: "unknown", detail: "cyclic partition hierarchy" };
     }
-    return false;
+    visited.add(partKey);
+
+    if (subpartitionHasExpressions(part)) {
+      return {
+        ok: false,
+        kind: "expr",
+        detail:
+          "uses an expression partition key whose routing evaluation cannot be proven write-safe without reference coverage",
+      };
+    }
+
+    const strategy = resolveSubpartitionStrategy(part);
+    const children = (childrenByParent.get(partKey) ?? []).filter((c) => c.isForeign !== true);
+
+    if (strategy === "h") {
+      const parsedBounds: { readonly modulus: number; readonly remainder: number }[] = [];
+      for (const child of children) {
+        if (child.isPartitioned === true) {
+          const nested = checkSubpartitionRouting(child, new Set(visited));
+          if (!nested.ok) continue;
+        }
+        const parsed = parseHashPartitionBound(child.partitionBound);
+        if (parsed !== undefined) {
+          parsedBounds.push(parsed);
+        }
+      }
+      if (parsedBounds.length === 0) {
+        return {
+          ok: false,
+          kind: "hash",
+          detail: "lacks complete HASH modulus/remainder leaf partitions",
+        };
+      }
+      let modulusLcm = 1;
+      for (const b of parsedBounds) {
+        modulusLcm = lcmInt(modulusLcm, b.modulus);
+        if (modulusLcm > MAX_HASH_COVERAGE_LCM || !Number.isSafeInteger(modulusLcm)) {
+          return {
+            ok: false,
+            kind: "hash",
+            detail: `HASH partition modulus LCM exceeds static completeness bound (${MAX_HASH_COVERAGE_LCM})`,
+          };
+        }
+      }
+      const covered = new Uint8Array(modulusLcm);
+      for (const b of parsedBounds) {
+        for (let r = b.remainder; r < modulusLcm; r += b.modulus) {
+          covered[r] = 1;
+        }
+      }
+      for (let r = 0; r < modulusLcm; r += 1) {
+        if (covered[r] !== 1) {
+          return {
+            ok: false,
+            kind: "hash",
+            detail: `HASH sub-partitions do not cover all residues modulo ${modulusLcm} (missing residue ${r})`,
+          };
+        }
+      }
+      return { ok: true, kind: "hash" };
+    }
+
+    if (strategy === "r" || strategy === "l") {
+      for (const child of children) {
+        if (child.partitionBound?.trim().toUpperCase() === "DEFAULT") {
+          if (child.isPartitioned !== true) return { ok: true, kind: "default" };
+          const nested = checkSubpartitionRouting(child, new Set(visited));
+          if (nested.ok) return { ok: true, kind: "default" };
+        }
+      }
+      return {
+        ok: false,
+        kind: "default",
+        detail: "lacks a complete leaf DEFAULT child partition",
+      };
+    }
+
+    return {
+      ok: false,
+      kind: "unknown",
+      detail: "has an unrecognized sub-partition strategy",
+    };
+  };
+
+  const findExpectedAncestorTrigger = (
+    startPart: CatalogPartitionInfo,
+    trg: CatalogTriggerInfo,
+  ): CatalogTriggerInfo | undefined => {
+    let curPart: CatalogPartitionInfo | undefined = startPart;
+    let curTrg: CatalogTriggerInfo = trg;
+    let expectedName: string | undefined = trg.parentTriggerName ?? trg.name;
+    const visited = new Set<string>();
+    while (curPart !== undefined) {
+      const pk = tupleKey(curPart.parentSchema, curPart.parentName);
+      if (visited.has(pk)) break;
+      visited.add(pk);
+      const isMatchedAncestor = matchedTables.has(pk) || refPartitions.has(pk);
+      const searchPool = isMatchedAncestor
+        ? (refTrgsByRel.get(pk) ?? trgsByRel.get(pk) ?? [])
+        : (trgsByRel.get(pk) ?? []);
+      const match: CatalogTriggerInfo | undefined =
+        (expectedName !== undefined
+          ? searchPool.find((pt) => pt.name === expectedName)
+          : undefined) ??
+        searchPool.find((pt) => triggerSignature(pt) === triggerSignature(curTrg));
+      if (match === undefined) return undefined;
+      if (isMatchedAncestor) return match;
+      const nextParentPart = livePartitions.get(pk);
+      if (nextParentPart === undefined) return match;
+      curPart = nextParentPart;
+      curTrg = match;
+      expectedName = match.parentTriggerName ?? match.name;
+    }
+    return undefined;
+  };
+
+  const findMatchedAncestorKey = (startPart: CatalogPartitionInfo): string | undefined => {
+    let curPart: CatalogPartitionInfo | undefined = startPart;
+    const visited = new Set<string>();
+    while (curPart !== undefined) {
+      const pk = tupleKey(curPart.parentSchema, curPart.parentName);
+      if (visited.has(pk)) break;
+      visited.add(pk);
+      if (matchedTables.has(pk) || refPartitions.has(pk)) return pk;
+      curPart = livePartitions.get(pk);
+    }
+    return undefined;
   };
 
   for (const part of extraParts) {
@@ -1593,17 +1921,27 @@ function compareExtraPartitionsOfMatchedRoots(
     const pDisplay = qualifiedName(part.schema, part.name);
     const qt = qTable(part.schema, part.name);
 
-    // 0. Live-only sub-partitioned intermediate node without a complete DEFAULT leaf
-    //    can hijack routing from an existing parent DEFAULT partition and fail writes.
-    if (part.isPartitioned === true && !hasCompleteLeafDefaultRouting(pKey)) {
-      out.push({
-        severity: "error",
-        category: "integrity",
-        code: "INCOMPATIBLE_EXTRA_SUBPARTITION",
-        object: `partition:${pDisplay}`,
-        message: `Extra sub-partitioned partition ${pDisplay} (${part.partitionKey ?? "partitioned"}) lacks a complete leaf DEFAULT child partition; parent-routed writes matching its bound can fail with no destination leaf`,
-        remediationSql: `-- Add a complete DEFAULT leaf partition under ${qt} or update reference migrations before deploying`,
-      });
+    // 0. Live-only sub-partitioned intermediate nodes must use simple column keys
+    //    and have complete routing (complete HASH residue coverage, or a complete
+    //    DEFAULT leaf for RANGE/LIST) so parent-routed writes cannot fail.
+    if (part.isPartitioned === true) {
+      const routing = checkSubpartitionRouting(part);
+      if (!routing.ok) {
+        const remediationSql =
+          routing.kind === "expr"
+            ? `-- Update reference migrations to cover expression-keyed sub-partition ${qt}`
+            : routing.kind === "hash"
+              ? `-- Add remaining HASH modulus/remainder leaf partitions under ${qt} or update reference migrations`
+              : `-- Add a complete DEFAULT leaf partition under ${qt} or update reference migrations before deploying`;
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "INCOMPATIBLE_EXTRA_SUBPARTITION",
+          object: `partition:${pDisplay}`,
+          message: `Extra sub-partitioned partition ${pDisplay} (${part.partitionKey ?? "partitioned"}) ${routing.detail ?? "lacks provably complete write routing"}; parent-routed writes matching its bound can fail`,
+          remediationSql,
+        });
+      }
     }
 
     // 1. Partition-local column tightening / generated expression & metadata drift vs parent
@@ -1808,25 +2146,70 @@ function compareExtraPartitionsOfMatchedRoots(
       }
     }
 
-    // 4. Partition-local triggers
+    // 4. Partition-local & inherited triggers (compare inherited enabled state against expected ancestor)
     const parentTrgSigs = new Set((trgsByRel.get(parentKey) ?? []).map(triggerSignature));
-    for (const trg of trgsByRel.get(pKey) ?? []) {
+    const partTrgs = trgsByRel.get(pKey) ?? [];
+    const matchedAncestorTrgNames = new Set<string>();
+    const matchedAncestorTrgSigs = new Set<string>();
+    for (const trg of partTrgs) {
       const displayKey = `${pDisplay}.${trg.name}`;
       const inheritedFromParent =
         trg.isPartitionInherited === true ||
         (trg.isPartitionInherited === undefined && parentTrgSigs.has(triggerSignature(trg)));
-      if (!inheritedFromParent) {
-        const writeBreaking = trg.enabled !== "D";
-        out.push({
-          severity: writeBreaking ? "error" : extraSeverity,
-          category: "security",
-          code: writeBreaking ? "INCOMPATIBLE_EXTRA_TRIGGER" : "EXTRA_TRIGGER",
-          object: `trigger:${displayKey}`,
-          message: writeBreaking
-            ? `Extra partition ${pDisplay} defines local enabled trigger ${trg.name} not inherited from parent and alters parent-routed writes`
-            : `Extra partition ${pDisplay} defines local trigger ${trg.name} not inherited from parent`,
-          remediationSql: `DROP TRIGGER ${quoteIdent(trg.name)} ON ${qt};`,
-        });
+      if (inheritedFromParent) {
+        const expectedAncestorTrg = findExpectedAncestorTrigger(part, trg);
+        if (expectedAncestorTrg !== undefined) {
+          matchedAncestorTrgNames.add(expectedAncestorTrg.name);
+          matchedAncestorTrgSigs.add(triggerSignature(expectedAncestorTrg));
+          if (trg.enabled !== expectedAncestorTrg.enabled) {
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "TRIGGER_ENABLED_DRIFT",
+              object: `trigger:${displayKey}`,
+              message: `Inherited trigger ${displayKey} on extra partition ${pDisplay} tgenabled drifted (live="${trg.enabled}", expected="${expectedAncestorTrg.enabled}")`,
+              remediationSql: `ALTER TABLE ${qt} ${triggerEnableClause(expectedAncestorTrg.enabled)} TRIGGER ${quoteIdent(trg.name)};`,
+            });
+          }
+          continue;
+        }
+        // Claimed inherited trigger with no matching ancestor trigger: fail closed if enabled.
+      }
+      const writeBreaking = trg.enabled !== "D";
+      out.push({
+        severity: writeBreaking ? "error" : extraSeverity,
+        category: "security",
+        code: writeBreaking ? "INCOMPATIBLE_EXTRA_TRIGGER" : "EXTRA_TRIGGER",
+        object: `trigger:${displayKey}`,
+        message: writeBreaking
+          ? `Extra partition ${pDisplay} defines local enabled trigger ${trg.name} not inherited from parent and alters parent-routed writes`
+          : `Extra partition ${pDisplay} defines local trigger ${trg.name} not inherited from parent`,
+        remediationSql: `DROP TRIGGER ${quoteIdent(trg.name)} ON ${qt};`,
+      });
+    }
+    if (part.isForeign !== true) {
+      const matchedAncKey = findMatchedAncestorKey(part);
+      if (matchedAncKey !== undefined) {
+        const expectedRowTrgs = (
+          refTrgsByRel.get(matchedAncKey) ??
+          trgsByRel.get(matchedAncKey) ??
+          []
+        ).filter((t) => t.level === "ROW");
+        for (const ancTrg of expectedRowTrgs) {
+          const present =
+            matchedAncestorTrgNames.has(ancTrg.name) ||
+            matchedAncestorTrgSigs.has(triggerSignature(ancTrg));
+          if (!present) {
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "MISSING_TRIGGER",
+              object: `trigger:${pDisplay}.${ancTrg.name}`,
+              message: `Extra partition ${pDisplay} is missing inherited ROW trigger ${ancTrg.name} from parent`,
+              remediationSql: `-- Ensure inherited ROW trigger ${quoteIdent(ancTrg.name)} is present on ${qt}`,
+            });
+          }
+        }
       }
     }
 
@@ -2454,6 +2837,16 @@ function compareViewsAndMatviews(
         object: `matview:${key}`,
         message: `Materialized view ${key} definition drifted from reference`,
         remediationSql: `-- Align materialized view ${qm} definition with reference migrations`,
+      });
+    }
+    if (r.populated === true && l.populated === false) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "MATVIEW_NOT_POPULATED",
+        object: `matview:${key}`,
+        message: `Materialized view ${key} is unpopulated (WITH NO DATA) and cannot be scanned while reference is populated`,
+        remediationSql: `REFRESH MATERIALIZED VIEW ${qm};`,
       });
     }
     if (
@@ -3254,8 +3647,10 @@ export function diffCatalogSnapshots(
   compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
+  compareInheritanceChildren(live, reference, matched, liveTables, isIgnored, diagnostics);
   compareExtraPartitionsOfMatchedRoots(
     live,
+    reference,
     matched,
     livePartitions,
     refPartitions,

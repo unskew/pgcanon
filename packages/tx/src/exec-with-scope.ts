@@ -1215,6 +1215,13 @@ export async function withScope<
       );
       if (breach !== undefined) {
         lease.markPoisoned();
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown", cause: breach },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
         throw breach;
       }
 

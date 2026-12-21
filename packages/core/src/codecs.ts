@@ -62,10 +62,18 @@ export type AnyPgCodec = PgCodec<
 
 /** Registry of kernel-constructed codecs so `expr.sql(codec)` fails closed on arbitrary objects. */
 const VALID_CODECS = new WeakSet<object>();
+/** Tracks user-defined codecs from `defineCodec` whose wire/JS representations may be array/tuple-shaped. */
+const CUSTOM_CODECS = new WeakSet<object>();
 
-function registerCodec<TValue, TWire>(codec: PgCodec<TValue, TWire>): PgCodec<TValue, TWire> {
+function registerCodec<TValue, TWire>(
+  codec: PgCodec<TValue, TWire>,
+  options?: { readonly custom?: boolean },
+): PgCodec<TValue, TWire> {
   const frozen = Object.freeze(codec);
   VALID_CODECS.add(frozen);
+  if (options?.custom === true) {
+    CUSTOM_CODECS.add(frozen);
+  }
   return frozen;
 }
 
@@ -553,17 +561,20 @@ export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCode
       );
     }
   }
-  return registerCodec<TValue, TWire>({
-    name: spec.name.trim(),
-    pgType,
-    sqlExpr: spec.sqlExpr,
-    sqlJsonExpr: spec.sqlJsonExpr,
-    decode: spec.decode,
-    decodeJson: spec.decodeJson,
-    encode: spec.encode,
-    toWire: spec.toWire,
-    fromWire: spec.fromWire,
-  });
+  return registerCodec<TValue, TWire>(
+    {
+      name: spec.name.trim(),
+      pgType,
+      sqlExpr: spec.sqlExpr,
+      sqlJsonExpr: spec.sqlJsonExpr,
+      decode: spec.decode,
+      decodeJson: spec.decodeJson,
+      encode: spec.encode,
+      toWire: spec.toWire,
+      fromWire: spec.fromWire,
+    },
+    { custom: true },
+  );
 }
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -726,6 +737,8 @@ function createArrayCodec<TItem, TItemWire>(
   const wireCode = opts?.wireCode ?? "PGCANON_WIRE_ARRAY";
   const validateItem = opts?.validateItem;
   const itemIsJson = itemCodec.pgType === "jsonb" || itemCodec.pgType === "json";
+  const itemIsCustom = CUSTOM_CODECS.has(itemCodec);
+  const rejectNestedJsArray = !itemIsJson && !itemIsCustom;
   const useDirectToJson = !itemIsJson && isBuiltinToJsonSafeCodec(itemCodec);
 
   const arrayJsonSql = (c: string): string => {
@@ -756,7 +769,7 @@ function createArrayCodec<TItem, TItemWire>(
     }
     const dense = assertDenseArray(arr, code, "PGCANON_JSON_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (!itemIsJson && Array.isArray(item)) {
+      if (rejectNestedJsArray && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -772,7 +785,7 @@ function createArrayCodec<TItem, TItemWire>(
   const encodeElements = (arr: unknown, label: string): readonly (string | number | boolean)[] => {
     const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (!itemIsJson && Array.isArray(item)) {
+      if (rejectNestedJsArray && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -788,7 +801,7 @@ function createArrayCodec<TItem, TItemWire>(
   const toWireElements = (arr: unknown, label: string): readonly TItemWire[] => {
     const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (!itemIsJson && Array.isArray(item)) {
+      if (rejectNestedJsArray && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -808,7 +821,7 @@ function createArrayCodec<TItem, TItemWire>(
   const fromWireElements = (arr: unknown, label: string): readonly TItem[] => {
     const dense = assertDenseArray(arr, wireCode, "PGCANON_WIRE_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (!itemIsJson && Array.isArray(item)) {
+      if (rejectNestedJsArray && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,

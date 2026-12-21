@@ -612,6 +612,13 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         // U2: aborted, never-rolled-back transaction -> destroy, never return to the pool.
         destroyOnRelease = true;
         txOpen = false;
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown", cause: breach },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
         throw breach;
       }
 

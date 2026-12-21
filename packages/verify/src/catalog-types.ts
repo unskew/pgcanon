@@ -57,8 +57,19 @@ export interface CatalogPartitionInfo {
   readonly isForeign?: boolean | undefined;
   /** Deparsed partition key (`pg_get_partkeydef(c.oid)`) for sub-partitioned children, or null. */
   readonly partitionKey?: string | null | undefined;
+  /** PostgreSQL `pg_partitioned_table.partstrat` (`"r"` range, `"l"` list, `"h"` hash) for sub-partitioned children. */
+  readonly partitionStrategy?: "r" | "l" | "h" | null | undefined;
+  /** True when `pg_partitioned_table.partexprs IS NOT NULL` (sub-partition key contains expressions). */
+  readonly hasPartitionExpressions?: boolean | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
+}
+
+export interface CatalogForeignChildInfo {
+  readonly schema: string;
+  readonly name: string;
+  readonly parentSchema: string;
+  readonly parentName: string;
 }
 
 export interface CatalogEnumInfo {
@@ -96,6 +107,8 @@ export interface CatalogMatviewInfo {
   readonly definition?: string | undefined;
   readonly hasPublicGrants?: boolean | undefined;
   readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
+  /** Whether the materialized view is currently populated/scannable (`pg_class.relispopulated`). */
+  readonly populated?: boolean | undefined;
   /** Schema-qualified base tables reached directly or transitively through views/matviews. */
   readonly referencedTables: readonly string[];
 }
@@ -190,6 +203,8 @@ export interface CatalogTriggerInfo {
   readonly definition?: string | undefined;
   /** True when `pg_trigger.tgparentid <> 0` (inherited from a partitioned parent). */
   readonly isPartitionInherited?: boolean | undefined;
+  /** Parent trigger name (`pg_trigger.tgparentid -> parent.tgname`) when inherited from a partitioned parent. */
+  readonly parentTriggerName?: string | null | undefined;
 }
 
 export interface CatalogRuleInfo {
@@ -287,6 +302,8 @@ export interface CatalogSnapshot {
   readonly runtimeRoles: readonly string[];
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];
+  /** Non-partition foreign tables (`relkind = 'f'`) attached to a parent table via `INHERITS`. */
+  readonly foreignInheritanceChildren?: readonly CatalogForeignChildInfo[] | undefined;
   readonly views: readonly CatalogViewInfo[];
   readonly matviews: readonly CatalogMatviewInfo[];
   readonly columns: readonly CatalogColumnInfo[];

@@ -545,6 +545,13 @@ export async function atomic(
       if (breach !== undefined) {
         destroyOnRelease = true;
         txOpen = false;
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown", cause: breach },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
         throw breach;
       }
       if (conn === undefined) {

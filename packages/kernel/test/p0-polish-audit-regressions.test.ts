@@ -834,15 +834,21 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       }
 
       // 9. Opus Arch 3 LIVE NEGATIVE CONTROL: granting a role membership to app_web fails verifyKernelRuntimeContract!
-      await admin.query("GRANT invariant_owner TO app_web");
+      //    Run inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test files.
+      const memberConn = await admin.connect();
       try {
-        const memberContract = await verifyKernelRuntimeContract(admin);
+        await memberConn.query("BEGIN");
+        await memberConn.query("GRANT invariant_owner TO app_web");
+        const memberContract = await verifyKernelRuntimeContract(memberConn, {
+          allowNonRepeatableSnapshot: true,
+        });
         expect(memberContract.ok).toBe(false);
         expect(
           memberContract.diagnostics.some((d) => d.code === "KERNEL_RUNTIME_ROLE_MEMBERSHIP"),
         ).toBe(true);
+        await memberConn.query("ROLLBACK");
       } finally {
-        await admin.query("REVOKE invariant_owner FROM app_web");
+        memberConn.release();
       }
 
       // 10. Astra M4 + Arch 3 LIVE TEST: partition key drift, partition bound drift, and

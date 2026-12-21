@@ -67,6 +67,7 @@ import { apply, col, defineGraph, defineTable, transition } from "@pgcanon/kerne
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
+  ensurePg18Cluster,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
@@ -582,32 +583,8 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const refDriver = createPgDriver({ connectionString: refDbUrl, max: 1 });
 
     try {
-      await liveDriver.execScript?.(`
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r6_reporting') THEN
-            CREATE ROLE r6_reporting NOLOGIN NOBYPASSRLS;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'r6_mgadmin') THEN
-            CREATE ROLE r6_mgadmin NOLOGIN NOBYPASSRLS;
-          END IF;
-        END $$;
-      `);
-
-      // 1. Opus M1: untracked role grants on secret table, domain table, function, and secret-owner membership
-      await liveDriver.execScript?.(`
-        GRANT SELECT ON TABLE app._scope_secret TO r6_reporting;
-        GRANT SELECT ON TABLE public.wallets TO r6_reporting;
-        GRANT EXECUTE ON FUNCTION public.r6_helper(integer) TO r6_reporting;
-        GRANT invariant_owner TO r6_reporting;
-      `);
-
-      const contractM1 = await verifyKernelRuntimeContract(liveDriver);
-      expect(contractM1.ok).toBe(false);
-      expect(contractM1.diagnostics.map((d) => d.code)).toEqual(
-        expect.arrayContaining(["KERNEL_SECRET_TABLE_EXPOSED", "KERNEL_SECRET_OWNER_MEMBERSHIP"]),
-      );
-
+      // 1. Opus M1: untracked role grants on secret table, domain table, function, and secret-owner membership.
+      //    Run inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test files.
       const ovM1 = defineOverlay({
         tables: {
           "public.tenants": { scope: { kind: "global", public: true } },
@@ -617,79 +594,87 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
         receipts: {},
       });
-      const diffM1 = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { overlay: ovM1, checkRuntimeContract: "auto" },
-      );
-      expect(diffM1.ok).toBe(false);
-      expect(diffM1.catalogDiagnostics.map((d) => d.code)).toEqual(
-        expect.arrayContaining([
-          "UNTRACKED_TABLE_GRANT",
-          "FUNCTION_EXECUTE_DRIFT",
-          "KERNEL_SECRET_TABLE_EXPOSED",
-          "KERNEL_SECRET_OWNER_MEMBERSHIP",
-        ]),
-      );
-      expect(diffM1.overlayDiagnostics.map((d) => d.code)).toContain(
-        "SECRET_TABLE_UNTRACKED_GRANT",
-      );
+      const m1Conn = await liveDriver.connect();
+      try {
+        await m1Conn.query("BEGIN");
+        await m1Conn.query(`
+          CREATE ROLE r6_reporting NOLOGIN NOBYPASSRLS;
+          GRANT SELECT ON TABLE app._scope_secret TO r6_reporting;
+          GRANT SELECT ON TABLE public.wallets TO r6_reporting;
+          GRANT EXECUTE ON FUNCTION public.r6_helper(integer) TO r6_reporting;
+          GRANT invariant_owner TO r6_reporting;
+        `);
 
-      await liveDriver.execScript?.(`
-        REVOKE ALL ON TABLE app._scope_secret FROM r6_reporting;
-        REVOKE ALL ON TABLE public.wallets FROM r6_reporting;
-        REVOKE ALL ON FUNCTION public.r6_helper(integer) FROM r6_reporting;
-        REVOKE invariant_owner FROM r6_reporting;
-      `);
+        const contractM1 = await verifyKernelRuntimeContract(m1Conn, {
+          allowNonRepeatableSnapshot: true,
+        });
+        expect(contractM1.ok).toBe(false);
+        expect(contractM1.diagnostics.map((d) => d.code)).toEqual(
+          expect.arrayContaining(["KERNEL_SECRET_TABLE_EXPOSED", "KERNEL_SECRET_OWNER_MEMBERSHIP"]),
+        );
+
+        const diffM1 = await verifyAgainstReference(
+          m1Conn,
+          { kind: "driver", driver: refDriver },
+          { overlay: ovM1, checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
+        );
+        expect(diffM1.ok).toBe(false);
+        expect(diffM1.catalogDiagnostics.map((d) => d.code)).toEqual(
+          expect.arrayContaining([
+            "UNTRACKED_TABLE_GRANT",
+            "FUNCTION_EXECUTE_DRIFT",
+            "KERNEL_SECRET_TABLE_EXPOSED",
+            "KERNEL_SECRET_OWNER_MEMBERSHIP",
+          ]),
+        );
+        expect(diffM1.overlayDiagnostics.map((d) => d.code)).toContain(
+          "SECRET_TABLE_UNTRACKED_GRANT",
+        );
+        await m1Conn.query("ROLLBACK");
+      } finally {
+        m1Conn.release();
+      }
 
       // 2. Opus M2: managed-host admin role membership fails without --allow-member and passes with it;
       //    allowlisting runtime role `app_web` STILL fails closed!
-      await liveDriver.execScript?.(`
-        GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r6_mgadmin;
-      `);
-      const diffNoAllow = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { checkRuntimeContract: "auto" },
-      );
-      expect(diffNoAllow.ok).toBe(false);
-      expect(diffNoAllow.errors.map((d) => d.code)).toEqual(
-        expect.arrayContaining(["KERNEL_SECRET_OWNER_MEMBERSHIP"]),
-      );
-
-      const liveSnapM2 = await introspectCatalogRaw(liveDriver);
-      const refSnapM2 = {
-        ...liveSnapM2,
-        trackedMemberships: (liveSnapM2.trackedMemberships ?? []).filter(
-          (m) => m.member !== "r6_mgadmin",
-        ),
-      };
-      const diffWithoutAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2);
-      expect(diffWithoutAllowSnap.errors.map((d) => d.code)).toContain("EXTRA_ROLE_MEMBERSHIP");
-      const diffWithAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2, {
-        allowedRoleMembers: ["r6_mgadmin"],
-      });
-      expect(diffWithAllowSnap.ok, JSON.stringify(diffWithAllowSnap.errors)).toBe(true);
-
-      let cliOut = "";
-      let cliErr = "";
-      const exitOk = await runVerifyCli(
-        ["diff", "--url", liveDbUrl, "--ref-url", refDbUrl, "--allow-member", "r6_mgadmin"],
-        {
-          stdout: (s) => {
-            cliOut += s;
-          },
-          stderr: (s) => {
-            cliErr += s;
-          },
-        },
-      );
-      expect(exitOk, `${cliOut}\n${cliErr}`).toBe(0);
-
-      await liveDriver.execScript?.("GRANT invariant_owner TO app_web;");
+      //    Run transactional assertions on liveConn (rolled back) and CLI `--allow-member` on an isolated cluster.
+      const m2Conn = await liveDriver.connect();
       try {
-        const contractRuntimeAllow = await verifyKernelRuntimeContract(liveDriver, {
+        await m2Conn.query("BEGIN");
+        await m2Conn.query(`
+          CREATE ROLE r6_mgadmin NOLOGIN NOBYPASSRLS;
+          GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r6_mgadmin;
+        `);
+        const diffNoAllow = await verifyAgainstReference(
+          m2Conn,
+          { kind: "driver", driver: refDriver },
+          { checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
+        );
+        expect(diffNoAllow.ok).toBe(false);
+        expect(diffNoAllow.errors.map((d) => d.code)).toEqual(
+          expect.arrayContaining(["KERNEL_SECRET_OWNER_MEMBERSHIP"]),
+        );
+
+        const liveSnapM2 = await introspectCatalogRaw(m2Conn, {
+          allowNonRepeatableSnapshot: true,
+        });
+        const refSnapM2 = {
+          ...liveSnapM2,
+          trackedMemberships: (liveSnapM2.trackedMemberships ?? []).filter(
+            (m) => m.member !== "r6_mgadmin",
+          ),
+        };
+        const diffWithoutAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2);
+        expect(diffWithoutAllowSnap.errors.map((d) => d.code)).toContain("EXTRA_ROLE_MEMBERSHIP");
+        const diffWithAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2, {
+          allowedRoleMembers: ["r6_mgadmin"],
+        });
+        expect(diffWithAllowSnap.ok, JSON.stringify(diffWithAllowSnap.errors)).toBe(true);
+
+        await m2Conn.query("GRANT invariant_owner TO app_web");
+        const contractRuntimeAllow = await verifyKernelRuntimeContract(m2Conn, {
           allowedRoleMembers: ["r6_mgadmin", "app_web"],
+          allowNonRepeatableSnapshot: true,
         });
         expect(contractRuntimeAllow.ok).toBe(false);
         expect(contractRuntimeAllow.diagnostics.map((d) => d.code)).toEqual(
@@ -698,13 +683,74 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             "KERNEL_SECRET_OWNER_MEMBERSHIP",
           ]),
         );
+        await m2Conn.query("ROLLBACK");
       } finally {
-        await liveDriver.execScript?.("REVOKE invariant_owner FROM app_web;");
+        m2Conn.release();
       }
 
-      await liveDriver.execScript?.(`
-        REVOKE migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner FROM r6_mgadmin;
-      `);
+      // Run CLI `--allow-member` against an isolated ephemeral PG 18 cluster so committed role memberships
+      // can never collide with concurrent test files sharing the global cluster.
+      const prevExternalUrl = process.env["PGCANON_TEST_ADMIN_URL"];
+      delete process.env["PGCANON_TEST_ADMIN_URL"];
+      const isoCluster = await ensurePg18Cluster();
+      if (prevExternalUrl !== undefined) {
+        process.env["PGCANON_TEST_ADMIN_URL"] = prevExternalUrl;
+      }
+      try {
+        const isoBoot = emitKernelBootstrapSql({
+          includeSystemTables: false,
+          passwords: {
+            migrator: "pgcanon_migrator",
+            appWeb: "pgcanon_app_web",
+            appWorker: "pgcanon_app_worker",
+          },
+        });
+        const isoTpl = await prepareTemplateDatabase({
+          adminUrl: isoCluster.adminUrl,
+          templateName: "pgcanon_r6_iso_tpl",
+          migrations: [{ name: "0001_boot.sql", sql: isoBoot }],
+          replaceExisting: true,
+        });
+        const isoLive = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_live");
+        const isoRef = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_ref");
+        const isoLiveDrv = createPgDriver({ connectionString: isoLive.urlFor("postgres"), max: 1 });
+        try {
+          await isoLiveDrv.execScript?.(`
+            CREATE ROLE r6_mgadmin NOLOGIN NOBYPASSRLS;
+            GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r6_mgadmin;
+          `);
+          let cliOut = "";
+          let cliErr = "";
+          const exitOk = await runVerifyCli(
+            [
+              "diff",
+              "--url",
+              isoLive.urlFor("postgres"),
+              "--ref-url",
+              isoRef.urlFor("postgres"),
+              "--allow-same-cluster",
+              "--allow-member",
+              "r6_mgadmin",
+            ],
+            {
+              stdout: (s) => {
+                cliOut += s;
+              },
+              stderr: (s) => {
+                cliErr += s;
+              },
+            },
+          );
+          expect(exitOk, `${cliOut}\n${cliErr}`).toBe(0);
+        } finally {
+          await isoLiveDrv.close();
+          await isoLive.drop();
+          await isoRef.drop();
+          await isoTpl.drop();
+        }
+      } finally {
+        await isoCluster.stop();
+      }
 
       // 3. Opus L1: neutralizing command_receipts_web_scope_ceiling to USING (true) WITH CHECK (true)
       //    cannot be hidden by --ignore-schema public and fails verifyKernelRuntimeContract!
@@ -808,18 +854,6 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expect.arrayContaining(["TABLE_INHERITANCE_DRIFT", "COLUMN_COLLATION_DRIFT"]),
       );
     } finally {
-      await liveDriver
-        .execScript?.(`
-          REVOKE ALL ON TABLE app._scope_secret FROM r6_reporting;
-          REVOKE ALL ON TABLE public.wallets FROM r6_reporting;
-          REVOKE ALL ON FUNCTION public.r6_helper(integer) FROM r6_reporting;
-          REVOKE invariant_owner FROM r6_reporting;
-          REVOKE invariant_owner FROM app_web;
-          REVOKE migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner FROM r6_mgadmin;
-          DROP ROLE IF EXISTS r6_reporting;
-          DROP ROLE IF EXISTS r6_mgadmin;
-        `)
-        .catch(() => {});
       await liveDriver.close();
       await refDriver.close();
       await liveClone.drop();

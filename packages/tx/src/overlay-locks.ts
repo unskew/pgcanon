@@ -22,6 +22,7 @@ import {
   opComment,
   PgCanonInvariantError,
   quoteDoubleIdent,
+  resolveOverlayTableKey,
   type SemanticOverlay,
   validateOverlayLockOrder,
 } from "@pgcanon/core";
@@ -262,9 +263,13 @@ function qualifyTable(
     }
     return { schema, table, qualified: `${schema}.${table}` };
   }
-  const schema = assertSqlIdentifier(explicitSchema ?? defaultSchema, "lockSchema");
-  const table = assertSqlIdentifier(rawTable, "lockTable");
-  return { schema, table, qualified: `${schema}.${table}` };
+  const qualified = resolveOverlayTableKey(rawTable, explicitSchema ?? defaultSchema, "lockTable");
+  const dot = qualified.indexOf(".");
+  return {
+    schema: qualified.slice(0, dot),
+    table: qualified.slice(dot + 1),
+    qualified,
+  };
 }
 
 function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap<string, number> {

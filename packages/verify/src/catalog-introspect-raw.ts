@@ -542,7 +542,8 @@ const SESSION_SAVEPOINT = "pgcanon_catalog_session";
  * so `pg_get_expr`, `pg_get_viewdef`, `pg_get_constraintdef`, and
  * `format_type` produce identical canonical deparsed SQL regardless of the
  * caller's or server's session `TimeZone`, `DateStyle`, `IntervalStyle`,
- * `bytea_output`, `extra_float_digits`, or `search_path`.
+ * `bytea_output`, `extra_float_digits`, `quote_all_identifiers`,
+ * `standard_conforming_strings`, or `search_path`.
  */
 export const CATALOG_SESSION_PIN_SQL =
   "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true), " +
@@ -550,7 +551,9 @@ export const CATALOG_SESSION_PIN_SQL =
   "pg_catalog.set_config('DateStyle', 'ISO, YMD', true), " +
   "pg_catalog.set_config('IntervalStyle', 'iso_8601', true), " +
   "pg_catalog.set_config('bytea_output', 'hex', true), " +
-  "pg_catalog.set_config('extra_float_digits', '1', true)";
+  "pg_catalog.set_config('extra_float_digits', '1', true), " +
+  "pg_catalog.set_config('quote_all_identifiers', 'off', true), " +
+  "pg_catalog.set_config('standard_conforming_strings', 'on', true)";
 
 export async function withCatalogSession<T>(
   clientOrPool: PgDriver | PgConnection,

@@ -11,6 +11,7 @@ import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogEnumInfo,
+  type CatalogForeignChildInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
@@ -31,6 +32,7 @@ export interface CatalogObjectsPart {
   readonly schemaDetails: readonly CatalogSchemaInfo[];
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];
+  readonly foreignInheritanceChildren: readonly CatalogForeignChildInfo[];
   readonly views: readonly CatalogViewInfo[];
   readonly matviews: readonly CatalogMatviewInfo[];
   readonly columns: readonly CatalogColumnInfo[];
@@ -248,6 +250,8 @@ export async function introspectSchemaObjects(
     readonly partition_bound: string | null;
     readonly relkind: string;
     readonly partition_key: string | null;
+    readonly partition_strategy: string | null;
+    readonly has_partition_expressions: string;
     readonly persistence: string;
   }>(
     `SELECT n.nspname,
@@ -272,6 +276,8 @@ export async function introspectSchemaObjects(
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
             c.relkind::text AS relkind,
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
+            pt.partstrat::text AS partition_strategy,
+            (pt.partexprs IS NOT NULL)::text AS has_partition_expressions,
             c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -279,6 +285,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+       LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = c.oid
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p', 'f')
         AND c.relispartition
@@ -351,6 +358,7 @@ export async function introspectSchemaObjects(
     readonly definition: string;
     readonly has_public_grants: string;
     readonly select_roles: string | null;
+    readonly relispopulated: string;
     readonly ref_tables: string | null;
   }>(
     `WITH RECURSIVE deps(root, relid, visited) AS (
@@ -382,6 +390,7 @@ export async function introspectSchemaObjects(
                WHERE pg_catalog.has_table_privilege(rr, mv.oid, 'SELECT')
                   OR pg_catalog.has_any_column_privilege(rr, mv.oid, 'SELECT')
             ) AS select_roles,
+            mv.relispopulated::text AS relispopulated,
             (
               SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
                 FROM deps d
@@ -611,6 +620,7 @@ export async function introspectSchemaObjects(
     readonly func_name: string;
     readonly tgdef: string;
     readonly is_partition_inherited: string;
+    readonly parent_trigger_name: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -624,12 +634,14 @@ export async function introspectSchemaObjects(
             t.tgoldtable::text AS tgoldtable,
             fn.nspname || '.' || p.proname AS func_name,
             pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
-            (t.tgparentid <> 0)::text AS is_partition_inherited
+            (t.tgparentid <> 0)::text AS is_partition_inherited,
+            pt.tgname AS parent_trigger_name
        FROM pg_catalog.pg_trigger t
        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
        JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
+       LEFT JOIN pg_catalog.pg_trigger pt ON pt.oid = t.tgparentid
       WHERE ${userNs}
         AND c.relpersistence <> 't'
         AND NOT t.tgisinternal
@@ -692,6 +704,35 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, t.typname`,
   );
 
+  // 11. Non-partition foreign tables attached to a parent table via plain INHERITS
+  const foreignChildrenRes = await conn.query<{
+    readonly nspname: string;
+    readonly relname: string;
+    readonly parent_schema: string;
+    readonly parent_name: string;
+  }>(
+    `SELECT n.nspname,
+            c.relname,
+            pn.nspname AS parent_schema,
+            p.relname AS parent_name
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
+       JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
+       JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+      WHERE (${userNs} OR ${userSchemaPredicate("pn")})
+        AND c.relkind = 'f'
+        AND NOT c.relispartition
+        AND c.relpersistence <> 't'
+        AND ${notExtensionMember("c")}
+      ORDER BY n.nspname, c.relname, pn.nspname, p.relname`,
+  );
+
+  const mapPartitionStrategy = (raw: string | null): "r" | "l" | "h" | null => {
+    if (raw === "r" || raw === "l" || raw === "h") return raw;
+    return null;
+  };
+
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
     schemaDetails: schemasRes.rows.map((s) => ({
@@ -731,7 +772,15 @@ export async function introspectSchemaObjects(
       isPartitioned: p.relkind === "p",
       isForeign: p.relkind === "f",
       partitionKey: p.partition_key,
+      partitionStrategy: mapPartitionStrategy(p.partition_strategy),
+      hasPartitionExpressions: parsePgBool(p.has_partition_expressions),
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
+    })),
+    foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
+      schema: fc.nspname,
+      name: fc.relname,
+      parentSchema: fc.parent_schema,
+      parentName: fc.parent_name,
     })),
     views: viewsRes.rows.map((v) => ({
       schema: v.nspname,
@@ -751,6 +800,7 @@ export async function introspectSchemaObjects(
       definition: m.definition,
       hasPublicGrants: parsePgBool(m.has_public_grants),
       selectByRole: roleFlagMap(runtimeRoles, m.select_roles),
+      populated: parsePgBool(m.relispopulated),
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
     })),
     columns: colsRes.rows.map((c) => ({
@@ -827,6 +877,7 @@ export async function introspectSchemaObjects(
         functionName: t.func_name,
         definition: t.tgdef,
         isPartitionInherited: parsePgBool(t.is_partition_inherited),
+        parentTriggerName: t.parent_trigger_name,
       };
     }),
     rules: rulesRes.rows.map((rw) => ({

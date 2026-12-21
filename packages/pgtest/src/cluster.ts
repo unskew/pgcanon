@@ -220,39 +220,37 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
 
     await writeFile(join(dataDir, "postgresql.auto.conf"), confOverrides, "utf8");
 
-    // Mark startup dispatched BEFORE pg_ctl -w start so a wait timeout still
-    // terminates any background postmaster before removing rootDir.
-    startAttempted = true;
-    await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
-
-    const adminUrl = `postgres://postgres:${adminPassword}@127.0.0.1:${port}/postgres`;
-    const info = await verifyPg18Server(adminUrl);
-
     let stopped = false;
     let inFlightStop: Promise<void> | undefined;
     let emergencyRunning = false;
     const syncStopAndRemove = (): void => {
       if (stopped || emergencyRunning) return;
       emergencyRunning = true;
-      let stopConfirmed = false;
+      let stopConfirmed = !startAttempted;
       try {
-        try {
-          execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"], {
-            stdio: "ignore",
-            timeout: 5_000,
-          });
-          stopConfirmed = true;
-        } catch {
-          // Confirm via pg_ctl status (exit code 3 = no server running) before deleting PGDATA.
+        if (startAttempted) {
           try {
-            execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"], {
-              stdio: "ignore",
-              timeout: 2_000,
-            });
-          } catch (statusErr) {
-            const status = (statusErr as { readonly status?: unknown }).status;
-            if (status === 3) {
-              stopConfirmed = true;
+            execFileSync(
+              pgBin(binDir, "pg_ctl"),
+              ["-D", dataDir, "-m", "immediate", "-w", "stop"],
+              {
+                stdio: "ignore",
+                timeout: 5_000,
+              },
+            );
+            stopConfirmed = true;
+          } catch {
+            // Confirm via pg_ctl status (exit code 3 = no server running) before deleting PGDATA.
+            try {
+              execFileSync(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"], {
+                stdio: "ignore",
+                timeout: 2_000,
+              });
+            } catch (statusErr) {
+              const status = (statusErr as { readonly status?: unknown }).status;
+              if (status === 3) {
+                stopConfirmed = true;
+              }
             }
           }
         }
@@ -288,42 +286,89 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
         process.kill(process.pid, "SIGTERM");
       }
     };
-    process.once("exit", onExit);
-    process.once("SIGINT", onSigInt);
-    process.once("SIGTERM", onSigTerm);
-
     const detachExitHooks = (): void => {
       process.off("exit", onExit);
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
     };
 
-    return {
-      adminUrl,
-      serverVersion: info.serverVersion,
-      serverVersionNum: info.serverVersionNum,
-      managed: true,
-      dataDir,
-      async stop(): Promise<void> {
-        if (stopped) {
-          detachExitHooks();
-          return;
-        }
-        if (inFlightStop !== undefined) {
+    // Register lifecycle cleanup hooks AND mark startup dispatched BEFORE pg_ctl -w start
+    // so process termination or signals during pg_ctl start / verifyPg18Server cannot
+    // strand a background postmaster or temporary PGDATA directory.
+    process.once("exit", onExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
+    startAttempted = true;
+    try {
+      await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
+
+      const adminUrl = `postgres://postgres:${adminPassword}@127.0.0.1:${port}/postgres`;
+      const info = await verifyPg18Server(adminUrl);
+
+      return {
+        adminUrl,
+        serverVersion: info.serverVersion,
+        serverVersionNum: info.serverVersionNum,
+        managed: true,
+        dataDir,
+        async stop(): Promise<void> {
+          if (stopped) {
+            detachExitHooks();
+            return;
+          }
+          if (inFlightStop !== undefined) {
+            return inFlightStop;
+          }
+          inFlightStop = (async () => {
+            await ensureServerStopped();
+            await rm(rootDir, { recursive: true, force: true });
+            stopped = true;
+            detachExitHooks();
+          })().finally(() => {
+            inFlightStop = undefined;
+          });
           return inFlightStop;
-        }
-        inFlightStop = (async () => {
-          await ensureServerStopped();
+        },
+      };
+    } catch (bootError) {
+      // Stop and remove cleanly here; detach exit hooks only after both stop and rm succeed.
+      const cleanupErrors: string[] = [];
+      let stopSucceeded = false;
+      try {
+        await ensureServerStopped();
+        stopSucceeded = true;
+      } catch (stopErr) {
+        cleanupErrors.push(
+          `pg_ctl stop failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`,
+        );
+      }
+      if (stopSucceeded) {
+        try {
           await rm(rootDir, { recursive: true, force: true });
           stopped = true;
           detachExitHooks();
-        })().finally(() => {
-          inFlightStop = undefined;
-        });
-        return inFlightStop;
-      },
-    };
+        } catch (rmErr) {
+          cleanupErrors.push(
+            `rm rootDir failed: ${rmErr instanceof Error ? rmErr.message : String(rmErr)}`,
+          );
+        }
+      }
+      const cleanupNote =
+        cleanupErrors.length > 0 ? ` (cleanup issues: ${cleanupErrors.join("; ")})` : "";
+      throw new PgCanonInvariantError(
+        "PGCANON_PG18_BOOT",
+        `Failed to boot ephemeral PostgreSQL 18 cluster: ${bootError instanceof Error ? bootError.message : String(bootError)}${cleanupNote}`,
+        {
+          cause: bootError,
+          remediation:
+            "Inspect the ephemeral cluster log or set PGCANON_PG18_URL to an existing PostgreSQL 18+ cluster.",
+        },
+      );
+    }
   } catch (error) {
+    if (error instanceof PgCanonInvariantError && error.code === "PGCANON_PG18_BOOT") {
+      throw error;
+    }
     const cleanupErrors: string[] = [];
     let stopSucceeded = !startAttempted;
     if (startAttempted) {

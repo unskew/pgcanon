@@ -7,10 +7,12 @@
 
 import {
   BOOTSTRAP_SECRET_TABLES,
+  normalizeQueueMode,
   type OverlayTableLifecycle,
   type OverlayTableSpec,
   PgCanonInvariantError,
   type PolicyCommand,
+  resolveOverlayTableKey,
   resolveReceiptStoreSpec,
   type SemanticOverlay,
   type SemanticOverlaySpec,
@@ -172,8 +174,9 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
         );
       }
       return;
-    case "queue":
-      if (lifecycle.mode === "coalescing") {
+    case "queue": {
+      const normalizedMode = normalizeQueueMode(lifecycle.mode, key);
+      if (normalizedMode === "coalescing") {
         if (typeof lifecycle.revColumn !== "string" || lifecycle.revColumn.trim() === "") {
           throw new PgCanonInvariantError(
             "PGCANON_OVERLAY_INVALID_LIFECYCLE",
@@ -215,10 +218,11 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
         assertOverlayIdent(col, `tables[${key}].lifecycle.mutableDeliveryColumns`);
       }
       validateQueueColumnRoleDisjointness(key, {
-        revColumn: lifecycle.mode === "coalescing" ? lifecycle.revColumn : undefined,
+        revColumn: normalizedMode === "coalescing" ? lifecycle.revColumn : undefined,
         leaseEpochColumn: lifecycle.leaseEpochColumn,
       });
       return;
+    }
     default:
       throw new PgCanonInvariantError(
         "PGCANON_OVERLAY_INVALID_LIFECYCLE",
@@ -293,7 +297,7 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   const companionParent = new Map<string, string>();
   for (const [key, tblSpec] of tables) {
     if (tblSpec.companionOf !== undefined) {
-      const targetKey = qualifyTableKey(
+      const targetKey = resolveOverlayTableKey(
         tblSpec.companionOf,
         defaultSchema,
         `tables[${key}].companionOf`,
@@ -370,6 +374,29 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     }
   }
 
+  for (const inv of spec.invariants ?? []) {
+    if (inv.kind === "states") {
+      const targetKey = resolveOverlayTableKey(inv.table, defaultSchema, "invariants.states.table");
+      if (tables.size > 0 && !tables.has(targetKey)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_TABLE",
+          `Overlay state-machine invariant references undeclared table "${targetKey}"`,
+        );
+      }
+    } else if (inv.kind === "setInvariant") {
+      const targetKey = resolveOverlayTableKey(
+        inv.table,
+        defaultSchema,
+        `invariants[${inv.name}].table`,
+      );
+      if (tables.size > 0 && !tables.has(targetKey)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_TABLE",
+          `Overlay set-invariant "${inv.name}" references undeclared table "${targetKey}"`,
+        );
+      }
+    }
+  }
   validateOverlayLockOrder(spec, tables);
 
   return Object.freeze({
@@ -383,13 +410,7 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
 
 function resolveTableKey(name: string, overlay: SemanticOverlay): string {
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
-  if (name.includes(".")) return name;
-  const candidate = qualifiedName(defaultSchema, name);
-  if (overlay.tables.has(candidate)) return candidate;
-  for (const key of overlay.tables.keys()) {
-    if (key.endsWith(`.${name}`)) return key;
-  }
-  return candidate;
+  return resolveOverlayTableKey(name, defaultSchema, "overlay.table");
 }
 
 function sortDiagnostics(diags: VerifyDiagnostic[]): VerifyDiagnostic[] {
@@ -1334,14 +1355,26 @@ export function verifyOverlay(
     }
 
     if (tblSpec.lifecycle?.kind === "queue") {
+      let normalizedQueueMode: "standard" | "coalescing" = "standard";
+      try {
+        normalizedQueueMode = normalizeQueueMode(tblSpec.lifecycle.mode, key);
+      } catch (err) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_QUEUE_MODE",
+          object: `table:${key}`,
+          message: err instanceof Error ? err.message : String(err),
+          remediationSql: `-- Fix queue lifecycle.mode on ${qt} to "standard" or "coalescing"`,
+        });
+      }
       const resolvedQueueRoles = {
         statusColumn: tableCols?.has("status") ? "status" : undefined,
         availableAtColumn: tableCols?.has("available_at") ? "available_at" : undefined,
         attemptsColumn: tableCols?.has("attempts") ? "attempts" : undefined,
         deliveredAtColumn: tableCols?.has("delivered_at") ? "delivered_at" : undefined,
         updatedAtColumn: tableCols?.has("updated_at") ? "updated_at" : undefined,
-        revColumn:
-          tblSpec.lifecycle.mode === "coalescing" ? tblSpec.lifecycle.revColumn : undefined,
+        revColumn: normalizedQueueMode === "coalescing" ? tblSpec.lifecycle.revColumn : undefined,
         leaseEpochColumn:
           tblSpec.lifecycle.leaseEpochColumn ??
           (tableCols?.has("lease_epoch") ? "lease_epoch" : undefined),

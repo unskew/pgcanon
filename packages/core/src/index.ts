@@ -34,6 +34,8 @@ export {
   CANONICAL_APP_SCHEMA,
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
+  normalizeQueueMode,
+  resolveOverlayTableKey,
   resolveReceiptStoreSpec,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,

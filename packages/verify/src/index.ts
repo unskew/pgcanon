@@ -86,6 +86,7 @@ export type {
   CatalogDatabaseTempPrivs,
   CatalogDefaultAclInfo,
   CatalogEnumInfo,
+  CatalogForeignChildInfo,
   CatalogFunctionInfo,
   CatalogIndexInfo,
   CatalogMatviewInfo,
