@@ -1,7 +1,7 @@
 /**
  * `@pgcanon/verify` — Standalone, Graph-free PostgreSQL 18+ Reference-DB
- * Catalog Oracle, Compact Semantic Overlay, Bootstrap SQL & Runtime Contract
- * Verifier, and `pgcanon` CLI (`diff`, `bootstrap`).
+ * Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL &
+ * Runtime Contract Verifier, and `pgcanon` CLI (`diff`, `bootstrap`, `stubs`).
  */
 
 export type {

@@ -28,6 +28,8 @@ export interface CatalogTableInfo {
   readonly hasPublicColumnGrants?: boolean | undefined;
   readonly comment: string | null;
   readonly isPartitioned: boolean;
+  /** Deparsed partition key (`pg_get_partkeydef(c.oid)`) for partitioned parents, or null. */
+  readonly partitionKey?: string | null | undefined;
 }
 
 export interface CatalogPartitionInfo {
@@ -40,6 +42,8 @@ export interface CatalogPartitionInfo {
   readonly directAppGrants: readonly string[];
   readonly hasPublicGrants?: boolean | undefined;
   readonly hasPublicColumnGrants?: boolean | undefined;
+  /** Deparsed partition bound (`pg_get_expr(c.relpartbound, c.oid)`), or null. */
+  readonly partitionBound?: string | null | undefined;
 }
 
 export interface CatalogViewInfo {
@@ -87,6 +91,8 @@ export interface CatalogPolicyInfo {
   readonly roles: readonly string[];
   readonly qual: string | null;
   readonly withCheck: string | null;
+  /** Schema-qualified function names recorded in `pg_depend` for this policy expression. */
+  readonly referencedFunctions?: readonly string[] | undefined;
 }
 
 export interface CatalogConstraintInfo {

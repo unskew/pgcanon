@@ -231,9 +231,11 @@ function replaceOwnedFunctionSql(
     createFnSql,
     "    $pgcanon_fn$;",
     "    IF v_owner <> 'migrator' THEN",
+    `      EXECUTE 'GRANT CREATE ON SCHEMA ${schema} TO ${owner}';`,
     "      RESET ROLE;",
     `      EXECUTE 'ALTER FUNCTION ${qualifiedSig} OWNER TO ${owner}';`,
     "      EXECUTE 'SET ROLE migrator';",
+    `      EXECUTE 'REVOKE CREATE ON SCHEMA ${schema} FROM ${owner}';`,
     "    END IF;",
     "  END IF;",
     "END",
@@ -243,13 +245,15 @@ function replaceOwnedFunctionSql(
 
 function seedSecretIfMissingSql(s: string, table: string, owner: string): string {
   return [
+    `GRANT CREATE ON SCHEMA ${s} TO ${owner};`,
     "RESET ROLE;",
     `ALTER TABLE ${s}.${table} OWNER TO ${owner};`,
-    `REVOKE ALL ON TABLE ${s}.${table} FROM PUBLIC;`,
     `SET ROLE ${owner};`,
+    `REVOKE ALL ON TABLE ${s}.${table} FROM PUBLIC;`,
     `INSERT INTO ${s}.${table} (id, secret) VALUES (1, ${randomSecretExpr()}) ON CONFLICT (id) DO NOTHING;`,
     "RESET ROLE;",
     "SET ROLE migrator;",
+    `REVOKE CREATE ON SCHEMA ${s} FROM ${owner};`,
   ].join("\n");
 }
 
@@ -700,6 +704,8 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
       ].join("\n"),
     ),
     "",
+    "-- WARNING: Re-entry detector ONLY — any role can self-acquire this advisory lock.",
+    "-- NEVER use system_scope_pinned() as an RLS security proof; always use system_entry_proven().",
     `CREATE OR REPLACE FUNCTION ${s}.system_scope_pinned()`,
     "RETURNS boolean",
     "LANGUAGE sql",
@@ -1167,6 +1173,9 @@ function emitEntryFunctionsSql(
         "AS $$",
         "BEGIN",
         runtimeRoleGuardSql(),
+        `  IF ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+        "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
+        "  END IF;",
         "  PERFORM pg_catalog.set_config('app.scope_kind', 'guest', true);",
         "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
         "  PERFORM pg_catalog.set_config('app.user_id', '', true);",
@@ -1199,6 +1208,9 @@ function emitEntryFunctionsSql(
         "AS $$",
         "BEGIN",
         runtimeRoleGuardSql(),
+        `  IF ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+        "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
+        "  END IF;",
         "  IF p_actor_id IS NULL THEN",
         "    RAISE EXCEPTION 'Actor id must be non-null' USING ERRCODE = '22023';",
         "  END IF;",
@@ -1356,10 +1368,17 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
       ]
     : [];
 
+  const definerRoles = includeSystemTables
+    ? "invariant_owner, audit_writer, retention_owner"
+    : "invariant_owner, audit_writer";
   return [
     "-- ---------------------------------------------------------------------------",
     "-- 7. Ownership Transfer & Strict Minimal EXECUTE Grants",
     "-- ---------------------------------------------------------------------------",
+    "-- PostgreSQL requires target function/table owners to hold CREATE on the schema",
+    "-- when ownership is transferred by a non-superuser admin; grant transiently and",
+    "-- revoke immediately afterward to preserve strict least-privilege schema ACLs.",
+    `GRANT CREATE ON SCHEMA ${s} TO ${definerRoles};`,
     "RESET ROLE;",
     "",
     `ALTER TABLE ${s}._scope_secret OWNER TO invariant_owner;`,
@@ -1392,10 +1411,14 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
     `GRANT EXECUTE ON FUNCTION ${s}.enter_actor(uuid) TO app_web;`,
     `GRANT EXECUTE ON FUNCTION ${s}.enter_worker(text) TO app_worker;`,
     `GRANT EXECUTE ON FUNCTION ${s}.system_entry_proven() TO app_worker, audit_writer;`,
-    `GRANT EXECUTE ON FUNCTION ${s}.system_scope_pinned() TO app_worker, audit_writer;`,
+    `GRANT EXECUTE ON FUNCTION ${s}.system_scope_pinned() TO app_worker, audit_writer, invariant_owner;`,
     `GRANT EXECUTE ON FUNCTION ${s}.issue_system_audit(uuid, text, text) TO app_worker;`,
     `GRANT EXECUTE ON FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) TO app_worker;`,
     ...sysRevokes,
+    "",
+    "SET ROLE migrator;",
+    `REVOKE CREATE ON SCHEMA ${s} FROM ${definerRoles};`,
+    "RESET ROLE;",
   ].join("\n");
 }
 
@@ -1586,6 +1609,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "AS $$",
           "BEGIN",
           runtimeRoleGuardSql(),
+          `  IF ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+          "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
+          "  END IF;",
           "  IF p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'User id must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
@@ -1644,6 +1670,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  v_role text;",
           "BEGIN",
           runtimeRoleGuardSql(),
+          `  IF ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' OR ${s}.system_scope_pinned() THEN`,
+          "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
+          "  END IF;",
           "  IF p_tenant_id IS NULL OR p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'Tenant and user ids must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
@@ -1679,6 +1708,9 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     );
   }
 
+  if (usersTable !== undefined || membersTable !== undefined) {
+    parts.push(`GRANT CREATE ON SCHEMA ${s} TO invariant_owner;`);
+  }
   parts.push("RESET ROLE;", "");
   if (usersTable !== undefined) {
     parts.push(
@@ -1692,6 +1724,14 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       `ALTER FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) OWNER TO invariant_owner;`,
       `REVOKE ALL ON FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;`,
       `GRANT EXECUTE ON FUNCTION ${s}.enter_tenant_user(uuid, uuid, text[]) TO app_web;`,
+    );
+  }
+  if (usersTable !== undefined || membersTable !== undefined) {
+    parts.push(
+      "",
+      "SET ROLE migrator;",
+      `REVOKE CREATE ON SCHEMA ${s} FROM invariant_owner;`,
+      "RESET ROLE;",
     );
   }
   parts.push("");
@@ -1862,6 +1902,26 @@ export async function verifyKernelRuntimeContract(
           }
         }
       }
+    }
+
+    const runtimeMembersRes = await conn.query<{
+      readonly member: string;
+      readonly granted: string;
+    }>(
+      `SELECT m.rolname AS member, g.rolname AS granted
+         FROM pg_catalog.pg_auth_members am
+         JOIN pg_catalog.pg_roles m ON m.oid = am.member
+         JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+        WHERE m.rolname IN ('app_web', 'app_worker')
+        ORDER BY m.rolname, g.rolname`,
+    );
+    for (const row of runtimeMembersRes.rows) {
+      push(
+        "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
+        `role_membership:${row.member}->${row.granted}`,
+        `Runtime role "${row.member}" must hold zero role memberships (member of "${row.granted}")`,
+        `REVOKE ${row.granted} FROM ${row.member};`,
+      );
     }
 
     const aclRes = await conn.query<{ readonly public_exec: string }>(

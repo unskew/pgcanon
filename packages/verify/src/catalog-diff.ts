@@ -336,6 +336,21 @@ function compareTables(
         message: `Table ${key} partitioning mismatch (live=${live.isPartitioned}, reference=${ref.isPartitioned})`,
         remediationSql: `-- Align partitioning of ${qt} with the reference migration`,
       });
+    } else if (
+      live.isPartitioned &&
+      ref.isPartitioned &&
+      live.partitionKey !== undefined &&
+      ref.partitionKey !== undefined &&
+      live.partitionKey !== ref.partitionKey
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "TABLE_PARTITION_KEY_DRIFT",
+        object: `table:${key}`,
+        message: `Partitioned table ${key} partition key drifted (live=${JSON.stringify(live.partitionKey)}, reference=${JSON.stringify(ref.partitionKey)})`,
+        remediationSql: `-- Align PARTITION BY clause of ${qt} with the reference migration`,
+      });
     }
     if (checkComments && live.comment !== ref.comment) {
       out.push({
@@ -421,6 +436,20 @@ function comparePartitions(
         object: `partition:${key}`,
         message: `Partition ${key} parent drifted (live=${qualifiedName(live.parentSchema, live.parentName)}, reference=${qualifiedName(ref.parentSchema, ref.parentName)})`,
         remediationSql: `-- Re-attach partition ${qt} to ${qTable(ref.parentSchema, ref.parentName)}`,
+      });
+    }
+    if (
+      live.partitionBound !== undefined &&
+      ref.partitionBound !== undefined &&
+      live.partitionBound !== ref.partitionBound
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_BOUND_DRIFT",
+        object: `partition:${key}`,
+        message: `Partition ${key} bound drifted (live=${JSON.stringify(live.partitionBound)}, reference=${JSON.stringify(ref.partitionBound)})`,
+        remediationSql: `-- Re-attach partition ${qt} on ${qTable(ref.parentSchema, ref.parentName)} with ${ref.partitionBound ?? "reference partition bound"}`,
       });
     }
     if ((ref.rlsEnabled && !live.rlsEnabled) || (ref.rlsForced && !live.rlsForced)) {
@@ -723,12 +752,15 @@ function compareConstraints(
   for (const [key, l] of liveMap) {
     if (!refMap.has(key)) {
       const qt = qTable(l.schema, l.table);
+      const writeBreaking = l.enforced;
       out.push({
-        severity: extraSeverity,
+        severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
-        code: "EXTRA_CONSTRAINT",
+        code: writeBreaking ? "INCOMPATIBLE_EXTRA_CONSTRAINT" : "EXTRA_CONSTRAINT",
         object: `constraint:${key}`,
-        message: `Extra constraint ${key} (${l.definition}) exists in live database but not in reference catalog`,
+        message: writeBreaking
+          ? `Extra enforced constraint ${key} (${l.definition}) exists in live database and may reject existing writes`
+          : `Extra constraint ${key} (${l.definition}) exists in live database but not in reference catalog`,
         remediationSql: `ALTER TABLE ${qt} DROP CONSTRAINT ${quoteIdent(l.name)};`,
       });
     }
@@ -808,12 +840,15 @@ function compareIndexes(
 
   for (const [key, l] of liveMap) {
     if (!refMap.has(key)) {
+      const writeBreaking = l.unique;
       out.push({
-        severity: extraSeverity,
+        severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
-        code: "EXTRA_INDEX",
+        code: writeBreaking ? "INCOMPATIBLE_EXTRA_UNIQUE_INDEX" : "EXTRA_INDEX",
         object: `index:${key}`,
-        message: `Extra index ${key} exists in live database but not in reference catalog`,
+        message: writeBreaking
+          ? `Extra unique index ${key} exists in live database and may reject existing writes`
+          : `Extra index ${key} exists in live database but not in reference catalog`,
         remediationSql: indexDropRemediation(l),
       });
     }
@@ -893,12 +928,15 @@ function compareTriggers(
 
   for (const [key, l] of liveMap) {
     if (!refMap.has(key)) {
+      const writeBreaking = l.enabled !== "D";
       out.push({
-        severity: extraSeverity,
+        severity: writeBreaking ? "error" : extraSeverity,
         category: "security",
-        code: "EXTRA_TRIGGER",
+        code: writeBreaking ? "INCOMPATIBLE_EXTRA_TRIGGER" : "EXTRA_TRIGGER",
         object: `trigger:${key}`,
-        message: `Extra trigger ${key} exists in live database but not in reference catalog`,
+        message: writeBreaking
+          ? `Extra enabled trigger ${key} exists in live database and alters write behavior`
+          : `Extra trigger ${key} exists in live database but not in reference catalog`,
         remediationSql: `DROP TRIGGER ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
       });
     }

@@ -117,7 +117,7 @@ Options:
   --ref-url <REF_URL>       Already-migrated reference database URL (recommended for Prisma/Flyway/golang-migrate/dbmate)
   --migrations <dir>        Directory of flat ordered .sql migrations to build an ephemeral PG 18 reference DB
   --admin-url <ADMIN_URL>   Admin connection URL or libpq key=value string used with --migrations (or PGCANON_ADMIN_URL)
-  --overlay <path>          Optional JS or native Node >=22.12 TS module exporting a SemanticOverlay
+  --overlay <path>          Optional JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
   --ignore-schema <s1,s2>   Comma-separated schemas to exclude from catalog diff and overlay checks
   --ignore-table <t1,t2>    Comma-separated tables to exclude (e.g. public._prisma_migrations)
@@ -140,7 +140,7 @@ Emits opt-in starter FORCE RLS, scope ceiling policy, grant, and appendOnly
 trigger SQL directly from a SemanticOverlay (not a schema migration generator).
 
 Options:
-  --overlay <path>          Required JS or native Node >=22.12 TS module exporting a SemanticOverlay
+  --overlay <path>          Required JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
   --schema <name>           Kernel helper schema (default: app)
   --set-role <role>         Role for SET ROLE wrapper (default: migrator)
@@ -314,7 +314,22 @@ export async function loadOverlayFromModule(
   exportName: string | undefined,
 ): Promise<SemanticOverlay> {
   const absPath = resolve(cwd, overlayPath);
-  const mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
+  let mod: Record<string, unknown>;
+  try {
+    mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { readonly code?: unknown }).code
+        : undefined;
+    if (code === "ERR_UNKNOWN_FILE_EXTENSION" && /\.(?:m|c)?ts$/i.test(overlayPath)) {
+      throw new Error(
+        `Cannot load TypeScript overlay "${overlayPath}" on ${process.version}: native TypeScript type-stripping is enabled by default on Node >=22.18.0. On Node 22.12–22.17, run with NODE_OPTIONS=--experimental-strip-types or pass a compiled .js/.mjs overlay module.`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
 
   let candidate: unknown;
   if (exportName !== undefined) {

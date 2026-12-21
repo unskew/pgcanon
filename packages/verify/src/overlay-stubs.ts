@@ -1,17 +1,24 @@
 /**
  * Core invariant: Pure, zero-I/O starter SQL emitter (`emitOverlayPolicyStubs`)
- * deriving baseline `ENABLE`/`FORCE ROW LEVEL SECURITY`, `REVOKE ALL FROM PUBLIC`,
- * role-scoped grants, permissive access-path policies, `AS RESTRICTIVE` scope
- * ceiling policies, and `appendOnly` / `appendOnlyWithRetention` triggers directly
- * from a `SemanticOverlay` — opt-in starter DDL, never a schema migration generator
- * (ADR-006). Zero `pg` or filesystem imports.
+ * deriving baseline transactional `ENABLE`/`FORCE ROW LEVEL SECURITY`,
+ * `REVOKE ALL FROM PUBLIC`, role-scoped grants, permissive access-path policies,
+ * proof-verified `AS RESTRICTIVE` scope ceiling policies (`web_scope_proven()` /
+ * `system_entry_proven()`), retention RLS policies, and `appendOnly` /
+ * `appendOnlyWithRetention` triggers directly from a `SemanticOverlay` — opt-in
+ * starter DDL, never a schema migration generator (ADR-006). Zero `pg` or
+ * filesystem imports.
  */
 
 import {
   assertSqlIdentifier,
+  BOOTSTRAP_SECRET_TABLES,
+  CANONICAL_APP_SCHEMA,
+  MAX_PG_IDENT_BYTES,
   type OverlayTableSpec,
   PgCanonInvariantError,
   type SemanticOverlay,
+  sha256Hex,
+  UTF8,
 } from "@pgcanon/core";
 import { quoteIdent } from "./catalog-types.js";
 
@@ -19,8 +26,8 @@ export interface OverlayPolicyStubsOptions {
   /** Kernel helper schema (default `"app"`). */
   readonly schema?: string | undefined;
   /**
-   * Role to `SET ROLE` to before emitting DDL (default `"migrator"`; pass `false`
-   * to omit `SET ROLE` / `RESET ROLE`).
+   * Role to `SET LOCAL ROLE` to inside the emitted transaction (default `"migrator"`;
+   * pass `false` to omit `SET LOCAL ROLE`).
    */
   readonly setRole?: string | false | undefined;
   /** Optional `SET LOCAL lock_timeout` duration (e.g. `"2s"`). */
@@ -28,7 +35,6 @@ export interface OverlayPolicyStubsOptions {
 }
 
 const LOCK_TIMEOUT_RE = /^[0-9]+(?:\.[0-9]+)?[ \t]*(?:us|ms|s|min|h|d)?$/i;
-const BOOTSTRAP_SECRET_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
 
 function splitQualifiedKey(key: string): { readonly schema: string; readonly name: string } {
   const dot = key.indexOf(".");
@@ -40,24 +46,71 @@ function qTable(schema: string, name: string): string {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`;
 }
 
-function policyIdent(table: string, suffix: string): string {
-  const raw = `${table}_${suffix}`;
-  // Keep within PostgreSQL's 63-byte NAMEDATALEN identifier cap.
-  return quoteIdent(raw.slice(0, 63));
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (UTF8.encode(input).length <= maxBytes) return input;
+  let out = "";
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = UTF8.encode(ch).length;
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+/**
+ * Produces a PostgreSQL NAMEDATALEN-safe (<= 63 UTF-8 bytes) identifier that
+ * preserves the differentiating `suffix` and appends a deterministic digest
+ * whenever truncation is needed, asserting zero collisions within `registry`.
+ */
+function uniqueIdent(
+  registry: Set<string>,
+  identityContext: string,
+  base: string,
+  suffix: string,
+): string {
+  const full = `${base}_${suffix}`;
+  let candidate: string;
+  if (UTF8.encode(full).length <= MAX_PG_IDENT_BYTES && !registry.has(full)) {
+    candidate = full;
+  } else {
+    const digest = sha256Hex(`${identityContext}:${base}:${suffix}`).slice(0, 8);
+    const tail = `_${digest}_${suffix}`;
+    const tailBytes = UTF8.encode(tail).length;
+    if (tailBytes > MAX_PG_IDENT_BYTES) {
+      candidate = `pgc_${sha256Hex(`${identityContext}:${base}:${suffix}`).slice(0, 16)}`;
+    } else {
+      const prefixBudget = MAX_PG_IDENT_BYTES - tailBytes;
+      const trimmedBase = truncateUtf8Bytes(base, prefixBudget).replace(/_+$/g, "");
+      candidate = `${trimmedBase.length > 0 ? trimmedBase : "t"}${tail}`;
+    }
+  }
+  if (registry.has(candidate)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_STUB_IDENT_COLLISION",
+      `Generated stub identifier "${candidate}" collided for ${identityContext} (${suffix})`,
+    );
+  }
+  registry.add(candidate);
+  return quoteIdent(candidate);
 }
 
 function emitPolicy(
   lines: string[],
+  policyRegistry: Set<string>,
+  tableKey: string,
   qt: string,
   table: string,
   suffix: string,
   kind: "PERMISSIVE" | "RESTRICTIVE",
-  command: "ALL" | "SELECT" | "INSERT" | "UPDATE",
+  command: "ALL" | "SELECT" | "INSERT" | "UPDATE" | "DELETE",
   roles: string,
   usingExpr?: string,
   withCheckExpr?: string,
 ): void {
-  const name = policyIdent(table, suffix);
+  const name = uniqueIdent(policyRegistry, `policy:${tableKey}`, table, suffix);
   lines.push(`DROP POLICY IF EXISTS ${name} ON ${qt};`);
   lines.push(`CREATE POLICY ${name} ON ${qt}`);
   lines.push(`  AS ${kind} FOR ${command} TO ${roles}`);
@@ -75,6 +128,10 @@ function emitPolicy(
 
 function emitImmutabilityTriggers(
   lines: string[],
+  policyRegistry: Set<string>,
+  triggerRegistry: Set<string>,
+  helperFnRegistry: Set<string>,
+  tableKey: string,
   qt: string,
   schema: string,
   table: string,
@@ -86,10 +143,10 @@ function emitImmutabilityTriggers(
     return;
   }
   const hs = quoteIdent(helperSchema);
-  const rowTrg = policyIdent(table, "forbid_mutation");
-  const truncTrg = policyIdent(table, "forbid_truncate");
+  const truncTrg = uniqueIdent(triggerRegistry, `trigger:${tableKey}`, table, "forbid_truncate");
 
   if (lifecycle.kind === "appendOnly") {
+    const rowTrg = uniqueIdent(triggerRegistry, `trigger:${tableKey}`, table, "forbid_mutation");
     lines.push(`DROP TRIGGER IF EXISTS ${rowTrg} ON ${qt};`);
     lines.push(`CREATE TRIGGER ${rowTrg}`);
     lines.push(`  BEFORE UPDATE OR DELETE ON ${qt}`);
@@ -102,7 +159,7 @@ function emitImmutabilityTriggers(
   }
 
   // appendOnlyWithRetention: block UPDATE/TRUNCATE via app.forbid_mutation(), and guard DELETE.
-  const updTrg = policyIdent(table, "forbid_update");
+  const updTrg = uniqueIdent(triggerRegistry, `trigger:${tableKey}`, table, "forbid_update");
   lines.push(`DROP TRIGGER IF EXISTS ${updTrg} ON ${qt};`);
   lines.push(`CREATE TRIGGER ${updTrg}`);
   lines.push(`  BEFORE UPDATE ON ${qt}`);
@@ -112,12 +169,30 @@ function emitImmutabilityTriggers(
   lines.push(`  BEFORE TRUNCATE ON ${qt}`);
   lines.push(`  FOR EACH STATEMENT EXECUTE FUNCTION ${hs}.forbid_mutation();`);
 
-  const delTrg = policyIdent(table, "guard_retention_delete");
+  const delTrg = uniqueIdent(
+    triggerRegistry,
+    `trigger:${tableKey}`,
+    table,
+    "guard_retention_delete",
+  );
   if (lifecycle.ageColumn !== undefined && lifecycle.minAgeDays !== undefined) {
-    const ageCol = quoteIdent(assertSqlIdentifier(lifecycle.ageColumn, "lifecycle.ageColumn"));
     const minAgeDays = lifecycle.minAgeDays;
+    if (typeof minAgeDays !== "number" || !Number.isSafeInteger(minAgeDays) || minAgeDays < 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+        `Table "${tableKey}" appendOnlyWithRetention.minAgeDays must be a non-negative safe integer, got ${String(minAgeDays)}`,
+      );
+    }
+    const ageCol = quoteIdent(assertSqlIdentifier(lifecycle.ageColumn, "lifecycle.ageColumn"));
     const actor = assertSqlIdentifier(lifecycle.actor ?? "retention_owner", "lifecycle.actor");
-    const fnName = policyIdent(`guard_retention_${schema}_${table}`, "del");
+    const qActor = quoteIdent(actor);
+    const fnName = uniqueIdent(
+      helperFnRegistry,
+      `fn:${helperSchema}:${tableKey}`,
+      `guard_retention_${schema}_${table}`,
+      "del",
+    );
+    const agePredicate = `${ageCol} <= pg_catalog.now() - pg_catalog.make_interval(days => ${minAgeDays})`;
     lines.push(
       `-- Retention DELETE guard: permits only ${actor} past ${minAgeDays}d (or purge_owner).`,
     );
@@ -150,10 +225,61 @@ function emitImmutabilityTriggers(
     lines.push(`CREATE TRIGGER ${delTrg}`);
     lines.push(`  BEFORE DELETE ON ${qt}`);
     lines.push(`  FOR EACH ROW EXECUTE FUNCTION ${hs}.${fnName}();`);
-    lines.push(`GRANT SELECT, DELETE ON TABLE ${qt} TO ${quoteIdent(actor)};`);
+    lines.push(`GRANT SELECT, DELETE ON TABLE ${qt} TO ${qActor};`);
+    emitPolicy(
+      lines,
+      policyRegistry,
+      tableKey,
+      qt,
+      table,
+      "retention_select",
+      "PERMISSIVE",
+      "SELECT",
+      qActor,
+      agePredicate,
+    );
+    emitPolicy(
+      lines,
+      policyRegistry,
+      tableKey,
+      qt,
+      table,
+      "retention_delete",
+      "PERMISSIVE",
+      "DELETE",
+      qActor,
+      agePredicate,
+    );
+    if (actor !== "purge_owner") {
+      lines.push(`GRANT SELECT, DELETE ON TABLE ${qt} TO purge_owner;`);
+      emitPolicy(
+        lines,
+        policyRegistry,
+        tableKey,
+        qt,
+        table,
+        "purge_select",
+        "PERMISSIVE",
+        "SELECT",
+        "purge_owner",
+        "true",
+      );
+      emitPolicy(
+        lines,
+        policyRegistry,
+        tableKey,
+        qt,
+        table,
+        "purge_delete",
+        "PERMISSIVE",
+        "DELETE",
+        "purge_owner",
+        "true",
+      );
+    }
   } else {
     lines.push(
-      "-- TODO: customize retention DELETE trigger with ageColumn/minAgeDays before enabling pruning.",
+      "-- TODO: customize retention DELETE trigger and retention_owner RLS policies with ageColumn/minAgeDays before enabling pruning.",
     );
     lines.push(`DROP TRIGGER IF EXISTS ${delTrg} ON ${qt};`);
     lines.push(`CREATE TRIGGER ${delTrg}`);
@@ -185,9 +311,10 @@ function emitQueueWorkerGrants(lines: string[], qt: string, spec: OverlayTableSp
 }
 
 /**
- * Emits deterministic, idempotent starter SQL (`ENABLE`/`FORCE RLS`, `REVOKE ALL FROM PUBLIC`,
- * baseline role grants, permissive + `AS RESTRICTIVE` scope ceiling policies, and `appendOnly*`
- * immutability triggers) from a `SemanticOverlay`.
+ * Emits deterministic, idempotent, transaction-wrapped starter SQL (`ENABLE`/`FORCE RLS`,
+ * `REVOKE ALL FROM PUBLIC`, baseline role grants, permissive + proof-verified `AS RESTRICTIVE`
+ * scope ceiling policies, retention RLS policies, and `appendOnly*` immutability triggers)
+ * from a `SemanticOverlay`.
  *
  * Opt-in starter scaffolding only — review and customize permissive policies and column-level
  * grants for your application's authorization rules (not a migration generator; ADR-006).
@@ -196,7 +323,7 @@ export function emitOverlayPolicyStubs(
   overlay: SemanticOverlay,
   options?: OverlayPolicyStubsOptions,
 ): string {
-  const helperSchema = assertSqlIdentifier(options?.schema ?? "app", "stubs.schema");
+  const helperSchema = assertSqlIdentifier(options?.schema ?? CANONICAL_APP_SCHEMA, "stubs.schema");
   const hs = quoteIdent(helperSchema);
   const setRole =
     options?.setRole === false
@@ -214,19 +341,24 @@ export function emitOverlayPolicyStubs(
     "-- Generated from SemanticOverlay via emitOverlayPolicyStubs() (opt-in starter SQL; NOT a migration generator).",
     "-- Review and adapt permissive policies, column grants, and retention rules before applying in production.",
     "",
+    "BEGIN;",
   ];
 
   if (options?.lockTimeout !== undefined) {
     lines.push(`SET LOCAL lock_timeout = '${options.lockTimeout.trim()}';`);
   }
   if (setRole !== undefined) {
-    lines.push(`SET ROLE ${quoteIdent(setRole)};`);
+    lines.push(`SET LOCAL ROLE ${quoteIdent(setRole)};`);
   }
   lines.push("");
 
   const webProven = `(SELECT ${hs}.web_scope_proven())`;
-  const workerCeiling = `(SELECT ${hs}.scope_kind()) IN ('worker', 'system') AND ((SELECT ${hs}.scope_kind()) = 'worker' OR (SELECT ${hs}.system_scope_pinned()))`;
+  const systemProven = `(SELECT ${hs}.system_entry_proven())`;
+  // Tenant-scoped tables NEVER allow bare 'worker' scope or fakeable system_scope_pinned():
+  // app_worker must enter an audited, tenant-pinned system scope verified via system_entry_proven().
+  const workerOrSystemCeiling = `((SELECT ${hs}.scope_kind()) = 'worker' OR ((SELECT ${hs}.scope_kind()) = 'system' AND ${systemProven}))`;
 
+  const helperFnRegistry = new Set<string>();
   const entries = [...overlay.tables.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   for (const [key, spec] of entries) {
@@ -236,6 +368,8 @@ export function emitOverlayPolicyStubs(
     const isAppendOnly =
       spec.lifecycle?.kind === "appendOnly" || spec.lifecycle?.kind === "appendOnlyWithRetention";
     const isQueue = spec.lifecycle?.kind === "queue";
+    const policyRegistry = new Set<string>();
+    const triggerRegistry = new Set<string>();
 
     lines.push(`-- ---------------------------------------------------------------------------`);
     lines.push(
@@ -254,6 +388,8 @@ export function emitOverlayPolicyStubs(
       lines.push(`GRANT SELECT, INSERT, UPDATE ON TABLE ${qt} TO invariant_owner;`);
       emitPolicy(
         lines,
+        policyRegistry,
+        key,
         qt,
         name,
         "definer_all",
@@ -263,8 +399,31 @@ export function emitOverlayPolicyStubs(
         "true",
         "true",
       );
-      emitPolicy(lines, qt, name, "web_ceiling", "RESTRICTIVE", "ALL", "app_web", "false", "false");
-      emitImmutabilityTriggers(lines, qt, schema, name, helperSchema, spec);
+      emitPolicy(
+        lines,
+        policyRegistry,
+        key,
+        qt,
+        name,
+        "web_ceiling",
+        "RESTRICTIVE",
+        "ALL",
+        "app_web",
+        "false",
+        "false",
+      );
+      emitImmutabilityTriggers(
+        lines,
+        policyRegistry,
+        triggerRegistry,
+        helperFnRegistry,
+        key,
+        qt,
+        schema,
+        name,
+        helperSchema,
+        spec,
+      );
       lines.push("");
       continue;
     }
@@ -275,14 +434,28 @@ export function emitOverlayPolicyStubs(
           assertSqlIdentifier(spec.scope.tenantKey ?? "tenant_id", "scope.tenantKey"),
         );
         const tenantMatch = `${tenantKey} = (SELECT ${hs}.current_tenant_id())`;
-        const webGrant = isAppendOnly ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
+        // Queue and append-only tables never receive table-wide UPDATE for app_web.
+        const webGrant = isAppendOnly || isQueue ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
         lines.push(`GRANT ${webGrant} ON TABLE ${qt} TO app_web;`);
         emitQueueWorkerGrants(lines, qt, spec);
 
-        if (isAppendOnly) {
-          emitPolicy(lines, qt, name, "web_select", "PERMISSIVE", "SELECT", "app_web", tenantMatch);
+        if (isAppendOnly || isQueue) {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_select",
+            "PERMISSIVE",
+            "SELECT",
+            "app_web",
+            tenantMatch,
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_insert",
@@ -295,6 +468,8 @@ export function emitOverlayPolicyStubs(
         } else {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_tenant",
@@ -305,68 +480,88 @@ export function emitOverlayPolicyStubs(
             tenantMatch,
           );
         }
+        const webCeiling = `(SELECT ${hs}.scope_kind()) = 'tenant' AND ${tenantMatch} AND ${webProven}`;
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "web_ceiling",
           "RESTRICTIVE",
           "ALL",
           "app_web",
-          `(SELECT ${hs}.scope_kind()) = 'tenant' AND ${webProven}`,
-          `(SELECT ${hs}.scope_kind()) = 'tenant' AND ${webProven}`,
+          webCeiling,
+          webCeiling,
         );
 
-        const workerMatch = `(SELECT ${hs}.scope_kind()) = 'worker' OR ${tenantMatch}`;
+        const tenantWorkerCeiling = `(SELECT ${hs}.scope_kind()) = 'system' AND ${tenantMatch} AND ${systemProven}`;
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "worker_select",
           "PERMISSIVE",
           "SELECT",
           "app_worker",
-          workerMatch,
+          tenantMatch,
         );
         if (isQueue) {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_update",
             "PERMISSIVE",
             "UPDATE",
             "app_worker",
-            workerMatch,
-            workerMatch,
+            tenantMatch,
+            tenantMatch,
           );
         }
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "worker_ceiling",
           "RESTRICTIVE",
           "ALL",
           "app_worker",
-          workerCeiling,
-          workerCeiling,
+          tenantWorkerCeiling,
+          tenantWorkerCeiling,
         );
         break;
       }
 
       case "principal": {
-        const userKey = quoteIdent(
-          assertSqlIdentifier(spec.scope.userKey ?? "user_id", "scope.userKey"),
-        );
+        const userKey = quoteIdent(assertSqlIdentifier(spec.scope.userKey, "scope.userKey"));
         const userMatch = `${userKey} = (SELECT ${hs}.current_user_id())`;
-        const webGrant = isAppendOnly ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
+        const webGrant = isAppendOnly || isQueue ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
         lines.push(`GRANT ${webGrant} ON TABLE ${qt} TO app_web;`);
 
-        if (isAppendOnly) {
-          emitPolicy(lines, qt, name, "web_select", "PERMISSIVE", "SELECT", "app_web", userMatch);
+        if (isAppendOnly || isQueue) {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_select",
+            "PERMISSIVE",
+            "SELECT",
+            "app_web",
+            userMatch,
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_insert",
@@ -379,6 +574,8 @@ export function emitOverlayPolicyStubs(
         } else {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_principal",
@@ -391,6 +588,8 @@ export function emitOverlayPolicyStubs(
         }
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "web_ceiling",
@@ -400,6 +599,48 @@ export function emitOverlayPolicyStubs(
           `(SELECT ${hs}.scope_kind()) IN ('user', 'tenant') AND ${webProven}`,
           `(SELECT ${hs}.scope_kind()) IN ('user', 'tenant') AND ${webProven}`,
         );
+        if (isQueue) {
+          emitQueueWorkerGrants(lines, qt, spec);
+          const principalWorkerCeiling = `(SELECT ${hs}.scope_kind()) = 'system' AND ${systemProven}`;
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "worker_select",
+            "PERMISSIVE",
+            "SELECT",
+            "app_worker",
+            "true",
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "worker_update",
+            "PERMISSIVE",
+            "UPDATE",
+            "app_worker",
+            "true",
+            "true",
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "worker_ceiling",
+            "RESTRICTIVE",
+            "ALL",
+            "app_worker",
+            principalWorkerCeiling,
+            principalWorkerCeiling,
+          );
+        }
         break;
       }
 
@@ -408,33 +649,89 @@ export function emitOverlayPolicyStubs(
         lines.push(`GRANT INSERT ON TABLE ${qt} TO app_web;`);
         emitQueueWorkerGrants(lines, qt, spec);
 
+        if (spec.scope.tenantKey !== undefined) {
+          const sinkTenantKey = quoteIdent(
+            assertSqlIdentifier(spec.scope.tenantKey, "scope.tenantKey"),
+          );
+          const sinkTenantMatch = `${sinkTenantKey} = (SELECT ${hs}.current_tenant_id())`;
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_insert",
+            "PERMISSIVE",
+            "INSERT",
+            "app_web",
+            undefined,
+            sinkTenantMatch,
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_ceiling",
+            "RESTRICTIVE",
+            "ALL",
+            "app_web",
+            "false",
+            `(SELECT ${hs}.scope_kind()) = 'tenant' AND ${sinkTenantMatch} AND ${webProven}`,
+          );
+        } else {
+          lines.push(
+            `-- TODO: sink table ${key} omits scope.tenantKey; app_web INSERT defaults to WITH CHECK (false) to prevent cross-tenant writes.`,
+          );
+          lines.push(
+            `-- Set scope: { kind: "sink", tenantKey: "tenant_id" } in your SemanticOverlay or replace WITH CHECK (false) with your actor/tenant guard.`,
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_insert",
+            "PERMISSIVE",
+            "INSERT",
+            "app_web",
+            undefined,
+            "false",
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_ceiling",
+            "RESTRICTIVE",
+            "ALL",
+            "app_web",
+            "false",
+            `(SELECT ${hs}.scope_kind()) IN ('tenant', 'user', 'actor', 'guest') AND ${webProven}`,
+          );
+        }
+
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
-          "web_insert",
+          "worker_select",
           "PERMISSIVE",
-          "INSERT",
-          "app_web",
-          undefined,
+          "SELECT",
+          "app_worker",
           "true",
         );
-        emitPolicy(
-          lines,
-          qt,
-          name,
-          "web_ceiling",
-          "RESTRICTIVE",
-          "ALL",
-          "app_web",
-          "false",
-          `(SELECT ${hs}.scope_kind()) IN ('tenant', 'user', 'actor', 'guest') AND ${webProven}`,
-        );
-
-        emitPolicy(lines, qt, name, "worker_select", "PERMISSIVE", "SELECT", "app_worker", "true");
         if (isQueue) {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_update",
@@ -447,24 +744,28 @@ export function emitOverlayPolicyStubs(
         }
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "worker_ceiling",
           "RESTRICTIVE",
           "ALL",
           "app_worker",
-          workerCeiling,
-          workerCeiling,
+          workerOrSystemCeiling,
+          workerOrSystemCeiling,
         );
         break;
       }
 
       case "system": {
-        const workerGrant = isAppendOnly ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
-        lines.push(`GRANT ${workerGrant} ON TABLE ${qt} TO app_worker;`);
-        if (isAppendOnly) {
+        if (isQueue) {
+          lines.push(`GRANT INSERT ON TABLE ${qt} TO app_worker;`);
+          emitQueueWorkerGrants(lines, qt, spec);
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_select",
@@ -475,6 +776,8 @@ export function emitOverlayPolicyStubs(
           );
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_insert",
@@ -484,29 +787,89 @@ export function emitOverlayPolicyStubs(
             undefined,
             "true",
           );
-        } else {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
-            "worker_all",
+            "worker_update",
             "PERMISSIVE",
-            "ALL",
+            "UPDATE",
             "app_worker",
             "true",
             "true",
           );
+        } else {
+          const workerGrant = isAppendOnly ? "SELECT, INSERT" : "SELECT, INSERT, UPDATE";
+          lines.push(`GRANT ${workerGrant} ON TABLE ${qt} TO app_worker;`);
+          if (isAppendOnly) {
+            emitPolicy(
+              lines,
+              policyRegistry,
+              key,
+              qt,
+              name,
+              "worker_select",
+              "PERMISSIVE",
+              "SELECT",
+              "app_worker",
+              "true",
+            );
+            emitPolicy(
+              lines,
+              policyRegistry,
+              key,
+              qt,
+              name,
+              "worker_insert",
+              "PERMISSIVE",
+              "INSERT",
+              "app_worker",
+              undefined,
+              "true",
+            );
+          } else {
+            emitPolicy(
+              lines,
+              policyRegistry,
+              key,
+              qt,
+              name,
+              "worker_all",
+              "PERMISSIVE",
+              "ALL",
+              "app_worker",
+              "true",
+              "true",
+            );
+          }
         }
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
+          qt,
+          name,
+          "web_ceiling",
+          "RESTRICTIVE",
+          "ALL",
+          "app_web",
+          "false",
+          "false",
+        );
+        emitPolicy(
+          lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "worker_ceiling",
           "RESTRICTIVE",
           "ALL",
           "app_worker",
-          workerCeiling,
-          workerCeiling,
+          workerOrSystemCeiling,
+          workerOrSystemCeiling,
         );
         break;
       }
@@ -516,6 +879,8 @@ export function emitOverlayPolicyStubs(
           lines.push(`GRANT SELECT ON TABLE ${qt} TO app_web, app_worker;`);
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "public_select",
@@ -526,6 +891,8 @@ export function emitOverlayPolicyStubs(
           );
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_ceiling",
@@ -537,13 +904,15 @@ export function emitOverlayPolicyStubs(
           );
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_ceiling",
             "RESTRICTIVE",
             "ALL",
             "app_worker",
-            workerCeiling,
+            workerOrSystemCeiling,
             "false",
           );
         } else {
@@ -552,6 +921,8 @@ export function emitOverlayPolicyStubs(
           );
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "definer_select",
@@ -562,6 +933,8 @@ export function emitOverlayPolicyStubs(
           );
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "web_ceiling",
@@ -578,9 +951,22 @@ export function emitOverlayPolicyStubs(
       case "world": {
         lines.push(`GRANT SELECT ON TABLE ${qt} TO app_web;`);
         emitQueueWorkerGrants(lines, qt, spec);
-        emitPolicy(lines, qt, name, "web_select", "PERMISSIVE", "SELECT", "app_web", "true");
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
+          qt,
+          name,
+          "web_select",
+          "PERMISSIVE",
+          "SELECT",
+          "app_web",
+          "true",
+        );
+        emitPolicy(
+          lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "web_ceiling",
@@ -590,10 +976,23 @@ export function emitOverlayPolicyStubs(
           `(SELECT ${hs}.scope_kind()) IS NOT NULL AND ${webProven}`,
           "false",
         );
-        emitPolicy(lines, qt, name, "worker_select", "PERMISSIVE", "SELECT", "app_worker", "true");
+        emitPolicy(
+          lines,
+          policyRegistry,
+          key,
+          qt,
+          name,
+          "worker_select",
+          "PERMISSIVE",
+          "SELECT",
+          "app_worker",
+          "true",
+        );
         if (isQueue) {
           emitPolicy(
             lines,
+            policyRegistry,
+            key,
             qt,
             name,
             "worker_update",
@@ -606,26 +1005,37 @@ export function emitOverlayPolicyStubs(
         }
         emitPolicy(
           lines,
+          policyRegistry,
+          key,
           qt,
           name,
           "worker_ceiling",
           "RESTRICTIVE",
           "ALL",
           "app_worker",
-          workerCeiling,
-          workerCeiling,
+          workerOrSystemCeiling,
+          workerOrSystemCeiling,
         );
         break;
       }
     }
 
-    emitImmutabilityTriggers(lines, qt, schema, name, helperSchema, spec);
+    emitImmutabilityTriggers(
+      lines,
+      policyRegistry,
+      triggerRegistry,
+      helperFnRegistry,
+      key,
+      qt,
+      schema,
+      name,
+      helperSchema,
+      spec,
+    );
     lines.push("");
   }
 
-  if (setRole !== undefined) {
-    lines.push("RESET ROLE;");
-    lines.push("");
-  }
+  lines.push("COMMIT;");
+  lines.push("");
   return lines.join("\n");
 }

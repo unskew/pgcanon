@@ -6,9 +6,12 @@
  */
 
 import {
+  BOOTSTRAP_SECRET_TABLES,
+  type OverlayTableLifecycle,
   type OverlayTableSpec,
   PgCanonInvariantError,
   type PolicyCommand,
+  resolveReceiptStoreSpec,
   type SemanticOverlay,
   type SemanticOverlaySpec,
   type VerifyDiagnostic,
@@ -30,7 +33,6 @@ export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pg
 const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_QUALIFIED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const WHEN_FALSE_RE = /\bWHEN\s*\(\s*false\s*\)/i;
-const DEFAULT_RECEIPT_UNIQUE_CONSTRAINT = "command_receipts_idempotency_unique";
 const EXPECTED_RECEIPT_UNIQUE_COLS = [
   "tenant_id",
   "scope_kind",
@@ -38,7 +40,6 @@ const EXPECTED_RECEIPT_UNIQUE_COLS = [
   "transition_name",
   "idempotency_key",
 ] as const;
-const BOOTSTRAP_SECRET_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
 const WEB_SCOPE_KINDS = new Set<string>(["user", "tenant", "invite", "share", "guest", "actor"]);
 const WORKER_SCOPE_KINDS = new Set<string>(["worker", "system"]);
 const VALID_SCOPE_KINDS = new Set<string>([
@@ -81,6 +82,103 @@ function qualifyTableKey(raw: string, defaultSchema: string, label: string): str
   return qualifiedName(defaultSchema, raw);
 }
 
+function assertOverlayIdent(value: string, label: string): string {
+  if (typeof value !== "string" || !PG_IDENT_RE.test(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_OVERLAY_INVALID_IDENT",
+      `Invalid identifier for ${label}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function assertOverlayQualifiedIdent(value: string, label: string): string {
+  if (typeof value !== "string" || !PG_QUALIFIED_IDENT_RE.test(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_OVERLAY_INVALID_IDENT",
+      `Invalid qualified identifier for ${label}: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle | undefined): void {
+  if (lifecycle === undefined) return;
+  switch (lifecycle.kind) {
+    case "mutable":
+    case "appendOnly":
+      return;
+    case "softArchivable":
+      if (lifecycle.archivedAtColumn !== undefined) {
+        assertOverlayIdent(lifecycle.archivedAtColumn, `tables[${key}].lifecycle.archivedAtColumn`);
+      }
+      return;
+    case "appendOnlyWithRetention":
+      if (lifecycle.minAgeDays !== undefined) {
+        if (
+          typeof lifecycle.minAgeDays !== "number" ||
+          !Number.isSafeInteger(lifecycle.minAgeDays) ||
+          lifecycle.minAgeDays < 0
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Table "${key}" appendOnlyWithRetention.minAgeDays must be a non-negative safe integer, got ${String(lifecycle.minAgeDays)}`,
+          );
+        }
+      }
+      if (lifecycle.actor !== undefined) {
+        assertOverlayIdent(lifecycle.actor, `tables[${key}].lifecycle.actor`);
+      }
+      if (lifecycle.ageColumn !== undefined) {
+        assertOverlayIdent(lifecycle.ageColumn, `tables[${key}].lifecycle.ageColumn`);
+      }
+      if (lifecycle.pruneFunction !== undefined) {
+        assertOverlayQualifiedIdent(
+          lifecycle.pruneFunction,
+          `tables[${key}].lifecycle.pruneFunction`,
+        );
+      }
+      return;
+    case "queue":
+      if (lifecycle.revColumn !== undefined) {
+        assertOverlayIdent(lifecycle.revColumn, `tables[${key}].lifecycle.revColumn`);
+      }
+      if (lifecycle.leaseEpochColumn !== undefined) {
+        assertOverlayIdent(lifecycle.leaseEpochColumn, `tables[${key}].lifecycle.leaseEpochColumn`);
+      }
+      if (lifecycle.ageColumn !== undefined) {
+        assertOverlayIdent(lifecycle.ageColumn, `tables[${key}].lifecycle.ageColumn`);
+      }
+      if (lifecycle.pruneFunction !== undefined) {
+        assertOverlayQualifiedIdent(
+          lifecycle.pruneFunction,
+          `tables[${key}].lifecycle.pruneFunction`,
+        );
+      }
+      if (lifecycle.retentionDays !== undefined) {
+        if (
+          typeof lifecycle.retentionDays !== "number" ||
+          !Number.isSafeInteger(lifecycle.retentionDays) ||
+          lifecycle.retentionDays < 0
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Table "${key}" queue.retentionDays must be a non-negative safe integer, got ${String(lifecycle.retentionDays)}`,
+          );
+        }
+      }
+      for (const col of lifecycle.mutableDeliveryColumns ?? []) {
+        assertOverlayIdent(col, `tables[${key}].lifecycle.mutableDeliveryColumns`);
+      }
+      return;
+    default:
+      throw new PgCanonInvariantError(
+        "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+        `Table "${key}" has invalid lifecycle kind: ${JSON.stringify((lifecycle as { readonly kind?: unknown }).kind)}`,
+      );
+  }
+}
+
 /** Validates and freezes a compact `SemanticOverlay` descriptor. */
 export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   const defaultSchema = spec.defaultSchema ?? "public";
@@ -106,19 +204,7 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   }
 
   if (spec.receipts !== undefined) {
-    const { table, uniqueConstraint } = spec.receipts;
-    if (table !== undefined && !PG_QUALIFIED_IDENT_RE.test(table)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_RECEIPT_STORE",
-        `Overlay receipts.table must be a schema-qualified lower-case identifier, got ${JSON.stringify(table)}`,
-      );
-    }
-    if (uniqueConstraint !== undefined && !PG_IDENT_RE.test(uniqueConstraint)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_RECEIPT_STORE",
-        `Overlay receipts.uniqueConstraint must be a lower-case identifier, got ${JSON.stringify(uniqueConstraint)}`,
-      );
-    }
+    resolveReceiptStoreSpec(spec.receipts);
   }
 
   const tables = new Map<string, OverlayTableSpec>();
@@ -135,6 +221,23 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
         "PGCANON_OVERLAY_INVALID_SCOPE",
         `Table "${key}" has invalid scope kind: ${JSON.stringify(tblSpec.scope?.kind)}`,
       );
+    }
+    if (tblSpec.scope.kind === "tenant" && tblSpec.scope.tenantKey !== undefined) {
+      assertOverlayIdent(tblSpec.scope.tenantKey, `tables[${key}].scope.tenantKey`);
+    } else if (tblSpec.scope.kind === "sink" && tblSpec.scope.tenantKey !== undefined) {
+      assertOverlayIdent(tblSpec.scope.tenantKey, `tables[${key}].scope.tenantKey`);
+    } else if (tblSpec.scope.kind === "principal") {
+      assertOverlayIdent(tblSpec.scope.userKey, `tables[${key}].scope.userKey`);
+      if (tblSpec.scope.coMemberHelper !== undefined) {
+        assertOverlayQualifiedIdent(
+          tblSpec.scope.coMemberHelper,
+          `tables[${key}].scope.coMemberHelper`,
+        );
+      }
+    }
+    validateOverlayLifecycle(key, tblSpec.lifecycle);
+    for (const col of tblSpec.sensitive ?? []) {
+      assertOverlayIdent(col, `tables[${key}].sensitive`);
     }
     tables.set(key, Object.freeze({ ...tblSpec }));
   }
@@ -598,6 +701,26 @@ export function verifyOverlay(
     let checkedPermissive = false;
     let checkedRestrictive = false;
 
+    for (const pol of pols) {
+      if (!pol.permissive && pol.referencedFunctions?.includes("app.system_scope_pinned")) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "UNSAFE_POLICY_PROOF_FUNCTION",
+          object: `policy:${key}.${pol.name}`,
+          message: `Restrictive policy "${pol.name}" on ${key} references app.system_scope_pinned(), which is a self-acquirable advisory-lock re-entry detector and NOT an unforgeable security proof`,
+          remediationSql: `-- Replace app.system_scope_pinned() with (SELECT app.system_entry_proven()) in policy ${quoteIdent(pol.name)} on ${qt}`,
+        });
+      }
+    }
+
+    const hasWebProofFn = functionsByName.has("app.web_scope_proven");
+    const hasSystemProofFn = functionsByName.has("app.system_entry_proven");
+    const isLiteralFalse = (expr: string | null): boolean =>
+      expr !== null && expr.trim().toLowerCase() === "false";
+    const policyDeniesCmd = (p: CatalogPolicyInfo, cmd: Exclude<PolicyCommand, "ALL">): boolean =>
+      cmd === "INSERT" ? isLiteralFalse(p.withCheck) : isLiteralFalse(p.qual);
+
     if (tblSpec.scope.kind === "tenant") {
       checkedForceRls = true;
       checkedPermissive = true;
@@ -639,13 +762,13 @@ export function verifyOverlay(
         for (const role of snapshot.runtimeRoles) {
           const cmds = roleGrantedDmlCommands(snapshot, key, role);
           for (const cmd of cmds) {
-            const covered = pols.some(
+            const covering = pols.filter(
               (p) =>
                 !p.permissive &&
                 (p.roles.includes(role) || p.roles.includes("public")) &&
                 (p.command === "ALL" || p.command === cmd),
             );
-            if (!covered) {
+            if (covering.length === 0) {
               diagnostics.push({
                 severity: "error",
                 category: "security",
@@ -654,6 +777,30 @@ export function verifyOverlay(
                 message: `Tenant table ${key} lacks an AS RESTRICTIVE scope ceiling policy covering role "${role}" for ${cmd}`,
                 remediationSql: `-- Add an AS RESTRICTIVE FOR ${cmd} policy TO ${quoteIdent(role)} keyed on app.scope_kind() on ${qt}`,
               });
+            } else if (covering.every((p) => p.referencedFunctions !== undefined)) {
+              const requiredProof =
+                role === "app_web" && hasWebProofFn
+                  ? "app.web_scope_proven"
+                  : role === "app_worker" && hasSystemProofFn
+                    ? "app.system_entry_proven"
+                    : undefined;
+              if (
+                requiredProof !== undefined &&
+                !covering.some(
+                  (p) =>
+                    policyDeniesCmd(p, cmd) ||
+                    (p.referencedFunctions?.includes(requiredProof) ?? false),
+                )
+              ) {
+                diagnostics.push({
+                  severity: "error",
+                  category: "security",
+                  code: "UNPROVEN_SCOPE_CEILING",
+                  object: `table:${key}:${role}:${cmd}`,
+                  message: `Tenant table ${key} AS RESTRICTIVE ceiling for role "${role}" (${cmd}) does not depend on ${requiredProof}() in pg_depend`,
+                  remediationSql: `-- Require (SELECT ${requiredProof}()) in the AS RESTRICTIVE ceiling for ${quoteIdent(role)} on ${qt}`,
+                });
+              }
             }
           }
         }
@@ -1020,64 +1167,59 @@ export function verifyOverlay(
   }
 
   if (overlay.spec.receipts !== undefined) {
-    const table = overlay.spec.receipts.table;
-    const uniqueConstraint =
-      overlay.spec.receipts.uniqueConstraint ?? DEFAULT_RECEIPT_UNIQUE_CONSTRAINT;
-    if (table !== undefined) {
-      if (!liveTables.has(table)) {
+    const { table, uniqueConstraint } = resolveReceiptStoreSpec(overlay.spec.receipts);
+    if (!liveTables.has(table)) {
+      diagnostics.push({
+        severity: "error",
+        category: "integrity",
+        code: "MISSING_RECEIPT_TABLE",
+        object: `table:${table}`,
+        message: `Declared receipt store table ${table} is missing from database`,
+        remediationSql: `-- Apply migration creating receipt table ${qTableKey(table)}`,
+      });
+    } else {
+      const matchedCon = (constraintsByTable.get(table) ?? []).find(
+        (c) =>
+          (c.type === "u" || c.type === "p") &&
+          c.name === uniqueConstraint &&
+          c.validated &&
+          c.enforced,
+      );
+      const matchedIdx = snapshot.indexes.find(
+        (i) =>
+          qualifiedName(i.schema, i.table) === table &&
+          i.name === uniqueConstraint &&
+          i.unique &&
+          i.valid &&
+          i.ready,
+      );
+      if (matchedCon === undefined && matchedIdx === undefined) {
         diagnostics.push({
           severity: "error",
           category: "integrity",
-          code: "MISSING_RECEIPT_TABLE",
-          object: `table:${table}`,
-          message: `Declared receipt store table ${table} is missing from database`,
-          remediationSql: `-- Apply migration creating receipt table ${qTableKey(table)}`,
+          code: "MISSING_RECEIPT_CONSTRAINT",
+          object: `constraint:${table}.${uniqueConstraint}`,
+          message: `Declared receipt unique constraint/index "${uniqueConstraint}" is missing, unvalidated, or unenforced on ${table}`,
+          remediationSql: `-- Restore validated, enforced unique constraint ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)}`,
         });
       } else {
-        const matchedCon = (constraintsByTable.get(table) ?? []).find(
-          (c) =>
-            (c.type === "u" || c.type === "p") &&
-            c.name === uniqueConstraint &&
-            c.validated &&
-            c.enforced,
-        );
-        const matchedIdx = snapshot.indexes.find(
-          (i) =>
-            qualifiedName(i.schema, i.table) === table &&
-            i.name === uniqueConstraint &&
-            i.unique &&
-            i.valid &&
-            i.ready,
-        );
-        if (matchedCon === undefined && matchedIdx === undefined) {
+        const cols = matchedCon?.columns ?? matchedIdx?.columns ?? [];
+        const def = matchedCon?.definition ?? matchedIdx?.definition ?? "";
+        const hasPredicate = matchedIdx?.predicate !== null && matchedIdx?.predicate !== undefined;
+        const missingCols = EXPECTED_RECEIPT_UNIQUE_COLS.filter((c) => !cols.includes(c));
+        const wrongCols =
+          cols.length > 0 &&
+          (cols.length !== EXPECTED_RECEIPT_UNIQUE_COLS.length || missingCols.length > 0);
+        const missingNullsNotDistinct = def.length > 0 && !/NULLS\s+NOT\s+DISTINCT/i.test(def);
+        if (wrongCols || missingNullsNotDistinct || hasPredicate) {
           diagnostics.push({
             severity: "error",
             category: "integrity",
-            code: "MISSING_RECEIPT_CONSTRAINT",
+            code: "INVALID_RECEIPT_CONSTRAINT",
             object: `constraint:${table}.${uniqueConstraint}`,
-            message: `Declared receipt unique constraint/index "${uniqueConstraint}" is missing, unvalidated, or unenforced on ${table}`,
-            remediationSql: `-- Restore validated, enforced unique constraint ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)}`,
+            message: `Receipt unique constraint "${uniqueConstraint}" on ${table} must be a non-partial UNIQUE NULLS NOT DISTINCT over (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
+            remediationSql: `-- Recreate ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)} as UNIQUE NULLS NOT DISTINCT (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")})`,
           });
-        } else {
-          const cols = matchedCon?.columns ?? matchedIdx?.columns ?? [];
-          const def = matchedCon?.definition ?? matchedIdx?.definition ?? "";
-          const hasPredicate =
-            matchedIdx?.predicate !== null && matchedIdx?.predicate !== undefined;
-          const missingCols = EXPECTED_RECEIPT_UNIQUE_COLS.filter((c) => !cols.includes(c));
-          const wrongCols =
-            cols.length > 0 &&
-            (cols.length !== EXPECTED_RECEIPT_UNIQUE_COLS.length || missingCols.length > 0);
-          const missingNullsNotDistinct = def.length > 0 && !/NULLS\s+NOT\s+DISTINCT/i.test(def);
-          if (wrongCols || missingNullsNotDistinct || hasPredicate) {
-            diagnostics.push({
-              severity: "error",
-              category: "integrity",
-              code: "INVALID_RECEIPT_CONSTRAINT",
-              object: `constraint:${table}.${uniqueConstraint}`,
-              message: `Receipt unique constraint "${uniqueConstraint}" on ${table} must be a non-partial UNIQUE NULLS NOT DISTINCT over (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
-              remediationSql: `-- Recreate ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)} as UNIQUE NULLS NOT DISTINCT (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")})`,
-            });
-          }
         }
       }
     }

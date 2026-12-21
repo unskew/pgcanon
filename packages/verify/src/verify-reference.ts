@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
+  BOOTSTRAP_SECRET_TABLES,
   createPgDriver,
   isPgDatabaseError,
   PgCanonInvariantError,
@@ -34,6 +35,12 @@ export interface ReferenceMigrationStep {
   readonly name: string;
   readonly sql: string;
   readonly runAs?: "admin" | "migrator" | undefined;
+  /**
+   * Optional explicit migration execution mode (default `"auto"`).
+   * - `"transactional"`: executes the script as a single Simple Query call.
+   * - `"statement-by-statement"`: splits top-level statements and runs each individually.
+   */
+  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }
 
 export type ReferenceSource =
@@ -66,7 +73,6 @@ export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
 }
 
 const VALID_PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
-const BOOTSTRAP_SECRET_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
 const FLYWAY_PREFIX_RE = /^V\d+(?:[._]\d+)*__/i;
 const DBMATE_DOWN_RE = /^\s*--\s*migrate:down\b/im;
 
@@ -261,6 +267,10 @@ async function readClusterIdentity(
 type ClusterComparison = "same" | "distinct" | "unknown";
 
 function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): ClusterComparison {
+  // Only two successfully obtained, unequal pg_control_system() system identifiers
+  // prove distinct clusters. Endpoint comparisons can only positively identify the
+  // same cluster (e.g. matching loopback/port) and MUST fail closed as "unknown"
+  // when endpoints differ (e.g. Unix socket vs 127.0.0.1 or dual-homed/proxy IPs).
   if (live.systemIdentifier !== undefined && admin.systemIdentifier !== undefined) {
     return live.systemIdentifier === admin.systemIdentifier ? "same" : "distinct";
   }
@@ -272,8 +282,13 @@ function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): Cluster
   ) {
     const liveAddr = normalizeServerAddr(live.serverAddr);
     const adminAddr = normalizeServerAddr(admin.serverAddr);
-    if (liveAddr !== undefined && adminAddr !== undefined) {
-      return live.serverPort === admin.serverPort && liveAddr === adminAddr ? "same" : "distinct";
+    if (
+      liveAddr !== undefined &&
+      adminAddr !== undefined &&
+      live.serverPort === admin.serverPort &&
+      liveAddr === adminAddr
+    ) {
+      return "same";
     }
   }
   return "unknown";
@@ -359,7 +374,10 @@ async function withEphemeralReferenceDb<T>(
         applicationName: "pgcanon-ref-migrate",
       });
       try {
-        if (requiresNonTransactionalExecution(step.sql)) {
+        const splitStatements =
+          step.executionMode === "statement-by-statement" ||
+          (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
+        if (splitStatements) {
           const conn = await stepDriver.connect();
           let stepErr = false;
           try {
@@ -372,6 +390,8 @@ async function withEphemeralReferenceDb<T>(
           } finally {
             conn.release(stepErr);
           }
+        } else if (stepDriver.execScript !== undefined) {
+          await stepDriver.execScript(step.sql);
         } else {
           await stepDriver.query(step.sql);
         }

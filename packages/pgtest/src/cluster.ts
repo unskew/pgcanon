@@ -135,9 +135,33 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
   }
 
   const binDir = findPg18BinDir();
+
+  // Fail fast before initializing or starting a postmaster if initdb is older than PG 18.
+  try {
+    const { stdout } = await execFile(pgBin(binDir, "initdb"), ["--version"]);
+    const verMatch = /(\d+)(?:\.\d+)?/.exec(stdout);
+    const major = verMatch?.[1] !== undefined ? Number.parseInt(verMatch[1], 10) : Number.NaN;
+    if (Number.isInteger(major) && major < 18) {
+      throw new PgCanonInvariantError(
+        "PGCANON_PG_VERSION",
+        `pgcanon requires PostgreSQL 18+, but initdb reports "${stdout.trim()}"`,
+        {
+          remediation:
+            "Install PostgreSQL 18+ or set PGCANON_PG18_BIN / PGCANON_TEST_ADMIN_URL to a PostgreSQL 18+ cluster.",
+        },
+      );
+    }
+  } catch (error) {
+    if (error instanceof PgCanonInvariantError) {
+      throw error;
+    }
+    // Let initdb execution below produce the standard PGCANON_PG18_BOOT diagnostic if binary is missing.
+  }
+
   const dataDir = await mkdtemp(join(tmpdir(), "pgcanon-pg18-"));
   const logFile = join(dataDir, "postgres.log");
   const port = await reserveEphemeralPort();
+  let started = false;
 
   try {
     await execFile(pgBin(binDir, "initdb"), [
@@ -169,6 +193,7 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     await writeFile(join(dataDir, "postgresql.auto.conf"), confOverrides, "utf8");
 
     await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
+    started = true;
 
     const adminUrl = `postgres://postgres@127.0.0.1:${port}/postgres`;
     const info = await verifyPg18Server(adminUrl);
@@ -194,10 +219,32 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
       },
     };
   } catch (error) {
-    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    const cleanupErrors: string[] = [];
+    let stopSucceeded = !started;
+    if (started) {
+      try {
+        await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"]);
+        stopSucceeded = true;
+      } catch (stopErr) {
+        cleanupErrors.push(
+          `pg_ctl stop failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`,
+        );
+      }
+    }
+    if (stopSucceeded) {
+      try {
+        await rm(dataDir, { recursive: true, force: true });
+      } catch (rmErr) {
+        cleanupErrors.push(
+          `rm dataDir failed: ${rmErr instanceof Error ? rmErr.message : String(rmErr)}`,
+        );
+      }
+    }
+    const cleanupNote =
+      cleanupErrors.length > 0 ? ` (cleanup issues: ${cleanupErrors.join("; ")})` : "";
     throw new PgCanonInvariantError(
       "PGCANON_PG18_BOOT",
-      `Failed to boot ephemeral PostgreSQL 18 cluster: ${error instanceof Error ? error.message : String(error)}`,
+      `Failed to boot ephemeral PostgreSQL 18 cluster: ${error instanceof Error ? error.message : String(error)}${cleanupNote}`,
       {
         cause: error,
         remediation:

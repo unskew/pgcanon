@@ -87,10 +87,36 @@ export interface WaitBlockedOptions {
   readonly timeoutMs?: number;
 }
 
+const OBSERVER_TIMEOUT = Symbol("pgcanon.observerTimeout");
+
+async function queryWithRemainingTimeout<T>(
+  queryPromise: Promise<T>,
+  remainingMs: number,
+): Promise<T | typeof OBSERVER_TIMEOUT> {
+  // Suppress unhandled rejection if the underlying query fails after timeout wins the race.
+  queryPromise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      queryPromise,
+      new Promise<typeof OBSERVER_TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(OBSERVER_TIMEOUT), Math.max(1, remainingMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /**
  * Waits until PostgreSQL reports `expectedBlockerPid` (or any PID in the array, e.g. MultiXact
  * `FOR SHARE` holders) in `pg_blocking_pids(blockedPid)`.
  * Immediately fails if `racingPromise` settles before entering the lock queue.
+ *
+ * Important: `observer` must have a free connection (use a separate observer connection/pool
+ * or a pool with `max >= 3` when two connections are already leased by the racing transactions).
  */
 export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<readonly number[]> {
   const timeoutMs = options.timeoutMs ?? 5_000;
@@ -127,21 +153,37 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
       );
     }
 
-    const res = await options.observer.query<{ readonly blockers: string }>(
-      "SELECT pg_blocking_pids($1::int)::text AS blockers",
-      [options.blockedPid],
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+
+    const res = await queryWithRemainingTimeout(
+      options.observer.query<{ readonly blockers: string }>(
+        "SELECT pg_blocking_pids($1::int)::text AS blockers",
+        [options.blockedPid],
+      ),
+      remainingMs,
     );
+    if (res === OBSERVER_TIMEOUT) {
+      break;
+    }
     const blockers = parseIntArray(res.rows[0]?.blockers ?? "{}");
     if (expectedPids.some((pid) => blockers.includes(pid))) {
       return blockers;
     }
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const sleepMs = Math.min(10, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+    }
   }
 
   throw new PgCanonInvariantError(
     "PGCANON_BLOCK_TIMEOUT",
     `Timed out after ${timeoutMs}ms waiting for pid ${options.blockedPid} to be blocked by pid ${expectedDesc}`,
+    {
+      remediation:
+        "Ensure the observer uses an independent connection or a pool with max >= 3 when two connections are already leased by the racing transactions.",
+    },
   );
 }
 

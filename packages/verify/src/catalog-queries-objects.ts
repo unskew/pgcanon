@@ -151,6 +151,7 @@ export async function introspectSchemaObjects(
     readonly has_public_col_grants: string;
     readonly comment: string | null;
     readonly relkind: string;
+    readonly partition_key: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -160,7 +161,8 @@ export async function introspectSchemaObjects(
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
-            c.relkind::text AS relkind
+            c.relkind::text AS relkind,
+            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -183,6 +185,7 @@ export async function introspectSchemaObjects(
     readonly direct_grants: string | null;
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
+    readonly partition_bound: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -201,7 +204,8 @@ export async function introspectSchemaObjects(
                      )
             ) AS direct_grants,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
-            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants
+            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
+            pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
@@ -352,6 +356,7 @@ export async function introspectSchemaObjects(
     readonly roles: string;
     readonly qual: string | null;
     readonly with_check: string | null;
+    readonly referenced_functions: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -367,7 +372,19 @@ export async function introspectSchemaObjects(
                 LEFT JOIN pg_catalog.pg_roles r ON r.oid = r_oid
             ) AS roles,
             pg_catalog.pg_get_expr(p.polqual, p.polrelid) AS qual,
-            pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) AS with_check
+            pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) AS with_check,
+            (
+              SELECT pg_catalog.array_agg(
+                DISTINCT fn.nspname || '.' || pr.proname
+                ORDER BY fn.nspname || '.' || pr.proname
+              )::text
+                FROM pg_catalog.pg_depend dep
+                JOIN pg_catalog.pg_proc pr ON pr.oid = dep.refobjid
+                JOIN pg_catalog.pg_namespace fn ON fn.oid = pr.pronamespace
+               WHERE dep.classid = 'pg_catalog.pg_policy'::regclass
+                 AND dep.objid = p.oid
+                 AND dep.refclassid = 'pg_catalog.pg_proc'::regclass
+            ) AS referenced_functions
        FROM pg_catalog.pg_policy p
        JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -533,6 +550,7 @@ export async function introspectSchemaObjects(
       hasPublicColumnGrants: parsePgBool(t.has_public_col_grants),
       comment: t.comment,
       isPartitioned: t.relkind === "p",
+      partitionKey: t.partition_key,
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,
@@ -544,6 +562,7 @@ export async function introspectSchemaObjects(
       directAppGrants: parsePgTextArray(p.direct_grants),
       hasPublicGrants: parsePgBool(p.has_public_grants),
       hasPublicColumnGrants: parsePgBool(p.has_public_col_grants),
+      partitionBound: p.partition_bound,
     })),
     views: viewsRes.rows.map((v) => ({
       schema: v.nspname,
@@ -585,6 +604,7 @@ export async function introspectSchemaObjects(
       roles: parsePgTextArray(p.roles),
       qual: p.qual,
       withCheck: p.with_check,
+      referencedFunctions: parsePgTextArray(p.referenced_functions),
     })),
     constraints: constraintsRes.rows.map((c) => ({
       schema: c.nspname,

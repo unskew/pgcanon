@@ -30,6 +30,12 @@ export interface SqlMigrationStep {
   readonly sql: string;
   /** Role executing this step: `"admin"` (default) or `"migrator"`. */
   readonly runAs?: "admin" | "migrator" | undefined;
+  /**
+   * Optional explicit migration execution mode (default `"auto"`).
+   * - `"transactional"`: executes the script as a single Simple Query call.
+   * - `"statement-by-statement"`: splits top-level statements and runs each individually.
+   */
+  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }
 
 export interface PrepareTemplateOptions {
@@ -135,7 +141,10 @@ export async function prepareTemplateDatabase(
             });
       const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
       try {
-        if (requiresNonTransactionalExecution(step.sql)) {
+        const splitStatements =
+          step.executionMode === "statement-by-statement" ||
+          (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
+        if (splitStatements) {
           const conn = await driver.connect();
           let stepErr = false;
           try {
@@ -148,6 +157,8 @@ export async function prepareTemplateDatabase(
           } finally {
             conn.release(stepErr);
           }
+        } else if (driver.execScript !== undefined) {
+          await driver.execScript(step.sql);
         } else {
           await driver.query(step.sql);
         }
@@ -165,28 +176,37 @@ export async function prepareTemplateDatabase(
       }
     }
 
-    // Apply database-level ACLs on template when connectRoles are declared, then flush cleanly.
-    const templateAdminDriver = createPgDriver({
-      connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
-      max: 1,
-    });
-    try {
-      if (connectRoles.length > 0) {
+    // Apply database-level ACLs on template when connectRoles are declared.
+    // Note: CREATE DATABASE ... STRATEGY FILE_COPY checkpoints automatically and does
+    // not require an explicit superuser-only CHECKPOINT command.
+    if (connectRoles.length > 0) {
+      const templateAdminDriver = createPgDriver({
+        connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
+        max: 1,
+      });
+      try {
         await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
         const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
         await templateAdminDriver.query(
           `GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`,
         );
+      } finally {
+        await templateAdminDriver.close();
       }
-      await templateAdminDriver.query("CHECKPOINT");
-    } finally {
-      await templateAdminDriver.close();
     }
 
     await terminateDatabaseConnections(options.adminUrl, templateName);
   } catch (error) {
     if (created) {
-      await dropDatabaseForce(options.adminUrl, templateName).catch(() => {});
+      try {
+        await dropDatabaseForce(options.adminUrl, templateName);
+      } catch (cleanupErr) {
+        throw new PgCanonInvariantError(
+          "PGCANON_TEMPLATE_CLEANUP_FAILED",
+          `Template setup failed (${error instanceof Error ? error.message : String(error)}) and cleanup of "${templateName}" also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          { cause: error },
+        );
+      }
     }
     throw error;
   }
@@ -219,6 +239,7 @@ export async function cloneTemplateDatabase(
 
   const driver = createPgDriver({ connectionString: template.adminUrl, max: 1 });
   let fileCopyMethod: "clone" | "copy" = "clone";
+  let cloneCreated = false;
 
   try {
     const conn = await driver.connect();
@@ -229,6 +250,7 @@ export async function cloneTemplateDatabase(
         await conn.query(
           `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
         );
+        cloneCreated = true;
         fileCopyMethod = "clone";
       } catch (error) {
         // Fallback to FILE_COPY with copy method only if the filesystem rejects reflinks.
@@ -237,6 +259,7 @@ export async function cloneTemplateDatabase(
           await conn.query(
             `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
           );
+          cloneCreated = true;
           fileCopyMethod = "copy";
         } else {
           throw error;
@@ -252,8 +275,22 @@ export async function cloneTemplateDatabase(
     } finally {
       conn.release();
     }
+  } catch (error) {
+    await driver.close().catch(() => {});
+    if (cloneCreated) {
+      try {
+        await dropDatabaseForce(template.adminUrl, safeClone);
+      } catch (cleanupErr) {
+        throw new PgCanonInvariantError(
+          "PGCANON_CLONE_CLEANUP_FAILED",
+          `Clone setup for "${safeClone}" failed (${error instanceof Error ? error.message : String(error)}) and cleanup drop also failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+          { cause: error },
+        );
+      }
+    }
+    throw error;
   } finally {
-    await driver.close();
+    await driver.close().catch(() => {});
   }
 
   return {
