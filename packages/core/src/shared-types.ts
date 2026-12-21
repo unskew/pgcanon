@@ -153,6 +153,8 @@ export type OverlayTableLifecycle =
 export interface OverlayTableSpec {
   readonly scope: TableScope;
   readonly lifecycle?: OverlayTableLifecycle | undefined;
+  /** Optional stable unique primary-key columns appended as deterministic tiebreakers during `acquireLocks` / `compileOverlayLock`. */
+  readonly primaryKey?: readonly string[] | undefined;
   readonly visibleTo?: Readonly<Record<string, readonly ScopeKind[]>> | undefined;
   readonly sensitive?: readonly string[] | undefined;
   readonly companionOf?: string | undefined;

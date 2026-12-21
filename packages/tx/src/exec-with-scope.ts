@@ -1342,7 +1342,7 @@ export async function withScope<
         isPgCanonInvariantError(e) ? e : undefined,
       );
       if (invariant !== undefined) {
-        if (wasCommitDispatched && pgError === undefined) {
+        if (wasCommitDispatched && (connectionLost || pgError === undefined)) {
           lease.markPoisoned();
           commitUncertain = true;
           if (connectionLost && isKeyedIdempotent && attempt < maxRetries) {

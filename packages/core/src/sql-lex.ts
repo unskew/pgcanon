@@ -192,7 +192,6 @@ export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly S
 }
 
 const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|[;()]/g;
-const STATEMENT_HEAD_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|\d+|[(),]/g;
 const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
 const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
 const PG_FALSE_LITERALS = new Set(["FALSE", "OFF", "0"]);
@@ -344,81 +343,227 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   return statements;
 }
 
-function statementRequiresNonTransactionalExecution(stmt: string): boolean {
-  const tokens: string[] = [];
-  for (const seg of lexSqlSegments(stmt)) {
+export type SqlStatementTokenKind = "word" | "ident" | "string" | "punct";
+
+export interface SqlStatementToken {
+  readonly kind: SqlStatementTokenKind;
+  readonly raw: string;
+  readonly upper: string;
+}
+
+const PG_CODE_TOKEN_RE = /[Uu]&|[\x80-\uFFFFA-Za-z_][\x80-\uFFFFA-Za-z0-9_$]*|\d+|[().,]/g;
+
+/**
+ * Unified PostgreSQL-faithful statement-head tokenizer backed by `lexSqlSegments`.
+ * Preserves double-quoted identifiers (including `U&"..."`), UTF-8 unquoted
+ * identifiers (`[\x80-\uFFFFA-Za-z_]`), punctuation, and short single-quoted
+ * boolean literals (e.g. `REINDEX (CONCURRENTLY 'false')`).
+ */
+export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementToken[] {
+  const out: SqlStatementToken[] = [];
+  const segs = lexSqlSegments(stmt);
+  for (let i = 0; i < segs.length; i += 1) {
+    if (out.length >= limit) break;
+    const seg = segs[i];
+    if (seg === undefined) continue;
+    if (seg.kind === "quotedIdent") {
+      out.push({ kind: "ident", raw: seg.text, upper: seg.text.toUpperCase() });
+      continue;
+    }
     if (seg.kind === "string") {
-      // Preserve short single-quoted boolean literals (e.g. `REINDEX (CONCURRENTLY 'false')`).
-      const inner = seg.text.slice(1, -1).replaceAll("''", "'").trim().toUpperCase();
+      const inner = seg.text.slice(1, -1).replaceAll("''", "'").trim();
       if (inner.length > 0 && inner.length <= 8) {
-        tokens.push(inner);
+        out.push({ kind: "string", raw: seg.text, upper: inner.toUpperCase() });
       }
-      if (tokens.length >= 32) break;
       continue;
     }
     if (seg.kind !== "code") continue;
-    for (const match of seg.text.matchAll(STATEMENT_HEAD_TOKEN_RE)) {
-      tokens.push(match[0].toUpperCase());
-      if (tokens.length >= 32) break;
+    const matches = [...seg.text.matchAll(PG_CODE_TOKEN_RE)];
+    for (let mIdx = 0; mIdx < matches.length; mIdx += 1) {
+      if (out.length >= limit) break;
+      const m = matches[mIdx];
+      if (m === undefined) continue;
+      const raw = m[0];
+      // Merge PostgreSQL Unicode quoted identifier prefix `U&` directly adjacent to `"..."`
+      if (
+        (raw === "U&" || raw === "u&") &&
+        mIdx === matches.length - 1 &&
+        m.index !== undefined &&
+        m.index + raw.length === seg.text.length &&
+        segs[i + 1]?.kind === "quotedIdent"
+      ) {
+        const quoted = segs[i + 1]?.text ?? "";
+        out.push({
+          kind: "ident",
+          raw: `${raw}${quoted}`,
+          upper: `${raw}${quoted}`.toUpperCase(),
+        });
+        i += 1;
+        continue;
+      }
+      out.push({
+        kind: raw === "(" || raw === ")" || raw === "." || raw === "," ? "punct" : "word",
+        raw,
+        upper: raw.toUpperCase(),
+      });
     }
-    if (tokens.length >= 32) break;
   }
+  return out;
+}
+
+function readQualifiedTarget(
+  tokens: readonly SqlStatementToken[],
+  startIdx: number,
+):
+  | { readonly target: string; readonly isQualified: boolean; readonly nextIdx: number }
+  | undefined {
+  const first = tokens[startIdx];
+  if (first === undefined || (first.kind !== "word" && first.kind !== "ident")) return undefined;
+  let target = first.raw;
+  let isQualified = false;
+  let idx = startIdx + 1;
+  while (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ".") {
+    const next = tokens[idx + 1];
+    if (next === undefined || (next.kind !== "word" && next.kind !== "ident")) break;
+    target += `.${next.raw}`;
+    isQualified = true;
+    idx += 2;
+  }
+  return { target, isQualified, nextIdx: idx };
+}
+
+function skipBalancedParenOptions(tokens: readonly SqlStatementToken[], startIdx: number): number {
+  let idx = startIdx;
+  if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") {
+    let depth = 1;
+    idx += 1;
+    while (idx < tokens.length && depth > 0) {
+      if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") depth += 1;
+      else if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ")") depth -= 1;
+      idx += 1;
+    }
+  }
+  return idx;
+}
+
+function canonicalizeTargetForComparison(target: string): string {
+  // Normalize unquoted segments to lowercase while keeping quoted identifier spelling intact.
+  const parts: string[] = [];
+  let cur = "";
+  let inQuote = false;
+  for (let i = 0; i < target.length; i += 1) {
+    const ch = target[i];
+    if (ch === '"') {
+      if (inQuote && target[i + 1] === '"') {
+        cur += '""';
+        i += 1;
+      } else {
+        inQuote = !inQuote;
+        cur += ch;
+      }
+    } else if (ch === "." && !inQuote) {
+      parts.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) parts.push(cur);
+  return parts
+    .map((p) => {
+      if (p.startsWith('"') && p.endsWith('"') && p.length >= 2) {
+        return p.slice(1, -1).replaceAll('""', '"');
+      }
+      return p.toLowerCase();
+    })
+    .join(".");
+}
+
+function statementRequiresNonTransactionalExecution(stmt: string): boolean {
+  const tokens = lexSqlStatementTokens(stmt, 48);
   const t0 = tokens[0];
   const t1 = tokens[1];
   const t2 = tokens[2];
   const t3 = tokens[3];
-  if (t0 === undefined) return false;
-  if (t0 === "VACUUM") return true;
-  if (t0 === "CLUSTER") {
-    // Bare `CLUSTER` / `CLUSTER (option, ...)` (without a target table) always
-    // executes across all tables in the database and cannot run inside a tx block.
-    let idx = 1;
-    if (tokens[idx] === "(") {
-      let depth = 1;
+  if (t0 === undefined || t0.kind !== "word") return false;
+  if (t0.upper === "VACUUM") return true;
+  if (t0.upper === "CLUSTER") {
+    // Bare `CLUSTER`, `CLUSTER VERBOSE`, or `CLUSTER (options)` (without a target table)
+    // always clusters all tables in the database and cannot run inside a transaction block.
+    // Targeted `CLUSTER [VERBOSE] [(opts)] table_name` (including double-quoted identifiers
+    // like `CLUSTER "items"`) is NOT unconditionally non-transactional.
+    let idx = skipBalancedParenOptions(tokens, 1);
+    if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "VERBOSE") {
       idx += 1;
-      while (idx < tokens.length && depth > 0) {
-        if (tokens[idx] === "(") depth += 1;
-        else if (tokens[idx] === ")") depth -= 1;
-        idx += 1;
-      }
     }
-    if (tokens[idx] === undefined) {
+    return tokens[idx] === undefined;
+  }
+  if (t0.upper === "ALTER" && t1?.kind === "word" && t1.upper === "SYSTEM") return true;
+  if (t0.upper === "DISCARD" && t1?.kind === "word" && t1.upper === "ALL") return true;
+  if (
+    (t0.upper === "CREATE" || t0.upper === "DROP") &&
+    t1?.kind === "word" &&
+    (t1.upper === "DATABASE" || t1.upper === "TABLESPACE")
+  ) {
+    return true;
+  }
+  if (t0.upper === "CREATE") {
+    if (
+      t1?.kind === "word" &&
+      t1.upper === "INDEX" &&
+      t2?.kind === "word" &&
+      t2.upper === "CONCURRENTLY"
+    ) {
+      return true;
+    }
+    if (
+      t1?.kind === "word" &&
+      t1.upper === "UNIQUE" &&
+      t2?.kind === "word" &&
+      t2.upper === "INDEX" &&
+      t3?.kind === "word" &&
+      t3.upper === "CONCURRENTLY"
+    ) {
       return true;
     }
   }
-  if (t0 === "ALTER" && t1 === "SYSTEM") return true;
-  if (t0 === "DISCARD" && t1 === "ALL") return true;
-  if ((t0 === "CREATE" || t0 === "DROP") && (t1 === "DATABASE" || t1 === "TABLESPACE")) {
+  if (
+    t0.upper === "DROP" &&
+    t1?.kind === "word" &&
+    t1.upper === "INDEX" &&
+    t2?.kind === "word" &&
+    t2.upper === "CONCURRENTLY"
+  ) {
     return true;
   }
-  if (t0 === "CREATE") {
-    if (t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
-    if (t1 === "UNIQUE" && t2 === "INDEX" && t3 === "CONCURRENTLY") return true;
-  }
-  if (t0 === "DROP" && t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
-  if (t0 === "ALTER" && t1 === "TABLE") {
+  if (t0.upper === "ALTER" && t1?.kind === "word" && t1.upper === "TABLE") {
     // Scan every `DETACH` occurrence so tables literally named `detach`
     // (e.g. `ALTER TABLE detach DETACH PARTITION p1 CONCURRENTLY`) are classified accurately.
     for (let i = 2; i < tokens.length; i += 1) {
       if (
-        tokens[i] === "DETACH" &&
-        tokens[i + 1] === "PARTITION" &&
-        tokens.indexOf("CONCURRENTLY", i + 2) !== -1
+        tokens[i]?.kind === "word" &&
+        tokens[i]?.upper === "DETACH" &&
+        tokens[i + 1]?.kind === "word" &&
+        tokens[i + 1]?.upper === "PARTITION"
       ) {
-        return true;
+        for (let j = i + 2; j < tokens.length; j += 1) {
+          if (tokens[j]?.kind === "word" && tokens[j]?.upper === "CONCURRENTLY") {
+            return true;
+          }
+        }
       }
     }
   }
-  if (t0 === "REINDEX") {
+  if (t0.upper === "REINDEX") {
     let idx = 1;
-    if (tokens[idx] === "(") {
+    if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") {
       let depth = 1;
       idx += 1;
       while (idx < tokens.length && depth > 0) {
-        if (tokens[idx] === "(") depth += 1;
-        else if (tokens[idx] === ")") depth -= 1;
-        else if (tokens[idx] === "CONCURRENTLY") {
-          const optVal = tokens[idx + 1];
+        if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") depth += 1;
+        else if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ")") depth -= 1;
+        else if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "CONCURRENTLY") {
+          const optVal = tokens[idx + 1]?.upper;
           if (optVal !== undefined && PG_FALSE_LITERALS.has(optVal)) {
             idx += 2;
             continue;
@@ -428,11 +573,19 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
         idx += 1;
       }
     }
-    const target = tokens[idx] ?? "";
-    if (target === "SCHEMA" || target === "DATABASE" || target === "SYSTEM") {
+    const target = tokens[idx];
+    if (
+      target?.kind === "word" &&
+      (target.upper === "SCHEMA" || target.upper === "DATABASE" || target.upper === "SYSTEM")
+    ) {
       return true;
     }
-    if (REINDEX_TARGETS.has(target) && tokens[idx + 1] === "CONCURRENTLY") {
+    if (
+      target?.kind === "word" &&
+      REINDEX_TARGETS.has(target.upper) &&
+      tokens[idx + 1]?.kind === "word" &&
+      tokens[idx + 1]?.upper === "CONCURRENTLY"
+    ) {
       return true;
     }
   }
@@ -440,47 +593,151 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
 }
 
 const ADVISORY_LOCK_FN_RE = /\bpg_(?:try_)?advisory_(?:xact_)?lock(?:_shared)?\b/i;
+const SET_CONFIG_SEARCH_PATH_RE = /\bset_config\s*\(\s*'search_path'\s*,/i;
+
+export interface CatalogDependentNonTxTarget {
+  readonly target: string;
+  readonly isQualified: boolean;
+  readonly statementIndex: number;
+}
+
+export interface MigrationExecutionPlan {
+  readonly statements: readonly string[];
+  readonly hasExplicitTxControl: boolean;
+  readonly hasTransactionScopedOrAdvisorySql: boolean;
+  readonly hasUnconditionalNonTx: boolean;
+  readonly setsSearchPath: boolean;
+  readonly catalogDependentTargets: readonly CatalogDependentNonTxTarget[];
+  readonly hasSameScriptPartitionedUtility: boolean;
+}
+
+function extractCreatedPartitionedTableTarget(stmt: string): string | undefined {
+  // Fast check before scanning all tokens of a large CREATE TABLE statement.
+  const tokens = lexSqlStatementTokens(stmt, 512);
+  let idx = 0;
+  if (tokens[idx]?.kind !== "word" || tokens[idx]?.upper !== "CREATE") return undefined;
+  idx += 1;
+  while (
+    tokens[idx]?.kind === "word" &&
+    (tokens[idx]?.upper === "GLOBAL" ||
+      tokens[idx]?.upper === "LOCAL" ||
+      tokens[idx]?.upper === "TEMP" ||
+      tokens[idx]?.upper === "TEMPORARY" ||
+      tokens[idx]?.upper === "UNLOGGED")
+  ) {
+    idx += 1;
+  }
+  if (tokens[idx]?.kind !== "word" || tokens[idx]?.upper !== "TABLE") return undefined;
+  idx += 1;
+  if (
+    tokens[idx]?.kind === "word" &&
+    tokens[idx]?.upper === "IF" &&
+    tokens[idx + 1]?.kind === "word" &&
+    tokens[idx + 1]?.upper === "NOT" &&
+    tokens[idx + 2]?.kind === "word" &&
+    tokens[idx + 2]?.upper === "EXISTS"
+  ) {
+    idx += 3;
+  }
+  const target = readQualifiedTarget(tokens, idx);
+  if (target === undefined) return undefined;
+  let depth = 0;
+  for (let i = target.nextIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === undefined) continue;
+    if (tok.kind === "punct" && tok.raw === "(") depth += 1;
+    else if (tok.kind === "punct" && tok.raw === ")") depth = Math.max(0, depth - 1);
+    else if (
+      depth === 0 &&
+      tok.kind === "word" &&
+      tok.upper === "PARTITION" &&
+      tokens[i + 1]?.kind === "word" &&
+      tokens[i + 1]?.upper === "BY"
+    ) {
+      return target.target;
+    }
+  }
+  return undefined;
+}
+
+function extractCatalogDependentTargetFromStatement(
+  stmt: string,
+): { readonly target: string; readonly isQualified: boolean } | undefined {
+  const tokens = lexSqlStatementTokens(stmt, 64);
+  const t0 = tokens[0];
+  if (t0 === undefined || t0.kind !== "word") return undefined;
+
+  if (t0.upper === "REINDEX") {
+    let idx = skipBalancedParenOptions(tokens, 1);
+    const kindTok = tokens[idx];
+    if (kindTok?.kind !== "word" || (kindTok.upper !== "TABLE" && kindTok.upper !== "INDEX")) {
+      return undefined;
+    }
+    idx += 1;
+    if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "CONCURRENTLY") {
+      idx += 1;
+    }
+    const parsed = readQualifiedTarget(tokens, idx);
+    return parsed !== undefined
+      ? { target: parsed.target, isQualified: parsed.isQualified }
+      : undefined;
+  }
+
+  if (t0.upper === "CLUSTER") {
+    let idx = skipBalancedParenOptions(tokens, 1);
+    if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "VERBOSE") {
+      idx += 1;
+    }
+    const first = readQualifiedTarget(tokens, idx);
+    if (first === undefined) return undefined;
+    // Legacy PG syntax: `CLUSTER index_name ON table_name`
+    if (tokens[first.nextIdx]?.kind === "word" && tokens[first.nextIdx]?.upper === "ON") {
+      const onTable = readQualifiedTarget(tokens, first.nextIdx + 1);
+      return onTable !== undefined
+        ? { target: onTable.target, isQualified: onTable.isQualified }
+        : undefined;
+    }
+    return { target: first.target, isQualified: first.isQualified };
+  }
+
+  return undefined;
+}
 
 /**
- * Classifies a SQL migration script for safe `"auto"`-mode `25001` fallback in
- * `executeSqlMigrationStep`:
- * - `hasCatalogDependentNonTxCandidate`: true only when a top-level statement starts
- *   with a catalog-dependent utility command (`REINDEX` or `CLUSTER`) whose
- *   transactional eligibility depends on whether its target is partitioned.
- * - `hasTransactionScopedOrAdvisorySql`: true when any top-level statement uses
- *   explicit transaction control (`BEGIN`/`START TRANSACTION`/`COMMIT`/`END`/
- *   `ROLLBACK`/`ABORT`/`PREPARE TRANSACTION`), transaction-scoped commands
- *   (`SET LOCAL`/`SET TRANSACTION`/`SET CONSTRAINTS`/`LOCK`/`DECLARE`/`FETCH`/
- *   `MOVE`/`CLOSE`), or session advisory locks (`pg_advisory_lock*`).
+ * Classifies an entire SQL migration script ONCE before statement 0 using a
+ * single PostgreSQL-faithful statement tokenizer (`lexSqlStatementTokens`).
  */
-export function analyzeMigrationRetrySafety(sql: string): {
-  readonly hasCatalogDependentNonTxCandidate: boolean;
-  readonly hasTransactionScopedOrAdvisorySql: boolean;
-  readonly hasExplicitTxControl: boolean;
-} {
-  let hasCatalogDependentNonTxCandidate = false;
-  let hasTransactionScopedOrAdvisorySql = false;
+export function planMigrationStatements(sql: string): MigrationExecutionPlan {
+  const statements = splitTopLevelSqlStatements(sql);
   let hasExplicitTxControl = false;
+  let hasTransactionScopedOrAdvisorySql = false;
+  let hasUnconditionalNonTx = false;
+  let setsSearchPath = false;
+  const createdPartitioned = new Set<string>();
+  const catalogDependentTargets: CatalogDependentNonTxTarget[] = [];
+  let hasSameScriptPartitionedUtility = false;
 
-  for (const stmt of splitTopLevelSqlStatements(sql)) {
-    const words: string[] = [];
+  for (let i = 0; i < statements.length; i += 1) {
+    const stmt = statements[i];
+    if (stmt === undefined) continue;
+
     for (const seg of lexSqlSegments(stmt)) {
       if (seg.kind !== "code") continue;
       if (ADVISORY_LOCK_FN_RE.test(seg.text)) {
         hasTransactionScopedOrAdvisorySql = true;
       }
-      if (words.length < 3) {
-        for (const m of seg.text.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
-          words.push(m[0].toUpperCase());
-          if (words.length >= 3) break;
-        }
+      if (SET_CONFIG_SEARCH_PATH_RE.test(seg.text)) {
+        setsSearchPath = true;
       }
     }
-    const w0 = words[0];
-    const w1 = words[1];
-    if (w0 === "REINDEX" || w0 === "CLUSTER") {
-      hasCatalogDependentNonTxCandidate = true;
-    }
+
+    const tokens = lexSqlStatementTokens(stmt, 16);
+    const t0 = tokens[0];
+    const t1 = tokens[1];
+    const t2 = tokens[2];
+    const w0 = t0?.kind === "word" ? t0.upper : undefined;
+    const w1 = t1?.kind === "word" ? t1.upper : undefined;
+
     if (
       w0 === "BEGIN" ||
       w0 === "COMMIT" ||
@@ -502,127 +759,87 @@ export function analyzeMigrationRetrySafety(sql: string): {
     ) {
       hasTransactionScopedOrAdvisorySql = true;
     }
+
+    if (w0 === "SET") {
+      const paramTok = w1 === "SESSION" || w1 === "LOCAL" ? t2 : t1;
+      const paramCanon =
+        paramTok !== undefined ? canonicalizeTargetForComparison(paramTok.raw) : undefined;
+      if (paramCanon === "search_path") {
+        setsSearchPath = true;
+      }
+    } else if (w0 === "RESET") {
+      const paramCanon = t1 !== undefined ? canonicalizeTargetForComparison(t1.raw) : undefined;
+      if (paramCanon === "search_path" || w1 === "ALL") {
+        setsSearchPath = true;
+      }
+    }
+
+    if (statementRequiresNonTransactionalExecution(stmt)) {
+      hasUnconditionalNonTx = true;
+    }
+
+    const createdPart = extractCreatedPartitionedTableTarget(stmt);
+    if (createdPart !== undefined) {
+      const canon = canonicalizeTargetForComparison(createdPart);
+      createdPartitioned.add(canon);
+      const dot = canon.indexOf(".");
+      if (dot !== -1) {
+        createdPartitioned.add(canon.slice(dot + 1));
+      }
+    }
+
+    const depTarget = extractCatalogDependentTargetFromStatement(stmt);
+    if (depTarget !== undefined) {
+      catalogDependentTargets.push({
+        target: depTarget.target,
+        isQualified: depTarget.isQualified,
+        statementIndex: i,
+      });
+      const canonTarget = canonicalizeTargetForComparison(depTarget.target);
+      const bareTarget = canonTarget.includes(".")
+        ? canonTarget.slice(canonTarget.indexOf(".") + 1)
+        : canonTarget;
+      if (createdPartitioned.has(canonTarget) || createdPartitioned.has(bareTarget)) {
+        hasSameScriptPartitionedUtility = true;
+      }
+    }
   }
+
   return {
-    hasCatalogDependentNonTxCandidate,
-    hasTransactionScopedOrAdvisorySql,
+    statements,
     hasExplicitTxControl,
+    hasTransactionScopedOrAdvisorySql,
+    hasUnconditionalNonTx,
+    setsSearchPath,
+    catalogDependentTargets,
+    hasSameScriptPartitionedUtility,
   };
 }
 
-interface TargetLexToken {
-  readonly kind: "word" | "ident" | "punct";
-  readonly raw: string;
-  readonly upper: string;
-}
-
-function lexStatementTargetTokens(stmt: string, limit = 64): TargetLexToken[] {
-  const out: TargetLexToken[] = [];
-  for (const seg of lexSqlSegments(stmt)) {
-    if (out.length >= limit) break;
-    if (seg.kind === "quotedIdent") {
-      out.push({ kind: "ident", raw: seg.text, upper: seg.text.toUpperCase() });
-      continue;
-    }
-    if (seg.kind !== "code") continue;
-    for (const m of seg.text.matchAll(/[A-Za-z_][A-Za-z0-9_$]*|[().,]/g)) {
-      const raw = m[0];
-      out.push({
-        kind: raw === "(" || raw === ")" || raw === "." || raw === "," ? "punct" : "word",
-        raw,
-        upper: raw.toUpperCase(),
-      });
-      if (out.length >= limit) break;
-    }
-  }
-  return out;
-}
-
-function readQualifiedTarget(
-  tokens: readonly TargetLexToken[],
-  startIdx: number,
-): { readonly target: string; readonly nextIdx: number } | undefined {
-  const first = tokens[startIdx];
-  if (first === undefined || first.kind === "punct") return undefined;
-  let target = first.raw;
-  let idx = startIdx + 1;
-  while (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ".") {
-    const next = tokens[idx + 1];
-    if (next === undefined || next.kind === "punct") break;
-    target += `.${next.raw}`;
-    idx += 2;
-  }
-  return { target, nextIdx: idx };
+/**
+ * Classifies a SQL migration script for transaction-scoped / catalog-dependent
+ * utility detection in `executeSqlMigrationStep`.
+ */
+export function analyzeMigrationRetrySafety(sql: string): {
+  readonly hasCatalogDependentNonTxCandidate: boolean;
+  readonly hasTransactionScopedOrAdvisorySql: boolean;
+  readonly hasExplicitTxControl: boolean;
+} {
+  const plan = planMigrationStatements(sql);
+  return {
+    hasCatalogDependentNonTxCandidate: plan.catalogDependentTargets.length > 0,
+    hasTransactionScopedOrAdvisorySql: plan.hasTransactionScopedOrAdvisorySql,
+    hasExplicitTxControl: plan.hasExplicitTxControl,
+  };
 }
 
 /**
  * Extracts target relation/index names from top-level catalog-dependent utility
- * commands (`REINDEX [(opts)] TABLE|INDEX <target>` and `CLUSTER [(opts)] <target>`)
- * so `executeSqlMigrationStep` can query PostgreSQL `pg_class.relkind` BEFORE
- * executing statement 0 (deciding single-pass execution mode up front with zero
- * double-execution replay).
+ * commands (`REINDEX [(opts)] TABLE|INDEX <target>` and `CLUSTER [(opts)] <target>`).
  */
 export function extractCatalogDependentNonTxTargets(sql: string): readonly string[] {
-  const targets = new Set<string>();
-  for (const stmt of splitTopLevelSqlStatements(sql)) {
-    const tokens = lexStatementTargetTokens(stmt);
-    const t0 = tokens[0];
-    if (t0 === undefined || t0.kind !== "word") continue;
-
-    if (t0.upper === "REINDEX") {
-      let idx = 1;
-      if (tokens[idx]?.raw === "(") {
-        let depth = 1;
-        idx += 1;
-        while (idx < tokens.length && depth > 0) {
-          if (tokens[idx]?.raw === "(") depth += 1;
-          else if (tokens[idx]?.raw === ")") depth -= 1;
-          idx += 1;
-        }
-      }
-      const kindTok = tokens[idx];
-      if (kindTok?.kind !== "word" || (kindTok.upper !== "TABLE" && kindTok.upper !== "INDEX")) {
-        continue;
-      }
-      idx += 1;
-      if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "CONCURRENTLY") {
-        idx += 1;
-      }
-      const parsed = readQualifiedTarget(tokens, idx);
-      if (parsed !== undefined) {
-        targets.add(parsed.target);
-      }
-      continue;
-    }
-
-    if (t0.upper === "CLUSTER") {
-      let idx = 1;
-      if (tokens[idx]?.raw === "(") {
-        let depth = 1;
-        idx += 1;
-        while (idx < tokens.length && depth > 0) {
-          if (tokens[idx]?.raw === "(") depth += 1;
-          else if (tokens[idx]?.raw === ")") depth -= 1;
-          idx += 1;
-        }
-      }
-      if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "VERBOSE") {
-        idx += 1;
-      }
-      const first = readQualifiedTarget(tokens, idx);
-      if (first === undefined) continue;
-      // Legacy PG syntax: `CLUSTER index_name ON table_name`
-      if (tokens[first.nextIdx]?.kind === "word" && tokens[first.nextIdx]?.upper === "ON") {
-        const onTable = readQualifiedTarget(tokens, first.nextIdx + 1);
-        if (onTable !== undefined) {
-          targets.add(onTable.target);
-        }
-      } else {
-        targets.add(first.target);
-      }
-    }
-  }
-  return [...targets];
+  const plan = planMigrationStatements(sql);
+  return [...new Set(plan.catalogDependentTargets.map((t) => t.target))];
 }
 
 /**

@@ -14,20 +14,46 @@ export type TxConnPhase =
 
 export type CommitErrorClassification = "commit_unknown" | "aborted_fatal" | "aborted_clean";
 
+function findInErrorCauseChain<T>(
+  error: unknown,
+  match: (err: unknown) => T | undefined,
+): T | undefined {
+  const seen = new Set<unknown>();
+  let cur: unknown = error;
+  while (cur !== undefined && cur !== null && !seen.has(cur)) {
+    seen.add(cur);
+    const hit = match(cur);
+    if (hit !== undefined) return hit;
+    if (typeof cur === "object" && "cause" in cur) {
+      cur = (cur as { readonly cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Classifies an error thrown AFTER `COMMIT` was dispatched over the wire:
- * - Connection loss or non-PG transport/driver errors -> `"commit_unknown"`
- *   (durable outcome cannot be proven; poison connection and surface `CommitUnknown`).
- * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"` (server aborted
- *   and terminated the session; poison connection).
- * - Other genuine PostgreSQL SQLSTATEs (e.g. `40001`, deferred `23503`) ->
- *   `"aborted_clean"` (definitive server-side rollback; connection ended cleanly).
+ * Classifies an error thrown AFTER `COMMIT` was dispatched over the wire,
+ * walking `.cause` chains so wrapped connection-loss / unknown-resolution
+ * SQLSTATEs (such as PostgreSQL `08006` / `08007` or Node `ECONNRESET` inside
+ * a custom `PgCanonInvariantError`) ALWAYS surface as `"commit_unknown"`:
+ * - Connection loss / `08xxx` / `57P01` or non-PG transport errors -> `"commit_unknown"`
+ * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"`
+ * - Other genuine non-connection-loss PostgreSQL SQLSTATEs (e.g. `40001`, deferred
+ *   `23503`) -> `"aborted_clean"` (definitive server-side rollback).
  */
 export function classifyDispatchedCommitError(error: unknown): CommitErrorClassification {
-  if (isConnectionLossError(error) || !isPgDatabaseError(error)) {
+  const connectionLost =
+    findInErrorCauseChain(error, (e) => (isConnectionLossError(e) ? true : undefined)) === true;
+  if (connectionLost) {
     return "commit_unknown";
   }
-  if (error.code === "25P03" || error.code === "25P04") {
+  const pgErr = findInErrorCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined));
+  if (pgErr === undefined) {
+    return "commit_unknown";
+  }
+  if (pgErr.code === "25P03" || pgErr.code === "25P04") {
     return "aborted_fatal";
   }
   return "aborted_clean";

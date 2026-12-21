@@ -34,40 +34,48 @@ export type AnyOutputFieldSpec = OutputFieldSpec<
 
 export type OutputShapeField = AnyPgCodec | AnyOutputFieldSpec;
 
-export type OutputShapeSpec = Readonly<Record<string, OutputShapeField>>;
+export type OutputShapeSpec = Readonly<Record<string, OutputShapeField>> & {
+  readonly [key: symbol]: never;
+};
 
 /**
  * Compile-time guard forbidding symbol-keyed properties on declarative output
- * shapes, which JSON receipts and SQL column projections cannot serialize.
+ * shapes while remaining transparent to generic `Record<string, ...>` wrappers.
  */
 export type StringKeyedOutputShapeSpec<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec]: K extends string ? TSpec[K] : never;
+  readonly [K in Extract<keyof TSpec, symbol>]: never;
 };
 
-type FieldValue<TField> =
-  TField extends OutputFieldSpec<infer V, unknown, infer N>
+type FieldValue<TField> = [TField] extends [undefined]
+  ? undefined
+  : TField extends OutputFieldSpec<infer V, unknown, infer N>
     ? N extends true
       ? V | null
       : V
     : TField extends PgCodec<infer V, unknown>
       ? V
-      : never;
+      : TField extends undefined
+        ? undefined
+        : never;
 
-type FieldWire<TField> =
-  TField extends OutputFieldSpec<unknown, infer W, infer N>
+type FieldWire<TField> = [TField] extends [undefined]
+  ? undefined
+  : TField extends OutputFieldSpec<unknown, infer W, infer N>
     ? N extends true
       ? W | null
       : W
     : TField extends PgCodec<unknown, infer W>
       ? W
-      : never;
+      : TField extends undefined
+        ? undefined
+        : never;
 
 export type OutputValueOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec & string]: FieldValue<TSpec[K]>;
+  readonly [K in keyof TSpec as K extends string ? K : never]: FieldValue<TSpec[K]>;
 };
 
 export type OutputWireOf<TSpec extends OutputShapeSpec> = {
-  readonly [K in keyof TSpec & string]: FieldWire<TSpec[K]>;
+  readonly [K in keyof TSpec as K extends string ? K : never]: FieldWire<TSpec[K]>;
 };
 
 export interface CodecObjectShape<TSpec extends OutputShapeSpec = OutputShapeSpec> {
@@ -201,7 +209,7 @@ function encodeNonNullWire(codec: AnyPgCodec, value: unknown, label: string): un
  * without breaking flat `{ field: codec }` shapes.
  */
 function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
-  fields: TSpec & StringKeyedOutputShapeSpec<TSpec>,
+  fields: TSpec,
 ): PgCodec<OutputValueOf<TSpec>, OutputWireOf<TSpec>> {
   const { entries } = extractValidatedShapeSpec(fields, "shape.object");
 
@@ -347,7 +355,7 @@ export const shape = Object.freeze({
  * codecs up front and deriving lossless `toWire`, `fromWire`, and `decodeRow`).
  */
 export function outputShape<const TSpec extends OutputShapeSpec>(
-  fields: TSpec & StringKeyedOutputShapeSpec<TSpec>,
+  fields: TSpec,
 ): CodecObjectShape<TSpec> {
   const { entries, frozenFields } = extractValidatedShapeSpec(fields, "outputShape");
 

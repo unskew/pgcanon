@@ -576,6 +576,17 @@ export function defineOverlay(rawSpec: SemanticOverlaySpec): SemanticOverlay {
       }
     }
     validateOverlayLifecycle(key, tblSpec.lifecycle);
+    if (tblSpec.primaryKey !== undefined) {
+      if (!Array.isArray(tblSpec.primaryKey) || tblSpec.primaryKey.length === 0) {
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_OVERLAY_TABLE",
+          `tables[${key}].primaryKey must be a non-empty array of column identifiers when provided`,
+        );
+      }
+      for (const col of tblSpec.primaryKey) {
+        assertOverlayIdent(col, `tables[${key}].primaryKey`);
+      }
+    }
     for (const col of tblSpec.sensitive ?? []) {
       assertOverlayIdent(col, `tables[${key}].sensitive`);
     }
@@ -1650,6 +1661,11 @@ export function verifyOverlay(
       }
     };
 
+    if (tblSpec.primaryKey !== undefined) {
+      for (const pkCol of tblSpec.primaryKey) {
+        checkOverlayColumnExists(pkCol, "table.primaryKey", { requireNotNull: true });
+      }
+    }
     if (
       tblSpec.lifecycle?.kind === "appendOnlyWithRetention" &&
       tblSpec.lifecycle.ageColumn !== undefined
@@ -1744,13 +1760,20 @@ export function verifyOverlay(
       }
       // `claimQueueBatch` binds PostgreSQL system columns `(tableoid, ctid)` to guarantee
       // exact physical-tuple updates; PostgreSQL requires table-level `SELECT` (column-level
-      // SELECT grants cannot cover system columns). Flag any runtime role holding only
-      // column-level SELECT on a declared queue table.
+      // SELECT grants cannot cover system columns). Flag only queue-consumer / claiming roles
+      // (`app_worker` or any runtime role holding UPDATE on the queue table), never read-only
+      // least-privilege web viewers (e.g. `GRANT SELECT (id, status) ON jobs TO app_web`).
       for (const role of snapshot.runtimeRoles) {
         const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
         const anyColPriv = snapshot.privileges.anyColumnPrivs[key]?.[role];
         const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+        const isQueueClaimRole =
+          role === "app_worker" ||
+          tblPriv?.["UPDATE"] === true ||
+          anyColPriv?.["UPDATE"] === true ||
+          (colPriv?.UPDATE.length ?? 0) > 0;
         const hasColumnOnlySelect =
+          isQueueClaimRole &&
           tblPriv?.["SELECT"] !== true &&
           (anyColPriv?.["SELECT"] === true || (colPriv?.SELECT.length ?? 0) > 0);
         if (hasColumnOnlySelect) {
@@ -1759,7 +1782,7 @@ export function verifyOverlay(
             category: "integrity",
             code: "MISSING_QUEUE_TABLE_SELECT",
             object: `table:${key}:${role}`,
-            message: `Queue ${key} grants only column-level SELECT to runtime role "${role}", but claimQueueBatch reads system columns (tableoid, ctid) which require table-level SELECT`,
+            message: `Queue ${key} grants only column-level SELECT to claiming role "${role}", but claimQueueBatch reads system columns (tableoid, ctid) which require table-level SELECT`,
             remediationSql: `GRANT SELECT ON TABLE ${qt} TO ${quoteIdent(role)};`,
           });
         }

@@ -26,7 +26,14 @@ export type {
 } from "./codec-shape.js";
 export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
-export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
+export {
+  assertValidCodec,
+  codecs,
+  defineCodec,
+  formatPgArrayLiteral,
+  isPgCodec,
+  resolveCodecArrayDelimiter,
+} from "./codecs.js";
 export type { PgConnectionStringOverrides } from "./conn-url.js";
 export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
 export type {
@@ -154,12 +161,22 @@ export {
   SAFE_IDENT_RE,
   UTF8,
 } from "./sql-ident.js";
-export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
+export type {
+  CatalogDependentNonTxTarget,
+  LexSqlOptions,
+  MigrationExecutionPlan,
+  SqlSegment,
+  SqlSegmentKind,
+  SqlStatementToken,
+  SqlStatementTokenKind,
+} from "./sql-lex.js";
 export {
   analyzeMigrationRetrySafety,
   extractCatalogDependentNonTxTargets,
   hasExplicitTransactionControl,
   lexSqlSegments,
+  lexSqlStatementTokens,
+  planMigrationStatements,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";

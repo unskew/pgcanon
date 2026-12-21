@@ -12,7 +12,7 @@ pnpm add @pgcanon/tx pg
 
 - **`withScope` & `createTxRunner`** — operation-owned `BEGIN ... COMMIT` with `WeakSet`-branded scopes, pre-committed system audit custody, blocked manual tx/role control, leak/unawaited-query guards, optional keyed idempotency receipts (with identity locked across retries), typed `tx.reject`, `CommitUnknown` preservation, and `createTxRunner(driver, defaults)` to pre-bind `overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`, `lockTimeoutMs`, and `onTrace`.
 - **`fromPgPool` / `createPgDriver` / `tx.pgClient`** — wrap an existing `pg.Pool` (TLS/IAM/OTel; must connect as least-privilege `app_web` or `app_worker`, never `SUPERUSER`/`BYPASSRLS`) or create a pool. `tx.pgClient` is a promise-based `pg.PoolClient` query facade using standard `pg` type parsing (live-tested with **Drizzle ORM**, **Kysely**, **`sqlc-gen-ts`**, and **raw `pg`**); `tx.query(...)` returns lossless raw PostgreSQL text for pgcanon codecs.
-- **`acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — deterministic advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs, coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys and tuple/nullability-aware decoded row inference (`nullableField` for SQL `NULL`). _(Deterministic lock ordering prevents deadlocks across callers that acquire locks through the same canonical plan; foreign-key triggers or out-of-band locks outside the plan must follow compatible order.)_
+- **`acquireLocks` / `planOverlayLockOrder` / `compileOverlayLock`** — deterministic advisory-before-row lock planning across `SemanticOverlay` lock-order DAGs, coalescing compatible same-table requests into a single total-ordered query with `COLLATE "C"` strictly on text/varchar keys and tuple/nullability-aware decoded row inference (`nullableField` for SQL `NULL`). _(When locking by non-unique filter columns, pass a stable unique tiebreaker via `orderBy` — optionally with `orderByCodecs` for text columns — or declare `primaryKey` on the `SemanticOverlay` table entry so PostgreSQL locks tied rows in one deterministic total order across all query plans; foreign-key triggers or out-of-band locks outside the plan must follow compatible order.)_
 - **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`** — `FOR NO KEY UPDATE SKIP LOCKED` lease claiming binding physical `(tableoid, ctid)` tuple identity (decoding/validating returned rows before `COMMIT` so malformed rows roll back cleanly; requires table-level `SELECT` plus `UPDATE` on mutable delivery columns for the worker role), monotonic `lease_epoch` fencing (required by default for coalescing queues where `attempts` resets to `0` on `done`), coalescing `revColumn` CAS completion, structured `PgCanonCommitUnknownError` on ambiguous post-dispatch `COMMIT` outcomes, and projection/nullability-aware typed rows & primary keys.
 
 > **Important semantics:**
@@ -47,11 +47,12 @@ const outbox = defineQueue({
   primaryKey: ["tenant_id", "id"],
   columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
 });
-// Or derive from a SemanticOverlay:
-const overlayOutbox = queueFromOverlay(overlay, "outbox", {
-  primaryKey: ["tenant_id", "id"],
-  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
-});
+// Alternatively, derive the descriptor from a SemanticOverlay so schema, lifecycle, and
+// revColumn/leaseEpochColumn stay in sync with catalog verification:
+// const outbox = queueFromOverlay(overlay, "outbox", {
+//   primaryKey: ["tenant_id", "id"],
+//   columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+// });
 
 await withScope(
   webDriver,
@@ -85,7 +86,7 @@ const { items } = await claimQueueBatch(workerDriver, outbox, {
   leaseSeconds: 30,
 });
 for (const item of items) {
-  await completeQueueItem(workerDriver, overlayOutbox, {
+  await completeQueueItem(workerDriver, outbox, {
     scope: workerScope,
     key: { tenant_id: item.tenant_id, id: item.id },
     outcome: "delivered",

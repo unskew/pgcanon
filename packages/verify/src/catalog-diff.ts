@@ -1281,7 +1281,12 @@ function measureQuotedDefaultBytes(defaultExpr: string | null | undefined): numb
 const MAX_INLINE_PLAIN_DEFAULT_BYTES = 64;
 const MAX_UNKNOWN_STORAGE_DEFAULT_BYTES = 512;
 const DEFAULT_PG_BLOCK_SIZE_BYTES = 8192;
-const PG_TOAST_POINTER_BYTES = 18;
+/**
+ * PostgreSQL `toast_tuple_find_biggest_attribute` (`src/backend/access/heap/heaptoast.c`)
+ * only externalizes datums whose `VARSIZE_ANY(d) > MAXALIGN(TOAST_POINTER_SIZE)` (24 bytes
+ * on 64-bit platforms). Any 19–24 byte varlena datum remains inline in the heap tuple.
+ */
+const PG_MAX_UNTOASTED_INLINE_BYTES = 24;
 const MAX_PG_TUPLE_COLUMNS = 1600;
 
 function resolveMaxPgHeapTupleBytes(blockSize: number | undefined): number {
@@ -1504,8 +1509,14 @@ function isUnboundedPlainMatchedVarlena(
 ): boolean {
   if (col.storage !== "p") return false;
   if (resolveFixedColumnByteWidth(col) !== undefined) return false;
-  if (extractFixedCharPaddingBytes(col) !== undefined) return false;
   if (extractFixedBitPayloadBytes(col) !== undefined) return false;
+  const bpcharChars = extractFixedCharPaddingBytes(col);
+  if (bpcharChars !== undefined) {
+    // A `character(n)` column in UTF-8 can store up to `4 * n` bytes while its ASCII
+    // minimum is `n` bytes; if `n` fits on a page but `4 * n` exceeds page capacity,
+    // any extra inline overhead shrinks the maximum storable multibyte UTF-8 value.
+    return bpcharChars + 4 <= maxHeapTupleBytes && bpcharChars * 4 + 4 > maxHeapTupleBytes;
+  }
   const varcharMax = extractVarcharMaxChars(col);
   if (varcharMax !== undefined && varcharMax * 4 + 4 <= maxHeapTupleBytes) {
     return false;
@@ -1574,12 +1585,19 @@ function estimateSingleInsertShapeInlineBytes(
     const fixedVarlenaPayload = bpcharPad ?? bitPayload;
     if (fixedVarlenaPayload !== undefined) {
       if (col.storage === "p") {
-        offset = varlenaInlineOffset(offset, fixedVarlenaPayload);
-      } else if (isMatched && !populatedByDefault && shapeMode !== "allMatchedPostToast") {
-        offset += Math.min(PG_TOAST_POINTER_BYTES, fixedVarlenaPayload + 1);
+        // In UTF-8 databases, `character(n)` with `STORAGE PLAIN` holds at least `n` ASCII
+        // bytes (shapes 1–3) and up to `4 * n` UTF-8 bytes in `allMatchedPostToast`.
+        const payload =
+          bpcharPad !== undefined &&
+          isMatched &&
+          !populatedByDefault &&
+          shapeMode === "allMatchedPostToast"
+            ? bpcharPad * 4
+            : fixedVarlenaPayload;
+        offset = varlenaInlineOffset(offset, payload);
       } else {
-        // Post-TOAST bound: inline short datum (<= 17B payload -> <= 18B) or 18B TOAST pointer.
-        offset += Math.min(PG_TOAST_POINTER_BYTES, fixedVarlenaPayload + 1);
+        // Post-TOAST bound: inline short datum (<= 24B) or externalized TOAST pointer (<= 24B).
+        offset += Math.min(PG_MAX_UNTOASTED_INLINE_BYTES, fixedVarlenaPayload + 1);
       }
       continue;
     }
@@ -1590,14 +1608,14 @@ function estimateSingleInsertShapeInlineBytes(
         if (col.storage === "p") {
           const varcharMax = extractVarcharMaxChars(col);
           if (varcharMax !== undefined) {
-            // Bounded `varchar(n)` with `STORAGE PLAIN` (ASCII upper bound).
-            offset = varlenaInlineOffset(offset, varcharMax);
+            // Bounded `varchar(n)` with `STORAGE PLAIN` (UTF-8 worst-case: 4 bytes/char).
+            offset = varlenaInlineOffset(offset, varcharMax * 4);
           } else {
-            offset += PG_TOAST_POINTER_BYTES;
+            offset += PG_MAX_UNTOASTED_INLINE_BYTES;
           }
         } else {
-          // Any EXTENDED/MAIN/EXTERNAL varlena compresses or externalizes to <= 18B TOAST pointer.
-          offset += PG_TOAST_POINTER_BYTES;
+          // Any EXTENDED/MAIN/EXTERNAL varlena stays <= 24B (`MAXALIGN(TOAST_POINTER_SIZE)`).
+          offset += PG_MAX_UNTOASTED_INLINE_BYTES;
         }
       } else {
         // Minimal valid value for matched varlena column without default is a 1-byte short header.
@@ -1610,8 +1628,8 @@ function estimateSingleInsertShapeInlineBytes(
     // ONLY plain `text`/`varchar` quoted string literals have a provably exact inline byte
     // width without running PostgreSQL type input functions. For ALL other varlena types
     // (`integer[]`, `jsonb`, `numeric`, `bytea`, `tsvector`, domains, expressions, etc.),
-    // use PostgreSQL's mathematically proven 18-byte post-TOAST upper bound (matching
-    // `TOAST_POINTER_SIZE = 18` in `heaptoast.c`) so wide defaults can never slip past.
+    // use PostgreSQL's 24-byte post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)`)
+    // so neither 19–24 byte inline datums nor wide non-text defaults can slip past.
     const litBytes = isPlainStringVarlenaType(col)
       ? measureQuotedDefaultBytes(col.defaultExpr)
       : undefined;
@@ -1623,9 +1641,9 @@ function estimateSingleInsertShapeInlineBytes(
         offset += maxHeapTupleBytes + 1;
       }
     } else if (litBytes !== undefined) {
-      offset += Math.min(PG_TOAST_POINTER_BYTES, litBytes + 1);
+      offset += Math.min(PG_MAX_UNTOASTED_INLINE_BYTES, litBytes + 1);
     } else {
-      offset += PG_TOAST_POINTER_BYTES;
+      offset += PG_MAX_UNTOASTED_INLINE_BYTES;
     }
   }
   return alignUpBytes(offset, 8);
@@ -1648,7 +1666,11 @@ function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
   refCols: readonly CatalogColumnInfo[],
   maxHeapTupleBytes: number,
-): { readonly incompatible: boolean; readonly minInlineBytes: number } {
+): {
+  readonly incompatible: boolean;
+  readonly minInlineBytes: number;
+  readonly lostPlainHeadroomBytes?: number | undefined;
+} {
   const livePhysical = liveCols.filter((c) => c.generatedKind !== "v");
   const refPhysical = refCols.filter((c) => c.generatedKind !== "v");
   const refColNames = new Set(refCols.map((c) => c.name));
@@ -1703,7 +1725,7 @@ function checkTableAdditiveTupleWidth(
   const hasUnboundedPlain = refPhysical.some((c) =>
     isUnboundedPlainMatchedVarlena(c, maxHeapTupleBytes),
   );
-  let plainHeadroomRegressed = false;
+  let lostPlainHeadroomBytes = 0;
   if (hasUnboundedPlain) {
     const refOverhead = estimateSingleInsertShapeInlineBytes(
       refPhysical,
@@ -1719,8 +1741,11 @@ function checkTableAdditiveTupleWidth(
       true,
       maxHeapTupleBytes,
     );
-    plainHeadroomRegressed = liveOverhead > refOverhead;
+    if (liveOverhead > refOverhead) {
+      lostPlainHeadroomBytes = liveOverhead - refOverhead;
+    }
   }
+  const plainHeadroomRegressed = lostPlainHeadroomBytes > 0;
 
   const allMatchedRegressed =
     refAllMatched <= maxHeapTupleBytes && liveAllMatched > maxHeapTupleBytes;
@@ -1731,7 +1756,6 @@ function checkTableAdditiveTupleWidth(
     liveDefaults,
     allMatchedRegressed ? liveAllMatched : 0,
     allPostToastRegressed ? liveAllPostToast : 0,
-    plainHeadroomRegressed ? maxHeapTupleBytes + 1 : 0,
   );
   return {
     incompatible:
@@ -1741,6 +1765,7 @@ function checkTableAdditiveTupleWidth(
       allPostToastRegressed ||
       plainHeadroomRegressed,
     minInlineBytes,
+    ...(plainHeadroomRegressed ? { lostPlainHeadroomBytes } : {}),
   };
 }
 
@@ -1854,7 +1879,24 @@ const UNBOUNDED_PG_BUILTIN_NAMES = new Set<string>([
   "polygon",
 ]);
 
-const MAX_PROVABLY_BOUNDED_INDEX_BYTES = 2000;
+/**
+ * Derives PostgreSQL's conservative maximum safe B-tree index tuple size from
+ * `block_size` (`BTMaxItemSize` in `src/include/access/nbtree.h`:
+ * `MAXALIGN_DOWN((BLCKSZ - MAXALIGN(PageHeader) - MAXALIGN(BTPageOpaqueData)) / 3 - sizeof(ItemIdData))`),
+ * capped conservatively at 2,000 bytes on standard 8 KiB pages and scaling down
+ * proportionally on 4 KiB / 2 KiB PostgreSQL builds.
+ */
+function resolveMaxSafeBtreeIndexTupleBytes(blockSize: number | undefined): number {
+  const bs =
+    typeof blockSize === "number" && Number.isInteger(blockSize) && blockSize >= 1024
+      ? blockSize
+      : DEFAULT_PG_BLOCK_SIZE_BYTES;
+  const btMaxItemSize = Math.floor((Math.floor((bs - 24 - 16) / 3) - 4) / 8) * 8;
+  // Reserve conservative headroom for posting-list / deduplication overhead while matching
+  // the 2,000-byte budget on 8 KiB builds (`btMaxItemSize = 2704`) and staying strictly
+  // below `BTMaxItemSize` on smaller page builds (`1344` on 4 KiB -> `1280`).
+  return Math.min(2000, Math.max(0, btMaxItemSize - 64));
+}
 
 function boundedColumnMaxBytes(
   col: CatalogColumnInfo,
@@ -1933,6 +1975,7 @@ function isBoundedExtraIndex(
   idx: CatalogIndexInfo,
   colsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
   enumTypes: ReadonlySet<string>,
+  blockSize?: number | undefined,
 ): { readonly safe: boolean; readonly detail?: string } {
   if (idx.method !== "btree" && idx.method !== "hash") {
     return {
@@ -1954,7 +1997,22 @@ function isBoundedExtraIndex(
   if (allCols.length === 0) {
     return { safe: false, detail: "index declares no introspected column keys" };
   }
-  let totalBytes = 0;
+  // PostgreSQL hash indexes store only a 4-byte uint32 hash code in the index tuple
+  // (never the raw datum bytes), and do not support INCLUDE columns.
+  if (idx.method === "hash") {
+    for (const colName of allCols) {
+      if (colName === "") {
+        return { safe: false, detail: "index contains an expression key" };
+      }
+      if (!relCols.has(colName)) {
+        return { safe: false, detail: `column "${colName}" metadata unavailable` };
+      }
+    }
+    return { safe: true };
+  }
+  const maxSafeIndexBytes = resolveMaxSafeBtreeIndexTupleBytes(blockSize);
+  // Start with `IndexTupleData` (8B) + conservative null bitmap (`MAXALIGN(ceil(n/8))`).
+  let totalBytes = 8 + alignUpBytes(Math.ceil(allCols.length / 8), 8);
   for (const colName of allCols) {
     if (colName === "") {
       return { safe: false, detail: "index contains an expression key" };
@@ -1970,11 +2028,13 @@ function isBoundedExtraIndex(
         detail: `indexed/INCLUDE column "${colName}" (${col.pgType}) is unbounded and can exceed PostgreSQL index tuple limits on existing writes`,
       };
     }
-    totalBytes += maxBytes;
-    if (totalBytes > MAX_PROVABLY_BOUNDED_INDEX_BYTES) {
+    const align = resolveColumnAlignmentBytes(col);
+    totalBytes = alignUpBytes(totalBytes, align) + maxBytes;
+    const alignedTotal = alignUpBytes(totalBytes, 8);
+    if (alignedTotal > maxSafeIndexBytes) {
       return {
         safe: false,
-        detail: `combined worst-case index tuple size (${totalBytes} bytes) exceeds safe B-tree bound (${MAX_PROVABLY_BOUNDED_INDEX_BYTES} bytes)`,
+        detail: `combined worst-case index tuple size (${alignedTotal} bytes) exceeds safe B-tree bound (${maxSafeIndexBytes} bytes for block_size=${blockSize ?? DEFAULT_PG_BLOCK_SIZE_BYTES})`,
       };
     }
   }
@@ -2295,7 +2355,11 @@ function compareColumns(
         category: "integrity",
         code: "INCOMPATIBLE_TABLE_TUPLE_WIDTH",
         object: `table:${tkDisplay}`,
-        message: `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
+        message:
+          widthCheck.lostPlainHeadroomBytes !== undefined &&
+          widthCheck.minInlineBytes <= maxHeapTupleBytes
+            ? `Table ${tkDisplay} additive columns reduce inline headroom by ${widthCheck.lostPlainHeadroomBytes} bytes on a table with an unbounded STORAGE PLAIN column and can break previously valid large-row INSERTs`
+            : `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
         remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's heap page limit`,
       });
     }
@@ -2731,7 +2795,12 @@ function compareIndexes(
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const isPart = partitionedOwners.has(tupleKey(l.schema, l.table));
       const refIdx = refMap.get(iKey);
-      const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
+      const bounded = isBoundedExtraIndex(
+        l,
+        liveColsByRel,
+        liveEnumTypes,
+        live.blockSize ?? ref.blockSize,
+      );
       const writeBreaking =
         l.unique ||
         refIdx?.unique === true ||
@@ -2865,7 +2934,12 @@ function compareIndexes(
           remediationSql: indexDropRemediation(l, isPart),
         });
       } else {
-        const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
+        const bounded = isBoundedExtraIndex(
+          l,
+          liveColsByRel,
+          liveEnumTypes,
+          live.blockSize ?? ref.blockSize,
+        );
         if (!bounded.safe) {
           out.push({
             severity: "error",
@@ -3837,7 +3911,7 @@ function compareExtraPartitionsOfMatchedRoots(
         (idx.isPartitionInherited === undefined && parentIdxSigs.has(indexSignature(idx)));
       const bounded = inheritedFromParent
         ? { safe: true }
-        : isBoundedExtraIndex(idx, colsByRel, liveEnumTypes);
+        : isBoundedExtraIndex(idx, colsByRel, liveEnumTypes, live.blockSize ?? reference.blockSize);
       const isPartChild = part.isPartitioned === true;
       if (!idx.valid || !idx.ready) {
         out.push({

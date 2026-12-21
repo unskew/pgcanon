@@ -11,13 +11,7 @@
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import {
-  analyzeMigrationRetrySafety,
-  extractCatalogDependentNonTxTargets,
-  hasExplicitTransactionControl,
-  requiresNonTransactionalExecution,
-  splitTopLevelSqlStatements,
-} from "./sql-lex.js";
+import { lexSqlStatementTokens, planMigrationStatements } from "./sql-lex.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -920,52 +914,115 @@ async function hasPartitionedMigrationUtilityTarget(
  * `SAVEPOINT` -> `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`) and always disposes
  * the dedicated migration connection so session state never leaks back to a pool.
  */
+function classifyStatementTxBoundary(stmt: string): "begin" | "commit" | "rollback" | "other" {
+  const tokens = lexSqlStatementTokens(stmt, 4);
+  const t0 = tokens[0];
+  const t1 = tokens[1];
+  if (t0?.kind !== "word") return "other";
+  if (
+    t0.upper === "BEGIN" ||
+    (t0.upper === "START" && t1?.kind === "word" && t1.upper === "TRANSACTION")
+  ) {
+    return "begin";
+  }
+  if (
+    t0.upper === "COMMIT" ||
+    t0.upper === "END" ||
+    (t0.upper === "PREPARE" && t1?.kind === "word" && t1.upper === "TRANSACTION")
+  ) {
+    return "commit";
+  }
+  if (t0.upper === "ROLLBACK" || t0.upper === "ABORT") {
+    return "rollback";
+  }
+  return "other";
+}
+
 export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
+  const plan = planMigrationStatements(step.sql);
   const conn = await driver.connect();
   try {
     let splitStatements = false;
     if (step.executionMode === "statement-by-statement") {
       splitStatements = true;
     } else if (step.executionMode !== "transactional") {
-      if (hasExplicitTransactionControl(step.sql)) {
+      if (plan.hasExplicitTxControl) {
         splitStatements = false;
-      } else if (requiresNonTransactionalExecution(step.sql)) {
+      } else if (plan.hasUnconditionalNonTx) {
         splitStatements = true;
-      } else {
-        const safety = analyzeMigrationRetrySafety(step.sql);
-        if (safety.hasCatalogDependentNonTxCandidate && !safety.hasTransactionScopedOrAdvisorySql) {
-          const stmts = splitTopLevelSqlStatements(step.sql);
-          if (stmts.length > 1) {
-            const targets = extractCatalogDependentNonTxTargets(step.sql);
-            splitStatements = await hasPartitionedMigrationUtilityTarget(conn, targets);
-          }
+      } else if (plan.statements.length > 1 && !plan.hasTransactionScopedOrAdvisorySql) {
+        if (plan.hasSameScriptPartitionedUtility) {
+          splitStatements = true;
+        } else if (plan.catalogDependentTargets.length > 0) {
+          // If the script modifies `search_path`, only probe schema-qualified targets
+          // so a stale session `search_path` can never misclassify an unqualified table.
+          const probeTargets = [
+            ...new Set(
+              plan.catalogDependentTargets
+                .filter((t) => !plan.setsSearchPath || t.isQualified)
+                .map((t) => t.target),
+            ),
+          ];
+          splitStatements = await hasPartitionedMigrationUtilityTarget(conn, probeTargets);
         }
       }
     }
 
     if (splitStatements) {
-      const stmts = splitTopLevelSqlStatements(step.sql);
+      const stmts = plan.statements;
+      let inExplicitTx = false;
+      let committedStatements = 0;
       for (let i = 0; i < stmts.length; i += 1) {
         const stmt = stmts[i];
         if (stmt === undefined) continue;
+        const txKind = classifyStatementTxBoundary(stmt);
         try {
           await conn.query(stmt);
         } catch (stmtErr) {
-          if (i > 0) {
+          if (committedStatements > 0) {
+            const txNote = inExplicitTx ? " (the active explicit transaction was rolled back)" : "";
             throw new PgCanonInvariantError(
               "PGCANON_MIGRATION_PARTIALLY_APPLIED",
-              `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${i} prior statement(s) already committed: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
               { cause: stmtErr },
             );
           }
           throw stmtErr;
         }
+        if (txKind === "begin") {
+          inExplicitTx = true;
+        } else if (txKind === "commit") {
+          if (inExplicitTx) {
+            inExplicitTx = false;
+            committedStatements += 1;
+          }
+        } else if (txKind === "rollback") {
+          inExplicitTx = false;
+        } else if (!inExplicitTx) {
+          committedStatements += 1;
+        }
       }
     } else {
-      await conn.query(step.sql);
+      try {
+        await conn.query(step.sql);
+      } catch (err) {
+        if (isPgDatabaseError(err) && err.code === "25001" && !err.hint) {
+          try {
+            Object.defineProperty(err, "hint", {
+              value:
+                "Split non-transactional DDL (such as partitioned REINDEX/CLUSTER or VACUUM) into its own migration file, schema-qualify targets when setting search_path, or pass executionMode: 'statement-by-statement'.",
+              configurable: true,
+              enumerable: true,
+            });
+          } catch {
+            // Non-extensible error object; rethrow unchanged.
+          }
+        }
+        throw err;
+      }
     }
 
     // Verify PostgreSQL is NOT inside an open or aborted explicit transaction block:

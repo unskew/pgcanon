@@ -805,11 +805,24 @@ function assertTstzRange(raw: string, code: string, label: string): string {
   return raw;
 }
 
-function formatPgArrayLiteral(
+export function formatPgArrayLiteral(
   items: readonly (string | number | boolean)[],
   delimiter: "," | ";" = ",",
 ): string {
   return `{${items.map((item) => `"${String(item).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(delimiter)}}`;
+}
+
+/**
+ * Resolves the PostgreSQL `pg_type.typdelim` array element delimiter for a
+ * scalar codec (`";"` for `box` or codecs explicitly declaring `arrayDelimiter: ";"`,
+ * otherwise `","`).
+ */
+export function resolveCodecArrayDelimiter(codec: AnyPgCodec): "," | ";" {
+  if (codec.arrayDelimiter === ";" || codec.arrayDelimiter === ",") {
+    return codec.arrayDelimiter;
+  }
+  const normalizedBase = codec.pgType.toLowerCase().replace(/^pg_catalog\./, "");
+  return normalizedBase === "box" ? ";" : ",";
 }
 
 // Only recognized built-in scalar codecs whose wire JSON representation matches
