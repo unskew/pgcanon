@@ -812,7 +812,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       //    or dropping web_scope_proven() fails verifyOverlay via pg_depend!
       const plantConn = await admin.connect();
       try {
-        await plantConn.query("BEGIN");
+        await plantConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await plantConn.query("SET LOCAL ROLE migrator");
         await plantConn.query(`
           ALTER POLICY secrets_data_worker_ceiling ON public.secrets_data
@@ -864,7 +864,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
 
       const driftConn = await admin.connect();
       try {
-        await driftConn.query("BEGIN");
+        await driftConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await driftConn.query("SET LOCAL ROLE migrator");
         // Change partition bound ('us' -> 'eu') AND add write-breaking extra constraint, unique index, enabled trigger!
         await driftConn.query(`

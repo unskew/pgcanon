@@ -43,25 +43,29 @@ try {
       });
       try {
         await driver.query("INSERT INTO items (id) VALUES (1)");
-        const [c1, c2] = [await driver.connect(), await driver.connect()];
+        const c1 = await driver.connect();
         try {
-          const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
-          await c1.query("BEGIN");
-          await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-          const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-          await waitUntilBlockedBy({
-            observer: driver,
-            blockedPid: pid2,
-            expectedBlockerPid: pid1,
-            racingPromise: racer,
-          });
-          const locks = await inspectActiveLocks(driver, [pid1, pid2]);
-          await c1.query("COMMIT");
-          await racer;
-          console.log("Verified locks:", locks.length);
+          const c2 = await driver.connect();
+          try {
+            const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
+            await c1.query("BEGIN");
+            await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+            const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+            await waitUntilBlockedBy({
+              observer: driver,
+              blockedPid: pid2,
+              expectedBlockerPid: pid1,
+              racingPromise: racer,
+            });
+            const locks = await inspectActiveLocks(driver, [pid1, pid2]);
+            await c1.query("COMMIT");
+            await racer;
+            console.log("Verified locks:", locks.length);
+          } finally {
+            c2.release();
+          }
         } finally {
           c1.release();
-          c2.release();
         }
       } finally {
         await driver.close();

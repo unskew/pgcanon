@@ -256,6 +256,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
     const allowedExternals = new Set([
       "@pgcanon/core",
       "node:child_process",
+      "node:crypto",
       "node:fs",
       "node:fs/promises",
       "node:net",

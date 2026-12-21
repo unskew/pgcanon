@@ -76,8 +76,6 @@ function dbUrlFor(baseUrl: string, database: string, user = "postgres", password
   url.username = user;
   if (password !== undefined) {
     url.password = password;
-  } else {
-    url.password = "";
   }
   return url.toString();
 }

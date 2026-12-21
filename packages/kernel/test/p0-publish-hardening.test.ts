@@ -310,7 +310,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       // H2: verifyKernelRuntimeContract is safe inside an already-active caller PgConnection transaction!
       const callerConn = await migratorDriver.connect();
       try {
-        await callerConn.query("BEGIN");
+        await callerConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await callerConn.query("CREATE TEMP TABLE caller_sentinel (n integer)");
         await callerConn.query("INSERT INTO caller_sentinel VALUES (99)");
         const contractRes = await verifyKernelRuntimeContract(callerConn);

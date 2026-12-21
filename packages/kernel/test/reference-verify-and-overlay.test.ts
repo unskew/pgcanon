@@ -1359,7 +1359,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     ): Promise<void> {
       const conn = await liveDriver.connect();
       try {
-        await conn.query("BEGIN");
+        await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await conn.query(sql);
         const report = await verifyAgainstReference(
           conn,
@@ -1506,8 +1506,8 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       const liveConn = await liveDriver.connect();
       const refConn = await refDriver.connect();
       try {
-        await liveConn.query("BEGIN");
-        await refConn.query("BEGIN");
+        await liveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await refConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await refConn.query(`
           CREATE FUNCTION app.atomic_probe(x integer)
           RETURNS integer
@@ -1579,8 +1579,8 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       const liveConn = await liveDriver.connect();
       const refConn = await refDriver.connect();
       try {
-        await liveConn.query("BEGIN");
-        await refConn.query("BEGIN");
+        await liveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await refConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await refConn.query(
           "CREATE VIEW public.audit_v WITH (security_invoker=true) AS SELECT code FROM public.currencies;",
         );

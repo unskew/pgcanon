@@ -152,7 +152,11 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
     const bootstrapSql = emitKernelBootstrapSql({
-      passwords: { migrator: "migrator_pw", appWeb: "app_web_pw", appWorker: "app_worker_pw" },
+      passwords: {
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
+      },
     });
     const schemaSql = `
       SET ROLE migrator;
@@ -511,9 +515,12 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       connectionString: buildConnectionUrl(adminUrl, { database: clone.dbName }),
       max: 2,
     });
-    const web = createPgDriver({ connectionString: clone.urlFor("app_web", "app_web_pw"), max: 2 });
+    const web = createPgDriver({
+      connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 2,
+    });
     const worker = createPgDriver({
-      connectionString: clone.urlFor("app_worker", "app_worker_pw"),
+      connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
       max: 2,
     });
 
@@ -673,7 +680,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
       const h2Conn = await admin.connect();
       try {
-        await h2Conn.query("BEGIN");
+        await h2Conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await h2Conn.query("SET LOCAL ROLE migrator");
         await h2Conn.query("GRANT TRUNCATE, TRIGGER ON TABLE public.items TO app_web;");
         await h2Conn.query("GRANT REFERENCES (id) ON TABLE public.ledger_lines TO app_web;");
@@ -736,7 +743,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
       const driftConn = await admin.connect();
       try {
-        await driftConn.query("BEGIN");
+        await driftConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await driftConn.query("SET LOCAL ROLE migrator");
         await driftConn.query(`
           ALTER TABLE public.part_events_us DROP CONSTRAINT part_us_amount_pos;
@@ -759,7 +766,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         // INCOMPATIBLE_EXTRA_CONSTRAINT in compatible mode!
         await driftConn.query("ROLLBACK");
 
-        await driftConn.query("BEGIN");
+        await driftConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await driftConn.query("SET LOCAL ROLE migrator");
         await driftConn.query(
           "ALTER TABLE public.items ADD COLUMN retries integer NOT NULL DEFAULT 0;",

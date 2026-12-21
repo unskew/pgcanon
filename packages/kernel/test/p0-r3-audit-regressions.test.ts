@@ -240,9 +240,9 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     adminUrl = cfg.adminUrl;
     const bootstrapSql = emitKernelBootstrapSql({
       passwords: {
-        migrator: "migrator_pw",
-        appWeb: "app_web_pw",
-        appWorker: "app_worker_pw",
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
       },
     });
     const domainSql = [
@@ -673,15 +673,15 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       max: 2,
     });
     const migrator = createPgDriver({
-      connectionString: clone.urlFor("migrator", "migrator_pw"),
+      connectionString: clone.urlFor("migrator", "pgcanon_migrator"),
       max: 2,
     });
     const web = createPgDriver({
-      connectionString: clone.urlFor("app_web", "app_web_pw"),
+      connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
       max: 1,
     });
     const worker = createPgDriver({
-      connectionString: clone.urlFor("app_worker", "app_worker_pw"),
+      connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
       max: 2,
     });
 

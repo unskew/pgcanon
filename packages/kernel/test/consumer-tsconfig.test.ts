@@ -686,6 +686,25 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
           void _lbl;
         }
       }
+      // Astra M9: optional lock-key properties must stay optional in default row inference!
+      const optKeys: { readonly id: string; readonly shard?: number }[] = [{ id: fromId }];
+      const [optKeyLock] = await runner.acquireLocks(tx, [
+        {
+          kind: "rows",
+          table: "wallets",
+          keys: optKeys,
+          keyCodecs: { id: codecs.uuid, shard: codecs.integer },
+        },
+      ]);
+      const _optRow = optKeyLock.rows[0];
+      if (_optRow !== undefined) {
+        const _reqId: string = _optRow.id;
+        const _optShard: number | undefined = _optRow.shard;
+        void [_reqId, _optShard];
+        // @ts-expect-error — shard was optional in keys and may not be selected!
+        const _badRequiredShard: number = _optRow.shard;
+        void _badRequiredShard;
+      }
       const client: pg.PoolClient = tx.pgClient;
       const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
       return rows.rows.length;
