@@ -716,6 +716,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
             lifecycle: {
               kind: "queue",
               mode: "standard",
+              leaseEpochColumn: "lease_epoch",
               retentionDays: 7,
               pruneFunction: "app.prune_std_uuid_q",
               mutableDeliveryColumns: [

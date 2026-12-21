@@ -211,6 +211,89 @@ const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set(["57P01", "57P02"
 /** Matches the entire PostgreSQL SQLSTATE class 08 (Connection Exception, incl. 08006, 08007, 08P01). */
 const PG_CLASS_08_SQLSTATE_RE = /^08[0-9A-Z]{3}$/i;
 
+/**
+ * Official PostgreSQL 18 SQLSTATE 2-character class prefixes (Appendix A) plus
+ * pgcanon's own `PGCxx` kernel security-breach prefix. Unrecognized custom
+ * 5-character codes (such as driver-synthesized `"DBERR"`) do NOT prove a
+ * PostgreSQL server rollback response unless branded at the `pg` wire boundary.
+ */
+const KNOWN_PG_SQLSTATE_CLASSES: ReadonlySet<string> = new Set([
+  "00",
+  "01",
+  "02",
+  "03",
+  "08",
+  "09",
+  "0A",
+  "0B",
+  "0F",
+  "0L",
+  "0P",
+  "0Z",
+  "20",
+  "21",
+  "22",
+  "23",
+  "24",
+  "25",
+  "26",
+  "27",
+  "28",
+  "2B",
+  "2D",
+  "2F",
+  "34",
+  "38",
+  "39",
+  "3B",
+  "3D",
+  "3F",
+  "40",
+  "42",
+  "44",
+  "53",
+  "54",
+  "55",
+  "57",
+  "58",
+  "72",
+  "F0",
+  "HV",
+  "P0",
+  "XX",
+]);
+
+/**
+ * Module-private WeakSet branding genuine PostgreSQL server `ErrorResponse`
+ * objects observed directly at the `pg` wire-protocol boundary (`createPgDriver`
+ * / `fromPgPool`). Unforgeable from outside `@pgcanon/core`.
+ */
+const VERIFIED_PG_SERVER_ERRORS = new WeakSet<Error>();
+
+/**
+ * Brands an `Error` originating from a real PostgreSQL wire `ErrorResponse`
+ * packet (`severity` + `length` + valid SQLSTATE) so `classifyDispatchedCommitError`
+ * can distinguish genuine server rollbacks (including custom `RAISE EXCEPTION
+ * USING ERRCODE = '...'`) from arbitrary driver-synthesized 5-char codes.
+ */
+export function markPgServerError(error: unknown): void {
+  if (error instanceof Error && isPgDatabaseError(error)) {
+    VERIFIED_PG_SERVER_ERRORS.add(error);
+  }
+}
+
+/** True when `error` was branded as a real PostgreSQL wire `ErrorResponse`. */
+export function isVerifiedPgServerError(error: unknown): error is PgDatabaseError {
+  return error instanceof Error && VERIFIED_PG_SERVER_ERRORS.has(error) && isPgDatabaseError(error);
+}
+
+/** True when `code` belongs to an official PostgreSQL 18 SQLSTATE class or `PGCxx`. */
+export function isKnownPgSqlStateClass(code: string | undefined): boolean {
+  if (typeof code !== "string" || code.length !== 5) return false;
+  const upper = code.toUpperCase();
+  return KNOWN_PG_SQLSTATE_CLASSES.has(upper.slice(0, 2)) || upper.startsWith("PGC");
+}
+
 /** Exact lower-cased message fragments emitted by node-postgres on connection loss. */
 const PG_CONNECTION_LOSS_MESSAGES: readonly string[] = [
   "connection terminated unexpectedly",
@@ -239,14 +322,17 @@ export function isCommitOutcomeUnknownSqlState(code: string | undefined): boolea
 /**
  * Classifies a connection drop: PostgreSQL admin-shutdown (`57P01`/`57P02`/`57P03`),
  * the entire SQLSTATE class `08xxx` (including PgBouncer `08P01`), an explicit Node
- * errno allowlist, or node-postgres connection-loss messages. Never a substring match
- * on generic words such as "socket".
+ * errno allowlist, or node-postgres connection-loss messages (checked even if a
+ * custom driver attaches an arbitrary 5-character code such as `"DBERR"`). Never a
+ * substring match on generic words such as "socket".
  */
 export function isConnectionLossError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (isPgDatabaseError(error)) {
     const code = error.code ?? "";
-    return PG_CLASS_08_SQLSTATE_RE.test(code) || CONNECTION_LOSS_SQLSTATES.has(code);
+    if (PG_CLASS_08_SQLSTATE_RE.test(code) || CONNECTION_LOSS_SQLSTATES.has(code)) {
+      return true;
+    }
   }
   const code = (error as { readonly code?: unknown }).code;
   if (typeof code === "string" && NODE_CONNECTION_ERRNOS.has(code)) {

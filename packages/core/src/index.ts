@@ -24,7 +24,7 @@ export type {
   OutputWireOf,
   StringKeyedOutputShapeSpec,
 } from "./codec-shape.js";
-export { nullableField, outputShape, shape } from "./codec-shape.js";
+export { extractStrictPlainEntries, nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export {
   assertValidCodec,
@@ -98,10 +98,13 @@ export {
   isCommitOutcomeUnknownError,
   isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
+  isKnownPgSqlStateClass,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   isPgDatabaseError,
   isSecurityBreachError,
+  isVerifiedPgServerError,
+  markPgServerError,
   PgCanonCommitUnknownError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,

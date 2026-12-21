@@ -17,6 +17,7 @@ import {
   canonicalizeIdentityArg,
   canonicalJsonStringify,
   codecs,
+  extractStrictPlainEntries,
   formatPgArrayLiteral,
   isNonOrderablePgType,
   isPgTextCollateType,
@@ -720,7 +721,11 @@ export function compileOverlayLock(
   const overlayPkSet = new Set(overlayPrimaryKey ?? []);
   const resolvedOrderByCodecs = new Map<string, AnyPgCodec>();
   if (lock.orderByCodecs !== undefined) {
-    for (const [col, codec] of Object.entries(lock.orderByCodecs)) {
+    for (const [col, codec] of extractStrictPlainEntries(
+      lock.orderByCodecs,
+      `compileOverlayLock("${qualified}").orderByCodecs`,
+      "PGCANON_INVALID_LOCK_KEY",
+    )) {
       assertSqlIdentifier(col, `orderByCodecs:${col}`);
       const validated = assertValidCodec(codec, `orderByCodecs.${col}`);
       assertPgTypeName(validated.pgType, `orderByCodecs.${col}.pgType`);
@@ -746,7 +751,11 @@ export function compileOverlayLock(
   const returnCodecsObj: Record<string, AnyPgCodec> = {};
   const returnNullableObj: Record<string, boolean> = {};
   if (lock.returning !== undefined) {
-    const entries = Object.entries(lock.returning);
+    const entries = extractStrictPlainEntries(
+      lock.returning,
+      `compileOverlayLock("${qualified}").returning`,
+      "PGCANON_INVALID_LOCK_KEY",
+    );
     if (entries.length === 0) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LOCK_KEY",
@@ -756,8 +765,18 @@ export function compileOverlayLock(
     for (const [col, field] of entries) {
       assertSqlIdentifier(col, `returning:${col}`);
       const unwrapped = unwrapReturningField(field, `returning.${col}`);
-      returnCodecsObj[col] = unwrapped.codec;
-      returnNullableObj[col] = unwrapped.nullable;
+      Object.defineProperty(returnCodecsObj, col, {
+        value: unwrapped.codec,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(returnNullableObj, col, {
+        value: unwrapped.nullable,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
   } else {
     for (const col of keyCols) {
@@ -1082,7 +1101,11 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       if (c !== undefined) knownMemberCodecs.set(col, c);
     }
     if (rowLock.orderByCodecs !== undefined) {
-      for (const [col, c] of Object.entries(rowLock.orderByCodecs)) {
+      for (const [col, c] of extractStrictPlainEntries(
+        rowLock.orderByCodecs,
+        `acquireLocks("${qualified}").orderByCodecs`,
+        "PGCANON_INVALID_LOCK_KEY",
+      )) {
         if (!knownMemberCodecs.has(col)) knownMemberCodecs.set(col, c);
       }
     }
@@ -1152,7 +1175,11 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       const m = members[memberIdx];
       if (m === undefined) continue;
       if (m.item.lock.orderByCodecs !== undefined) {
-        for (const [col, codec] of Object.entries(m.item.lock.orderByCodecs)) {
+        for (const [col, codec] of extractStrictPlainEntries(
+          m.item.lock.orderByCodecs,
+          `acquireLocks("${qualified}").orderByCodecs`,
+          "PGCANON_INVALID_LOCK_KEY",
+        )) {
           const prevOrd = mergedOrderByCodecs[col];
           if (prevOrd !== undefined && prevOrd !== codec) {
             throw new PgCanonInvariantError(

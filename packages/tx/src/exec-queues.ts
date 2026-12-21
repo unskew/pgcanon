@@ -17,8 +17,10 @@ import {
   assertSqlIdentifier,
   assertValidCodec,
   assertValidScope,
+  canonicalJsonStringify,
   classifyInsufficientPrivilege,
   codecs,
+  extractStrictPlainEntries,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgDatabaseError,
@@ -545,7 +547,11 @@ export function defineQueue<
     );
   }
 
-  const columnEntries = Object.entries(spec.columns);
+  const columnEntries = extractStrictPlainEntries(
+    spec.columns,
+    `defineQueue("${schema}.${name}").columns`,
+    "PGCANON_INVALID_QUEUE_SPEC",
+  );
   const sensitiveSet = new Set<string>();
   for (const colName of spec.sensitive ?? []) {
     if (!Object.hasOwn(spec.columns, colName)) {
@@ -796,6 +802,49 @@ export function queueFromOverlay<
   }
 
   return descriptor;
+}
+
+function canonicalQueueStatusKey(pgType: string, encoded: unknown): string {
+  const normType = pgType.trim().toLowerCase();
+  if (typeof encoded === "string") {
+    if (normType === "citext") {
+      return `s:${encoded.toLowerCase()}`;
+    }
+    if (
+      normType === "bpchar" ||
+      normType === "char" ||
+      normType === "character" ||
+      /^character\(\d+\)$/.test(normType) ||
+      /^char\(\d+\)$/.test(normType)
+    ) {
+      return `s:${encoded.replace(/ +$/u, "")}`;
+    }
+    return `s:${encoded}`;
+  }
+  return `v:${canonicalJsonStringify(encoded)}`;
+}
+
+function assertDistinctEncodedQueueStatuses(
+  caller: string,
+  statusBinding: ReturnType<typeof resolveStatusBinding>,
+  entries: ReadonlyArray<readonly [label: string, raw: string]>,
+): ReadonlyMap<string, unknown> {
+  const encodedByLabel = new Map<string, unknown>();
+  const seenKeyToLabel = new Map<string, readonly [string, string]>();
+  for (const [label, raw] of entries) {
+    const encoded = statusBinding.encode(raw);
+    const key = canonicalQueueStatusKey(statusBinding.pgType, encoded);
+    const prev = seenKeyToLabel.get(key);
+    if (prev !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_OPTIONS",
+        `${caller} requires distinct encoded lifecycle status values, but ${prev[0]} (${JSON.stringify(prev[1])}) and ${label} (${JSON.stringify(raw)}) encode to the same "${statusBinding.pgType}" value (${JSON.stringify(encoded)})`,
+      );
+    }
+    seenKeyToLabel.set(key, [label, raw]);
+    encodedByLabel.set(label, encoded);
+  }
+  return encodedByLabel;
 }
 
 function resolveStatusBinding(
@@ -1226,12 +1275,15 @@ export async function claimQueueBatch(
     options.processingStatus ?? "processing",
     "processingStatus",
   );
-  if (pendingStatus === processingStatus) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_QUEUE_OPTIONS",
-      `claimQueueBatch("${tbl.name}") requires distinct pendingStatus and processingStatus (both resolved to ${JSON.stringify(pendingStatus)})`,
-    );
-  }
+  const statusBinding = resolveStatusBinding(tbl, statusCol);
+  const encodedStatuses = assertDistinctEncodedQueueStatuses(
+    `claimQueueBatch("${tbl.name}")`,
+    statusBinding,
+    [
+      ["pendingStatus", pendingStatus],
+      ["processingStatus", processingStatus],
+    ],
+  );
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
   if (options.orderByColumns !== undefined && options.orderByColumns.length === 0) {
     throw new PgCanonInvariantError(
@@ -1305,21 +1357,32 @@ export async function claimQueueBatch(
     inhCheckAlias += "_";
   }
   const qInhCheckAlias = quoteDoubleIdent(inhCheckAlias);
+  let leaseColCheckAlias = "__pgcanon_has_phys_lease_epoch";
+  while (
+    selectedNameSet.has(leaseColCheckAlias) ||
+    leaseColCheckAlias === availTypeAlias ||
+    leaseColCheckAlias === inhCheckAlias
+  ) {
+    leaseColCheckAlias += "_";
+  }
+  const qLeaseColCheckAlias = quoteDoubleIdent(leaseColCheckAlias);
 
   const returningParts = [
     `(SELECT pg_type FROM _pgcanon_avail_col) AS ${qAvailTypeAlias}`,
     `(SELECT has_non_partition_children FROM _pgcanon_avail_col) AS ${qInhCheckAlias}`,
+    ...(leaseEpochCol === undefined
+      ? [`(SELECT has_physical_lease_epoch FROM _pgcanon_avail_col) AS ${qLeaseColCheckAlias}`]
+      : []),
     ...resolvedSelectCols.map((col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`),
   ];
 
-  const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
   const pSchemaName = params.add(tbl.schema, "text", false);
   const pTableName = params.add(tbl.name, "text", false);
   const pAvailColName = params.add(availCol, "text", false);
-  const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
+  const pPending = params.add(encodedStatuses.get("pendingStatus"), statusBinding.pgType, false);
   const pProcessing = params.add(
-    statusBinding.encode(processingStatus),
+    encodedStatuses.get("processingStatus"),
     statusBinding.pgType,
     false,
   );
@@ -1375,7 +1438,15 @@ export async function claimQueueBatch(
     `             JOIN pg_catalog.pg_class ch ON ch.oid = i.inhrelid`,
     `            WHERE i.inhparent = c.oid`,
     `              AND NOT ch.relispartition`,
-    `         )::text AS has_non_partition_children`,
+    `         )::text AS has_non_partition_children,`,
+    `         EXISTS (`,
+    `           SELECT 1`,
+    `             FROM pg_catalog.pg_attribute la`,
+    `            WHERE la.attrelid = c.oid`,
+    `              AND la.attname = 'lease_epoch'`,
+    `              AND la.attnum > 0`,
+    `              AND NOT la.attisdropped`,
+    `         )::text AS has_physical_lease_epoch`,
     `    FROM pg_catalog.pg_namespace n`,
     `    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid`,
     `    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid`,
@@ -1436,6 +1507,18 @@ export async function claimQueueBatch(
             throw new PgCanonInvariantError(
               "PGCANON_QUEUE_INHERITANCE_UNSUPPORTED",
               `Queue "${tbl.schema}.${tbl.name}" has non-partition PostgreSQL INHERITS child table(s), which do not enforce relation-wide primary-key uniqueness; rolling back lease`,
+            );
+          }
+        }
+        if (leaseEpochCol === undefined && Object.hasOwn(raw, leaseColCheckAlias)) {
+          const hasPhysLease = raw[leaseColCheckAlias];
+          if (hasPhysLease === "t" || hasPhysLease === "true") {
+            throw new PgCanonInvariantError(
+              "PGCANON_UNBOUND_LEASE_EPOCH_COLUMN",
+              `Queue "${tbl.schema}.${tbl.name}" has a physical "lease_epoch" column in PostgreSQL that was omitted from the queue descriptor; rolling back lease so claim fencing cannot be silently bypassed`,
+              {
+                remediation: `Include lease_epoch in defineQueue / queueFromOverlay columns (and declare leaseEpochColumn in SemanticOverlay) so claimQueueBatch stamps and completes with expectedLeaseEpoch.`,
+              },
             );
           }
         }
@@ -1655,16 +1738,16 @@ export async function completeCoalescingItem(
     options.processingStatus ?? "processing",
     "processingStatus",
   );
-  if (
-    doneStatus === pendingStatus ||
-    doneStatus === processingStatus ||
-    pendingStatus === processingStatus
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_QUEUE_OPTIONS",
-      `completeCoalescingItem("${tbl.name}") requires distinct doneStatus, pendingStatus, and processingStatus (got done=${JSON.stringify(doneStatus)}, pending=${JSON.stringify(pendingStatus)}, processing=${JSON.stringify(processingStatus)})`,
-    );
-  }
+  const statusBinding = resolveStatusBinding(tbl, statusCol);
+  const encodedStatuses = assertDistinctEncodedQueueStatuses(
+    `completeCoalescingItem("${tbl.name}")`,
+    statusBinding,
+    [
+      ["doneStatus", doneStatus],
+      ["pendingStatus", pendingStatus],
+      ["processingStatus", processingStatus],
+    ],
+  );
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
@@ -1679,11 +1762,10 @@ export async function completeCoalescingItem(
   const onReleaseError =
     options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   const claimedRev = options.claimedRev;
-  const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
   const pClaimedRev = params.add(claimedRev.toString(), "bigint", false);
-  const pDone = params.add(statusBinding.encode(doneStatus), statusBinding.pgType, false);
-  const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
+  const pDone = params.add(encodedStatuses.get("doneStatus"), statusBinding.pgType, false);
+  const pPending = params.add(encodedStatuses.get("pendingStatus"), statusBinding.pgType, false);
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
@@ -1699,7 +1781,7 @@ export async function completeCoalescingItem(
     whereParts.push(`${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${pKey}`);
   }
   whereParts.push(
-    `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedStatuses.get("processingStatus"), statusBinding.pgType, false)}`,
   );
   if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
@@ -2117,9 +2199,35 @@ export async function completeQueueItem(
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
   const statusBinding = resolveStatusBinding(tbl, statusCol);
+  const statusCheckEntries: [string, string][] = [["processingStatus", processingStatus]];
+  if (options.doneStatus !== undefined) {
+    statusCheckEntries.push(["doneStatus", doneStatus]);
+  }
+  if (options.failedStatus !== undefined) {
+    statusCheckEntries.push(["failedStatus", failedStatus]);
+  }
+  if (options.pendingStatus !== undefined) {
+    statusCheckEntries.push(["pendingStatus", pendingStatus]);
+  }
+  const encodedStatuses = assertDistinctEncodedQueueStatuses(
+    `completeQueueItem("${tbl.name}")`,
+    statusBinding,
+    statusCheckEntries,
+  );
+  const encodedNextStatus = statusBinding.encode(nextStatus);
+  const encodedProcessingStatus = encodedStatuses.get("processingStatus");
+  if (
+    canonicalQueueStatusKey(statusBinding.pgType, encodedNextStatus) ===
+    canonicalQueueStatusKey(statusBinding.pgType, encodedProcessingStatus)
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `completeQueueItem("${tbl.name}") target status ${JSON.stringify(nextStatus)} encodes identically to processingStatus ${JSON.stringify(processingStatus)}`,
+    );
+  }
   const params = new ParamCollector();
   const setParts = [
-    `${qStatusCol} = ${params.add(statusBinding.encode(nextStatus), statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedNextStatus, statusBinding.pgType, false)}`,
   ];
   if (isDone && qDeliveredAtCol !== undefined) {
     setParts.push(`${qDeliveredAtCol} = pg_catalog.now()`);

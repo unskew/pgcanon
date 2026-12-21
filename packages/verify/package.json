@@ -72,7 +72,7 @@
   },
   "scripts": {
     "build": "tsc -b && chmod +x dist/bin.js",
-    "prepublishOnly": "tsc -b --clean && pnpm run build",
+    "prepublishOnly": "node -e \"const fs=require('node:fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('tsconfig.tsbuildinfo',{force:true})\" && pnpm run build",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

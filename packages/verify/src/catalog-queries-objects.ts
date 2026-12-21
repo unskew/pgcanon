@@ -465,12 +465,12 @@ export async function introspectSchemaObjects(
     readonly reloptions: string | null;
     readonly ref_tables: string | null;
   }>(
-    `WITH RECURSIVE deps(root, relid, visited) AS (
-       SELECT mv.oid, mv.oid, ARRAY[mv.oid]
+    `WITH RECURSIVE deps(root, relid) AS (
+       SELECT mv.oid, mv.oid
          FROM pg_catalog.pg_class mv
         WHERE mv.relkind = 'm'
        UNION
-       SELECT d.root, dep.refobjid, d.visited || dep.refobjid
+       SELECT d.root, dep.refobjid
          FROM deps d
          JOIN pg_catalog.pg_class cur ON cur.oid = d.relid
          JOIN pg_catalog.pg_rewrite rw ON rw.ev_class = cur.oid
@@ -480,8 +480,6 @@ export async function introspectSchemaObjects(
           AND dep.refclassid = 'pg_catalog.pg_class'::regclass
           AND dep.refobjid <> cur.oid
         WHERE cur.relkind IN ('m', 'v')
-          AND pg_catalog.array_length(d.visited, 1) < 32
-          AND NOT (dep.refobjid = ANY(d.visited))
      )
      SELECT n.nspname,
             mv.relname,
@@ -793,6 +791,7 @@ export async function introspectSchemaObjects(
     readonly condeferrable: string;
     readonly condeferred: string;
     readonly confdeltype: string;
+    readonly confupdtype: string;
     readonly cols: string | null;
     readonly ref_schema: string | null;
     readonly ref_table: string | null;
@@ -812,6 +811,7 @@ export async function introspectSchemaObjects(
             con.condeferrable::text AS condeferrable,
             con.condeferred::text AS condeferred,
             con.confdeltype::text AS confdeltype,
+            con.confupdtype::text AS confupdtype,
             (
               SELECT pg_catalog.array_agg(a.attname ORDER BY ord)::text
                 FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
@@ -1386,6 +1386,7 @@ export async function introspectSchemaObjects(
       deferrable: parsePgBool(c.condeferrable),
       initDeferred: parsePgBool(c.condeferred),
       deleteAction: c.confdeltype,
+      updateAction: c.confupdtype,
       columns: parsePgTextArray(c.cols),
       refSchema: c.ref_schema,
       refTable: c.ref_table,

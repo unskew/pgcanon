@@ -10,7 +10,7 @@
 
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import { isPgDatabaseError, markPgServerError, PgCanonInvariantError } from "./errors.js";
 import {
   containsPreparedTxControl,
   lexSqlStatementTokens,
@@ -467,6 +467,14 @@ function normalizePgRawQueryResult<TRow>(
   };
 }
 
+function tagIfPgWireError(error: unknown): void {
+  if (!(error instanceof Error) || !isPgDatabaseError(error)) return;
+  const wire = error as { readonly severity?: unknown; readonly length?: unknown };
+  if (typeof wire.severity === "string" && typeof wire.length === "number") {
+    markPgServerError(error);
+  }
+}
+
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   assertNoBinaryMode((pool as { readonly options?: unknown }).options, "pg.Pool");
   const connect = async (): Promise<PgLeasedConnection> => {
@@ -482,6 +490,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
     let asyncFatalError: Error | undefined;
     const onClientError = (err: Error): void => {
+      tagIfPgWireError(err);
       if (asyncFatalError === undefined) {
         asyncFatalError = err;
       }
@@ -545,6 +554,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           const result = await client.query(buildRawTextQueryConfig(sql, params));
           return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
         } catch (error) {
+          tagIfPgWireError(error);
           if (asyncFatalError !== undefined) {
             throw asyncFatalError;
           }
@@ -569,6 +579,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           const result = await client.query(buildRawTextQueryConfig(sql, params, true));
           return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
         } catch (error) {
+          tagIfPgWireError(error);
           if (asyncFatalError !== undefined) {
             throw asyncFatalError;
           }
@@ -588,6 +599,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         try {
           await client.query(buildRawTextQueryConfig(sql, undefined));
         } catch (error) {
+          tagIfPgWireError(error);
           if (asyncFatalError !== undefined) {
             throw asyncFatalError;
           }
@@ -627,6 +639,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
             result as pg.QueryResult | readonly pg.QueryResult[],
           );
         } catch (error) {
+          tagIfPgWireError(error);
           if (asyncFatalError !== undefined) {
             throw asyncFatalError;
           }

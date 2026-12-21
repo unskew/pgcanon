@@ -1780,18 +1780,296 @@ function maxFittingPlainPayloadBytes(
 }
 
 /**
- * Evaluates sound physical heap tuple widths across four existing INSERT shapes
+ * Bounded exact dynamic program over PostgreSQL heap tuple offsets `[0 .. maxHeapTupleBytes]`
+ * computing EVERY jointly reachable `(hasNull, byteOffset)` produced by ANY legal combination
+ * of matched reference column values (accounting for nullability, `typalign`, `STORAGE PLAIN`
+ * bounded/unbounded payload ranges under both `INSERT` 1-byte and `COPY` 4-byte headers,
+ * post-TOAST inline bounds for `EXTENDED`/`MAIN`/`EXTERNAL` columns, and `relnatts` dropped-
+ * column null-bitmap slots), then appending live's extra default-populated columns.
+ *
+ * Because PostgreSQL's tuple header `t_hoff = MAXALIGN(23 + bitmapBytes)` is always a multiple
+ * of 8 and every `typalign` divides 8, any `deltaHdr` shift preserves exact alignment of all
+ * matched prefix columns, so O(C * maxHeapTupleBytes) with difference arrays solves the exact
+ * joint multi-column reachability problem (including intermediate multi-column combinations such
+ * as 3 x `varchar(1500) STORAGE PLAIN` + `bigint DEFAULT 0`).
+ */
+function checkJointReachableTupleWidthDp(
+  livePhysical: readonly CatalogColumnInfo[],
+  refPhysical: readonly CatalogColumnInfo[],
+  refColNames: ReadonlySet<string>,
+  maxHeapTupleBytes: number,
+  livePhysicalAttCount?: number,
+  refPhysicalAttCount?: number,
+): {
+  readonly regressed: boolean;
+  readonly maxBreakingLiveBytes: number;
+  readonly lostHeadroomBytes: number;
+} {
+  // Verify matched columns appear in identical relative order in live with extras appended
+  // (true for every PostgreSQL `ALTER TABLE ADD COLUMN` deployment).
+  const liveMatched: CatalogColumnInfo[] = [];
+  const liveExtras: CatalogColumnInfo[] = [];
+  let seenExtra = false;
+  for (const col of livePhysical) {
+    if (refColNames.has(col.name)) {
+      if (seenExtra) {
+        return { regressed: false, maxBreakingLiveBytes: 0, lostHeadroomBytes: 0 };
+      }
+      liveMatched.push(col);
+    } else {
+      seenExtra = true;
+      liveExtras.push(col);
+    }
+  }
+  if (
+    liveMatched.length !== refPhysical.length ||
+    !liveMatched.every((c, i) => c.name === refPhysical[i]?.name)
+  ) {
+    return { regressed: false, maxBreakingLiveBytes: 0, lostHeadroomBytes: 0 };
+  }
+
+  const refTotalSlots = Math.max(
+    refPhysical.length,
+    typeof refPhysicalAttCount === "number" &&
+      Number.isInteger(refPhysicalAttCount) &&
+      refPhysicalAttCount > 0
+      ? refPhysicalAttCount
+      : 0,
+  );
+  const liveTotalSlots = Math.max(
+    livePhysical.length,
+    typeof livePhysicalAttCount === "number" &&
+      Number.isInteger(livePhysicalAttCount) &&
+      livePhysicalAttCount > 0
+      ? livePhysicalAttCount
+      : 0,
+  );
+
+  const isExtraPopulatedNonNull = (col: CatalogColumnInfo): boolean =>
+    col.identity === "a" ||
+    col.identity === "d" ||
+    (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr));
+
+  const liveExtraHasNull = liveExtras.some((c) => !isExtraPopulatedNonNull(c));
+  const refMustHaveNull = refTotalSlots > refPhysical.length;
+  const liveMustHaveNull = liveTotalSlots > livePhysical.length || liveExtraHasNull;
+
+  const headerBytes = (slots: number, hasNull: boolean): number => {
+    const raw = alignUpBytes(23 + (hasNull ? Math.ceil(slots / 8) : 0), 8);
+    return Math.max(raw, 24);
+  };
+  const refHdrNoNull = headerBytes(refTotalSlots, false);
+  const refHdrWithNull = headerBytes(refTotalSlots, true);
+  const nullHdrDelta = refHdrWithNull - refHdrNoNull;
+
+  const deltaHdrNoNull = headerBytes(liveTotalSlots, liveMustHaveNull) - refHdrNoNull;
+  const deltaHdrWithNull = headerBytes(liveTotalSlots, true) - refHdrWithNull;
+
+  // Compute exact end byte offset after appending all populated live extra columns
+  // from a given starting offset `startOffset`.
+  const appendLiveExtrasEnd = (startOffset: number): number => {
+    let offset = startOffset;
+    for (const col of liveExtras) {
+      if (!isExtraPopulatedNonNull(col)) continue;
+      const fixedWidth = resolveFixedColumnByteWidth(col);
+      if (fixedWidth !== undefined) {
+        offset = alignUpBytes(offset, resolveColumnAlignmentBytes(col)) + fixedWidth;
+        continue;
+      }
+      const bpcharPad = extractFixedCharPaddingBytes(col);
+      const bitPayload = extractFixedBitPayloadBytes(col);
+      const fixedVarlenaPayload = bpcharPad ?? bitPayload;
+      if (fixedVarlenaPayload !== undefined) {
+        offset =
+          col.storage === "p"
+            ? varlenaInlineOffset(offset, fixedVarlenaPayload, col)
+            : postToastVarlenaInlineOffset(offset, col, fixedVarlenaPayload);
+        continue;
+      }
+      const litBytes = isPlainStringVarlenaType(col)
+        ? measureQuotedDefaultBytes(col.defaultExpr)
+        : undefined;
+      if (col.storage === "p") {
+        if (litBytes !== undefined) {
+          offset = varlenaInlineOffset(offset, litBytes, col);
+        } else {
+          offset += maxHeapTupleBytes + 1;
+        }
+      } else if (litBytes !== undefined) {
+        offset = postToastVarlenaInlineOffset(offset, col, litBytes);
+      } else {
+        offset = postToastVarlenaInlineOffset(offset, col);
+      }
+    }
+    return alignUpBytes(offset, 8);
+  };
+
+  // Fast exit when live adds zero extra header bytes AND zero populated extra columns.
+  const hasPopulatedExtra = liveExtras.some(isExtraPopulatedNonNull);
+  if (!hasPopulatedExtra && deltaHdrNoNull <= 0 && deltaHdrWithNull <= 0) {
+    return { regressed: false, maxBreakingLiveBytes: 0, lostHeadroomBytes: 0 };
+  }
+
+  const M = maxHeapTupleBytes;
+  const reachNoNull = new Uint8Array(M + 1);
+  const reachWithNull = new Uint8Array(M + 1);
+  if (!refMustHaveNull) {
+    if (refHdrNoNull <= M) reachNoNull[refHdrNoNull] = 1;
+  } else if (refHdrWithNull <= M) {
+    reachWithNull[refHdrWithNull] = 1;
+  }
+
+  const nextNoNull = new Uint8Array(M + 1);
+  const nextWithNull = new Uint8Array(M + 1);
+  const diffNoNull = new Int32Array(M + 2);
+  const diffWithNull = new Int32Array(M + 2);
+
+  const addInterval = (diff: Int32Array, lo: number, hi: number): void => {
+    if (lo > M || hi < lo) return;
+    const clampedLo = Math.max(lo, 0);
+    const clampedHi = Math.min(hi, M);
+    diff[clampedLo] = (diff[clampedLo] ?? 0) + 1;
+    diff[clampedHi + 1] = (diff[clampedHi + 1] ?? 0) - 1;
+  };
+
+  const applyColumnTransition = (
+    col: CatalogColumnInfo,
+    src: Uint8Array,
+    dstPoint: Uint8Array,
+    dstDiff: Int32Array,
+  ): void => {
+    const fixedWidth = resolveFixedColumnByteWidth(col);
+    if (fixedWidth !== undefined) {
+      const align = resolveColumnAlignmentBytes(col);
+      for (let x = 0; x <= M; x += 1) {
+        if (src[x] === 0) continue;
+        const end = alignUpBytes(x, align) + fixedWidth;
+        if (end <= M) dstPoint[end] = 1;
+      }
+      return;
+    }
+
+    const bpcharPad = extractFixedCharPaddingBytes(col);
+    const bitPayload = extractFixedBitPayloadBytes(col);
+    const colAlign = resolveColumnAlignmentBytes(col);
+
+    if (col.storage === "p") {
+      const plainAlign = Math.max(4, colAlign);
+      const pMin = bitPayload ?? bpcharPad ?? 0;
+      const pMax =
+        bitPayload !== undefined
+          ? bitPayload
+          : bpcharPad !== undefined
+            ? Math.min(M, bpcharPad * 4)
+            : extractBoundedPlainMaxPayloadBytes(col, M);
+      const shortHi = Math.min(pMax, 126);
+      for (let x = 0; x <= M; x += 1) {
+        if (src[x] === 0) continue;
+        // Under INSERT, short varlena payloads (<= 126B) can pack into 1-byte headers.
+        if (pMin <= 126) {
+          addInterval(dstDiff, x + 1 + pMin, x + 1 + shortHi);
+        }
+        // Under COPY (all payloads) and INSERT (> 126B), PG writes 4-byte aligned headers.
+        const aligned4 = alignUpBytes(x, plainAlign) + 4;
+        addInterval(dstDiff, aligned4 + pMin, aligned4 + pMax);
+      }
+      return;
+    }
+
+    // TOASTable (EXTENDED / MAIN / EXTERNAL) varlena column:
+    // Near the 8 KiB heap tuple ceiling, PostgreSQL's toaster compresses/externalizes
+    // large values down to <= 24B (`MAXALIGN(TOAST_POINTER_SIZE)`), while small values
+    // stay inline down to the minimum valid representation.
+    const fixedVarlena = bpcharPad ?? bitPayload;
+    const varcharMax = extractVarcharMaxChars(col);
+    for (let x = 0; x <= M; x += 1) {
+      if (src[x] === 0) continue;
+      if (bitPayload !== undefined) {
+        const end = postToastVarlenaInlineOffset(x, col, bitPayload);
+        if (end <= M) dstPoint[end] = 1;
+      } else if (bpcharPad !== undefined) {
+        const lo = postToastVarlenaInlineOffset(x, col, bpcharPad);
+        const hi = postToastVarlenaInlineOffset(x, col, bpcharPad * 4);
+        addInterval(dstDiff, lo, hi);
+      } else if (varcharMax !== undefined && varcharMax * 4 < 24) {
+        const lo = x + 1;
+        const hi = postToastVarlenaInlineOffset(x, col, varcharMax * 4);
+        addInterval(dstDiff, lo, hi);
+      } else {
+        const lo = x + 1;
+        const hi = postToastVarlenaInlineOffset(x, col, fixedVarlena);
+        addInterval(dstDiff, lo, hi);
+      }
+    }
+  };
+
+  for (const col of refPhysical) {
+    nextNoNull.fill(0);
+    nextWithNull.fill(0);
+    diffNoNull.fill(0);
+    diffWithNull.fill(0);
+
+    // NULL branch for nullable columns (transitions noNull -> withNull shifting by nullHdrDelta).
+    if (!col.notNull) {
+      for (let x = 0; x <= M; x += 1) {
+        if (reachNoNull[x] !== 0) {
+          const shifted = x + nullHdrDelta;
+          if (shifted <= M) nextWithNull[shifted] = 1;
+        }
+        if (reachWithNull[x] !== 0) {
+          nextWithNull[x] = 1;
+        }
+      }
+    }
+
+    // Non-NULL branch preserves each nullness lane.
+    applyColumnTransition(col, reachNoNull, nextNoNull, diffNoNull);
+    applyColumnTransition(col, reachWithNull, nextWithNull, diffWithNull);
+
+    let accNo = 0;
+    let accWith = 0;
+    for (let x = 0; x <= M; x += 1) {
+      accNo += diffNoNull[x] ?? 0;
+      accWith += diffWithNull[x] ?? 0;
+      reachNoNull[x] = nextNoNull[x] !== 0 || accNo > 0 ? 1 : 0;
+      reachWithNull[x] = nextWithNull[x] !== 0 || accWith > 0 ? 1 : 0;
+    }
+  }
+
+  let maxBreakingLiveBytes = 0;
+  let lostHeadroomBytes = 0;
+  for (let x = 0; x <= M; x += 1) {
+    if (alignUpBytes(x, 8) > M) continue;
+    if (reachNoNull[x] !== 0) {
+      const liveEnd = appendLiveExtrasEnd(x + deltaHdrNoNull);
+      if (liveEnd > M) {
+        maxBreakingLiveBytes = Math.max(maxBreakingLiveBytes, liveEnd);
+        lostHeadroomBytes = Math.max(lostHeadroomBytes, liveEnd - M);
+      }
+    }
+    if (reachWithNull[x] !== 0) {
+      const liveEnd = appendLiveExtrasEnd(x + deltaHdrWithNull);
+      if (liveEnd > M) {
+        maxBreakingLiveBytes = Math.max(maxBreakingLiveBytes, liveEnd);
+        lostHeadroomBytes = Math.max(lostHeadroomBytes, liveEnd - M);
+      }
+    }
+  }
+
+  return {
+    regressed: maxBreakingLiveBytes > M,
+    maxBreakingLiveBytes,
+    lostHeadroomBytes,
+  };
+}
+
+/**
+ * Evaluates sound physical heap tuple widths across existing INSERT/COPY shapes
  * using real `pg_type.typalign`, `pg_class.relnatts` (including dropped-column
- * null-bitmap slots), `character(n)`/`bit(n)` padding, and PostgreSQL's 24-byte
- * post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`):
- * 1. Minimal named-column INSERT (matched `NOT NULL` + extra non-null defaults),
- * 2. Default-populated INSERT (matched non-null defaults + extra non-null defaults),
- * 3. Full matched-column minimal INSERT (all matched columns populated; flagged if
- *    reference fit `<= maxHeapTupleBytes` and live exceeds it),
- * 4. Full matched-column post-TOAST INSERT (all matched columns holding arbitrary
- *    values after TOASTing; flagged if reference fit `<= maxHeapTupleBytes` and
- *    live exceeds it, OR if any matched `STORAGE PLAIN` column loses even 1 byte
- *    of maximum storable payload at its real physical position/alignment).
+ * null-bitmap slots), `character(n)`/`bit(n)` padding, PostgreSQL's 24-byte
+ * post-TOAST inline bound (`MAXALIGN(TOAST_POINTER_SIZE)` in `heaptoast.c`),
+ * per-column `STORAGE PLAIN` headroom, AND an exact bounded dynamic program over
+ * `[0 .. maxHeapTupleBytes]` proving joint multi-column tuple-width preservation.
  */
 function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
@@ -1909,6 +2187,17 @@ function checkTableAdditiveTupleWidth(
       }
     }
   }
+  const jointDp = checkJointReachableTupleWidthDp(
+    livePhysical,
+    refPhysical,
+    refColNames,
+    maxHeapTupleBytes,
+    livePhysicalAttCount,
+    refPhysicalAttCount,
+  );
+  if (jointDp.regressed && refPhysical.some(isVariableLengthPlainMatchedColumn)) {
+    lostPlainHeadroomBytes = Math.max(lostPlainHeadroomBytes, jointDp.lostHeadroomBytes);
+  }
   const plainHeadroomRegressed = lostPlainHeadroomBytes > 0;
 
   const allMatchedRegressed =
@@ -1920,6 +2209,7 @@ function checkTableAdditiveTupleWidth(
     liveDefaults,
     allMatchedRegressed ? liveAllMatched : 0,
     allPostToastRegressed ? liveAllPostToast : 0,
+    jointDp.regressed ? jointDp.maxBreakingLiveBytes : 0,
   );
   return {
     incompatible:
@@ -1927,7 +2217,8 @@ function checkTableAdditiveTupleWidth(
       minInlineBytes > maxHeapTupleBytes ||
       allMatchedRegressed ||
       allPostToastRegressed ||
-      plainHeadroomRegressed,
+      plainHeadroomRegressed ||
+      jointDp.regressed,
     minInlineBytes,
     ...(plainHeadroomRegressed ? { lostPlainHeadroomBytes } : {}),
   };
@@ -2662,8 +2953,8 @@ function compareColumns(
             : "dropped physical column slots";
       const remediationSql =
         !hasExtraCols && hasDroppedSlots
-          ? `-- Rebuild ${qt} (e.g. VACUUM FULL / table rewrite) to reclaim dropped physical column slots so inline tuple width stays within PostgreSQL's heap page limit`
-          : `-- Drop or split additive default-populated columns (and/or rebuild ${qt} if dropped column slots expanded the null bitmap) so inline tuple width stays within PostgreSQL's heap page limit`;
+          ? `-- Recreate ${qt} logically from its visible columns (CREATE TABLE ... AS / LIKE + INSERT ... SELECT + atomic rename/swap preserving constraints/indexes/grants, or ALTER COLUMN ... SET STORAGE EXTENDED on STORAGE PLAIN columns) — note VACUUM FULL does NOT reclaim pg_attribute dropped-column slots`
+          : `-- Drop or split additive default-populated columns (and/or logically recreate ${qt} to eliminate dropped pg_attribute slots or change STORAGE PLAIN columns to EXTENDED) so inline tuple width stays within PostgreSQL's heap page limit`;
       out.push({
         severity: "error",
         category: "integrity",

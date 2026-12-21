@@ -461,6 +461,40 @@ void [
           ).toBe(false);
         }
 
+        // Assert exact 1-to-1 correspondence between packed dist/ files and current src/*.ts
+        // modules so stale/obsolete compiled artifacts from deleted or renamed files can never
+        // leak into a published tarball (Astra R26 L3).
+        const collectSourceModules = async (dir: string, prefix = ""): Promise<string[]> => {
+          const { readdir } = await import("node:fs/promises");
+          const dirEntries = await readdir(dir, { withFileTypes: true });
+          const out: string[] = [];
+          for (const de of dirEntries) {
+            const rel = prefix === "" ? de.name : `${prefix}/${de.name}`;
+            if (de.isDirectory()) {
+              out.push(...(await collectSourceModules(join(dir, de.name), rel)));
+            } else if (de.isFile() && de.name.endsWith(".ts") && !de.name.endsWith(".d.ts")) {
+              out.push(rel.slice(0, -3));
+            }
+          }
+          return out;
+        };
+        const currentSrcModules = await collectSourceModules(
+          resolve(REPO_ROOT, "packages", pkg, "src"),
+        );
+        const expectedEntries = new Set<string>([
+          "package/package.json",
+          "package/README.md",
+          "package/LICENSE",
+          ...currentSrcModules.flatMap((mod) => [
+            `package/dist/${mod}.js`,
+            `package/dist/${mod}.d.ts`,
+          ]),
+        ]);
+        expect(
+          [...entries].sort(),
+          `@pgcanon/${pkg} tarball must contain exact current src-derived dist/ entries with zero stale files`,
+        ).toEqual([...expectedEntries].sort());
+
         if (pkg === "verify") {
           expect(entries).toContain("package/dist/bin.js");
           expect(entries).toContain("package/dist/cli.js");

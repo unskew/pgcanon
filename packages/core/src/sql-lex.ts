@@ -195,6 +195,15 @@ const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|[;(
 const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
 const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
 const PG_FALSE_LITERALS = new Set(["FALSE", "OFF", "0"]);
+/**
+ * PostgreSQL's `scan.l` defines SQL whitespace strictly as ASCII `[ \t\n\r\f\v]`;
+ * bytes >= 0x80 (including U+00A0 NBSP) are valid unquoted identifier characters.
+ * Never use JS `String.prototype.trim()` on SQL slices, which strips `\u00a0` etc.
+ */
+const PG_ASCII_WS_EDGE_RE = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
+function trimPgAsciiWhitespace(sql: string): string {
+  return sql.replace(PG_ASCII_WS_EDGE_RE, "");
+}
 
 /**
  * Splits a SQL script into individual top-level statements using
@@ -218,7 +227,7 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   let prevCodeNonWsChar = "";
 
   const flushStmt = (): void => {
-    const trimmed = buf.trim();
+    const trimmed = trimPgAsciiWhitespace(buf);
     if (hasCode && trimmed.length > 0) {
       statements.push(trimmed);
     }
@@ -249,7 +258,7 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
       const idx = match.index ?? 0;
       const tok = match[0];
       const between = text.slice(lastIdx, idx);
-      const trimmedBetween = between.trim();
+      const trimmedBetween = trimPgAsciiWhitespace(between);
       if (trimmedBetween.length > 0) {
         hasCode = true;
         pendingBegin = false;
@@ -321,7 +330,7 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
     }
 
     const tail = text.slice(lastIdx);
-    const trimmedTail = tail.trim();
+    const trimmedTail = trimPgAsciiWhitespace(tail);
     if (trimmedTail.length > 0) {
       hasCode = true;
       pendingBegin = false;

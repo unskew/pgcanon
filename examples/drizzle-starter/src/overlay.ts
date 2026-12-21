@@ -41,6 +41,7 @@ export const billingOverlay = defineOverlay({
       lifecycle: {
         kind: "queue",
         claimable: true,
+        leaseEpochColumn: "lease_epoch",
         retentionDays: 30,
         ageColumn: "updated_at",
         mutableDeliveryColumns: [

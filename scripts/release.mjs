@@ -13,7 +13,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -237,6 +237,13 @@ try {
       writeFileSync(m.path, `${JSON.stringify(m.data, null, 2)}\n`, "utf8");
       console.log(`Updated ${m.name} -> ${targetVersion}`);
     }
+  }
+  // Explicitly purge every workspace package's `dist/` and `tsconfig.tsbuildinfo`
+  // before building (`tsc -b --clean` only deletes outputs of currently configured
+  // source files and can leave obsolete `.js`/`.d.ts` files from deleted/renamed modules).
+  for (const dir of [...PUBLISHABLE_PACKAGES.map((p) => p.dir), ...enumeratePrivateWorkspaceDirs()]) {
+    rmSync(resolve(dir, "dist"), { recursive: true, force: true });
+    rmSync(resolve(dir, "tsconfig.tsbuildinfo"), { force: true });
   }
   run("pnpm", ["exec", "tsc", "-b", "--clean"]);
   run("pnpm", ["build"]);

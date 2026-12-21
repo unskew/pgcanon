@@ -148,8 +148,66 @@ function defineOwnDataProp(target: Record<string, unknown>, key: string, value: 
   });
 }
 
-function readOwnProp(record: Readonly<Record<string, unknown>>, key: string): unknown {
-  return Object.hasOwn(record, key) ? record[key] : undefined;
+/**
+ * Reads an own property OR a property inherited from a custom prototype (e.g.
+ * class-instance DTO getters) while stopping strictly before `Object.prototype`
+ * so built-in prototype keys (`__proto__`, `toString`, `constructor`) never leak
+ * as missing fields, while own enumerable `"__proto__"` data keys are preserved.
+ */
+function readNonObjectProtoProp(record: Readonly<Record<string, unknown>>, key: string): unknown {
+  if (Object.hasOwn(record, key)) {
+    return record[key];
+  }
+  let proto: unknown = Object.getPrototypeOf(record);
+  while (proto !== null && proto !== Object.prototype) {
+    if (Object.hasOwn(proto as object, key)) {
+      return record[key];
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return undefined;
+}
+
+/**
+ * Strictly extracts all own enumerable data properties from a plain codec/spec
+ * map, failing closed on symbol keys, non-enumerable own properties, and
+ * getter/setter accessors so TypeScript's inferred key set matches runtime
+ * keys 1-to-1 across `outputShape`, `defineQueue`, and `acquireLocks`.
+ */
+export function extractStrictPlainEntries<TValue>(
+  record: Readonly<Record<string, TValue>>,
+  caller: string,
+  errorCode = "PGCANON_INVALID_OUTPUT_SHAPE",
+): readonly (readonly [string, TValue])[] {
+  if (!isPlainRecord(record)) {
+    throw new PgCanonInvariantError(errorCode, `${caller} expects a plain field-codec map object`);
+  }
+  const ownSymbols = Object.getOwnPropertySymbols(record);
+  if (ownSymbols.length > 0) {
+    throw new PgCanonInvariantError(
+      errorCode,
+      `${caller} does not support symbol-keyed fields (${ownSymbols.map((s) => String(s)).join(", ")}); JSON receipts and SQL projections require enumerable string keys`,
+    );
+  }
+  const entries: (readonly [string, TValue])[] = [];
+  for (const key of Object.getOwnPropertyNames(record)) {
+    const desc = Object.getOwnPropertyDescriptor(record, key);
+    if (desc === undefined) continue;
+    if (!desc.enumerable) {
+      throw new PgCanonInvariantError(
+        errorCode,
+        `${caller} field "${key}" must be an enumerable data property`,
+      );
+    }
+    if (desc.get !== undefined || desc.set !== undefined) {
+      throw new PgCanonInvariantError(
+        errorCode,
+        `${caller} field "${key}" must be a plain data property (getter/setter accessors are forbidden)`,
+      );
+    }
+    entries.push([key, desc.value as TValue] as const);
+  }
+  return entries;
 }
 
 function extractValidatedShapeSpec<TSpec extends OutputShapeSpec>(
@@ -159,37 +217,10 @@ function extractValidatedShapeSpec<TSpec extends OutputShapeSpec>(
   readonly entries: readonly ValidatedShapeEntry[];
   readonly frozenFields: TSpec;
 } {
-  if (!isPlainRecord(fields)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_OUTPUT_SHAPE",
-      `${caller} expects a plain field-codec map object`,
-    );
-  }
-  const ownSymbols = Object.getOwnPropertySymbols(fields);
-  if (ownSymbols.length > 0) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_OUTPUT_SHAPE",
-      `${caller} does not support symbol-keyed fields (${ownSymbols.map((s) => String(s)).join(", ")}); JSON receipts and SQL projections require enumerable string keys`,
-    );
-  }
+  const strictEntries = extractStrictPlainEntries(fields, caller, "PGCANON_INVALID_OUTPUT_SHAPE");
   const entries: ValidatedShapeEntry[] = [];
   const snapshot: Record<string, OutputShapeField> = {};
-  for (const key of Object.getOwnPropertyNames(fields)) {
-    const desc = Object.getOwnPropertyDescriptor(fields, key);
-    if (desc === undefined) continue;
-    if (!desc.enumerable) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_OUTPUT_SHAPE",
-        `${caller} field "${key}" must be an enumerable data property`,
-      );
-    }
-    if (desc.get !== undefined || desc.set !== undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_OUTPUT_SHAPE",
-        `${caller} field "${key}" must be a plain data property (getter/setter accessors are forbidden)`,
-      );
-    }
-    const spec = desc.value as OutputShapeField;
+  for (const [key, spec] of strictEntries) {
     entries.push(Object.freeze({ key, ...unwrapField(spec) }));
     defineOwnDataProp(snapshot, key, spec);
   }
@@ -243,7 +274,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     }
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
-      const v = readOwnProp(value, key);
+      const v = readNonObjectProtoProp(value, key);
       if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -268,7 +299,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     }
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
-      const v = readOwnProp(raw, key);
+      const v = readNonObjectProtoProp(raw, key);
       if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -388,7 +419,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const rec = value as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const v = readOwnProp(rec, key);
+        const v = readNonObjectProtoProp(rec, key);
         if (v === undefined || (v === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
@@ -414,7 +445,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const rec = wire as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const w = readOwnProp(rec, key);
+        const w = readNonObjectProtoProp(rec, key);
         if (w === undefined || (w === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
@@ -433,7 +464,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
     decodeRow(row: Readonly<Record<string, string | null>>): OutputValueOf<TSpec> {
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const raw = readOwnProp(row, key) as string | null | undefined;
+        const raw = readNonObjectProtoProp(row, key) as string | null | undefined;
         if (raw === null || raw === undefined) {
           if (!nullable) {
             throw new PgCanonInvariantError(

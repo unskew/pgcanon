@@ -2029,14 +2029,17 @@ export function verifyOverlay(
           });
         }
       }
-      // Astra R24 H2 & R25 H3: Row-local `attempts` and integer `lease_epoch` counters
-      // reset when a completed queue row is pruned (`DELETE`) and later recreated for the
-      // same primary key, allowing a delayed stale completion to clobber or falsely deliver
-      // newly enqueued work. EVERY prunable/deletable queue (coalescing OR standard) MUST
-      // either use a non-repeating `uuid` (`pg_catalog.uuidv7()`) `leaseEpochColumn` OR
-      // retain rows permanently (zero retention/pruning, zero non-owner DELETE grants,
-      // and zero `ON DELETE CASCADE` FKs).
+      // Astra R24 H2, R25 H3 & R26 H1/H2: Row-local `attempts` and integer `lease_epoch`
+      // counters reset whenever a queue row is deleted/pruned OR its primary key is moved
+      // via `ON UPDATE CASCADE`/`SET NULL`/`SET DEFAULT` or direct runtime PK `UPDATE`,
+      // allowing a delayed stale completion to clobber or falsely deliver newly enqueued
+      // work. EVERY queue whose identity rows can be deleted, cascaded, or PK-updated MUST:
+      // 1. Have a `uuid` (`pg_catalog.uuidv7()`) `leaseEpochColumn` in PostgreSQL, AND
+      // 2. Explicitly declare `lifecycle.leaseEpochColumn` in the `SemanticOverlay` so
+      //    `queueFromOverlay` enforces the UUID fence at execution time (never silently
+      //    relying on an implicit physical column that consumers could omit from codecs).
       {
+        const explicitOverlayLeaseCol = tblSpec.lifecycle.leaseEpochColumn;
         const leaseColInfo =
           resolvedQueueRoles.leaseEpochColumn !== undefined
             ? tableCols?.get(resolvedQueueRoles.leaseEpochColumn)
@@ -2044,40 +2047,82 @@ export function verifyOverlay(
         const hasUuidLeaseToken =
           leaseColInfo !== undefined &&
           normalizePgTypeAliasForPrimaryKey(leaseColInfo.pgType) === "uuid";
-        if (!hasUuidLeaseToken) {
-          const hasRetentionConfig =
-            tblSpec.lifecycle.retentionDays !== undefined ||
-            tblSpec.lifecycle.pruneFunction !== undefined;
-          const deleteCheckRoles = new Set<string>([
-            ...snapshot.runtimeRoles,
-            "retention_owner",
-            "purge_owner",
-          ]);
-          const rolesWithDelete = [...deleteCheckRoles].filter(
-            (role) => snapshot.privileges.tablePrivs[key]?.[role]?.["DELETE"] === true,
-          );
-          const cascadeFks = cons.filter((c) => c.type === "f" && c.deleteAction === "c");
-          if (hasRetentionConfig || rolesWithDelete.length > 0 || cascadeFks.length > 0) {
-            const reasons: string[] = [];
-            if (hasRetentionConfig) reasons.push("declares retentionDays/pruneFunction");
-            if (rolesWithDelete.length > 0) {
-              reasons.push(`grants DELETE to [${rolesWithDelete.join(", ")}]`);
-            }
-            if (cascadeFks.length > 0) {
-              reasons.push(
-                `has ON DELETE CASCADE FK(s) [${cascadeFks.map((c) => c.name).join(", ")}]`,
-              );
-            }
-            const isCoalescing = normalizedQueueMode === "coalescing";
+        const hasRetentionConfig =
+          tblSpec.lifecycle.retentionDays !== undefined ||
+          tblSpec.lifecycle.pruneFunction !== undefined;
+        const deleteCheckRoles = new Set<string>([
+          ...snapshot.runtimeRoles,
+          "retention_owner",
+          "purge_owner",
+        ]);
+        const rolesWithDelete = [...deleteCheckRoles].filter(
+          (role) => snapshot.privileges.tablePrivs[key]?.[role]?.["DELETE"] === true,
+        );
+        const cascadeFks = cons.filter((c) => c.type === "f" && c.deleteAction === "c");
+        const pkColSet = new Set(queueIdentityCols);
+        const pkMutatingUpdateFks = cons.filter(
+          (c) =>
+            c.type === "f" &&
+            (c.updateAction === "c" || c.updateAction === "n" || c.updateAction === "d") &&
+            (pkColSet.size === 0 || c.columns.some((col) => pkColSet.has(col))),
+        );
+        const rolesWithPkUpdate =
+          pkColSet.size > 0
+            ? snapshot.runtimeRoles.filter((role) => {
+                const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+                const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
+                return (
+                  tblPriv?.["UPDATE"] === true ||
+                  (colPriv?.UPDATE ?? []).some((col) => pkColSet.has(col))
+                );
+              })
+            : [];
+        const canReuseOrMoveKeys =
+          hasRetentionConfig ||
+          rolesWithDelete.length > 0 ||
+          cascadeFks.length > 0 ||
+          pkMutatingUpdateFks.length > 0 ||
+          rolesWithPkUpdate.length > 0;
+        if (canReuseOrMoveKeys && (!hasUuidLeaseToken || explicitOverlayLeaseCol === undefined)) {
+          const reasons: string[] = [];
+          if (hasRetentionConfig) reasons.push("declares retentionDays/pruneFunction");
+          if (rolesWithDelete.length > 0) {
+            reasons.push(`grants DELETE to [${rolesWithDelete.join(", ")}]`);
+          }
+          if (cascadeFks.length > 0) {
+            reasons.push(
+              `has ON DELETE CASCADE FK(s) [${cascadeFks.map((c) => c.name).join(", ")}]`,
+            );
+          }
+          if (pkMutatingUpdateFks.length > 0) {
+            reasons.push(
+              `has PK-mutating ON UPDATE FK(s) [${pkMutatingUpdateFks.map((c) => c.name).join(", ")}]`,
+            );
+          }
+          if (rolesWithPkUpdate.length > 0) {
+            reasons.push(`grants PK UPDATE to [${rolesWithPkUpdate.join(", ")}]`);
+          }
+          const isCoalescing = normalizedQueueMode === "coalescing";
+          const code = isCoalescing ? "UNSAFE_COALESCING_QUEUE_PRUNING" : "UNSAFE_QUEUE_PRUNING";
+          if (hasUuidLeaseToken && explicitOverlayLeaseCol === undefined) {
             diagnostics.push({
               severity: "error",
               category: "integrity",
-              code: isCoalescing ? "UNSAFE_COALESCING_QUEUE_PRUNING" : "UNSAFE_QUEUE_PRUNING",
+              code,
+              object: `table:${key}`,
+              message: `Queue ${key} ${reasons.join("; ")} relies on physical uuid column "${resolvedQueueRoles.leaseEpochColumn}" for claim fencing, but lifecycle.leaseEpochColumn is omitted from the SemanticOverlay so queueFromOverlay would not enforce it at runtime`,
+              remediationSql: `-- Explicitly set lifecycle.leaseEpochColumn: ${JSON.stringify(resolvedQueueRoles.leaseEpochColumn)} in overlay tables[${JSON.stringify(key)}]`,
+            });
+          } else {
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code,
               object: `table:${key}`,
               message: isCoalescing
-                ? `Coalescing queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
-                : `Queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows with a reused key resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
-              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) OR keep queue rows permanently (remove retentionDays/pruneFunction, REVOKE DELETE, and avoid ON DELETE CASCADE)`,
+                ? `Coalescing queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
+                : `Queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
+              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) and set lifecycle.leaseEpochColumn: "lease_epoch" in the overlay, OR keep queue rows and PKs immutable (remove retentionDays/pruneFunction, REVOKE DELETE and PK UPDATE, and avoid ON DELETE/ON UPDATE CASCADE)`,
             });
           }
         }

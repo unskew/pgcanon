@@ -7,7 +7,12 @@
  * `PGCxx` security breach ALWAYS destroys the connection.
  */
 
-import { isCommitOutcomeUnknownError, isPgDatabaseError } from "@pgcanon/core";
+import {
+  isCommitOutcomeUnknownError,
+  isKnownPgSqlStateClass,
+  isPgDatabaseError,
+  isVerifiedPgServerError,
+} from "@pgcanon/core";
 
 export type TxConnPhase =
   "clean" | "begin_dispatched" | "open" | "commit_dispatched" | "ended" | "poisoned";
@@ -40,17 +45,22 @@ function findInErrorCauseChain<T>(
  * `40003` `statement_completion_unknown`, `57P01`/`57P02`/`57P03`, or Node
  * `ECONNRESET` inside a custom wrapper even when the outer wrapper carries a
  * SQLSTATE such as `40001` or `DBERR`) ALWAYS surface as `"commit_unknown"`:
- * - Connection loss / `08xxx` / `40003` / `57P01-03` anywhere in cause chain, or
- *   non-PG transport errors -> `"commit_unknown"`
+ * - Connection loss / `08xxx` / `40003` / `57P01-03` anywhere in cause chain,
+ *   unverified custom 5-char driver codes (such as `"DBERR"` without PG wire
+ *   provenance), or non-PG transport errors -> `"commit_unknown"`
  * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"`
- * - Other genuine non-connection-loss PostgreSQL SQLSTATEs (e.g. `40001`, deferred
- *   `23503`) -> `"aborted_clean"` (definitive server-side rollback).
+ * - Verified PostgreSQL server errors or official PostgreSQL 18 SQLSTATE classes
+ *   (e.g. `40001`, deferred `23503`) -> `"aborted_clean"` (definitive server-side rollback).
  */
 export function classifyDispatchedCommitError(error: unknown): CommitErrorClassification {
   if (isCommitOutcomeUnknownError(error)) {
     return "commit_unknown";
   }
-  const pgErr = findInErrorCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined));
+  const pgErr = findInErrorCauseChain(error, (e) =>
+    isVerifiedPgServerError(e) || (isPgDatabaseError(e) && isKnownPgSqlStateClass(e.code))
+      ? e
+      : undefined,
+  );
   if (pgErr === undefined) {
     return "commit_unknown";
   }

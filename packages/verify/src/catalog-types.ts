@@ -232,6 +232,8 @@ export interface CatalogConstraintInfo {
   readonly deferrable: boolean;
   readonly initDeferred: boolean;
   readonly deleteAction: string;
+  /** `pg_constraint.confupdtype` ('a' | 'r' | 'c' | 'n' | 'd' | ' ') for foreign keys. */
+  readonly updateAction?: string | undefined;
   readonly columns: readonly string[];
   readonly refSchema: string | null;
   readonly refTable: string | null;
