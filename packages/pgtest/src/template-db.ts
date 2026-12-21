@@ -58,6 +58,8 @@ export interface PrepareTemplateOptions {
 export interface TemplateDatabaseHandle {
   readonly adminUrl: string;
   readonly templateName: string;
+  /** PostgreSQL `pg_database.oid` of the prepared template generation. */
+  readonly templateOid: string;
   readonly connectRoles: readonly string[];
   drop(): Promise<void>;
 }
@@ -74,46 +76,97 @@ function dbLifecycleLockKey(dbName: string): string {
 }
 
 /**
- * Serializes create/terminate/drop operations on `dbName` across concurrent
- * `pgtest` callers and processes on the same cluster using a PostgreSQL
- * session-level advisory lock held for the full check-and-act critical section.
+ * Connects to a single cluster-canonical coordination database (`"postgres"`, falling
+ * back to `"template1"` only if `"postgres"` is unavailable, and finally `adminUrl`)
+ * so PostgreSQL database-scoped advisory locks coordinate even when callers pass
+ * different administrative database names on the same cluster.
  */
-async function withDbLifecycleLock<T>(
+async function connectCoordinationDriver(adminUrl: string): Promise<{
+  readonly driver: ReturnType<typeof createPgDriver>;
+  readonly conn: PgLeasedConnection;
+}> {
+  const candidates = [
+    buildConnectionUrl(adminUrl, { database: "postgres" }),
+    buildConnectionUrl(adminUrl, { database: "template1" }),
+    adminUrl,
+  ];
+  const tried = new Set<string>();
+  let lastError: unknown;
+  for (const candidateUrl of candidates) {
+    if (tried.has(candidateUrl)) continue;
+    tried.add(candidateUrl);
+    const driver = createPgDriver({ connectionString: candidateUrl, max: 1 });
+    try {
+      const conn = await driver.connect();
+      return { driver, conn };
+    } catch (err) {
+      await driver.close().catch(() => {});
+      lastError = err;
+      const code = isPgDatabaseError(err) ? err.code : undefined;
+      if (candidateUrl !== adminUrl && (code === "3D000" || code === "42501")) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Serializes lifecycle operations across one or more database names on the same
+ * PostgreSQL cluster using a cluster-canonical coordination database and
+ * lexicographically ordered session advisory locks (preventing lock-order deadlocks).
+ */
+async function withDbLifecycleLocks<T>(
   adminUrl: string,
-  dbName: string,
+  dbNames: readonly string[],
   fn: (conn: PgLeasedConnection) => Promise<T>,
 ): Promise<T> {
-  const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
-  const lockKey = dbLifecycleLockKey(dbName);
+  const sortedKeys = [...new Set(dbNames)].sort().map(dbLifecycleLockKey);
+  const { driver, conn } = await connectCoordinationDriver(adminUrl);
+  const acquired: string[] = [];
+  let destroy = false;
   try {
-    const conn = await driver.connect();
-    let locked = false;
-    let destroy = false;
     try {
-      await conn.query(
-        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1::text, 0))",
-        [lockKey],
-      );
-      locked = true;
+      for (const lockKey of sortedKeys) {
+        await conn.query(
+          "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1::text, 0))",
+          [lockKey],
+        );
+        acquired.push(lockKey);
+      }
       return await fn(conn);
     } catch (err) {
       destroy = true;
       throw err;
     } finally {
-      if (locked && !destroy) {
-        await conn
-          .query("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::text, 0))", [
-            lockKey,
-          ])
-          .catch(() => {
-            destroy = true;
-          });
+      if (!destroy) {
+        for (let i = acquired.length - 1; i >= 0; i -= 1) {
+          const lockKey = acquired[i];
+          if (lockKey === undefined) continue;
+          await conn
+            .query(
+              "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1::text, 0))",
+              [lockKey],
+            )
+            .catch(() => {
+              destroy = true;
+            });
+        }
       }
       conn.release(destroy);
     }
   } finally {
     await driver.close().catch(() => {});
   }
+}
+
+async function withDbLifecycleLock<T>(
+  adminUrl: string,
+  dbName: string,
+  fn: (conn: PgLeasedConnection) => Promise<T>,
+): Promise<T> {
+  return withDbLifecycleLocks(adminUrl, [dbName], fn);
 }
 
 async function terminateAndDropOnLockedConn(
@@ -333,6 +386,7 @@ export async function prepareTemplateDatabase(
   return {
     adminUrl: options.adminUrl,
     templateName,
+    templateOid,
     connectRoles,
     drop: createIdempotentDropper(options.adminUrl, templateName, templateOid),
   };
@@ -342,6 +396,7 @@ export async function cloneTemplateDatabase(
   template: {
     readonly adminUrl: string;
     readonly templateName: string;
+    readonly templateOid?: string | undefined;
     readonly connectRoles?: readonly string[] | undefined;
   },
   dbName: string,
@@ -357,9 +412,24 @@ export async function cloneTemplateDatabase(
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneOid: string | undefined;
 
-  await withDbLifecycleLock(template.adminUrl, safeClone, async (conn) => {
+  // Acquire both source template and destination clone locks in canonical order on the
+  // cluster coordination database so the template cannot be replaced between OID check,
+  // FILE_COPY cloning, and pg_database.datacl replication.
+  await withDbLifecycleLocks(template.adminUrl, [safeTemplate, safeClone], async (conn) => {
     let cloneCreated = false;
     try {
+      if (template.templateOid !== undefined) {
+        const tplCheck = await conn.query<{ readonly oid: string }>(
+          "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [safeTemplate],
+        );
+        if (tplCheck.rows[0]?.oid !== template.templateOid) {
+          throw new PgCanonInvariantError(
+            "PGCANON_TEMPLATE_REPLACED",
+            `Template database "${safeTemplate}" was dropped or replaced (expected OID ${template.templateOid}, found ${tplCheck.rows[0]?.oid ?? "missing"})`,
+          );
+        }
+      }
       // PG 18 `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when supported.
       try {
         await conn.query("SET file_copy_method = 'clone'");
@@ -422,7 +492,9 @@ export async function cloneTemplateDatabase(
              a.privilege_type,
              a.is_grantable
            FROM pg_catalog.pg_database d
-           LEFT JOIN LATERAL pg_catalog.aclexplode(d.datacl) AS a ON true
+           LEFT JOIN LATERAL pg_catalog.aclexplode(
+             CASE WHEN pg_catalog.array_ndims(d.datacl) = 1 THEN d.datacl ELSE NULL::aclitem[] END
+           ) AS a ON true
            LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee AND a.grantee <> 0
            WHERE d.datname = $1::text
            ORDER BY a.grantee NULLS FIRST, a.privilege_type`,

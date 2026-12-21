@@ -1336,19 +1336,24 @@ export async function withScope<
             await sleepRetryBackoff(attempt);
             continue;
           }
+          if (commitUncertain) {
+            return {
+              status: "rejected",
+              reason: { kind: "CommitUnknown" },
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
           const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
           if (mapped !== undefined) {
             return {
               status: "rejected",
-              reason: commitUncertain ? { kind: "CommitUnknown" } : mapped,
+              reason: mapped,
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
           return {
             status: "rejected",
-            reason: commitUncertain
-              ? { kind: "CommitUnknown" }
-              : { kind: "Contended", code: "23505" },
+            reason: { kind: "Contended", code: "23505" },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -1359,19 +1364,21 @@ export async function withScope<
             continue;
           }
         }
-        const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
-        if (mapped !== undefined) {
-          const preserveUnknown =
-            commitUncertain &&
-            (mapped.kind === "Contended" ||
-              mapped.kind === "TimedOut" ||
-              mapped.kind === "ConnectionLost" ||
-              mapped.kind === "NotFound" ||
-              mapped.kind === "Forbidden" ||
-              mapped.kind === "ConstraintViolation");
+        // Unresolved commit state ALWAYS takes precedence over every subsequent
+        // DB-error classifier (including throwing privilege/misconfiguration branches
+        // such as `42501 permission denied for table command_receipts`).
+        if (commitUncertain) {
           return {
             status: "rejected",
-            reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, options.onConstraint);
+        if (mapped !== undefined) {
+          return {
+            status: "rejected",
+            reason: mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }

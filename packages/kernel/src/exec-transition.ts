@@ -676,25 +676,18 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {
           continue;
         }
-        const mapped = mapWriteSqlState<TGuard, TConstraint>(error, transition.onConstraint);
-        if (mapped !== undefined) {
-          const preserveUnknown =
-            commitUncertain &&
-            (mapped.kind === "Contended" ||
-              mapped.kind === "TimedOut" ||
-              mapped.kind === "ConnectionLost" ||
-              mapped.kind === "NotFound" ||
-              mapped.kind === "Forbidden");
-          return {
-            status: "rejected",
-            reason: preserveUnknown ? { kind: "CommitUnknown" } : mapped,
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
         if (commitUncertain) {
           return {
             status: "rejected",
             reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
+        const mapped = mapWriteSqlState<TGuard, TConstraint>(error, transition.onConstraint);
+        if (mapped !== undefined) {
+          return {
+            status: "rejected",
+            reason: mapped,
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }

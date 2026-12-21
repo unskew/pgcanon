@@ -86,7 +86,7 @@ export function assertValidCodec(value: unknown, context: string): AnyPgCodec {
 const FINITE_NUMERIC_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
 
 function assertFiniteNumeric(raw: string): PgNumeric {
-  if (!FINITE_NUMERIC_RE.test(raw)) {
+  if (typeof raw !== "string" || !FINITE_NUMERIC_RE.test(raw)) {
     throw new PgCanonInvariantError(
       "PGCANON_NON_FINITE_NUMERIC",
       `Non-finite or invalid numeric literal rejected by PgNumeric codec: ${JSON.stringify(raw)}`,
@@ -123,6 +123,12 @@ function parsePgIntInRange(
   code: string,
   label: string,
 ): number {
+  if (typeof raw !== "string") {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected ${label} integer string in [${min}, ${max}], got ${typeof raw}`,
+    );
+  }
   const trimmed = raw.trim();
   const parsed = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(parsed) || String(parsed) !== trimmed || parsed < min || parsed > max) {
@@ -181,7 +187,7 @@ const uuidCodec = registerCodec<string, string>({
   pgType: "uuid",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => raw,
+  decode: (raw) => expectString(raw, "PGCANON_INVALID_UUID", "uuid"),
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_UUID", "uuid"),
   encode: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
   toWire: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
@@ -193,7 +199,7 @@ const textCodec = registerCodec<string, string>({
   pgType: "text",
   sqlExpr: (c) => c,
   sqlJsonExpr: (c) => c,
-  decode: (raw) => raw,
+  decode: (raw) => expectString(raw, "PGCANON_INVALID_TEXT", "text"),
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TEXT", "text"),
   encode: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
   toWire: (v) => expectString(v, "PGCANON_INVALID_TEXT", "text"),
@@ -468,7 +474,7 @@ const xid8Codec = registerCodec<string, string>({
   pgType: "xid8",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => raw,
+  decode: (raw) => expectString(raw, "PGCANON_INVALID_XID8", "xid8"),
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_XID8", "xid8"),
   encode: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
   toWire: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
@@ -480,7 +486,7 @@ const tsvectorCodec = registerCodec<string, string>({
   pgType: "tsvector",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => raw,
+  decode: (raw) => expectString(raw, "PGCANON_INVALID_TSVECTOR", "tsvector"),
   decodeJson: (raw) => expectString(raw, "PGCANON_JSON_TSVECTOR", "tsvector"),
   encode: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
   toWire: (v) => expectString(v, "PGCANON_INVALID_TSVECTOR", "tsvector"),
@@ -564,6 +570,12 @@ const TSTZRANGE_RE =
   /^([[(])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?,(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?([\])])$/;
 
 function assertIsoDate(raw: string, code: string, label: string): string {
+  if (typeof raw !== "string") {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected YYYY-MM-DD date string for ${label}, got ${typeof raw}`,
+    );
+  }
   const m = DATE_RE.exec(raw);
   if (m === null) {
     throw new PgCanonInvariantError(
@@ -584,7 +596,7 @@ function assertIsoDate(raw: string, code: string, label: string): string {
 }
 
 function assertByteaHex(raw: string, code: string, label: string): string {
-  if (!BYTEA_HEX_RE.test(raw)) {
+  if (typeof raw !== "string" || !BYTEA_HEX_RE.test(raw)) {
     throw new PgCanonInvariantError(
       code,
       `Expected lossless hex bytea (\\x...) for ${label}, got ${JSON.stringify(raw)}`,
@@ -594,7 +606,12 @@ function assertByteaHex(raw: string, code: string, label: string): string {
 }
 
 function assertIsoInterval(raw: string, code: string, label: string): string {
-  if (!INTERVAL_ISO_RE.test(raw) || raw.endsWith("T") || !/\d/.test(raw)) {
+  if (
+    typeof raw !== "string" ||
+    !INTERVAL_ISO_RE.test(raw) ||
+    raw.endsWith("T") ||
+    !/\d/.test(raw)
+  ) {
     throw new PgCanonInvariantError(
       code,
       `Expected ISO-8601 interval for ${label}, got ${JSON.stringify(raw)}`,
@@ -604,7 +621,7 @@ function assertIsoInterval(raw: string, code: string, label: string): string {
 }
 
 function assertUuidString(raw: string, code: string, label: string): string {
-  if (!UUID_RE.test(raw)) {
+  if (typeof raw !== "string" || !UUID_RE.test(raw)) {
     throw new PgCanonInvariantError(
       code,
       `Expected UUID string for ${label}, got ${JSON.stringify(raw)}`,
@@ -614,6 +631,12 @@ function assertUuidString(raw: string, code: string, label: string): string {
 }
 
 function assertTstzRange(raw: string, code: string, label: string): string {
+  if (typeof raw !== "string") {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected canonical tstzrange string for ${label}, got ${typeof raw}`,
+    );
+  }
   if (raw === "empty") return raw;
   const m = TSTZRANGE_RE.exec(raw);
   if (m === null) {
@@ -679,6 +702,7 @@ export function assertDenseArray(
 }
 
 const MULTIDIM_JSON_SENTINEL_KEY = "__pgcanon_multidim_array__";
+const NULL_ELEMENT_JSON_SENTINEL_KEY = "__pgcanon_null_array_element__";
 
 function createArrayCodec<TItem, TItemWire>(
   itemCodec: PgCodec<TItem, TItemWire>,
@@ -699,22 +723,31 @@ function createArrayCodec<TItem, TItemWire>(
   const itemIsJson = itemCodec.pgType === "jsonb" || itemCodec.pgType === "json";
   const useDirectToJson = !itemIsJson && isBuiltinToJsonSafeCodec(itemCodec);
 
-  const arrayJsonSql = (c: string): string =>
-    useDirectToJson
-      ? `pg_catalog.to_json(${c})`
-      : `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN '{"${MULTIDIM_JSON_SENTINEL_KEY}":true}'::json ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
+  const arrayJsonSql = (c: string): string => {
+    if (useDirectToJson) {
+      return `pg_catalog.to_json(${c})`;
+    }
+    const nullElemBranch = itemIsJson
+      ? ` WHEN EXISTS (SELECT 1 FROM pg_catalog.unnest(${c}) AS __pgc_null_chk WHERE __pgc_null_chk IS NULL) THEN '{"${NULL_ELEMENT_JSON_SENTINEL_KEY}":true}'::json`
+      : "";
+    return `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN '{"${MULTIDIM_JSON_SENTINEL_KEY}":true}'::json${nullElemBranch} ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
+  };
 
   const decodeElements = (arr: unknown, label: string, code: string): readonly TItem[] => {
-    if (
-      typeof arr === "object" &&
-      arr !== null &&
-      !Array.isArray(arr) &&
-      (arr as Record<string, unknown>)[MULTIDIM_JSON_SENTINEL_KEY] === true
-    ) {
-      throw new PgCanonInvariantError(
-        "PGCANON_MULTIDIM_ARRAY",
-        `Nested multi-dimensional array rejected for ${label}`,
-      );
+    if (typeof arr === "object" && arr !== null && !Array.isArray(arr)) {
+      const sentinel = arr as Record<string, unknown>;
+      if (sentinel[MULTIDIM_JSON_SENTINEL_KEY] === true) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MULTIDIM_ARRAY",
+          `Nested multi-dimensional array rejected for ${label}`,
+        );
+      }
+      if (sentinel[NULL_ELEMENT_JSON_SENTINEL_KEY] === true) {
+        throw new PgCanonInvariantError(
+          "PGCANON_NULL_ARRAY_ELEMENT",
+          `SQL NULL array element rejected for ${label} (distinct from JSON null; declare nullable elements or omit SQL NULL entries)`,
+        );
+      }
     }
     const dense = assertDenseArray(arr, code, "PGCANON_JSON_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
@@ -922,7 +955,7 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
   }
   const allowedSet = new Set<string>(allowed);
   const check = (raw: string, code: string): TValues[number] => {
-    if (!allowedSet.has(raw)) {
+    if (typeof raw !== "string" || !allowedSet.has(raw)) {
       throw new PgCanonInvariantError(
         code,
         `Value ${JSON.stringify(raw)} is not in pgEnum ${safeType} [${allowed.join(", ")}]`,
@@ -950,7 +983,7 @@ function createEnumCodec<const TValues extends readonly [string, ...string[]]>(
 ): PgCodec<TValues[number], TValues[number]> {
   const allowedSet = new Set<string>(allowed);
   const check = (raw: string, code: string): TValues[number] => {
-    if (!allowedSet.has(raw)) {
+    if (typeof raw !== "string" || !allowedSet.has(raw)) {
       throw new PgCanonInvariantError(
         code,
         `Value ${JSON.stringify(raw)} is not in enum [${allowed.join(", ")}]`,

@@ -197,19 +197,91 @@ function assertNonNullIntegerQueueColumn(
   }
 }
 
-function assertRevColumnDisjoint(
+function validateResolvedQueueRoles(
   tableLabel: string,
-  revCol: string,
-  mutatedCols: ReadonlyArray<readonly [string, string | undefined]>,
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  roles: {
+    readonly statusColumn?: string | undefined;
+    readonly availableAtColumn?: string | undefined;
+    readonly attemptsColumn?: string | undefined;
+    readonly leaseEpochColumn?: string | undefined;
+    readonly revColumn?: string | undefined;
+    readonly deliveredAtColumn?: string | undefined;
+    readonly updatedAtColumn?: string | undefined;
+    readonly lastErrorColumn?: string | undefined;
+  },
 ): void {
-  for (const [role, col] of mutatedCols) {
-    if (col !== undefined && col === revCol) {
+  const seen = new Map<string, string>();
+  const roleEntries: ReadonlyArray<readonly [string, string | undefined]> = [
+    ["statusColumn", roles.statusColumn],
+    ["availableAtColumn", roles.availableAtColumn],
+    ["attemptsColumn", roles.attemptsColumn],
+    ["leaseEpochColumn", roles.leaseEpochColumn],
+    ["revColumn", roles.revColumn],
+    ["deliveredAtColumn", roles.deliveredAtColumn],
+    ["updatedAtColumn", roles.updatedAtColumn],
+    ["lastErrorColumn", roles.lastErrorColumn],
+  ];
+  for (const [role, col] of roleEntries) {
+    if (col === undefined) continue;
+    const prevRole = seen.get(col);
+    if (prevRole !== undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_QUEUE_SPEC",
-        `Coalescing queue "${tableLabel}" revColumn "${revCol}" cannot collide with mutated ${role} column "${col}"`,
+        `Queue "${tableLabel}" column "${col}" cannot be assigned to both ${prevRole} and ${role}`,
       );
     }
+    seen.set(col, role);
   }
+  const dot = tableLabel.indexOf(".");
+  const schema = dot === -1 ? "public" : tableLabel.slice(0, dot);
+  const name = dot === -1 ? tableLabel : tableLabel.slice(dot + 1);
+  if (roles.attemptsColumn !== undefined) {
+    assertNonNullIntegerQueueColumn(
+      columns,
+      roles.attemptsColumn,
+      "attemptsColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+    );
+  }
+  if (roles.leaseEpochColumn !== undefined) {
+    assertNonNullIntegerQueueColumn(
+      columns,
+      roles.leaseEpochColumn,
+      "leaseEpochColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+    );
+  }
+  if (roles.revColumn !== undefined) {
+    assertNonNullIntegerQueueColumn(
+      columns,
+      roles.revColumn,
+      "revColumn",
+      schema,
+      name,
+      "PGCANON_NOT_COALESCING_QUEUE",
+    );
+  }
+}
+
+function addAttemptsParam(
+  params: ParamCollector,
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  attemptsCol: string,
+  value: number,
+): string {
+  const pgType = columns[attemptsCol]?.codec.pgType.toLowerCase();
+  if (pgType === "bigint" || pgType === "int8") {
+    return params.add(String(value), "bigint", false);
+  }
+  if (pgType === "smallint" || pgType === "int2") {
+    return params.add(value, "smallint", false);
+  }
+  return params.add(value, "integer", false);
 }
 
 function unwrapQueueColumnField(
@@ -365,16 +437,15 @@ export function defineQueue<
     );
   }
 
-  if (revCol !== undefined) {
-    assertRevColumnDisjoint(`${schema}.${name}`, revCol, [
-      ["statusColumn", "status"],
-      ["availableAtColumn", "available_at"],
-      ["attemptsColumn", Object.hasOwn(columns, "attempts") ? "attempts" : undefined],
-      ["leaseEpochColumn", leaseEpochColumn],
-      ["updatedAtColumn", Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined],
-      ["deliveredAtColumn", Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined],
-    ]);
-  }
+  validateResolvedQueueRoles(`${schema}.${name}`, columns, {
+    statusColumn: Object.hasOwn(columns, "status") ? "status" : undefined,
+    availableAtColumn: Object.hasOwn(columns, "available_at") ? "available_at" : undefined,
+    attemptsColumn: Object.hasOwn(columns, "attempts") ? "attempts" : undefined,
+    leaseEpochColumn,
+    revColumn: revCol,
+    updatedAtColumn: Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined,
+    deliveredAtColumn: Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined,
+  });
 
   return Object.freeze({
     kind: "pgcanon.queue",
@@ -731,20 +802,20 @@ export async function claimQueueBatch(
       : tbl.columns["delivered_at"] !== undefined
         ? "delivered_at"
         : undefined;
-  if (
+  const coalescingRevCol =
     tbl.lifecycle.kind === "queue" &&
     tbl.lifecycle.mode === "coalescing" &&
-    "revColumn" in tbl.lifecycle &&
-    tbl.lifecycle.revColumn !== undefined
-  ) {
-    assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, tbl.lifecycle.revColumn, [
-      ["statusColumn", statusCol],
-      ["availableAtColumn", availCol],
-      ["attemptsColumn", attemptsCol],
-      ["leaseEpochColumn", leaseEpochCol],
-      ["deliveredAtColumn", deliveredAtCol],
-    ]);
-  }
+    "revColumn" in tbl.lifecycle
+      ? tbl.lifecycle.revColumn
+      : undefined;
+  validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    statusColumn: statusCol,
+    availableAtColumn: availCol,
+    attemptsColumn: attemptsCol,
+    leaseEpochColumn: leaseEpochCol,
+    revColumn: coalescingRevCol,
+    deliveredAtColumn: deliveredAtCol,
+  });
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
@@ -804,7 +875,7 @@ export async function claimQueueBatch(
   );
   const pMaxAttempts =
     options.maxAttempts !== undefined && attemptsCol !== undefined
-      ? params.add(options.maxAttempts, "integer", false)
+      ? addAttemptsParam(params, tbl.columns, attemptsCol, options.maxAttempts)
       : undefined;
   const pLease = params.add(options.leaseSeconds, "double precision", false);
   const pLimit = params.add(options.limit, "integer", false);
@@ -1035,13 +1106,14 @@ export async function completeCoalescingItem(
     }
   }
 
-  assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, revCol, [
-    ["statusColumn", statusCol],
-    ["availableAtColumn", availCol],
-    ["attemptsColumn", attemptsCol],
-    ["leaseEpochColumn", leaseEpochCol],
-    ["updatedAtColumn", updatedAtCol],
-  ]);
+  validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    statusColumn: statusCol,
+    availableAtColumn: availCol,
+    attemptsColumn: attemptsCol,
+    leaseEpochColumn: leaseEpochCol,
+    revColumn: revCol,
+    updatedAtColumn: updatedAtCol,
+  });
 
   const doneStatus = options.doneStatus ?? "done";
   const pendingStatus = options.pendingStatus ?? "pending";
@@ -1083,8 +1155,14 @@ export async function completeCoalescingItem(
       `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
     );
   }
-  if (options.expectedAttempts !== undefined && qAttemptsCol !== undefined) {
-    whereParts.push(`${qAttemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  if (
+    options.expectedAttempts !== undefined &&
+    qAttemptsCol !== undefined &&
+    attemptsCol !== undefined
+  ) {
+    whereParts.push(
+      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, options.expectedAttempts)}`,
+    );
   }
 
   // Reset `attempts` to 0 on BOTH clean completion and revision-mismatch requeue:
@@ -1306,21 +1384,26 @@ export async function completeQueueItem(
         : tbl.columns["lease_epoch"] !== undefined
           ? "lease_epoch"
           : undefined;
-  if (
+  const coalescingRevCol =
     tbl.lifecycle.kind === "queue" &&
     tbl.lifecycle.mode === "coalescing" &&
-    "revColumn" in tbl.lifecycle &&
-    tbl.lifecycle.revColumn !== undefined
-  ) {
-    assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, tbl.lifecycle.revColumn, [
-      ["statusColumn", statusCol],
-      ["availableAtColumn", availCol],
-      ["attemptsColumn", attemptsCol],
-      ["leaseEpochColumn", leaseEpochCol],
-      ["deliveredAtColumn", deliveredAtCol],
-      ["updatedAtColumn", updatedAtCol],
-    ]);
-  }
+    "revColumn" in tbl.lifecycle
+      ? tbl.lifecycle.revColumn
+      : undefined;
+  const lastErrorCol =
+    options.lastErrorColumn !== undefined
+      ? assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol")
+      : undefined;
+  validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    statusColumn: statusCol,
+    availableAtColumn: availCol,
+    attemptsColumn: attemptsCol,
+    leaseEpochColumn: leaseEpochCol,
+    revColumn: coalescingRevCol,
+    deliveredAtColumn: deliveredAtCol,
+    updatedAtColumn: updatedAtCol,
+    lastErrorColumn: lastErrorCol,
+  });
   let expectedLeaseEpochBigInt: bigint | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
     if (typeof options.expectedLeaseEpoch === "bigint") {
@@ -1451,8 +1534,14 @@ export async function completeQueueItem(
       `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochBigInt.toString(), "bigint", false)}`,
     );
   }
-  if (options.expectedAttempts !== undefined && qAttemptsCol !== undefined) {
-    whereParts.push(`${qAttemptsCol} = ${params.add(options.expectedAttempts, "integer", false)}`);
+  if (
+    options.expectedAttempts !== undefined &&
+    qAttemptsCol !== undefined &&
+    attemptsCol !== undefined
+  ) {
+    whereParts.push(
+      `${qAttemptsCol} = ${addAttemptsParam(params, tbl.columns, attemptsCol, options.expectedAttempts)}`,
+    );
   }
 
   const returningParts = [

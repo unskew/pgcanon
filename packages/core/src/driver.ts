@@ -214,6 +214,16 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
           "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
         );
       }
+      if (
+        typeof sqlOrConfig === "object" &&
+        sqlOrConfig !== null &&
+        (sqlOrConfig as { readonly binary?: unknown }).binary === true
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNSUPPORTED_DRIVER_OPTION",
+          "binary: true query mode is not supported on asPgClient(); pgcanon requires PostgreSQL text-mode results.",
+        );
+      }
       return notify(runQuery(sqlOrConfig, params));
     },
     release(): void {
@@ -270,7 +280,7 @@ export interface PgDriver {
   close(): Promise<void>;
 }
 
-export type PgDriverConfig = Omit<pg.PoolConfig, "types"> & {
+export type PgDriverConfig = Omit<pg.PoolConfig, "types" | "binary"> & {
   /** CamelCase alias for `application_name`. */
   readonly applicationName?: string | undefined;
 };
@@ -322,12 +332,60 @@ function buildRawTextQueryConfig(
   };
 }
 
+function assertNoBinaryMode(source: unknown, context: string): void {
+  if (
+    typeof source === "object" &&
+    source !== null &&
+    (source as { readonly binary?: unknown }).binary === true
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNSUPPORTED_DRIVER_OPTION",
+      `Unsupported binary: true PostgreSQL mode in ${context}; pgcanon managed queries require PostgreSQL text-mode results.`,
+    );
+  }
+}
+
+function assertNoUndefinedInArray(
+  arr: readonly unknown[],
+  path: string,
+  sql: string,
+  seen: WeakSet<object>,
+): void {
+  if (seen.has(arr)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_CYCLIC_PARAM",
+      `Cyclic array bind parameter at ${path} in SQL: ${sql.slice(0, 160)}`,
+    );
+  }
+  seen.add(arr);
+  try {
+    for (let idx = 0; idx < arr.length; idx += 1) {
+      if (!Object.hasOwn(arr, idx) || arr[idx] === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNDEFINED_PARAM",
+          `Bind parameter ${path}[${idx}] is undefined or sparse in SQL: ${sql.slice(0, 160)}`,
+          {
+            remediation:
+              "Replace undefined/sparse array elements with explicit SQL null or omit them before binding.",
+          },
+        );
+      }
+      if (Array.isArray(arr[idx])) {
+        assertNoUndefinedInArray(arr[idx] as readonly unknown[], `${path}[${idx}]`, sql, seen);
+      }
+    }
+  } finally {
+    seen.delete(arr);
+  }
+}
+
 function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: string): void {
   if (params === undefined) {
     return;
   }
+  const seen = new WeakSet<object>();
   for (let i = 0; i < params.length; i += 1) {
-    if (params[i] === undefined) {
+    if (!Object.hasOwn(params, i) || params[i] === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_UNDEFINED_PARAM",
         `Bind parameter $${i + 1} is undefined in SQL: ${sql.slice(0, 160)}`,
@@ -336,6 +394,9 @@ function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: st
             "Omit optional properties before compilation or pass SQL null explicitly; never bind JS undefined.",
         },
       );
+    }
+    if (Array.isArray(params[i])) {
+      assertNoUndefinedInArray(params[i] as readonly unknown[], `$${i + 1}`, sql, seen);
     }
   }
 }
@@ -395,9 +456,16 @@ function normalizePgRawQueryResult<TRow>(
 }
 
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
+  assertNoBinaryMode((pool as { readonly options?: unknown }).options, "pg.Pool");
   return {
     async connect(): Promise<PgLeasedConnection> {
       const client = await pool.connect();
+      try {
+        assertNoBinaryMode(client, "pg.PoolClient");
+      } catch (err) {
+        client.release();
+        throw err;
+      }
       // Capture asynchronous backend-termination errors (e.g. PG 18 25P03/25P04 FATAL
       // timeouts arriving while idle between queries) so the next query surfaces the
       // true SQLSTATE rather than node-postgres's generic "not queryable" wrapper.
@@ -633,10 +701,12 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
  * role). Defaults `closePool` to `false` and never mutates `pool` listeners.
  */
 export function fromPgPool(pool: pg.Pool, options?: FromPgPoolOptions): PgDriver {
+  assertNoBinaryMode((pool as { readonly options?: unknown }).options, "fromPgPool");
   return wrapPgPool(pool, options?.closePool === true);
 }
 
 export function createPgDriver(config: PgDriverConfig): PgDriver {
+  assertNoBinaryMode(config, "createPgDriver");
   const { applicationName, ...rest } = config;
   const poolConfig: pg.PoolConfig = { ...rest };
   if (

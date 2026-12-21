@@ -36,6 +36,12 @@ export function isValidGregorianDate(year: number, month: number, day: number): 
 }
 
 export function assertCanonicalPgInstant(value: string, label = "PgInstant"): PgInstant {
+  if (typeof value !== "string") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_INSTANT",
+      `Expected canonical ${label} string (YYYY-MM-DDTHH:MM:SS.ffffffZ), got ${typeof value}`,
+    );
+  }
   const m = CANONICAL_INSTANT_RE.exec(value);
   if (m === null) {
     throw new PgCanonInvariantError(
@@ -67,7 +73,7 @@ export function assertCanonicalPgInstant(value: string, label = "PgInstant"): Pg
 }
 
 export function parsePgBigInt(raw: string, label = "bigint"): bigint {
-  if (!PG_BIGINT_RE.test(raw)) {
+  if (typeof raw !== "string" || !PG_BIGINT_RE.test(raw)) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_BIGINT",
       `Expected base-10 integer string for ${label}, got ${JSON.stringify(raw)}`,
