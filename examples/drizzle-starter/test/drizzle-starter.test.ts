@@ -25,6 +25,7 @@ import {
   createPgDriver,
   fromPgPool,
   type PgDriver,
+  type ScopedTxQueryContext,
   withScope,
 } from "@pgcanon/tx";
 import {
@@ -35,7 +36,7 @@ import {
   verifyAgainstReference,
   verifyRuntimeContract,
 } from "@pgcanon/verify";
-import { sql as drizzleSql } from "drizzle-orm";
+import { sql as drizzleSql, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import {
   bigint as pgBigint,
@@ -54,6 +55,8 @@ import {
   getWalletSummary,
   processOutboxBatch,
   transferBetweenWallets,
+  walletEvents,
+  wallets,
   webhookOutboxQueue,
 } from "../src/index.js";
 
@@ -771,6 +774,50 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
       [crashItemId],
     );
     expect(recoveredRow.rows[0]?.status).toBe("failed");
+  });
+
+  it("composes Drizzle service functions on one tx, isolating an optional step with tx.savepoint", async () => {
+    harness = await openHarness("compose");
+    const { web, migrator } = harness;
+
+    const recordEvent = async (tx: ScopedTxQueryContext, walletId: string, delta: bigint) => {
+      await drizzle(tx.pgClient)
+        .insert(walletEvents)
+        .values({ tenantId: TENANT_A, walletId, deltaMinor: delta, reason: "compose" });
+    };
+    const debit = async (tx: ScopedTxQueryContext, walletId: string, amount: bigint) => {
+      await recordEvent(tx, walletId, -amount);
+      await drizzle(tx.pgClient)
+        .update(wallets)
+        .set({ balanceMinor: drizzleSql`${wallets.balanceMinor} - ${amount.toString()}::bigint` })
+        .where(eq(wallets.id, walletId));
+    };
+
+    const res = await withScope(
+      web,
+      asTenant(TENANT_A, USER_OWNER_A),
+      { operation: "compose.debit" },
+      async (tx) => {
+        await debit(tx, WALLET_A2, 100n);
+        // Overdraws: `wallets_balance_nonnegative` fails after the event row was inserted.
+        return await tx
+          .savepoint(() => debit(tx, WALLET_A2, 10_000n))
+          .then(
+            () => "debited",
+            () => "skipped",
+          );
+      },
+    );
+    expect(res.status === "applied" && res.value).toBe("skipped");
+
+    const state = await migrator.query<{ readonly balance: string; readonly deltas: string }>(
+      `SELECT w.balance_minor::text AS balance,
+              (SELECT pg_catalog.string_agg(e.delta_minor::text, ',')
+                 FROM public.wallet_events e WHERE e.wallet_id = w.id) AS deltas
+         FROM public.wallets w WHERE w.id = $1::uuid`,
+      [WALLET_A2],
+    );
+    expect(state.rows[0]).toEqual({ balance: "400", deltas: "-100" });
   });
 
   it("parses Drizzle boolean, serial, integer, bigint, jsonb, timestamptz, and db.execute natively on both borrowed and owned pools", async () => {

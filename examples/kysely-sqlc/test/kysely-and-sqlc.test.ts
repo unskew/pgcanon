@@ -390,6 +390,24 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
             isPgCanonInvariantError(nestedErr) && nestedErr.code === "PGCANON_TX_CONTROL_FORBIDDEN",
           ).toBe(true);
 
+          // tx.savepoint isolates a failing Kysely step instead: its rows are undone.
+          const failing = {
+            tenant_id: TENANT_A,
+            id: ITEM_1,
+            title: "Undone",
+            is_active: true,
+            qty: 1,
+            memo: null,
+            meta: {},
+          };
+          const savepointErr = await tx
+            .savepoint(async () => {
+              await db.insertInto("items").values(failing).execute();
+              await db.insertInto("items").values(failing).execute();
+            })
+            .catch((err: { readonly code?: string }) => err.code);
+          expect(savepointErr).toBe("23505");
+
           const inserted = await db
             .insertInto("items")
             .values({

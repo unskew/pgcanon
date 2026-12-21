@@ -28,7 +28,7 @@ Keep compilation and diffing strictly separated from I/O, and keep execution/ver
   - Do **not** add new heuristic PL/pgSQL body checks; compare canonicalized `pg_get_functiondef` SHA-256 digests (`prosrc` fallback) against a freshly migrated PG 18 reference database via `diffCatalogSnapshots` / `verifyAgainstReference`.
 - **Thin I/O shell (`driver`, `scopes`, `exec-*`, `catalog-introspect`, `verify-schema`, `emit-guards`, `testing`):**
   - All database I/O goes through a thin `PgDriver` port (shipping `createPgDriver` and `fromPgPool` adapters with per-query raw-text `types` overrides on pgcanon-managed queries — **forbidding** global `pg.types.setTypeParser` and keeping `tx.pgClient` / `queryRaw` on standard `pg` parsing — and ready for pipelining drivers).
-  - No ambient or global database singletons; drivers and scope descriptors are always passed explicitly.
+  - No ambient or global database singletons; drivers and scope descriptors are always passed explicitly. (`tx-nesting.ts` uses `AsyncLocalStorage` only to reject nested transactions, never to look up a connection.)
 - **Quarantined TypeScript type gymnastics (`types/*.ts`):**
   - Keep conditional/mapped type machinery in small, documented helper files covered by `expectTypeOf` tests and a concrete `tsc --extendedDiagnostics` instantiation budget (`<= 250k` instantiations / `<= 2.5s` check time on a synthetic 200-table graph).
   - Runtime compiler functions should read like textbook TypeScript.

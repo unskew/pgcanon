@@ -87,6 +87,7 @@ import {
   wrapTrackedConnection,
 } from "./tx-attempt.js";
 import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
+import { assertNoEnclosingScope, createTxNesting } from "./tx-nesting.js";
 
 const REJECT_SIGNAL = Symbol("pgcanon/with-scope-reject");
 
@@ -191,6 +192,14 @@ export interface WithScopeBaseOptions<
   readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
   /** Optional diagnostic callback invoked if pooled connection release throws after an outcome is established (sync throws and async rejections are safely observed). */
   readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+  /**
+   * Allows this operation to run inside another `withScope` callback as its own
+   * transaction (default: `false`, which fails with `PGCANON_NESTED_TRANSACTION`).
+   * It commits even if the outer operation rolls back, needs a spare pool connection,
+   * and must not touch rows the outer transaction has locked. To join the outer
+   * transaction instead, pass its `tx` to the inner function.
+   */
+  readonly independentTransaction?: boolean | undefined;
 }
 
 export interface WithScopeUnkeyedOptions<
@@ -292,6 +301,12 @@ export interface ScopedTxQueryContext<
   readonly acquireLocks: [TOverlay] extends [SemanticOverlay]
     ? BoundTxAcquireLocksFn<TOverlay>
     : UnboundTxAcquireLocksFn;
+  /**
+   * Runs `body` inside a `SAVEPOINT`: if it throws, only its writes are rolled back and the
+   * error is rethrown, so the caller can catch it and keep using `tx`. Savepoints nest, but
+   * must be awaited one at a time. `tx.reject(...)` inside `body` still rejects the whole operation.
+   */
+  savepoint<T>(body: () => Promise<T>): Promise<T>;
   /** The validated effective scope for this transaction (reflecting operation role intersection). */
   readonly scope: EffectiveScope<TScope>;
   /** Canonical DB `PgInstant` returned by scope entry. */
@@ -646,6 +661,7 @@ function createGuardedConnection(
   operation: string,
   onBodyQuery: (count?: number) => void,
   onTrace: ((event: TraceEvent) => void) | undefined,
+  assertQueryInOpenSavepoint: () => void,
 ): {
   readonly guarded: PgConnection;
   markFinished(): void;
@@ -666,6 +682,11 @@ function createGuardedConnection(
           `Operation "${operation}" invoked ${label} after its withScope callback already exited`,
         ),
       );
+    }
+    try {
+      assertQueryInOpenSavepoint();
+    } catch (conflict) {
+      return Promise.reject(conflict);
     }
     inFlight += 1;
     let inner: Promise<T>;
@@ -930,6 +951,11 @@ export async function withScope<
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
   const validScope = assertValidScope(scope);
   assertOperationLabel(options.operation);
+  assertNoEnclosingScope(
+    `withScope("${options.operation}")`,
+    options.independentTransaction,
+    "Pass the outer tx to the inner function and use it there (tx.savepoint(...) isolates a step that may fail).",
+  );
 
   if (options.allowedScopes !== undefined && !options.allowedScopes.includes(validScope.kind)) {
     throw new PgCanonInvariantError(
@@ -1249,7 +1275,14 @@ export async function withScope<
             fingerprint = lockedIdempotency.fingerprint;
           }
 
-          const guard = createGuardedConnection(trackedConn, operation, onBody, onTrace);
+          const nesting = createTxNesting(operation);
+          const guard = createGuardedConnection(
+            trackedConn,
+            operation,
+            onBody,
+            onTrace,
+            nesting.assertQueryInOpenSavepoint,
+          );
           let latchedReject:
             | { readonly guard: string; readonly detail?: string | undefined }
             | undefined;
@@ -1286,6 +1319,19 @@ export async function withScope<
               }
               return acquireLocks<TLocks>(tx as ScopedTxQueryContext, locks, effectiveOverlay);
             }) as ScopedTxQueryContext<TScope, TOverlay>["acquireLocks"],
+            savepoint<T>(savepointBody: () => Promise<T>): Promise<T> {
+              return nesting.savepoint(
+                (sql) => guard.guarded.query(sql),
+                (bodyError) => {
+                  // A reject signal already rejects the whole operation via `latchedReject`.
+                  if (!hasLatchedFatalError && !isRejectSignal(bodyError)) {
+                    hasLatchedFatalError = true;
+                    latchedFatalError = bodyError;
+                  }
+                },
+                savepointBody,
+              );
+            },
             scope: effectiveScope as EffectiveScope<TScope>,
             nowUtc: entry.nowUtc,
             runtime: entry.runtimeContext as ScopeRuntimeContextFor<TScope>,
@@ -1366,7 +1412,7 @@ export async function withScope<
           let value: TValue;
           let rejectedSignal: WithScopeRejectSignal | undefined;
           try {
-            value = await body(tx);
+            value = await nesting.runBody(() => body(tx));
             await checkDrainedAndBreach();
           } catch (bodyError) {
             await checkDrainedAndBreach(bodyError);

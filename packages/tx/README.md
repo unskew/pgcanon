@@ -18,7 +18,7 @@ pnpm add -D @types/pg
 
 > **Important semantics:**
 > - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`), so keep non-idempotent external side effects outside the callback.
-> - Do **not** call manual `BEGIN`/`COMMIT`/`ROLLBACK` or Drizzle's `db.transaction()` inside `withScope` (savepoints are allowed; top-level transaction control is rejected with `PGCANON_TX_CONTROL_FORBIDDEN`).
+> - Do **not** call manual `BEGIN`/`COMMIT`/`ROLLBACK`, an ORM's `db.transaction()`, or another `withScope` inside a `withScope` callback. They are rejected with `PGCANON_TX_CONTROL_FORBIDDEN` or `PGCANON_NESTED_TRANSACTION`. Pass `tx` to your service functions instead, and use `tx.savepoint(...)` for a step that may fail ([Composing Service Functions](#composing-service-functions)).
 > - **Trust boundary:** Scope proof helpers defend against GUC tampering (`set_config`) and forged TypeScript scope objects, and `enter_tenant_user` verifies DB membership (`tenant_members`) plus single-entry `PGC01` re-entry protection. Your application tier remains responsible for authenticating the caller before constructing `asUser(userId)` / `asTenant(tenantId, userId)`.
 
 ## Quickstart
@@ -131,6 +131,56 @@ for (const { row, claim } of items) {
   }
 }
 ```
+
+## Composing Service Functions
+
+Open the transaction once, at the edge (request handler, job, or command), and pass `tx` down. Service functions take a `ScopedTxQueryContext` instead of opening their own transaction:
+
+```ts
+import type { ScopedTxQueryContext } from "@pgcanon/tx";
+import { drizzle } from "drizzle-orm/node-postgres";
+
+async function createInvoice(tx: ScopedTxQueryContext, invoice: NewInvoice) {
+  await drizzle(tx.pgClient).insert(invoices).values(invoice);
+}
+
+async function applyPromoCredit(tx: ScopedTxQueryContext, invoiceId: string) {
+  // May fail on a constraint.
+}
+
+await txRunner.withScope(
+  asTenant(tenantId, userId),
+  { operation: "billing.checkout" },
+  async (tx) => {
+    await createInvoice(tx, invoice);
+    // If this throws, only its own writes are undone. The invoice is still committed.
+    await tx.savepoint(() => applyPromoCredit(tx, invoice.id)).catch(logSkippedCredit);
+  },
+);
+```
+
+**Migrating code that calls `db.transaction()`:** replace the `db` parameter with `tx`. Delete the inner `db.transaction()` if the step should succeed or fail with the whole operation, or replace it with `tx.savepoint(...)` if the caller catches its errors.
+
+**`tx.savepoint(body)`** returns what `body` returns and rethrows what it throws:
+
+- Savepoints nest, but `await` each one before using `tx` again. Using `tx` from outside an open savepoint, for example in a `Promise.all`, is rejected with `PGCANON_CONCURRENT_SAVEPOINT`.
+- `tx.reject(...)` inside a savepoint still rejects the whole operation.
+- An uncaught `40001`, `40P01`, or `55P03` still retries the whole operation from `BEGIN`.
+- Each savepoint adds two round trips (`SAVEPOINT` and `RELEASE`), or three when it rolls back.
+
+**Nested transactions are rejected.** Calling `withScope`, `claimQueueBatch`, or `completeQueueItem(driver, ...)` inside a `withScope` callback throws `PGCANON_NESTED_TRANSACTION`. It would open a second transaction that commits even if the outer one rolls back, blocks on rows the outer one has locked, and can hang when the pool has no spare connection.
+
+When work really must commit on its own, such as an audit record that survives a rollback, opt in on the inner call:
+
+```ts
+await txRunner.withScope(
+  scope,
+  { operation: "audit.attempt", independentTransaction: true },
+  recordAttempt,
+);
+```
+
+It needs a spare pool connection, so size the pool for it and set `connectionTimeoutMillis`. It must not touch rows the outer transaction has locked.
 
 ## Scope → PostgreSQL Entrypoint Matrix (`0.1.0`)
 

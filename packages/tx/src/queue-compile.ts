@@ -52,6 +52,11 @@ export interface QueueEnvelopeOptions {
   readonly applicationName?: string | boolean | undefined;
   readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
   readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+  /**
+   * Allows this standalone queue transaction inside a `withScope` callback (default: `false`,
+   * which fails with `PGCANON_NESTED_TRANSACTION`). It commits even if the outer operation rolls back.
+   */
+  readonly independentTransaction?: boolean | undefined;
 }
 
 export interface ClaimQueueBatchOptions<

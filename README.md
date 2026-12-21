@@ -136,7 +136,7 @@ pnpm exec pgcanon diff \
 
 ### 3. `@pgcanon/tx` — `withScope` / `createTxRunner` Wrapping Drizzle, Kysely, `sqlc`, or Raw `pg`
 
-`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`, folded into 3 envelope round trips even with `lockTimeoutMs` and `applicationName`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and top-level `status: "commit_unknown"` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call ORM `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
+`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`, folded into 3 envelope round trips even with `lockTimeoutMs` and `applicationName`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and top-level `status: "commit_unknown"` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK`, and catches leaked/unawaited queries:
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -179,6 +179,8 @@ if (result.status === "commit_unknown") {
   throw result.error;
 }
 ```
+
+**Composing services:** open `withScope` once and pass `tx` to your service functions. Calling an ORM's `db.transaction()` or another `withScope` inside the callback is rejected, because a second transaction would commit even if the first rolled back. Use `tx.savepoint(() => step(tx))` for a step that may fail on its own. See [Composing Service Functions](packages/tx/README.md#composing-service-functions).
 
 ## Documentation & Examples
 

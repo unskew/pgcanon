@@ -178,6 +178,7 @@ Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` incremen
    Use `--mode compatible` during expand-phase rollouts; expect exit code `0` in `exact` mode once converged.
 5. **Wrap scoped transactions with `withScope` / `createTxRunner` (`@pgcanon/tx`):**
    Pass `tx.pgClient` (typed natively as `pg.PoolClient` via `asPgClient` — zero casts) straight into `drizzle(tx.pgClient, { schema })`, Kysely, `sqlc-gen-ts`, or raw `pg` using least-privilege `app_web` and `app_worker` pools.
+   Existing service functions that call `db.transaction()` need to take `tx` instead; see [Composing Service Functions](../packages/tx/README.md#composing-service-functions).
 6. **Add `@pgcanon/pgtest` for concurrency tests:** Clone real PG 18 templates with `STRATEGY FILE_COPY` and verify lock ordering/blocking with `pg_blocking_pids()` and `pg_locks` (using `max >= 3` or a dedicated observer connection).
 
 ---

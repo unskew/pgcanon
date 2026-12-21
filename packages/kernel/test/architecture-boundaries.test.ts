@@ -225,7 +225,11 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
       for (const spec of specs) {
         if (spec.startsWith(".")) continue;
         expect(
-          spec === "@pgcanon/core" || spec === "@pgcanon/core/internal" || spec === "node:crypto",
+          spec === "@pgcanon/core" ||
+            spec === "@pgcanon/core/internal" ||
+            spec === "node:crypto" ||
+            // Nested-transaction detection only (tx-nesting.ts); never an ambient connection.
+            spec === "node:async_hooks",
           `packages/tx/src/${relative(txSrcDir, file)} has disallowed runtime import "${spec}"`,
         ).toBe(true);
       }

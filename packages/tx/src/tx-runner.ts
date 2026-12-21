@@ -173,6 +173,7 @@ const WITH_SCOPE_OPTION_KEY_MAP: Record<keyof WithScopeOptions<unknown, string, 
   overlay: true,
   onTrace: true,
   onReleaseError: true,
+  independentTransaction: true,
 };
 const WITH_SCOPE_OPTION_KEYS = Object.keys(WITH_SCOPE_OPTION_KEY_MAP);
 const WITH_SCOPE_BOUND_METHODS = new Set(["idempotency", "onTrace", "onReleaseError"]);
@@ -190,6 +191,7 @@ const CLAIM_QUEUE_KEY_MAP: Record<keyof ClaimQueueBatchOptions, true> = {
   applicationName: true,
   onTrace: true,
   onReleaseError: true,
+  independentTransaction: true,
 };
 const CLAIM_QUEUE_KEYS = Object.keys(CLAIM_QUEUE_KEY_MAP);
 
@@ -223,6 +225,7 @@ const COMPLETE_QUEUE_KEY_MAP: Record<AllCompleteQueueKeys, true> = {
   applicationName: true,
   onTrace: true,
   onReleaseError: true,
+  independentTransaction: true,
 };
 const COMPLETE_QUEUE_KEYS = Object.keys(COMPLETE_QUEUE_KEY_MAP);
 const QUEUE_BOUND_METHODS = new Set(["onTrace", "onReleaseError"]);

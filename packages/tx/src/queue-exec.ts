@@ -69,6 +69,7 @@ import {
   wrapTrackedConnection,
 } from "./tx-attempt.js";
 import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
+import { assertNoEnclosingScope } from "./tx-nesting.js";
 
 function isScopedTxQueryContext(
   target: PgDriver | ScopedTxQueryContext,
@@ -114,6 +115,7 @@ const FORBIDDEN_INTX_OPTIONS = [
   "applicationName",
   "onTrace",
   "onReleaseError",
+  "independentTransaction",
 ] as const;
 
 function assertNoEnvelopeOptionsInTx(options: object, op: string): void {
@@ -142,6 +144,11 @@ async function runQueueStatement<TRow, TOut>(
   envOptions: QueueEnvelopeOptions,
 ): Promise<{ readonly res: TOut; readonly metrics: RoundTripMetrics }> {
   const op = compiled.op;
+  assertNoEnclosingScope(
+    `Queue operation "${op}"`,
+    envOptions.independentTransaction,
+    "Complete the item atomically with completeQueueItem(tx, queue, ...), or claim before opening withScope.",
+  );
   const maxRetries = envOptions.maxRetries ?? 2;
   const lockTimeoutMs = envOptions.lockTimeoutMs;
   validateRetryAndLockTimeout(`Queue operation "${op}"`, maxRetries, lockTimeoutMs);
@@ -368,6 +375,7 @@ export async function claimQueueBatch<
     applicationName: options.applicationName,
     onTrace,
     onReleaseError,
+    independentTransaction: options.independentTransaction,
   });
   return { items: res, metrics } as unknown as {
     readonly items: readonly ClaimedQueueItem<
@@ -541,6 +549,7 @@ export async function completeQueueItem<
       applicationName: driverOpts.applicationName,
       onTrace,
       onReleaseError,
+      independentTransaction: driverOpts.independentTransaction,
     },
   );
   return { ...res, metrics } as unknown as CompleteQueueResult | CompleteCoalescingResult;

@@ -600,6 +600,9 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       acquireLocks() {
         throw new Error("unreachable");
       },
+      savepoint() {
+        throw new Error("unreachable");
+      },
       reject() {
         throw new Error("unreachable");
       },
