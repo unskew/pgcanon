@@ -100,55 +100,92 @@ export type AcquiredLockResult =
       readonly rows: readonly Readonly<Record<string, unknown>>[];
     };
 
-/** Infers the precise decoded lock result element for a single `OverlayLockRequest`. */
-export type AcquiredLockResultFor<TLock> = TLock extends OverlayAdvisoryLockRequest
-  ? { readonly kind: "advisory"; readonly key: string }
-  : TLock extends { readonly kind: "rows"; readonly returning: infer TRet extends OutputShapeSpec }
+type DefaultRowLockResult<TLock> = TLock extends {
+  readonly kind: "rows";
+  readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
+  readonly keyCodecs: infer TKeys extends Readonly<Record<string, AnyPgCodec>>;
+}
+  ? string extends keyof TKeyObj
     ? {
         readonly kind: "rows";
         readonly table: string;
-        readonly rows: readonly OutputValueOf<TRet>[];
+        readonly rows: readonly (Partial<OutputValueOf<TKeys>> &
+          Readonly<Record<string, unknown>>)[];
       }
-    : TLock extends {
-          readonly kind: "rows";
-          readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
-          readonly keyCodecs: infer TKeys extends Readonly<Record<string, AnyPgCodec>>;
-        }
-      ? string extends keyof TKeyObj
-        ? {
-            readonly kind: "rows";
-            readonly table: string;
-            readonly rows: readonly (Partial<OutputValueOf<TKeys>> &
-              Readonly<Record<string, unknown>>)[];
-          }
-        : {
-            readonly kind: "rows";
-            readonly table: string;
-            readonly rows: readonly (Pick<
-              OutputValueOf<TKeys>,
-              keyof TKeyObj & keyof TKeys & string
-            > &
-              Readonly<Record<string, unknown>>)[];
-          }
-      : AcquiredLockResult;
+    : {
+        readonly kind: "rows";
+        readonly table: string;
+        readonly rows: readonly (Pick<OutputValueOf<TKeys>, keyof TKeyObj & keyof TKeys & string> &
+          Readonly<Record<string, unknown>>)[];
+      }
+  : AcquiredLockResult;
+
+type RowLockResultForReturning<TRet, TLock> = TRet extends OutputShapeSpec
+  ? {
+      readonly kind: "rows";
+      readonly table: string;
+      readonly rows: readonly OutputValueOf<TRet>[];
+    }
+  : DefaultRowLockResult<TLock>;
+
+/**
+ * Infers the precise decoded lock result element for a single `OverlayLockRequest`,
+ * distributing cleanly over union-valued `returning` projections (e.g. `cond ? {...} : undefined`).
+ */
+export type AcquiredLockResultFor<TLock> = TLock extends OverlayAdvisoryLockRequest
+  ? { readonly kind: "advisory"; readonly key: string }
+  : TLock extends { readonly kind: "rows" }
+    ? "returning" extends keyof TLock
+      ? RowLockResultForReturning<TLock["returning"], TLock>
+      : DefaultRowLockResult<TLock>
+    : AcquiredLockResult;
 
 /** Tuple-preserving decoded results array returned by `acquireLocks`. */
 export type AcquiredLockResults<TLocks extends readonly OverlayLockRequest[]> = {
   readonly [K in keyof TLocks]: AcquiredLockResultFor<TLocks[K]>;
 };
 
-const ALLOWED_LOCK_STRENGTHS = new Set<string>([
-  "FOR NO KEY UPDATE",
-  "FOR UPDATE",
-  "FOR SHARE",
-  "FOR KEY SHARE",
-  "FOR NO KEY UPDATE SKIP LOCKED",
-  "FOR UPDATE SKIP LOCKED",
-  "FOR NO KEY UPDATE NOWAIT",
-  "FOR UPDATE NOWAIT",
-  "FOR SHARE NOWAIT",
-  "FOR KEY SHARE NOWAIT",
-]);
+interface ParsedLockStrength {
+  readonly clause: "FOR NO KEY UPDATE" | "FOR UPDATE" | "FOR SHARE" | "FOR KEY SHARE";
+  readonly waitPolicy?: "NOWAIT" | "SKIP LOCKED" | undefined;
+}
+
+const PARSED_LOCK_STRENGTHS: Readonly<Record<string, ParsedLockStrength>> = {
+  "FOR NO KEY UPDATE": { clause: "FOR NO KEY UPDATE" },
+  "FOR UPDATE": { clause: "FOR UPDATE" },
+  "FOR SHARE": { clause: "FOR SHARE" },
+  "FOR KEY SHARE": { clause: "FOR KEY SHARE" },
+  "FOR NO KEY UPDATE SKIP LOCKED": { clause: "FOR NO KEY UPDATE", waitPolicy: "SKIP LOCKED" },
+  "FOR UPDATE SKIP LOCKED": { clause: "FOR UPDATE", waitPolicy: "SKIP LOCKED" },
+  "FOR NO KEY UPDATE NOWAIT": { clause: "FOR NO KEY UPDATE", waitPolicy: "NOWAIT" },
+  "FOR UPDATE NOWAIT": { clause: "FOR UPDATE", waitPolicy: "NOWAIT" },
+  "FOR SHARE NOWAIT": { clause: "FOR SHARE", waitPolicy: "NOWAIT" },
+  "FOR KEY SHARE NOWAIT": { clause: "FOR KEY SHARE", waitPolicy: "NOWAIT" },
+};
+
+/**
+ * Renders a PostgreSQL 18 locking clause placing any `OF <targetAlias>` strictly
+ * BEFORE `NOWAIT` / `SKIP LOCKED` (`FOR UPDATE OF t NOWAIT`, never `FOR UPDATE NOWAIT OF t`).
+ */
+function formatLockClause(strength: string, qualified: string, targetAlias?: string): string {
+  const parsed = Object.hasOwn(PARSED_LOCK_STRENGTHS, strength)
+    ? PARSED_LOCK_STRENGTHS[strength]
+    : undefined;
+  if (parsed === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_STRENGTH",
+      `Unsupported row lock strength ${JSON.stringify(strength)} on "${qualified}"`,
+    );
+  }
+  const parts: string[] = [parsed.clause];
+  if (targetAlias !== undefined) {
+    parts.push(`OF ${targetAlias}`);
+  }
+  if (parsed.waitPolicy !== undefined) {
+    parts.push(parsed.waitPolicy);
+  }
+  return parts.join(" ");
+}
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -413,12 +450,8 @@ export function compileOverlayLock(
 
   const { schema, table, qualified } = qualifyTable(lock.table, lock.schema, options?.overlay);
   const strength = lock.strength ?? "FOR NO KEY UPDATE";
-  if (!ALLOWED_LOCK_STRENGTHS.has(strength)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_LOCK_STRENGTH",
-      `Unsupported row lock strength ${JSON.stringify(strength)} on "${qualified}"`,
-    );
-  }
+  const singleLockClause = formatLockClause(strength, qualified);
+  const joinedLockClause = formatLockClause(strength, qualified, "t");
 
   if (lock.keys.length === 0) {
     if (lock.allowEmpty === true) {
@@ -657,7 +690,7 @@ export function compileOverlayLock(
       `FROM ${tableRef}`,
       `WHERE ${whereParts.join(" AND ")}`,
       `ORDER BY ${orderByClause}`,
-      `  ${strength}`,
+      `  ${singleLockClause}`,
     ];
   } else {
     const unnestArgs = keyCols.map((col, idx) => {
@@ -680,7 +713,7 @@ export function compileOverlayLock(
       `    FROM unnest(${unnestArgs.join(", ")}) AS _u(${aliasCols.join(", ")})`,
       `) AS _k ON ${onParts.join(" AND ")}`,
       `ORDER BY ${orderByClause}`,
-      `  ${strength} OF t`,
+      `  ${joinedLockClause}`,
     ];
   }
 
@@ -989,7 +1022,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       `FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,
       `INNER JOIN _req_groups _rg ON ${onParts.join(" AND ")}`,
       `ORDER BY ${orderByClause}`,
-      `  ${first.strength} OF t`,
+      `  ${formatLockClause(first.strength, qualified, "t")}`,
     ];
 
     groups[idx] = {
@@ -1024,57 +1057,59 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       group.mergedCompiled.sql,
       group.mergedCompiled.params,
     );
-    const returnEntries = Object.entries(group.mergedCompiled.returnCodecs);
-    const returnNullable = group.mergedCompiled.returnNullable ?? {};
     const reqIdxsAlias = group.reqIdxsAlias;
-
-    const decodedRows = res.rows.map((rawRow) => {
-      const decoded: Record<string, unknown> = {};
-      for (const [col, codec] of returnEntries) {
-        const rawVal = rawRow[col];
-        if (rawVal === undefined) {
-          throw new PgCanonInvariantError(
-            "PGCANON_MISSING_LOCK_COLUMN",
-            `Lock query on "${group.qualified}" did not return expected column "${col}"`,
-          );
-        }
-        if (rawVal === null) {
-          if (returnNullable[col] !== true) {
-            throw new PgCanonInvariantError(
-              "PGCANON_LOCK_NULL_COLUMN",
-              `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
-              {
-                remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
-              },
-            );
-          }
-          decoded[col] = null;
-        } else {
-          decoded[col] = codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
-        }
-      }
-      const memberIdxs =
-        reqIdxsAlias !== undefined
-          ? parsePgInt4Array(rawRow[reqIdxsAlias], group.qualified, reqIdxsAlias)
-          : undefined;
-      return { decoded, memberIdxs };
-    });
 
     if (group.members.length === 1) {
       const only = group.members[0];
       if (only !== undefined) {
+        const returnEntries = Object.entries(only.compiled.returnCodecs);
+        const returnNullable = only.compiled.returnNullable ?? {};
+        const decodedRows = res.rows.map((rawRow) => {
+          const decoded: Record<string, unknown> = {};
+          for (const [col, codec] of returnEntries) {
+            const rawVal = rawRow[col];
+            if (rawVal === undefined) {
+              throw new PgCanonInvariantError(
+                "PGCANON_MISSING_LOCK_COLUMN",
+                `Lock query on "${group.qualified}" did not return expected column "${col}"`,
+              );
+            }
+            if (rawVal === null) {
+              if (returnNullable[col] !== true) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_LOCK_NULL_COLUMN",
+                  `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
+                  {
+                    remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
+                  },
+                );
+              }
+              decoded[col] = null;
+            } else {
+              decoded[col] = codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
+            }
+          }
+          return decoded;
+        });
         results[only.item.originalIndex] = {
           kind: "rows",
           table: only.item.lock.table,
-          rows: decodedRows.map((r) => r.decoded),
+          rows: decodedRows,
         };
       }
       continue;
     }
 
+    // Merged execution preserves exact equivalence with independent execution:
+    // resolve row membership FIRST, enforce SQL nullability strictly against
+    // raw SQL `null` (so JSONB `"null"` -> JS `null` is NOT mistaken for SQL NULL),
+    // and decode only columns requested by owning members.
     const rowsByMember: Record<string, unknown>[][] = group.members.map(() => []);
-    for (const { decoded, memberIdxs } of decodedRows) {
-      if (memberIdxs === undefined) continue;
+    for (const rawRow of res.rows) {
+      if (reqIdxsAlias === undefined) continue;
+      const memberIdxs = parsePgInt4Array(rawRow[reqIdxsAlias], group.qualified, reqIdxsAlias);
+      const rowDecoded = new Map<string, unknown>();
+
       for (const memberIdx of memberIdxs) {
         const member = group.members[memberIdx];
         const bucket = rowsByMember[memberIdx];
@@ -1084,21 +1119,37 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
             `Merged lock query on "${group.qualified}" returned out-of-range member index ${memberIdx}`,
           );
         }
-        const memberReturnCols = Object.keys(member.compiled.returnCodecs);
+        const memberReturnEntries = Object.entries(member.compiled.returnCodecs);
         const memberNullable = member.compiled.returnNullable ?? {};
         const projected: Record<string, unknown> = {};
-        for (const col of memberReturnCols) {
-          const val = decoded[col];
-          if (val === null && memberNullable[col] !== true) {
+        for (const [col, codec] of memberReturnEntries) {
+          const rawVal = rawRow[col];
+          if (rawVal === undefined) {
             throw new PgCanonInvariantError(
-              "PGCANON_LOCK_NULL_COLUMN",
-              `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
-              {
-                remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
-              },
+              "PGCANON_MISSING_LOCK_COLUMN",
+              `Lock query on "${group.qualified}" did not return expected column "${col}"`,
             );
           }
-          projected[col] = val;
+          if (rawVal === null) {
+            if (memberNullable[col] !== true) {
+              throw new PgCanonInvariantError(
+                "PGCANON_LOCK_NULL_COLUMN",
+                `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
+                {
+                  remediation: `Wrap "${col}" in nullableField(...) inside acquireLocks returning if SQL NULL is valid.`,
+                },
+              );
+            }
+            projected[col] = null;
+          } else {
+            if (!rowDecoded.has(col)) {
+              rowDecoded.set(
+                col,
+                codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal)),
+              );
+            }
+            projected[col] = rowDecoded.get(col);
+          }
         }
         bucket.push(projected);
       }

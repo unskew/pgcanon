@@ -350,13 +350,20 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
     if (w1 === "role") reject("SET ROLE");
     if (w1 === "transaction") reject("SET TRANSACTION");
     if (w1 === "session_authorization") reject("SET SESSION AUTHORIZATION");
+    if (w1 === "standard_conforming_strings") reject("SET standard_conforming_strings");
     if (w1 === "local" && w2 === "role") reject("SET LOCAL ROLE");
     if (w1 === "local" && w2 === "transaction") reject("SET LOCAL TRANSACTION");
     if (w1 === "local" && w2 === "session_authorization") reject("SET LOCAL SESSION AUTHORIZATION");
+    if (w1 === "local" && w2 === "standard_conforming_strings") {
+      reject("SET LOCAL standard_conforming_strings");
+    }
     if (w1 === "session" && w2 === "role") reject("SET SESSION ROLE");
     if (w1 === "session" && w2 === "transaction") reject("SET SESSION TRANSACTION");
     if (w1 === "session" && w2 === "session_authorization") reject("SET SESSION AUTHORIZATION");
     if (w1 === "session" && w2 === "authorization") reject("SET SESSION AUTHORIZATION");
+    if (w1 === "session" && w2 === "standard_conforming_strings") {
+      reject("SET SESSION standard_conforming_strings");
+    }
     if (w1 === "local" && w2 === "session" && w3 === "authorization") {
       reject("SET LOCAL SESSION AUTHORIZATION");
     }
@@ -369,29 +376,45 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
     if (w1 === "all") reject("RESET ALL");
     if (w1 === "session_authorization") reject("RESET SESSION AUTHORIZATION");
     if (w1 === "session" && w2 === "authorization") reject("RESET SESSION AUTHORIZATION");
+    if (w1 === "standard_conforming_strings") reject("RESET standard_conforming_strings");
   }
 }
 
-/**
- * Blocks manual transaction and role control statements at the start of any
- * SQL statement (including after comments or `;`), while allowing `SAVEPOINT`,
- * `RELEASE [SAVEPOINT]`, and `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT]`.
- */
-function assertNoTxOrRoleControl(sql: string, operation: string): void {
-  const segments = lexSqlSegments(sql);
+function decodeUnicodeIdentEscapes(raw: string): string {
+  return raw.replace(
+    /\\(?:\\|\+([0-9a-fA-F]{6})|([0-9a-fA-F]{4}))/g,
+    (_m, hex6?: string, hex4?: string) => {
+      if (hex6 !== undefined) return String.fromCodePoint(Number.parseInt(hex6, 16));
+      if (hex4 !== undefined) return String.fromCodePoint(Number.parseInt(hex4, 16));
+      return "\\";
+    },
+  );
+}
+
+function scanSegmentsForTxOrRoleControl(
+  segments: ReturnType<typeof lexSqlSegments>,
+  operation: string,
+): void {
   let words: string[] = [];
+  let nextQuotedIdentIsUnicode = false;
 
   const flushStatement = (): void => {
     checkForbiddenStatementHead(words, operation);
     words = [];
+    nextQuotedIdentIsUnicode = false;
   };
 
   for (const seg of segments) {
     if (seg.kind === "comment") continue;
     if (seg.kind === "quotedIdent") {
-      // Unquote simple double-quoted identifiers so `SET "role" = ...` and
-      // `RESET "session_authorization"` match the same head checks as unquoted forms.
-      const unquoted = seg.text.slice(1, -1).replaceAll('""', '"');
+      // Unquote double-quoted identifiers (including `U&"..."` Unicode-escaped forms)
+      // so `SET "role" = ...`, `SET U&"rol\0065" = ...`, and `RESET "session_authorization"`
+      // match the same head checks as unquoted forms.
+      const unquotedRaw = seg.text.slice(1, -1).replaceAll('""', '"');
+      const unquoted = nextQuotedIdentIsUnicode
+        ? decodeUnicodeIdentEscapes(unquotedRaw)
+        : unquotedRaw;
+      nextQuotedIdentIsUnicode = false;
       if (words.length < 5) {
         words.push(
           /^[A-Za-z_][A-Za-z0-9_$]*$/.test(unquoted) ? unquoted.toLowerCase() : "<non_keyword>",
@@ -399,6 +422,7 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
       }
       continue;
     }
+    nextQuotedIdentIsUnicode = false;
     if (seg.kind !== "code") {
       // Non-keyword tokens (string/dollar) end the leading keyword head.
       if (words.length < 5) words.push("<non_keyword>");
@@ -408,8 +432,13 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
     const parts = seg.text.split(";");
     for (let i = 0; i < parts.length; i += 1) {
       if (i > 0) flushStatement();
-      const part = parts[i];
-      if (part === undefined || words.length >= 5) continue;
+      let part = parts[i];
+      if (part === undefined) continue;
+      if (i === parts.length - 1 && /(?:^|[^A-Za-z0-9_$\u0080-\uffff])[Uu]&$/.test(part)) {
+        nextQuotedIdentIsUnicode = true;
+        part = part.slice(0, -2);
+      }
+      if (words.length >= 5) continue;
       for (const match of part.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
         words.push(match[0].toLowerCase());
         if (words.length >= 5) break;
@@ -419,10 +448,131 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
   flushStatement();
 }
 
+/**
+ * Blocks manual transaction, role, and `standard_conforming_strings` control
+ * statements at the start of any SQL statement (including after comments or `;`),
+ * checking both standard and backslash-escape string lexing modes, while
+ * allowing `SAVEPOINT`, `RELEASE [SAVEPOINT]`, and `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT]`.
+ *
+ * In addition, guarded body queries are sent over PostgreSQL Extended Query
+ * Protocol (`singleStatement: true`) so PostgreSQL's own parser rejects any
+ * multi-statement SQL string with SQLSTATE `42601` before execution.
+ */
+function assertNoTxOrRoleControl(sql: string, operation: string): void {
+  scanSegmentsForTxOrRoleControl(
+    lexSqlSegments(sql, { standardConformingStrings: true }),
+    operation,
+  );
+  let legacySegments: ReturnType<typeof lexSqlSegments> | undefined;
+  try {
+    legacySegments = lexSqlSegments(sql, { standardConformingStrings: false });
+  } catch (err) {
+    if (isPgCanonInvariantError(err) && err.code === "PGCANON_SQL_FRAGMENT_UNBALANCED") {
+      // Legitimate `standard_conforming_strings = on` literals like `'C:\'` look
+      // unclosed under legacy backslash escaping; single-statement Extended Query
+      // Protocol and blocking `SET standard_conforming_strings` already enforce the boundary.
+      return;
+    }
+    throw err;
+  }
+  scanSegmentsForTxOrRoleControl(legacySegments, operation);
+}
+
 async function sleepRetryBackoff(attempt: number): Promise<void> {
   const capMs = Math.min(MAX_RETRY_BACKOFF_MS, 10 * (attempt + 1));
   const delayMs = Math.floor(Math.random() * capMs) + 1;
   await new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+function tagDbOriginError(dbOriginErrors: WeakSet<object>, error: unknown): void {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    dbOriginErrors.add(current);
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+}
+
+/**
+ * Wraps a leased connection so every error thrown by this attempt's database
+ * connection is recorded in `dbOriginErrors`. Prevents external errors inside
+ * the callback (e.g. `fetch` `ECONNRESET`, a secondary DB pool, or a throwing
+ * `onTrace` observer) from being misclassified as this connection's socket loss
+ * or PostgreSQL SQLSTATE response.
+ */
+function wrapTrackedConnection(conn: PgConnection, dbOriginErrors: WeakSet<object>): PgConnection {
+  const singleStmtFn = conn.querySingleStatement;
+  const rawFn = conn.queryRaw;
+  const pipelineFn = conn.pipeline;
+  const execScriptFn = conn.execScript;
+  return {
+    async query<TRow = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<PgQueryResult<TRow>> {
+      try {
+        return await conn.query<TRow>(sql, params);
+      } catch (err) {
+        tagDbOriginError(dbOriginErrors, err);
+        throw err;
+      }
+    },
+    ...(singleStmtFn !== undefined
+      ? {
+          async querySingleStatement<TRow = Record<string, unknown>>(
+            sql: string,
+            params?: readonly unknown[],
+          ): Promise<PgQueryResult<TRow>> {
+            try {
+              return (await singleStmtFn.call(conn, sql, params)) as PgQueryResult<TRow>;
+            } catch (err) {
+              tagDbOriginError(dbOriginErrors, err);
+              throw err;
+            }
+          },
+        }
+      : {}),
+    ...(rawFn !== undefined
+      ? {
+          async queryRaw<TRow = unknown>(
+            config: PgRawQueryConfig,
+            params?: readonly unknown[],
+          ): Promise<PgRawQueryResult<TRow>> {
+            try {
+              return (await rawFn.call(conn, config, params)) as PgRawQueryResult<TRow>;
+            } catch (err) {
+              tagDbOriginError(dbOriginErrors, err);
+              throw err;
+            }
+          },
+        }
+      : {}),
+    ...(pipelineFn !== undefined
+      ? {
+          async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
+            try {
+              return await pipelineFn.call(conn, queries);
+            } catch (err) {
+              tagDbOriginError(dbOriginErrors, err);
+              throw err;
+            }
+          },
+        }
+      : {}),
+    ...(execScriptFn !== undefined
+      ? {
+          async execScript(sql: string): Promise<void> {
+            try {
+              await execScriptFn.call(conn, sql);
+            } catch (err) {
+              tagDbOriginError(dbOriginErrors, err);
+              throw err;
+            }
+          },
+        }
+      : {}),
+  };
 }
 
 function createGuardedConnection(
@@ -475,6 +625,7 @@ function createGuardedConnection(
     }
   };
 
+  const singleStmtFn = conn.querySingleStatement;
   const rawFn = conn.queryRaw;
   const pipelineFn = conn.pipeline;
 
@@ -494,7 +645,9 @@ function createGuardedConnection(
         });
         onBodyQuery();
         try {
-          return await conn.query<TRow>(sql, params);
+          return singleStmtFn !== undefined
+            ? ((await singleStmtFn.call(conn, sql, params)) as PgQueryResult<TRow>)
+            : await conn.query<TRow>(sql, params);
         } catch (error) {
           captureBreach(error);
           throw error;
@@ -518,7 +671,13 @@ function createGuardedConnection(
               });
               onBodyQuery();
               try {
-                return (await rawFn.call(conn, config, params)) as PgRawQueryResult<TRow>;
+                // Always force single-statement Extended Query Protocol so PostgreSQL's
+                // parser rejects multi-statement smuggling with SQLSTATE 42601.
+                return (await rawFn.call(
+                  conn,
+                  { ...config, singleStatement: true },
+                  params,
+                )) as PgRawQueryResult<TRow>;
               } catch (error) {
                 captureBreach(error);
                 throw error;
@@ -547,7 +706,10 @@ function createGuardedConnection(
               }
               onBodyQuery();
               try {
-                return await pipelineFn.call(conn, queries);
+                return await pipelineFn.call(
+                  conn,
+                  queries.map((stmt) => ({ ...stmt, singleStatement: true })),
+                );
               } catch (error) {
                 captureBreach(error);
                 throw error;
@@ -651,6 +813,10 @@ export async function withScope<
   }
 
   const receiptStore = resolveReceiptStoreSpec(options.receipts);
+  const receiptDot = receiptStore.table.indexOf(".");
+  const receiptSchemaName = receiptDot === -1 ? "public" : receiptStore.table.slice(0, receiptDot);
+  const receiptTableName =
+    receiptDot === -1 ? receiptStore.table : receiptStore.table.slice(receiptDot + 1);
   const maxRetries = options.maxRetries ?? (isPreview ? 0 : 2);
   if (!Number.isInteger(maxRetries) || maxRetries < 0) {
     throw new PgCanonInvariantError(
@@ -698,20 +864,30 @@ export async function withScope<
     });
   };
   const rollbackQuietly = async (conn: PgConnection, label: string): Promise<void> => {
-    traceEnvelope(label, "ROLLBACK", []);
+    try {
+      traceEnvelope(label, "ROLLBACK", []);
+    } catch {
+      // A throwing trace observer must never prevent rolling back an open transaction.
+    }
     onEnvelope();
     await conn.query("ROLLBACK");
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    let conn: PgLeasedConnection | undefined;
+    let rawConn: PgLeasedConnection | undefined;
+    let trackedConn: PgConnection | undefined;
+    const dbOriginErrors = new WeakSet<object>();
+    const isFromThisConn = (e: unknown): boolean =>
+      typeof e === "object" && e !== null && dbOriginErrors.has(e);
     const lease = new TxLeaseController();
     let isKeyedIdempotent = false;
+    let insertingReceipt = false;
 
     try {
-      conn = await driver.connect();
+      rawConn = await driver.connect();
+      trackedConn = wrapTrackedConnection(rawConn, dbOriginErrors);
 
-      const plan = await prepareScopedTransaction(conn, effectiveScope, options.operation, {
+      const plan = await prepareScopedTransaction(trackedConn, effectiveScope, options.operation, {
         readOnly: accessMode === "READ ONLY",
         ticket: systemTicket,
         onEnvelopeQuery: onEnvelope,
@@ -724,7 +900,7 @@ export async function withScope<
       traceEnvelope(`${beginLabel}.begin`, beginSql, []);
       onEnvelope();
       lease.markBeginDispatched();
-      await conn.query(beginSql);
+      await trackedConn.query(beginSql);
       lease.markBeginConfirmed();
 
       if (lockTimeoutMs !== undefined) {
@@ -732,11 +908,11 @@ export async function withScope<
         const timeoutParams = [`${lockTimeoutMs}ms`];
         traceEnvelope(`${options.operation}.lock_timeout`, timeoutSql, timeoutParams);
         onEnvelope();
-        await conn.query(timeoutSql, timeoutParams);
+        await trackedConn.query(timeoutSql, timeoutParams);
       }
 
       await applyLocalApplicationName(
-        conn,
+        trackedConn,
         options.operation,
         options.applicationName,
         onEnvelope,
@@ -745,14 +921,14 @@ export async function withScope<
 
       onEnvelope();
       const entry: ScopeEntryResult | null = await enterScopeOnConn(
-        conn,
+        trackedConn,
         effectiveScope,
         options.operation,
         options.onTrace,
         plan.ticket,
       );
       if (entry === null) {
-        const activeConn = conn;
+        const activeConn = trackedConn;
         await lease.rollbackSafe(() =>
           rollbackQuietly(activeConn, `${options.operation}.rollback`),
         );
@@ -764,7 +940,7 @@ export async function withScope<
       }
 
       if (!actorRoleSatisfiesRoles(options.requiredRoles, effectiveScope.kind, entry.actorRole)) {
-        const activeConn = conn;
+        const activeConn = trackedConn;
         await lease.rollbackSafe(() =>
           rollbackQuietly(activeConn, `${options.operation}.rollback`),
         );
@@ -813,7 +989,7 @@ export async function withScope<
         isKeyedIdempotent = true;
         receiptDesc = lockedIdempotency.desc;
         const lookup = await lockAndLookupReceipt(
-          conn,
+          trackedConn,
           receiptDesc,
           (wire) => outputCodec.fromWire(wire),
           {
@@ -824,7 +1000,7 @@ export async function withScope<
           },
         );
         if (lookup.kind === "contended") {
-          const activeConn = conn;
+          const activeConn = trackedConn;
           await lease.rollbackSafe(() =>
             rollbackQuietly(activeConn, `${options.operation}.rollback`),
           );
@@ -838,7 +1014,7 @@ export async function withScope<
         }
         if (lookup.kind === "conflict") {
           commitUncertain = false;
-          const activeConn = conn;
+          const activeConn = trackedConn;
           // Durable conflict is already confirmed; cleanup failure poisons the connection
           // without altering the logical outcome.
           await lease.rollbackSafe(() =>
@@ -852,7 +1028,7 @@ export async function withScope<
         }
         if (lookup.kind === "replay") {
           commitUncertain = false;
-          const activeConn = conn;
+          const activeConn = trackedConn;
           // Durable committed receipt is already decoded; cleanup failure poisons the
           // connection but NEVER downgrades a confirmed replay to ConnectionLost.
           await lease.rollbackSafe(() =>
@@ -868,7 +1044,12 @@ export async function withScope<
         fingerprint = lockedIdempotency.fingerprint;
       }
 
-      const guard = createGuardedConnection(conn, options.operation, onBody, options.onTrace);
+      const guard = createGuardedConnection(
+        trackedConn,
+        options.operation,
+        onBody,
+        options.onTrace,
+      );
       let latchedReject:
         | { readonly guard: string; readonly detail?: string | undefined }
         | undefined;
@@ -902,7 +1083,7 @@ export async function withScope<
           const settled = await guard.drainPending();
           let drainedBreach: PgCanonInvariantError | undefined;
           for (const item of settled) {
-            if (item.status === "rejected") {
+            if (item.status === "rejected" && isFromThisConn(item.reason)) {
               const maybeBreach = securityBreachToThrow(item.reason);
               if (maybeBreach !== undefined) {
                 lease.markPoisoned();
@@ -953,7 +1134,7 @@ export async function withScope<
       }
 
       if (rejectedSignal !== undefined) {
-        const activeConn = conn;
+        const activeConn = trackedConn;
         await lease.rollbackSafe(() =>
           rollbackQuietly(activeConn, `${options.operation}.reject_rollback`),
         );
@@ -977,8 +1158,8 @@ export async function withScope<
         const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
         traceEnvelope(`${options.operation}.preview_constraints`, checkSql, []);
         onEnvelope();
-        await conn.query(checkSql);
-        const activeConn = conn;
+        await trackedConn.query(checkSql);
+        const activeConn = trackedConn;
         await lease.rollbackSafe(() =>
           rollbackQuietly(activeConn, `${options.operation}.preview_rollback`),
         );
@@ -990,19 +1171,16 @@ export async function withScope<
       }
 
       if (receiptDesc !== undefined && fingerprint !== undefined && options.output !== undefined) {
-        await insertCommandReceipt(
-          conn,
-          receiptDesc,
-          fingerprint,
-          options.output.toWire(value),
-          onBody,
-        );
+        const wireValue = options.output.toWire(value);
+        insertingReceipt = true;
+        await insertCommandReceipt(trackedConn, receiptDesc, fingerprint, wireValue, onBody);
+        insertingReceipt = false;
       }
 
-      lease.markCommitDispatched();
       traceEnvelope(`${options.operation}.commit`, "COMMIT", []);
       onEnvelope();
-      const commitRes = await conn.query("COMMIT");
+      lease.markCommitDispatched();
+      const commitRes = await trackedConn.query("COMMIT");
       lease.markEnded();
       assertCommitTag(commitRes, options.operation);
       commitUncertain = false;
@@ -1014,7 +1192,9 @@ export async function withScope<
         metrics: { envelopeRoundTrips, bodyRoundTrips },
       };
     } catch (error) {
-      const breach = findInCauseChain(error, securityBreachToThrow);
+      const breach = findInCauseChain(error, (e) =>
+        isFromThisConn(e) ? securityBreachToThrow(e) : undefined,
+      );
       if (breach !== undefined) {
         lease.markPoisoned();
         throw breach;
@@ -1027,8 +1207,8 @@ export async function withScope<
         isPgCanonInvariantError(e) ? e : undefined,
       );
       if (invariant !== undefined) {
-        if (lease.isOpen && conn !== undefined) {
-          const activeConn = conn;
+        if (lease.isOpen && trackedConn !== undefined) {
+          const activeConn = trackedConn;
           await lease.rollbackSafe(() =>
             rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
           );
@@ -1038,7 +1218,7 @@ export async function withScope<
         throw invariant;
       }
 
-      if (conn === undefined) {
+      if (rawConn === undefined || trackedConn === undefined) {
         if (commitUncertain) {
           if (attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
@@ -1054,7 +1234,9 @@ export async function withScope<
       }
 
       const connectionLost =
-        findInCauseChain(error, (e) => (isConnectionLossError(e) ? true : undefined)) === true;
+        findInCauseChain(error, (e) =>
+          isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
+        ) === true;
       if (connectionLost) {
         const wasCommitDispatched = lease.isCommitDispatched;
         lease.markPoisoned();
@@ -1083,7 +1265,9 @@ export async function withScope<
         };
       }
 
-      const pgError = findInCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined));
+      const pgError = findInCauseChain(error, (e) =>
+        isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
+      );
 
       if (lease.isCommitDispatched) {
         if (pgError === undefined) {
@@ -1109,7 +1293,7 @@ export async function withScope<
         if (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
           lease.markPoisoned();
         } else {
-          const activeConn = conn;
+          const activeConn = trackedConn;
           await lease.rollbackSafe(() =>
             rollbackQuietly(activeConn, `${options.operation}.error_rollback`),
           );
@@ -1121,7 +1305,14 @@ export async function withScope<
       }
 
       if (pgError !== undefined) {
-        if (pgError.code === "23505" && pgError.constraint === receiptStore.uniqueConstraint) {
+        const isReceiptCollision =
+          insertingReceipt &&
+          isKeyedIdempotent &&
+          pgError.code === "23505" &&
+          pgError.constraint === receiptStore.uniqueConstraint &&
+          (pgError.table === undefined || pgError.table === receiptTableName) &&
+          (pgError.schema === undefined || pgError.schema === receiptSchemaName);
+        if (isReceiptCollision) {
           lastContendedCode = "23505";
           if (attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
@@ -1170,7 +1361,7 @@ export async function withScope<
 
       throw error;
     } finally {
-      conn?.release(lease.shouldDestroy());
+      rawConn?.release(lease.shouldDestroy());
     }
   }
 

@@ -62,7 +62,7 @@
     "@types/pg": "^8.15.0"
   },
   "peerDependencies": {
-    "pg": ">=8.11.0 <9"
+    "pg": ">=8.13.0 <9"
   },
   "devDependencies": {
     "pg": "^8.15.0"

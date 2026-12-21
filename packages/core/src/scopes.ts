@@ -90,7 +90,13 @@ export type AnyScope =
   | GuestScope
   | ActorScope;
 
-const UUID_LITERAL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * Matches every PostgreSQL `uuid` input spelling accepted by `string_to_uuid`:
+ * 16 hex byte pairs with optional single hyphens between pairs (covering
+ * standard `8-4-4-4-12`, compact 32-hex, and group-hyphenated forms), optionally
+ * wrapped in matching `{...}` braces.
+ */
+const PG_UUID_BODY_RE = /^[0-9a-f]{2}(?:-?[0-9a-f]{2}){15}$/i;
 
 function assertNonEmpty(value: string, field: string): string {
   const trimmed = value.trim();
@@ -105,13 +111,25 @@ function assertNonEmpty(value: string, field: string): string {
 
 /**
  * Canonicalizes identity scope arguments (`tenantId`, `userId`, `actorId`):
- * trims whitespace and lowercases valid UUID strings once at scope creation so
- * receipt keys, system audit tickets, and lock parameters match PostgreSQL's
- * lowercase `uuid::text` representation everywhere.
+ * trims whitespace and normalizes every PostgreSQL-accepted UUID spelling
+ * (hyphenated, uppercase, 32-hex compact, `{...}` braced, or group-hyphenated)
+ * to PostgreSQL's canonical lowercase `8-4-4-4-12` `uuid::text` form at scope
+ * construction so receipt principals, system audit tickets, and lock parameters
+ * match PostgreSQL everywhere.
  */
 function canonicalizeIdentityArg(value: string, field: string): string {
   const trimmed = assertNonEmpty(value, field);
-  return UUID_LITERAL_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+  const startsBrace = trimmed.startsWith("{");
+  const endsBrace = trimmed.endsWith("}");
+  if (startsBrace !== endsBrace) {
+    return trimmed;
+  }
+  const body = startsBrace ? trimmed.slice(1, -1) : trimmed;
+  if (!PG_UUID_BODY_RE.test(body)) {
+    return trimmed;
+  }
+  const hex = body.replaceAll("-", "").toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function brandScope<T extends object>(descriptor: T): T {

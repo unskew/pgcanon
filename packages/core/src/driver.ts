@@ -36,6 +36,12 @@ export interface PgRawQueryConfig {
   readonly name?: string | undefined;
   readonly rowMode?: "array" | undefined;
   readonly types?: pg.CustomTypesConfig | undefined;
+  /**
+   * When `true`, forces PostgreSQL Extended Query Protocol (`queryMode: "extended"`,
+   * unnamed Parse/Bind/Execute/Sync) so PostgreSQL's own parser rejects
+   * multi-statement SQL strings with SQLSTATE `42601` before executing anything.
+   */
+  readonly singleStatement?: boolean | undefined;
 }
 
 export interface PgRawQueryResult<TRow = unknown> extends PgQueryResult<TRow> {
@@ -46,10 +52,21 @@ export interface PgRawQueryResult<TRow = unknown> extends PgQueryResult<TRow> {
 export interface PgStatement {
   readonly sql: string;
   readonly params?: readonly unknown[];
+  /** When `true`, executes this pipelined statement over Extended Query Protocol. */
+  readonly singleStatement?: boolean | undefined;
 }
 
 export interface PgConnection {
   query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PgQueryResult<TRow>>;
+  /**
+   * Executes one SQL statement over PostgreSQL Extended Query Protocol
+   * (`queryMode: "extended"`, unnamed statement — PgBouncer transaction-pooling
+   * compatible) so multi-statement SQL strings fail closed at Parse with `42601`.
+   */
+  querySingleStatement?<TRow = Record<string, unknown>>(
     sql: string,
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
@@ -244,15 +261,27 @@ const RAW_TEXT_PG_TYPES: pg.CustomTypesConfig = {
   },
 };
 
+type ExtendedPgQueryConfig = pg.QueryConfig & {
+  readonly queryMode?: "extended" | "simple" | undefined;
+};
+
 /**
  * Builds a per-query `pg.QueryConfig` with `RAW_TEXT_PG_TYPES`. Omits `values`
  * whenever `params === undefined` so `node-postgres` preserves PostgreSQL's
- * Simple Query protocol (required for multi-statement SQL migrations).
+ * Simple Query protocol (required for multi-statement SQL migrations), unless
+ * `singleStatement` is `true`, which forces Extended Query Protocol (`queryMode: "extended"`).
  */
-function buildRawTextQueryConfig(sql: string, params?: readonly unknown[]): pg.QueryConfig {
-  return params === undefined
-    ? { text: sql, types: RAW_TEXT_PG_TYPES }
-    : { text: sql, values: [...params], types: RAW_TEXT_PG_TYPES };
+function buildRawTextQueryConfig(
+  sql: string,
+  params?: readonly unknown[],
+  singleStatement?: boolean,
+): ExtendedPgQueryConfig {
+  return {
+    text: sql,
+    ...(params !== undefined ? { values: [...params] } : {}),
+    types: RAW_TEXT_PG_TYPES,
+    ...(singleStatement === true ? { queryMode: "extended" as const } : {}),
+  };
 }
 
 function assertNoUndefinedParams(params: readonly unknown[] | undefined, sql: string): void {
@@ -370,6 +399,32 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
             throw error;
           }
         },
+        async querySingleStatement<TRow = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ): Promise<PgQueryResult<TRow>> {
+          if (released) {
+            throw new PgCanonInvariantError(
+              "PGCANON_RELEASED_CONNECTION",
+              "Attempted to execute SQL on an already released PgLeasedConnection.",
+            );
+          }
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
+          }
+          assertNoUndefinedParams(params, sql);
+          try {
+            const result = await client.query(buildRawTextQueryConfig(sql, params, true));
+            return normalizePgQueryResult<TRow>(
+              result as pg.QueryResult | readonly pg.QueryResult[],
+            );
+          } catch (error) {
+            if (asyncFatalError !== undefined) {
+              throw asyncFatalError;
+            }
+            throw error;
+          }
+        },
         async execScript(sql: string): Promise<void> {
           if (released) {
             throw new PgCanonInvariantError(
@@ -404,11 +459,12 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           }
           const effectiveParams = params ?? config.values;
           assertNoUndefinedParams(effectiveParams, config.text);
-          const queryConfig: pg.QueryConfig = {
+          const queryConfig: ExtendedPgQueryConfig = {
             text: config.text,
             ...(config.name !== undefined ? { name: config.name } : {}),
             ...(config.rowMode !== undefined ? { rowMode: config.rowMode } : {}),
             ...(config.types !== undefined ? { types: config.types } : {}),
+            ...(config.singleStatement === true ? { queryMode: "extended" as const } : {}),
           };
           try {
             const result =
@@ -445,7 +501,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           // before awaiting any reply; drain all replies via Promise.allSettled so an
           // early error never leaves unhandled rejections or unread socket frames behind.
           const pending = queries.map((stmt) =>
-            client.query(buildRawTextQueryConfig(stmt.sql, stmt.params)),
+            client.query(buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement)),
           );
           const settled = await Promise.allSettled(pending);
           if (asyncFatalError !== undefined) {

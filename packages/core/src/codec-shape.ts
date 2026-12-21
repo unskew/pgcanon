@@ -4,7 +4,13 @@
  * `.toWire()` / `.fromWire()` replay without hand-written DTO mappers.
  */
 
-import { type AnyPgCodec, assertValidCodec, defineCodec, type PgCodec } from "./codecs.js";
+import {
+  type AnyPgCodec,
+  assertDenseArray,
+  assertValidCodec,
+  defineCodec,
+  type PgCodec,
+} from "./codecs.js";
 import { PgCanonInvariantError } from "./errors.js";
 
 export interface OutputFieldSpec<
@@ -179,21 +185,15 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
   const { codec, nullable } = unwrapField(item);
 
   const mapToWire = (values: readonly FieldValue<TItem>[]): readonly FieldWire<TItem>[] => {
-    if (!Array.isArray(values)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_OUTPUT_ARRAY",
-        `Expected array for shape.array, got ${typeof values}`,
-      );
-    }
-    const out: FieldWire<TItem>[] = new Array<FieldWire<TItem>>(values.length);
-    for (let idx = 0; idx < values.length; idx += 1) {
-      if (!Object.hasOwn(values, idx)) {
-        throw new PgCanonInvariantError(
-          "PGCANON_OUTPUT_SPARSE_ARRAY",
-          `Sparse array hole at shape.array[${idx}] is forbidden`,
-        );
-      }
-      const v = values[idx];
+    const dense = assertDenseArray(
+      values,
+      "PGCANON_OUTPUT_ARRAY",
+      "PGCANON_OUTPUT_SPARSE_ARRAY",
+      "shape.array",
+    );
+    const out: FieldWire<TItem>[] = new Array<FieldWire<TItem>>(dense.length);
+    for (let idx = 0; idx < dense.length; idx += 1) {
+      const v = dense[idx];
       if (v === null || v === undefined) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -210,21 +210,15 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
   };
 
   const mapFromJson = (raw: unknown, isWire: boolean): readonly FieldValue<TItem>[] => {
-    if (!Array.isArray(raw)) {
-      throw new PgCanonInvariantError(
-        isWire ? "PGCANON_WIRE_ARRAY" : "PGCANON_JSON_ARRAY",
-        `Expected JSON array for shape.array, got ${typeof raw}`,
-      );
-    }
-    const out: FieldValue<TItem>[] = new Array<FieldValue<TItem>>(raw.length);
-    for (let idx = 0; idx < raw.length; idx += 1) {
-      if (!Object.hasOwn(raw, idx)) {
-        throw new PgCanonInvariantError(
-          isWire ? "PGCANON_WIRE_SPARSE_ARRAY" : "PGCANON_JSON_SPARSE_ARRAY",
-          `Sparse array hole at shape.array[${idx}] is forbidden`,
-        );
-      }
-      const v: unknown = raw[idx];
+    const dense = assertDenseArray(
+      raw,
+      isWire ? "PGCANON_WIRE_ARRAY" : "PGCANON_JSON_ARRAY",
+      isWire ? "PGCANON_WIRE_SPARSE_ARRAY" : "PGCANON_JSON_SPARSE_ARRAY",
+      "shape.array",
+    );
+    const out: FieldValue<TItem>[] = new Array<FieldValue<TItem>>(dense.length);
+    for (let idx = 0; idx < dense.length; idx += 1) {
+      const v: unknown = dense[idx];
       if (v === null || v === undefined) {
         if (!nullable) {
           throw new PgCanonInvariantError(

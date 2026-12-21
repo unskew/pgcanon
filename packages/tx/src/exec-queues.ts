@@ -269,10 +269,31 @@ export function defineQueue<
       );
     }
     const revCol = assertSqlIdentifier(spec.revColumn, "queue.revColumn");
-    if (!Object.hasOwn(columns, revCol)) {
+    const revDef = Object.hasOwn(columns, revCol) ? columns[revCol] : undefined;
+    if (revDef === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_NOT_COALESCING_QUEUE",
         `Coalescing queue "${schema}.${name}" revColumn "${revCol}" must be declared in columns`,
+      );
+    }
+    if (revDef.isNullable === true) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" cannot be nullable`,
+      );
+    }
+    const revPgType = revDef.codec.pgType.toLowerCase();
+    if (
+      revPgType !== "bigint" &&
+      revPgType !== "int8" &&
+      revPgType !== "integer" &&
+      revPgType !== "int4" &&
+      revPgType !== "smallint" &&
+      revPgType !== "int2"
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" must use an integer/bigint codec, got "${revDef.codec.pgType}"`,
       );
     }
     lifecycle = Object.freeze({ kind: "queue", mode: "coalescing", revColumn: revCol });
@@ -962,22 +983,43 @@ export async function completeCoalescingItem(
     `RETURNING ${qStatusCol}::text AS status_after, ${qRevCol}::text AS rev_after`,
   ].join("\n");
 
-  const { res, metrics } = await runQueueStatement<{
-    readonly status_after: string;
-    readonly rev_after: string;
-  }>(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace);
-  const row = res.rows[0];
-  if (row === undefined) {
-    return { found: false, requeued: false, metrics };
-  }
-  const revAfter = parsePgBigInt(row.rev_after, "rev_after");
-  return {
-    found: true,
-    statusAfter: row.status_after,
-    revAfter,
-    requeued: row.status_after === pendingStatus,
-    metrics,
-  };
+  type DecodedCoalescing =
+    | { readonly found: false; readonly requeued: false }
+    | {
+        readonly found: true;
+        readonly statusAfter: string;
+        readonly revAfter: bigint;
+        readonly requeued: boolean;
+      };
+  const { res, metrics } = await runQueueStatement<
+    { readonly status_after: string | null; readonly rev_after: string | null },
+    DecodedCoalescing
+  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (raw) => {
+    const row = raw.rows[0];
+    if (row === undefined) {
+      return { found: false, requeued: false };
+    }
+    if (typeof row.status_after !== "string") {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_NULL_COLUMN",
+        `Coalescing queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
+      );
+    }
+    if (typeof row.rev_after !== "string") {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_NULL_COLUMN",
+        `Coalescing queue "${tbl.schema}.${tbl.name}.${revCol}" returned SQL NULL on completion`,
+      );
+    }
+    const revAfter = parsePgBigInt(row.rev_after, "rev_after");
+    return {
+      found: true,
+      statusAfter: row.status_after,
+      revAfter,
+      requeued: row.status_after === pendingStatus,
+    };
+  });
+  return { ...res, metrics };
 }
 
 export interface CompleteQueueOptions {
@@ -1275,34 +1317,52 @@ export async function completeQueueItem(
     `RETURNING ${returningParts.join(", ")}`,
   ].join("\n");
 
-  const { res, metrics } = await runQueueStatement<{
-    readonly status_after: string;
-    readonly delivered_at?: string | null;
-    readonly updated_at?: string | null;
-  }>(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace);
-  const row = res.rows[0];
-  if (row === undefined) {
-    return { updated: false, metrics };
-  }
-  return {
-    updated: true,
-    statusAfter: row.status_after,
-    ...(deliveredAtCol !== undefined
-      ? {
-          deliveredAt:
-            row.delivered_at === null || row.delivered_at === undefined
-              ? null
-              : assertCanonicalPgInstant(row.delivered_at, deliveredAtCol),
-        }
-      : {}),
-    ...(updatedAtCol !== undefined
-      ? {
-          updatedAt:
-            row.updated_at === null || row.updated_at === undefined
-              ? null
-              : assertCanonicalPgInstant(row.updated_at, updatedAtCol),
-        }
-      : {}),
-    metrics,
-  };
+  type DecodedComplete =
+    | { readonly updated: false }
+    | {
+        readonly updated: true;
+        readonly statusAfter: string;
+        readonly deliveredAt?: PgInstant | null;
+        readonly updatedAt?: PgInstant | null;
+      };
+  const { res, metrics } = await runQueueStatement<
+    {
+      readonly status_after: string | null;
+      readonly delivered_at?: string | null;
+      readonly updated_at?: string | null;
+    },
+    DecodedComplete
+  >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (raw) => {
+    const row = raw.rows[0];
+    if (row === undefined) {
+      return { updated: false };
+    }
+    if (typeof row.status_after !== "string") {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_NULL_COLUMN",
+        `Queue "${tbl.schema}.${tbl.name}.${statusCol}" returned SQL NULL on completion`,
+      );
+    }
+    return {
+      updated: true,
+      statusAfter: row.status_after,
+      ...(deliveredAtCol !== undefined
+        ? {
+            deliveredAt:
+              row.delivered_at === null || row.delivered_at === undefined
+                ? null
+                : assertCanonicalPgInstant(row.delivered_at, deliveredAtCol),
+          }
+        : {}),
+      ...(updatedAtCol !== undefined
+        ? {
+            updatedAt:
+              row.updated_at === null || row.updated_at === undefined
+                ? null
+                : assertCanonicalPgInstant(row.updated_at, updatedAtCol),
+          }
+        : {}),
+    };
+  });
+  return { ...res, metrics };
 }

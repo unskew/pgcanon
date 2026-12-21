@@ -577,6 +577,29 @@ interface InternalArrayCodecOptions {
   readonly validateItem?: (item: string, code: string, label: string) => string;
 }
 
+export function assertDenseArray(
+  value: unknown,
+  notArrayCode: string,
+  sparseCode: string,
+  label: string,
+): readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw new PgCanonInvariantError(
+      notArrayCode,
+      `Expected array for ${label}, got ${typeof value}`,
+    );
+  }
+  for (let idx = 0; idx < value.length; idx += 1) {
+    if (!Object.hasOwn(value, idx)) {
+      throw new PgCanonInvariantError(
+        sparseCode,
+        `Sparse array hole at ${label}[${idx}] is forbidden`,
+      );
+    }
+  }
+  return value;
+}
+
 function createArrayCodec<TItem, TItemWire>(
   itemCodec: PgCodec<TItem, TItemWire>,
   opts?: InternalArrayCodecOptions,
@@ -601,10 +624,8 @@ function createArrayCodec<TItem, TItemWire>(
       : `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN pg_catalog.to_json(${c}) ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
 
   const decodeElements = (arr: unknown, label: string, code: string): readonly TItem[] => {
-    if (!Array.isArray(arr)) {
-      throw new PgCanonInvariantError(code, `Expected array for ${label}, got ${typeof arr}`);
-    }
-    return arr.map((item, idx) => {
+    const dense = assertDenseArray(arr, code, "PGCANON_JSON_SPARSE_ARRAY", label);
+    return dense.map((item, idx) => {
       if (Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
@@ -619,10 +640,8 @@ function createArrayCodec<TItem, TItemWire>(
   };
 
   const encodeElements = (arr: unknown, label: string): readonly (string | number | boolean)[] => {
-    if (!Array.isArray(arr)) {
-      throw new PgCanonInvariantError(decodeCode, `Expected array for ${label}, got ${typeof arr}`);
-    }
-    return arr.map((item, idx) => {
+    const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
+    return dense.map((item, idx) => {
       if (Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
@@ -637,10 +656,8 @@ function createArrayCodec<TItem, TItemWire>(
   };
 
   const toWireElements = (arr: unknown, label: string): readonly TItemWire[] => {
-    if (!Array.isArray(arr)) {
-      throw new PgCanonInvariantError(decodeCode, `Expected array for ${label}, got ${typeof arr}`);
-    }
-    return arr.map((item, idx) => {
+    const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
+    return dense.map((item, idx) => {
       if (Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
@@ -659,10 +676,8 @@ function createArrayCodec<TItem, TItemWire>(
   };
 
   const fromWireElements = (arr: unknown, label: string): readonly TItem[] => {
-    if (!Array.isArray(arr)) {
-      throw new PgCanonInvariantError(wireCode, `Expected array for ${label}, got ${typeof arr}`);
-    }
-    return arr.map((item, idx) => {
+    const dense = assertDenseArray(arr, wireCode, "PGCANON_WIRE_SPARSE_ARRAY", label);
+    return dense.map((item, idx) => {
       if (Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
@@ -870,13 +885,22 @@ function createJsonArrayCodec<TItem, TItemWire>(
 ): PgCodec<readonly TItem[], readonly TItemWire[]> {
   assertValidCodec(itemCodec, "codecs.jsonArray(itemCodec)");
   const decodeElements = (arr: unknown, label: string): readonly TItem[] => {
-    if (!Array.isArray(arr)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_JSON_ARRAY",
-        `Expected JSON array for ${label}`,
-      );
-    }
-    return arr.map((item) => itemCodec.decodeJson(item));
+    const dense = assertDenseArray(
+      arr,
+      "PGCANON_INVALID_JSON_ARRAY",
+      "PGCANON_JSON_SPARSE_ARRAY",
+      label,
+    );
+    return dense.map((item) => itemCodec.decodeJson(item));
+  };
+  const mapToWire = (items: unknown): readonly TItemWire[] => {
+    const dense = assertDenseArray(
+      items,
+      "PGCANON_INVALID_JSON_ARRAY",
+      "PGCANON_OUTPUT_SPARSE_ARRAY",
+      "jsonArray",
+    );
+    return dense.map((item) => itemCodec.toWire(item as TItem));
   };
   return registerCodec<readonly TItem[], readonly TItemWire[]>({
     name: "jsonb",
@@ -885,13 +909,16 @@ function createJsonArrayCodec<TItem, TItemWire>(
     sqlJsonExpr: (c) => c,
     decode: (raw) => decodeElements(JSON.parse(raw), "jsonArray"),
     decodeJson: (raw) => decodeElements(raw, "jsonArray"),
-    encode: (items) => JSON.stringify(items.map((item) => itemCodec.toWire(item))),
-    toWire: (items) => items.map((item) => itemCodec.toWire(item)),
+    encode: (items) => JSON.stringify(mapToWire(items)),
+    toWire: (items) => mapToWire(items),
     fromWire: (wire) => {
-      if (!Array.isArray(wire)) {
-        throw new PgCanonInvariantError("PGCANON_WIRE_JSON_ARRAY", "Expected array on wire");
-      }
-      return wire.map((item) => itemCodec.fromWire(item));
+      const dense = assertDenseArray(
+        wire,
+        "PGCANON_WIRE_JSON_ARRAY",
+        "PGCANON_WIRE_SPARSE_ARRAY",
+        "wire.jsonArray",
+      );
+      return dense.map((item) => itemCodec.fromWire(item));
     },
   });
 }

@@ -14,12 +14,43 @@ export interface SqlSegment {
   readonly text: string;
 }
 
+export interface LexSqlOptions {
+  /**
+   * When `false`, ordinary `'...'` string literals honor backslash escapes
+   * (`\'`, `\\`) matching PostgreSQL `standard_conforming_strings = off`.
+   * Defaults to `true` (PostgreSQL default).
+   */
+  readonly standardConformingStrings?: boolean | undefined;
+}
+
 function unbalanced(message: string): PgCanonInvariantError {
   return new PgCanonInvariantError("PGCANON_SQL_FRAGMENT_UNBALANCED", message);
 }
 
+/** Matches PostgreSQL `scan.l` `ident_start` (`[A-Za-z\200-\377_]`). */
+function isIdentStart(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    code >= 0x80 ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f
+  );
+}
+
+/** Matches PostgreSQL `scan.l` `ident_cont` (`[A-Za-z\200-\377_0-9$]`). */
 function isIdentChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    code >= 0x80 ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x24
+  );
 }
 
 /**
@@ -27,7 +58,8 @@ function isIdentChar(ch: string | undefined): boolean {
  * dollar-quoted, and double-quoted identifier segments. Throws
  * `PGCANON_SQL_FRAGMENT_UNBALANCED` on any unterminated delimiter.
  */
-export function lexSqlSegments(sql: string): readonly SqlSegment[] {
+export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly SqlSegment[] {
+  const standardStrings = options?.standardConformingStrings ?? true;
   const out: SqlSegment[] = [];
   let code = "";
   let i = 0;
@@ -71,10 +103,12 @@ export function lexSqlSegments(sql: string): readonly SqlSegment[] {
     }
 
     if (ch === "'") {
-      // `E'...'` escape strings honor backslash escapes; standard strings only `''`.
+      // `E'...'` escape strings (and all ordinary strings when standard_conforming_strings=off)
+      // honor backslash escapes; standard strings only honor `''`.
       const prev = code[code.length - 1];
       const prevPrev = code[code.length - 2];
-      const escapeString = (prev === "E" || prev === "e") && !isIdentChar(prevPrev);
+      const escapeString =
+        !standardStrings || ((prev === "E" || prev === "e") && !isIdentChar(prevPrev));
       const start = i;
       i += 1;
       let closed = false;
@@ -123,13 +157,25 @@ export function lexSqlSegments(sql: string): readonly SqlSegment[] {
       continue;
     }
 
-    // Dollar-quoted string `$tag$...$tag$` (distinguished from positional `$1`
-    // and from identifiers containing `$`).
+    // Dollar-quoted string `$tag$...$tag$` (matching PostgreSQL `scan.l` `dolq_start`/`dolq_cont`
+    // including UTF-8 non-ASCII identifier bytes >= 0x80, while distinguished from positional
+    // `$1` and identifiers containing `$` such as `ä$a$`).
     if (ch === "$" && !isIdentChar(code[code.length - 1])) {
-      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
-      if (tagMatch !== null) {
-        const tag = tagMatch[0];
-        const endIdx = sql.indexOf(tag, i + tag.length);
+      let tagEnd = -1;
+      if (sql[i + 1] === "$") {
+        tagEnd = i + 2;
+      } else if (isIdentStart(sql[i + 1])) {
+        let j = i + 2;
+        while (j < sql.length && isIdentChar(sql[j]) && sql[j] !== "$") {
+          j += 1;
+        }
+        if (sql[j] === "$") {
+          tagEnd = j + 1;
+        }
+      }
+      if (tagEnd !== -1) {
+        const tag = sql.slice(i, tagEnd);
+        const endIdx = sql.indexOf(tag, tagEnd);
         if (endIdx === -1) throw unbalanced(`Unclosed dollar-quoted string ${tag} in SQL text`);
         flushCode();
         out.push({ kind: "dollar", text: sql.slice(i, endIdx + tag.length) });
@@ -294,7 +340,11 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
         idx += 1;
       }
     }
-    if (REINDEX_TARGETS.has(tokens[idx] ?? "") && tokens[idx + 1] === "CONCURRENTLY") {
+    const target = tokens[idx] ?? "";
+    if (target === "SCHEMA" || target === "DATABASE" || target === "SYSTEM") {
+      return true;
+    }
+    if (REINDEX_TARGETS.has(target) && tokens[idx + 1] === "CONCURRENTLY") {
       return true;
     }
   }

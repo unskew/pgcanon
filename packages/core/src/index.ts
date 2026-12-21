@@ -119,7 +119,7 @@ export {
   SAFE_IDENT_RE,
   UTF8,
 } from "./sql-ident.js";
-export type { SqlSegment, SqlSegmentKind } from "./sql-lex.js";
+export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
 export {
   lexSqlSegments,
   requiresNonTransactionalExecution,
