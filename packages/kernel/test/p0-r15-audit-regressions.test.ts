@@ -572,7 +572,9 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       const spDiag = l1Diff.errors.find(
         (e) => e.code === "ROLE_SETTINGS_DRIFT" && e.object === "role:app_web.search_path",
       );
-      expect(spDiag?.remediationSql).toBe('ALTER ROLE "app_web" SET "search_path" = public, app;');
+      expect(spDiag?.remediationSql).toBe(
+        `ALTER ROLE "app_web" SET "search_path" = 'public', 'app';`,
+      );
       expect(spDiag?.remediationSql).not.toContain("'public, app'");
     } finally {
       await liveWeb.close();

@@ -40,6 +40,7 @@ import {
   type TableLifecycle,
   validateCoalescingAttemptedRevCompatibility,
   validateQueueColumnRoleDisjointness,
+  validateQueueLifecycleFieldCompatibility,
 } from "@pgcanon/core";
 import {
   enterScopeOnConn,
@@ -608,8 +609,18 @@ export function queueFromOverlay<
   const overlayLeaseEpoch =
     "leaseEpochColumn" in entry.lifecycle ? entry.lifecycle.leaseEpochColumn : undefined;
   const overlayAttemptedRev =
-    "attemptedRevColumn" in entry.lifecycle ? entry.lifecycle.attemptedRevColumn : undefined;
-  const normalizedMode = normalizeQueueMode(entry.lifecycle.mode, qualifiedKey);
+    "attemptedRevColumn" in entry.lifecycle
+      ? (entry.lifecycle as { readonly attemptedRevColumn?: unknown }).attemptedRevColumn
+      : undefined;
+  const overlayRevColumn =
+    "revColumn" in entry.lifecycle
+      ? (entry.lifecycle as { readonly revColumn?: unknown }).revColumn
+      : undefined;
+  const normalizedMode = validateQueueLifecycleFieldCompatibility(qualifiedKey, {
+    mode: entry.lifecycle.mode,
+    revColumn: overlayRevColumn,
+    attemptedRevColumn: overlayAttemptedRev,
+  });
 
   return defineQueue({
     schema,
@@ -621,8 +632,10 @@ export function queueFromOverlay<
     ...(normalizedMode === "coalescing"
       ? {
           mode: "coalescing" as const,
-          revColumn: (entry.lifecycle as { readonly revColumn: string }).revColumn,
-          ...(overlayAttemptedRev !== undefined ? { attemptedRevColumn: overlayAttemptedRev } : {}),
+          revColumn: overlayRevColumn as string,
+          ...(typeof overlayAttemptedRev === "string"
+            ? { attemptedRevColumn: overlayAttemptedRev }
+            : {}),
         }
       : { mode: "standard" as const }),
   });

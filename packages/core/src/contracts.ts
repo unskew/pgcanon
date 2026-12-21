@@ -102,15 +102,80 @@ export function quotePgGucName(paramName: string): string {
 }
 
 /**
+ * Parses a PostgreSQL `GUC_LIST_QUOTE`-formatted string (as stored in
+ * `pg_db_role_setting.setconfig`) using PostgreSQL's `SplitGUCList` grammar.
+ * Returns `undefined` only if quotes are malformed/unterminated.
+ */
+function splitPgGucList(raw: string): readonly string[] | undefined {
+  const items: string[] = [];
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && /\s/.test(raw[i] ?? "")) i += 1;
+    if (i >= len) break;
+    if (raw[i] === '"') {
+      i += 1;
+      let buf = "";
+      let closed = false;
+      while (i < len) {
+        const ch = raw[i];
+        if (ch === '"') {
+          if (raw[i + 1] === '"') {
+            buf += '"';
+            i += 2;
+          } else {
+            i += 1;
+            closed = true;
+            break;
+          }
+        } else {
+          buf += ch;
+          i += 1;
+        }
+      }
+      if (!closed) return undefined;
+      while (i < len && /\s/.test(raw[i] ?? "")) i += 1;
+      if (i < len) {
+        if (raw[i] !== ",") return undefined;
+        i += 1;
+      }
+      items.push(buf);
+    } else {
+      const start = i;
+      while (i < len && raw[i] !== ",") {
+        if (raw[i] === '"') return undefined;
+        i += 1;
+      }
+      const token = raw.slice(start, i).trim();
+      items.push(token);
+      if (i < len && raw[i] === ",") {
+        i += 1;
+      }
+    }
+  }
+  return items;
+}
+
+/**
  * Formats a PostgreSQL GUC value for `ALTER ROLE/DATABASE ... SET param = <value>`,
- * preserving pre-quoted `GUC_LIST_QUOTE` list syntax (such as `search_path = sales, public`)
- * instead of wrapping the entire list in a single SQL string literal.
+ * splitting `GUC_LIST_QUOTE` list parameters (such as `search_path = ""` or
+ * `search_path = "$user", public`) into individually single-quoted SQL string
+ * literals joined by `, ` (matching `pg_dump`'s `dumputils.c`), so empty
+ * `search_path = ''`, empty elements (`app, '', public`), spaces, and embedded
+ * quotes round-trip identically on PostgreSQL 18.
  */
 export function formatPgGucSetValue(paramName: string, rawValue: string): string {
-  if (rawValue.length > 0 && PG_GUC_LIST_QUOTE_PARAMS.has(paramName.trim().toLowerCase())) {
-    return rawValue;
+  const quoteLit = (val: string): string => `'${val.replaceAll("'", "''")}'`;
+  if (PG_GUC_LIST_QUOTE_PARAMS.has(paramName.trim().toLowerCase())) {
+    if (rawValue.trim() === "") {
+      return "''";
+    }
+    const parts = splitPgGucList(rawValue);
+    if (parts !== undefined && parts.length > 0) {
+      return parts.map(quoteLit).join(", ");
+    }
   }
-  return `'${rawValue.replaceAll("'", "''")}'`;
+  return quoteLit(rawValue);
 }
 
 /**
@@ -243,17 +308,18 @@ export interface ReceiptColumnIssue {
   readonly reason: string;
 }
 
-function normalizeReceiptBasePgType(pgType: string): string {
-  return pgType
-    .trim()
-    .toLowerCase()
-    .replace(/\([^)]*\)/g, "")
-    .replace(/\s+/g, " ");
+function normalizeReceiptPgType(pgType: string): string {
+  return pgType.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
 /**
- * Validates that a catalog table's columns satisfy every requirement of
- * `@pgcanon/tx`'s receipt lookup and insert SQL (`exec-receipts.ts`).
+ * Validates that a catalog table's columns satisfy every write/read requirement of
+ * `@pgcanon/tx`'s receipt lookup and insert SQL (`exec-receipts.ts`):
+ * - Preserves typmods (rejecting length-bounded `varchar(32)` / `character(N)` that
+ *   would truncate 64-hex SHA-256 fingerprints or unbounded keys/names).
+ * - Rejects both generated expression columns AND `GENERATED ALWAYS AS IDENTITY`
+ *   on explicitly inserted columns.
+ * - Rejects extra `NOT NULL` columns lacking a default/identity/generated expression.
  */
 export function validateReceiptTableColumns(
   columns: readonly ReceiptColumnInfoLike[],
@@ -272,11 +338,11 @@ export function validateReceiptTableColumns(
       });
       continue;
     }
-    const normType = normalizeReceiptBasePgType(col.pgType);
+    const normType = normalizeReceiptPgType(col.pgType);
     if (!req.allowedPgTypes.has(normType)) {
       issues.push({
         column: req.name,
-        reason: `receipt column "${req.name}" has incompatible type "${col.pgType}" (expected ${req.expectedTypeLabel})`,
+        reason: `receipt column "${req.name}" has incompatible type "${col.pgType}" (expected unbounded ${req.expectedTypeLabel})`,
       });
     }
     if (req.mustBeNotNull && !col.notNull) {
@@ -292,17 +358,24 @@ export function validateReceiptTableColumns(
       });
     }
     const hasAutoValue = col.hasDefault || col.identity === "a" || col.identity === "d";
-    if (req.requiresDefaultOrIdentity === true && !hasAutoValue) {
+    if (req.requiresDefaultOrIdentity === true && (!hasAutoValue || col.generated === true)) {
       issues.push({
         column: req.name,
-        reason: `receipt column "${req.name}" is omitted on INSERT and must declare a DEFAULT (e.g. pg_catalog.uuidv7()) or IDENTITY`,
+        reason: `receipt column "${req.name}" is omitted on INSERT and must declare a non-generated DEFAULT (e.g. pg_catalog.uuidv7()) or IDENTITY`,
       });
     }
-    if (col.generated === true && RECEIPT_TABLE_INSERTED_COLUMNS.has(req.name)) {
-      issues.push({
-        column: req.name,
-        reason: `receipt column "${req.name}" is written on INSERT and cannot be a generated column`,
-      });
+    if (RECEIPT_TABLE_INSERTED_COLUMNS.has(req.name)) {
+      if (col.generated === true) {
+        issues.push({
+          column: req.name,
+          reason: `receipt column "${req.name}" is written on INSERT and cannot be a generated column`,
+        });
+      } else if (col.identity === "a") {
+        issues.push({
+          column: req.name,
+          reason: `receipt column "${req.name}" is written on INSERT and cannot be GENERATED ALWAYS AS IDENTITY`,
+        });
+      }
     }
   }
   for (const col of columns) {
@@ -654,4 +727,47 @@ export function normalizeQueueMode(
     "PGCANON_INVALID_QUEUE_SPEC",
     `Queue "${tableLabel}" has invalid mode: ${JSON.stringify(mode)} (expected ${allowed})`,
   );
+}
+
+/**
+ * Shared validator enforcing queue lifecycle mode/field compatibility across
+ * `defineOverlay`, `verifyOverlay`, `defineQueue`, and `queueFromOverlay`
+ * (rejecting coalescing-only `revColumn` and `attemptedRevColumn` on standard queues).
+ */
+export function validateQueueLifecycleFieldCompatibility(
+  tableLabel: string,
+  lifecycle: {
+    readonly mode?: unknown;
+    readonly revColumn?: unknown;
+    readonly attemptedRevColumn?: unknown;
+  },
+  options?: {
+    readonly allowLegacyAppendOnly?: boolean;
+    readonly fieldErrorCode?: string;
+  },
+): "standard" | "coalescing" {
+  const normalizedMode = normalizeQueueMode(lifecycle.mode, tableLabel, options);
+  const code = options?.fieldErrorCode ?? "PGCANON_INVALID_QUEUE_SPEC";
+  if (normalizedMode === "coalescing") {
+    if (typeof lifecycle.revColumn !== "string" || lifecycle.revColumn.trim() === "") {
+      throw new PgCanonInvariantError(
+        code,
+        `Queue "${tableLabel}" coalescing mode requires a non-empty revColumn`,
+      );
+    }
+  } else {
+    if (lifecycle.revColumn !== undefined) {
+      throw new PgCanonInvariantError(
+        code,
+        `Queue "${tableLabel}" non-coalescing mode cannot specify revColumn`,
+      );
+    }
+    if (lifecycle.attemptedRevColumn !== undefined) {
+      throw new PgCanonInvariantError(
+        code,
+        `Queue "${tableLabel}" non-coalescing mode cannot specify attemptedRevColumn`,
+      );
+    }
+  }
+  return normalizedMode;
 }

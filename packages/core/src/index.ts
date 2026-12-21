@@ -54,6 +54,7 @@ export {
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
+  validateQueueLifecycleFieldCompatibility,
   validateReceiptTableColumns,
 } from "./contracts.js";
 export type {
@@ -149,6 +150,7 @@ export {
 } from "./sql-ident.js";
 export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
 export {
+  extractPlainReindexTargets,
   lexSqlSegments,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,

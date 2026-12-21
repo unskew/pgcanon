@@ -531,17 +531,14 @@ export async function cloneTemplateDatabase(
         }
         cloneOid = capturedOid;
 
-        // Database-level ACLs are per-database and are NOT copied by `CREATE DATABASE ... TEMPLATE`.
-        // Enforce explicit `connectRoles` when declared; otherwise replicate the template database's
-        // explicit `pg_database.datacl` (e.g. `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC`) onto
-        // the clone so cloned test/reference databases match template security invariants verbatim.
-        if (connectRoles.length > 0) {
-          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
-          const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-          await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
-        } else {
-          const aclRes = await conn.query<{
+        // `CREATE DATABASE ... TEMPLATE` does NOT copy `pg_database.datacl`; always replay
+        // the source template's full explicit database ACL (including migration-level grants
+        // such as `CREATE` or `TEMPORARY` for non-superuser roles) onto the clone first,
+        // then apply any `connectRoles` connection policy adjustments and verify ACL parity.
+        const queryDbAcl = async (targetDb: string) =>
+          conn.query<{
             readonly has_explicit_acl: string;
+            readonly owner_name: string;
             readonly no_acl_row: string;
             readonly is_public: string;
             readonly is_owner: string;
@@ -551,6 +548,7 @@ export async function cloneTemplateDatabase(
           }>(
             `SELECT
              (d.datacl IS NOT NULL) AS has_explicit_acl,
+             pg_catalog.pg_get_userbyid(d.datdba) AS owner_name,
              (a.grantee IS NULL) AS no_acl_row,
              (a.grantee = 0) AS is_public,
              (a.grantee = d.datdba) AS is_owner,
@@ -564,32 +562,89 @@ export async function cloneTemplateDatabase(
            LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee AND a.grantee <> 0
            WHERE d.datname = $1::text
            ORDER BY a.grantee NULLS FIRST, a.privilege_type`,
-            [safeTemplate],
+            [targetDb],
           );
-          const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
-          if (hasExplicitAcl) {
-            await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
-            for (const row of aclRes.rows) {
-              if (row.no_acl_row === "t" || row.is_owner === "t") continue;
-              if (
-                row.privilege_type !== "CONNECT" &&
-                row.privilege_type !== "TEMPORARY" &&
-                row.privilege_type !== "CREATE"
-              ) {
-                continue;
-              }
-              const target =
-                row.is_public === "t"
-                  ? "PUBLIC"
-                  : row.grantee_name !== null
-                    ? `"${row.grantee_name.replace(/"/g, '""')}"`
-                    : undefined;
-              if (target === undefined) continue;
-              const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
-              await conn.query(
-                `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
-              );
+
+        const aclRes = await queryDbAcl(safeTemplate);
+        const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
+        if (hasExplicitAcl) {
+          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+          for (const row of aclRes.rows) {
+            if (row.no_acl_row === "t" || row.is_owner === "t") continue;
+            if (
+              row.privilege_type !== "CONNECT" &&
+              row.privilege_type !== "TEMPORARY" &&
+              row.privilege_type !== "CREATE"
+            ) {
+              continue;
             }
+            const target =
+              row.is_public === "t"
+                ? "PUBLIC"
+                : row.grantee_name !== null
+                  ? `"${row.grantee_name.replace(/"/g, '""')}"`
+                  : undefined;
+            if (target === undefined) continue;
+            const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
+            await conn.query(
+              `GRANT ${row.privilege_type} ON DATABASE "${safeClone}" TO ${target}${grantOpt}`,
+            );
+          }
+        }
+        if (connectRoles.length > 0) {
+          await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+          const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
+          await conn.query(`GRANT CONNECT ON DATABASE "${safeClone}" TO ${roleList}`);
+        }
+        if (hasExplicitAcl || connectRoles.length > 0) {
+          const normalizeAclRows = (
+            rows: readonly {
+              readonly no_acl_row: string;
+              readonly is_public: string;
+              readonly is_owner: string;
+              readonly grantee_name: string | null;
+              readonly privilege_type: string | null;
+              readonly is_grantable: string | null;
+            }[],
+          ): string[] =>
+            rows
+              .filter(
+                (r) =>
+                  r.no_acl_row !== "t" &&
+                  r.is_owner !== "t" &&
+                  (r.privilege_type === "CONNECT" ||
+                    r.privilege_type === "TEMPORARY" ||
+                    r.privilege_type === "CREATE"),
+              )
+              .map(
+                (r) =>
+                  `${r.is_public === "t" ? "PUBLIC" : (r.grantee_name ?? "")}:${r.privilege_type}:${r.is_grantable === "t"}`,
+              )
+              .sort();
+          const cloneAclRes = await queryDbAcl(safeClone);
+          const cloneOwnerName = cloneAclRes.rows[0]?.owner_name;
+          const expectedAclSet = new Set(normalizeAclRows(aclRes.rows));
+          if (connectRoles.length > 0) {
+            for (const entry of [...expectedAclSet]) {
+              if (entry.startsWith("PUBLIC:")) expectedAclSet.delete(entry);
+            }
+            for (const r of connectRoles) {
+              if (r === cloneOwnerName) continue;
+              if (!expectedAclSet.has(`${r}:CONNECT:true`)) {
+                expectedAclSet.add(`${r}:CONNECT:false`);
+              }
+            }
+          }
+          const actualAcl = normalizeAclRows(cloneAclRes.rows);
+          const expectedAcl = [...expectedAclSet].sort();
+          const matchedAcl =
+            expectedAcl.length === actualAcl.length &&
+            expectedAcl.every((val, i) => val === actualAcl[i]);
+          if (!matchedAcl) {
+            throw new PgCanonInvariantError(
+              "PGCANON_CLONE_ACL_FAILED",
+              `Clone "${safeClone}" pg_database.datacl failed parity verification against template "${safeTemplate}"`,
+            );
           }
         }
 

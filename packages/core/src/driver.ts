@@ -11,7 +11,11 @@
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { requiresNonTransactionalExecution, splitTopLevelSqlStatements } from "./sql-lex.js";
+import {
+  extractPlainReindexTargets,
+  requiresNonTransactionalExecution,
+  splitTopLevelSqlStatements,
+} from "./sql-lex.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -867,12 +871,44 @@ export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
-  const splitStatements =
+  let splitStatements =
     step.executionMode === "statement-by-statement" ||
     (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
   const conn = await driver.connect();
   let destroy = false;
   try {
+    // PostgreSQL prohibits `REINDEX TABLE|INDEX` on partitioned tables/indexes
+    // (`relkind IN ('p', 'I')`) inside an implicit multi-statement transaction block.
+    // In `"auto"` mode, inspect PostgreSQL's own catalog (`pg_class`) for any plain
+    // `REINDEX TABLE|INDEX` targets in a multi-statement batch and split automatically
+    // when any target is partitioned (or created with `PARTITION BY` in the same file),
+    // preserving ordinary transactional atomicity for non-partitioned relations.
+    if (!splitStatements && step.executionMode !== "transactional") {
+      const reindexInfo = extractPlainReindexTargets(step.sql);
+      if (reindexInfo.targets.length > 0 && splitTopLevelSqlStatements(step.sql).length > 1) {
+        if (reindexInfo.hasPartitionByInScript) {
+          splitStatements = true;
+        } else {
+          const checkRes = await conn.query<{ readonly is_part: string }>(
+            `SELECT (
+               EXISTS (
+                 SELECT 1
+                   FROM unnest($1::text[]) AS t(name)
+                   LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.name)
+                  WHERE c.relkind IN ('p', 'I')
+                     OR (c.oid IS NULL AND EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relkind = 'p'))
+               )
+               OR ($2::boolean AND EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relkind IN ('p', 'I')))
+             )::text AS is_part`,
+            [reindexInfo.targets, reindexInfo.hasSearchPathChangeInScript],
+          );
+          const flag = checkRes.rows[0]?.is_part;
+          if (flag === "t" || flag === "true") {
+            splitStatements = true;
+          }
+        }
+      }
+    }
     if (splitStatements) {
       for (const stmt of splitTopLevelSqlStatements(step.sql)) {
         await conn.query(stmt);

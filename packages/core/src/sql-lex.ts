@@ -422,6 +422,80 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
   return false;
 }
 
+const REINDEX_TARGET_TOKEN_RE = /(?:[\p{L}_][\p{L}\p{N}_$]*|\d+|[().])/gu;
+
+/**
+ * Extracts target relation/index identifiers from plain `REINDEX [(...)] TABLE|INDEX <target>`
+ * statements inside a SQL script (along with whether any statement in the script declares
+ * `PARTITION BY` or alters `search_path`). Used by `executeSqlMigrationStep` to detect
+ * partitioned `REINDEX` targets via PostgreSQL's `pg_class.relkind IN ('p', 'I')` while
+ * preserving transactional atomicity for ordinary non-partitioned `REINDEX` migrations.
+ */
+export function extractPlainReindexTargets(sql: string): {
+  readonly targets: readonly string[];
+  readonly hasPartitionByInScript: boolean;
+  readonly hasSearchPathChangeInScript: boolean;
+} {
+  const targets: string[] = [];
+  let hasPartitionByInScript = false;
+  let hasSearchPathChangeInScript = false;
+  for (const stmt of splitTopLevelSqlStatements(sql)) {
+    const rawTokens: string[] = [];
+    for (const seg of lexSqlSegments(stmt)) {
+      if (seg.kind === "quotedIdent") {
+        rawTokens.push(seg.text);
+        continue;
+      }
+      if (seg.kind !== "code") continue;
+      for (const m of seg.text.matchAll(REINDEX_TARGET_TOKEN_RE)) {
+        rawTokens.push(m[0]);
+      }
+    }
+    for (let i = 0; i < rawTokens.length; i += 1) {
+      const upper = rawTokens[i]?.toUpperCase();
+      if (upper === "PARTITION" && rawTokens[i + 1]?.toUpperCase() === "BY") {
+        hasPartitionByInScript = true;
+      } else if (upper === "SEARCH_PATH" || (upper === "SET_CONFIG" && rawTokens[i + 1] === "(")) {
+        hasSearchPathChangeInScript = true;
+      }
+    }
+    if (rawTokens[0]?.toUpperCase() !== "REINDEX") continue;
+    let idx = 1;
+    if (rawTokens[idx] === "(") {
+      let depth = 1;
+      idx += 1;
+      while (idx < rawTokens.length && depth > 0) {
+        if (rawTokens[idx] === "(") depth += 1;
+        else if (rawTokens[idx] === ")") depth -= 1;
+        idx += 1;
+      }
+    }
+    const kind = rawTokens[idx]?.toUpperCase();
+    if (kind !== "TABLE" && kind !== "INDEX") continue;
+    idx += 1;
+    if (rawTokens[idx]?.toUpperCase() === "CONCURRENTLY") {
+      idx += 1;
+    }
+    const firstPart = rawTokens[idx];
+    if (firstPart === undefined || firstPart === "(" || firstPart === ")" || firstPart === ".") {
+      continue;
+    }
+    const parts = [firstPart];
+    while (
+      rawTokens[idx + 1] === "." &&
+      rawTokens[idx + 2] !== undefined &&
+      rawTokens[idx + 2] !== "(" &&
+      rawTokens[idx + 2] !== ")" &&
+      rawTokens[idx + 2] !== "."
+    ) {
+      parts.push(rawTokens[idx + 2] as string);
+      idx += 2;
+    }
+    targets.push(parts.join("."));
+  }
+  return { targets, hasPartitionByInScript, hasSearchPathChangeInScript };
+}
+
 /**
  * Returns true if the SQL script contains a top-level statement that PostgreSQL
  * forbids inside an implicit multi-statement transaction block (such as

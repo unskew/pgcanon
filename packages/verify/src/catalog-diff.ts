@@ -1199,6 +1199,56 @@ function isColumnStorageAtLeastAsPermissive(
   return false;
 }
 
+/**
+ * Estimates the decoded UTF-8 byte length of a single-quoted SQL literal inside a
+ * column `DEFAULT` expression, or `undefined` if not a quoted string literal.
+ */
+function measureQuotedDefaultBytes(defaultExpr: string | null | undefined): number | undefined {
+  if (typeof defaultExpr !== "string") return undefined;
+  const normalized = stripBalancedOuterParens(defaultExpr);
+  const strMatch = STRING_LITERAL_DEFAULT_RE.exec(normalized);
+  if (strMatch === null) return undefined;
+  const rawLit = strMatch[1];
+  if (rawLit === undefined || rawLit.length < 2) return undefined;
+  const unescaped = rawLit.slice(1, -1).replaceAll("''", "'");
+  return new TextEncoder().encode(unescaped).byteLength;
+}
+
+const MAX_INLINE_PLAIN_DEFAULT_BYTES = 64;
+const MAX_UNKNOWN_STORAGE_DEFAULT_BYTES = 512;
+
+/**
+ * Verifies physical TOAST/inline storage feasibility for an additive column's
+ * `DEFAULT` value so compatible mode never approves a `STORAGE PLAIN` (no TOAST,
+ * no compression) or oversized literal default that exceeds PostgreSQL's 8 KiB
+ * heap page limit on existing INSERTs that omit the column.
+ */
+function hasSafeExtraColumnStorage(col: CatalogColumnInfo): boolean {
+  if (!col.hasDefault || isProvablyNullDefaultExpr(col.defaultExpr)) return true;
+  const litBytes = measureQuotedDefaultBytes(col.defaultExpr);
+  const isFixedWidth =
+    (col.typeLen !== undefined && col.typeLen > 0) ||
+    (col.typeLen === undefined &&
+      FIXED_INDEX_COLUMN_BYTES[normalizePgTypeForDefaultCheck(col.pgType)] !== undefined);
+  if (col.storage === "p") {
+    if (!isFixedWidth) {
+      return false;
+    }
+    if (litBytes !== undefined && litBytes > MAX_INLINE_PLAIN_DEFAULT_BYTES) {
+      return false;
+    }
+    return true;
+  }
+  if (col.storage === undefined) {
+    if (litBytes !== undefined && litBytes > MAX_UNKNOWN_STORAGE_DEFAULT_BYTES) {
+      return false;
+    }
+    return true;
+  }
+  // EXTENDED ('x'), MAIN ('m'), and EXTERNAL ('e') all permit out-of-line TOAST storage.
+  return true;
+}
+
 const MIN_SAFE_IDENTITY_REMAINING = 1_000_000n;
 const MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS = 1_000n;
 
@@ -1652,6 +1702,8 @@ function compareColumns(
         !isGenerated &&
         !isIdentity &&
         !hasProvablySafeNullableDefault;
+      const hasUnsafeExtraStorage =
+        col.hasDefault && !isGenerated && !isIdentity && !hasSafeExtraColumnStorage(col);
       // PostgreSQL evaluates domain defaults (when the column omits its own default)
       // and domain NOT NULL / CHECK constraints (including NOT VALID ones) on every INSERT.
       const hasUnsafeDomain =
@@ -1664,6 +1716,7 @@ function compareColumns(
       const writeBreaking =
         isGenerated ||
         hasUnsafeDomain ||
+        hasUnsafeExtraStorage ||
         (isIdentity && !hasSafeIdentity) ||
         (col.notNull && !hasProvablyNonNullDefault && !hasSafeIdentity) ||
         hasUnsafeNullableDefault;
@@ -1678,13 +1731,15 @@ function compareColumns(
         message: writeBreaking
           ? isGenerated
             ? `Extra generated column ${colDisplay} (${col.generatedKind === "v" ? "virtual" : "stored"}) evaluates an expression not in reference and may fail existing writes or reads`
-            : hasUnsafeDomain
-              ? `Extra column ${colDisplay} uses domain type ${col.pgType} with domain-level DEFAULT or constraints evaluated on INSERTs and may break existing writes`
-              : isIdentity && !hasSafeIdentity
-                ? `Extra IDENTITY column ${colDisplay} has missing, unlogged, or low-capacity identity sequence configuration (${formatIdentitySequenceSummary(col.identitySequence)}) that may exhaust on existing INSERTs`
-                : hasUnsafeNullableDefault
-                  ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
-                  : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or high-capacity IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
+            : hasUnsafeExtraStorage
+              ? `Extra column ${colDisplay} (${col.pgType}) has a DEFAULT with incompatible inline/TOAST storage (storage=${col.storage !== undefined ? formatColumnStorage(col.storage) : "unknown"}) that can exceed PostgreSQL heap page limits on existing INSERTs`
+              : hasUnsafeDomain
+                ? `Extra column ${colDisplay} uses domain type ${col.pgType} with domain-level DEFAULT or constraints evaluated on INSERTs and may break existing writes`
+                : isIdentity && !hasSafeIdentity
+                  ? `Extra IDENTITY column ${colDisplay} has missing, unlogged, or low-capacity identity sequence configuration (${formatIdentitySequenceSummary(col.identitySequence)}) that may exhaust on existing INSERTs`
+                  : hasUnsafeNullableDefault
+                    ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
+                    : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or high-capacity IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
           ? isGenerated ||

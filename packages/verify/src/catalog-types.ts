@@ -275,6 +275,8 @@ export interface CatalogTriggerInfo {
   readonly functionName: string;
   /** Deparsed trigger definition via `pg_catalog.pg_get_triggerdef(t.oid)`. */
   readonly definition?: string | undefined;
+  /** Deparsed `pg_trigger.tgqual` (`WHEN (...)` predicate) separate from trigger arguments, or `null` if unconditional. */
+  readonly whenClause?: string | null | undefined;
   /** True when `pg_trigger.tgparentid <> 0` (inherited from a partitioned parent). */
   readonly isPartitionInherited?: boolean | undefined;
   /** Parent trigger name (`pg_trigger.tgparentid -> parent.tgname`) when inherited from a partitioned parent. */

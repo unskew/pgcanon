@@ -207,11 +207,30 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       return inFlightStop;
     }
     inFlightStop = (async () => {
+      const cleanupErrors: unknown[] = [];
       if (proc !== undefined && getSpawnError() === undefined) {
-        await waitForProcessTermination(proc);
+        try {
+          await waitForProcessTermination(proc);
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
       }
       if (workDir !== undefined) {
-        await rm(workDir, { recursive: true, force: true });
+        try {
+          await rm(workDir, { recursive: true, force: true });
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
+      }
+      if (cleanupErrors.length === 1) {
+        throw cleanupErrors[0];
+      }
+      if (cleanupErrors.length > 1) {
+        throw new PgCanonInvariantError(
+          "PGCANON_PGBOUNCER_STOP_FAILED",
+          `PgBouncer teardown encountered ${cleanupErrors.length} failures: ${cleanupErrors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`,
+          { cause: new AggregateError(cleanupErrors, "PgBouncer teardown failed") },
+        );
       }
       stopped = true;
     })().finally(() => {
@@ -378,7 +397,20 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       stop,
     };
   } catch (error) {
-    await stop().catch(() => {});
+    try {
+      await stop();
+    } catch (cleanupError) {
+      const primaryMsg = error instanceof Error ? error.message : String(error);
+      const cleanupMsg =
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+      throw new PgCanonInvariantError(
+        "PGCANON_PGBOUNCER_CLEANUP_FAILED",
+        `PgBouncer startup failed (${primaryMsg}); cleanup also failed (${cleanupMsg})`,
+        {
+          cause: new AggregateError([error, cleanupError], "PgBouncer startup and cleanup failed"),
+        },
+      );
+    }
     throw error;
   }
 }

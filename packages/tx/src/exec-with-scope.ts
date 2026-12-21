@@ -80,16 +80,15 @@ class WithScopeRejectSignal {
 function findInCauseChain<T>(
   error: unknown,
   match: (candidate: unknown) => T | undefined,
-  maxDepth = 5,
 ): T | undefined {
+  const seen = new Set<unknown>();
   let cur: unknown = error;
-  for (let i = 0; i <= maxDepth && cur !== undefined && cur !== null; i += 1) {
+  while (cur !== undefined && cur !== null && !seen.has(cur)) {
+    seen.add(cur);
     const found = match(cur);
     if (found !== undefined) return found;
     if (typeof cur !== "object" || !("cause" in cur)) break;
-    const next = (cur as { readonly cause?: unknown }).cause;
-    if (next === cur) break;
-    cur = next;
+    cur = (cur as { readonly cause?: unknown }).cause;
   }
   return undefined;
 }
@@ -1047,9 +1046,7 @@ export async function withScope<
         );
         if (lookup.kind === "contended") {
           const activeConn = trackedConn;
-          await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${options.operation}.rollback`),
-          );
+          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
           return {
             status: "rejected",
             reason: commitUncertain
@@ -1063,9 +1060,7 @@ export async function withScope<
           const activeConn = trackedConn;
           // Durable conflict is already confirmed; cleanup failure poisons the connection
           // without altering the logical outcome.
-          await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${options.operation}.rollback`),
-          );
+          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
           return {
             status: "rejected",
             reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
@@ -1077,9 +1072,7 @@ export async function withScope<
           const activeConn = trackedConn;
           // Durable committed receipt is already decoded; cleanup failure poisons the
           // connection but NEVER downgrades a confirmed replay to ConnectionLost.
-          await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${options.operation}.rollback`),
-          );
+          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
           return {
             status: "applied",
             value: lookup.value,
@@ -1148,7 +1141,7 @@ export async function withScope<
           }
           throw new PgCanonInvariantError(
             "PGCANON_UNAWAITED_EFFECT",
-            `Operation "${options.operation}" exited while ${remaining} async query(s) were still in flight`,
+            `Operation "${operation}" exited while ${remaining} async query(s) were still in flight`,
             cause !== undefined ? { cause } : undefined,
           );
         }
@@ -1180,9 +1173,7 @@ export async function withScope<
 
       if (rejectedSignal !== undefined) {
         const activeConn = trackedConn;
-        await lease.rollbackSafe(() =>
-          rollbackQuietly(activeConn, `${options.operation}.reject_rollback`),
-        );
+        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.reject_rollback`));
         return {
           status: "rejected",
           reason: commitUncertain

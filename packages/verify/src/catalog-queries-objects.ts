@@ -840,6 +840,7 @@ export async function introspectSchemaObjects(
     readonly tgoldtable: string | null;
     readonly func_name: string;
     readonly tgdef: string;
+    readonly when_clause: string | null;
     readonly is_partition_inherited: string;
     readonly parent_trigger_name: string | null;
   }>(
@@ -855,6 +856,7 @@ export async function introspectSchemaObjects(
             t.tgoldtable::text AS tgoldtable,
             fn.nspname || '.' || p.proname AS func_name,
             pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
+            pg_catalog.pg_get_expr(t.tgqual, t.tgrelid) AS when_clause,
             (t.tgparentid <> 0)::text AS is_partition_inherited,
             pt.tgname AS parent_trigger_name
        FROM pg_catalog.pg_trigger t
@@ -1249,6 +1251,7 @@ export async function introspectSchemaObjects(
         oldTable: t.tgoldtable,
         functionName: t.func_name,
         definition: t.tgdef,
+        whenClause: t.when_clause,
         isPartitionInherited: parsePgBool(t.is_partition_inherited),
         parentTriggerName: t.parent_trigger_name,
       };

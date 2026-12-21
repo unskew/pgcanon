@@ -340,9 +340,16 @@ function isOverlayObject(value: unknown): value is SemanticOverlay {
   const spec = v["spec"];
   if (typeof spec !== "object" || spec === null || Array.isArray(spec)) return false;
   const s = spec as Record<string, unknown>;
+  const tables = v["tables"] as { readonly get?: unknown; readonly entries?: unknown } | null;
+  const ignoreTables = v["ignoreTables"] as { readonly has?: unknown } | null;
   return (
-    v["tables"] instanceof Map &&
-    v["ignoreTables"] instanceof Set &&
+    typeof tables === "object" &&
+    tables !== null &&
+    typeof tables.get === "function" &&
+    typeof tables.entries === "function" &&
+    typeof ignoreTables === "object" &&
+    ignoreTables !== null &&
+    typeof ignoreTables.has === "function" &&
     typeof s["tables"] === "object" &&
     s["tables"] !== null &&
     !Array.isArray(s["tables"])

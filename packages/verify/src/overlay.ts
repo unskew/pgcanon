@@ -22,6 +22,7 @@ import {
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
+  validateQueueLifecycleFieldCompatibility,
   validateReceiptTableColumns,
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
@@ -42,6 +43,119 @@ export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pg
 const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_QUALIFIED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const WHEN_FALSE_RE = /\bWHEN\s*\(\s*false\s*\)/i;
+
+/**
+ * Checks whether a trigger's `WHEN (...)` predicate is statically neutered to `false`.
+ * Prefers structured `pg_trigger.tgqual` (`whenClause`, completely separate from trigger
+ * function arguments `tgargs`), falling back to `definition` regex ONLY on synthetic
+ * unit-test snapshots that omit `whenClause`.
+ */
+function isNeuteredTrigger(trig: CatalogTriggerInfo): boolean {
+  if (trig.whenClause !== undefined) {
+    if (trig.whenClause === null) return false;
+    let expr = trig.whenClause.trim();
+    while (expr.startsWith("(") && expr.endsWith(")")) {
+      const inner = expr.slice(1, -1).trim();
+      let depth = 0;
+      let balanced = true;
+      for (const ch of inner) {
+        if (ch === "(") depth += 1;
+        else if (ch === ")") {
+          depth -= 1;
+          if (depth < 0) {
+            balanced = false;
+            break;
+          }
+        }
+      }
+      if (!balanced || depth !== 0) break;
+      expr = inner;
+    }
+    return expr.toLowerCase() === "false";
+  }
+  return trig.definition !== undefined && WHEN_FALSE_RE.test(trig.definition);
+}
+
+function deepFreezeClone<T>(value: T): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return Object.freeze(value.map((item) => deepFreezeClone(item))) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) {
+      out[k] = deepFreezeClone(v);
+    }
+  }
+  return Object.freeze(out) as T;
+}
+
+function createReadonlyMap<K, V>(backing: Map<K, V>): ReadonlyMap<K, V> {
+  return Object.freeze({
+    get size(): number {
+      return backing.size;
+    },
+    get(key: K): V | undefined {
+      return backing.get(key);
+    },
+    has(key: K): boolean {
+      return backing.has(key);
+    },
+    keys(): MapIterator<K> {
+      return backing.keys();
+    },
+    values(): MapIterator<V> {
+      return backing.values();
+    },
+    entries(): MapIterator<[K, V]> {
+      return backing.entries();
+    },
+    forEach(
+      callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void,
+      thisArg?: unknown,
+    ): void {
+      backing.forEach((v, k) => {
+        callbackfn.call(thisArg, v, k, this);
+      });
+    },
+    [Symbol.iterator](): MapIterator<[K, V]> {
+      return backing[Symbol.iterator]();
+    },
+  });
+}
+
+function createReadonlySet<V>(backing: Set<V>): ReadonlySet<V> {
+  return Object.freeze({
+    get size(): number {
+      return backing.size;
+    },
+    has(value: V): boolean {
+      return backing.has(value);
+    },
+    keys(): SetIterator<V> {
+      return backing.keys();
+    },
+    values(): SetIterator<V> {
+      return backing.values();
+    },
+    entries(): SetIterator<[V, V]> {
+      return backing.entries();
+    },
+    forEach(
+      callbackfn: (value: V, value2: V, set: ReadonlySet<V>) => void,
+      thisArg?: unknown,
+    ): void {
+      backing.forEach((v) => {
+        callbackfn.call(thisArg, v, v, this);
+      });
+    },
+    [Symbol.iterator](): SetIterator<V> {
+      return backing[Symbol.iterator]();
+    },
+  });
+}
 const EXPECTED_RECEIPT_UNIQUE_COLS = [
   "tenant_id",
   "scope_kind",
@@ -178,29 +292,26 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
       }
       return;
     case "queue": {
-      const normalizedMode = normalizeQueueMode(lifecycle.mode, key);
+      const rawAttemptedRev = (lifecycle as { readonly attemptedRevColumn?: unknown })
+        .attemptedRevColumn;
+      const rawRevCol = (lifecycle as { readonly revColumn?: unknown }).revColumn;
+      const normalizedMode = validateQueueLifecycleFieldCompatibility(
+        key,
+        {
+          mode: lifecycle.mode,
+          revColumn: rawRevCol,
+          attemptedRevColumn: rawAttemptedRev,
+        },
+        { fieldErrorCode: "PGCANON_OVERLAY_INVALID_LIFECYCLE" },
+      );
       if (normalizedMode === "coalescing") {
-        if (typeof lifecycle.revColumn !== "string" || lifecycle.revColumn.trim() === "") {
-          throw new PgCanonInvariantError(
-            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
-            `Table "${key}" coalescing queue lifecycle requires a non-empty revColumn`,
-          );
-        }
-        assertOverlayIdent(lifecycle.revColumn, `tables[${key}].lifecycle.revColumn`);
-      } else if (lifecycle.revColumn !== undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_OVERLAY_INVALID_LIFECYCLE",
-          `Table "${key}" non-coalescing queue lifecycle cannot specify revColumn`,
-        );
+        assertOverlayIdent(rawRevCol as string, `tables[${key}].lifecycle.revColumn`);
       }
       if (lifecycle.leaseEpochColumn !== undefined) {
         assertOverlayIdent(lifecycle.leaseEpochColumn, `tables[${key}].lifecycle.leaseEpochColumn`);
       }
-      if (normalizedMode === "coalescing" && lifecycle.attemptedRevColumn !== undefined) {
-        assertOverlayIdent(
-          lifecycle.attemptedRevColumn,
-          `tables[${key}].lifecycle.attemptedRevColumn`,
-        );
+      if (normalizedMode === "coalescing" && typeof rawAttemptedRev === "string") {
+        assertOverlayIdent(rawAttemptedRev, `tables[${key}].lifecycle.attemptedRevColumn`);
       }
       if (lifecycle.ageColumn !== undefined) {
         assertOverlayIdent(lifecycle.ageColumn, `tables[${key}].lifecycle.ageColumn`);
@@ -399,8 +510,12 @@ function validateOverlayInvariant(
   );
 }
 
-/** Validates and freezes a compact `SemanticOverlay` descriptor. */
-export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
+/** Validates and deeply freezes a compact `SemanticOverlay` descriptor. */
+export function defineOverlay(rawSpec: SemanticOverlaySpec): SemanticOverlay {
+  // Deeply clone & freeze the caller-supplied specification upfront so mutating
+  // nested lockOrder tuples, lifecycle objects, invariants, or arrays after
+  // construction can never alter a validated overlay's lock plan or behavior.
+  const spec = deepFreezeClone(rawSpec);
   const defaultSchema = spec.defaultSchema ?? "public";
   if (!PG_IDENT_RE.test(defaultSchema)) {
     throw new PgCanonInvariantError(
@@ -459,7 +574,7 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     for (const col of tblSpec.sensitive ?? []) {
       assertOverlayIdent(col, `tables[${key}].sensitive`);
     }
-    tables.set(key, Object.freeze({ ...tblSpec }));
+    tables.set(key, deepFreezeClone(tblSpec));
   }
 
   const companionParent = new Map<string, string>();
@@ -548,11 +663,11 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
   validateOverlayLockOrder(spec, tables);
 
   return Object.freeze({
-    spec: Object.freeze({ ...spec }),
-    tables,
-    ignoreTables,
-    ignoreOverlayTables,
-    ignoreSchemas,
+    spec,
+    tables: createReadonlyMap(tables),
+    ignoreTables: createReadonlySet(ignoreTables),
+    ignoreOverlayTables: createReadonlySet(ignoreOverlayTables),
+    ignoreSchemas: createReadonlySet(ignoreSchemas),
   });
 }
 
@@ -641,7 +756,7 @@ function checkInvariantTrigger(
       message: `Invariant trigger "${triggerName}" on ${tableKey} has tgenabled='${trig.enabled}' (expected 'O' or 'A')`,
       remediationSql: `ALTER TABLE ${qt} ENABLE TRIGGER ${qtrg};`,
     });
-  } else if (trig.definition !== undefined && WHEN_FALSE_RE.test(trig.definition)) {
+  } else if (isNeuteredTrigger(trig)) {
     out.push({
       severity: "error",
       category: "security",
@@ -725,7 +840,7 @@ function checkInvariantConstraint(
         message: `Constraint trigger ${conTrig.name} has tgenabled='${conTrig.enabled}' (expected 'O' or 'A')`,
         remediationSql: `ALTER TABLE ${quoteIdent(conTrig.schema)}.${quoteIdent(conTrig.table)} ENABLE TRIGGER ${quoteIdent(conTrig.name)};`,
       });
-    } else if (conTrig.definition !== undefined && WHEN_FALSE_RE.test(conTrig.definition)) {
+    } else if (isNeuteredTrigger(conTrig)) {
       out.push({
         severity: "error",
         category: "security",
@@ -747,7 +862,7 @@ function checkInvariantConstraint(
       (t) =>
         t.name === raisedBy.triggerName &&
         (t.enabled === "O" || t.enabled === "A") &&
-        !(t.definition !== undefined && WHEN_FALSE_RE.test(t.definition)),
+        !isNeuteredTrigger(t),
     );
     if (
       linked !== undefined &&
@@ -1398,12 +1513,10 @@ export function verifyOverlay(
           t.timing === "BEFORE" &&
           t.events.includes(event),
       );
-      const guarded = matching.some(
-        (t) => !(t.definition !== undefined && WHEN_FALSE_RE.test(t.definition)),
-      );
+      const guarded = matching.some((t) => !isNeuteredTrigger(t));
       if (!guarded) {
         for (const neutered of matching) {
-          if (neutered.definition !== undefined && WHEN_FALSE_RE.test(neutered.definition)) {
+          if (isNeuteredTrigger(neutered)) {
             diagnostics.push({
               severity: "error",
               category: "security",
@@ -1450,7 +1563,11 @@ export function verifyOverlay(
     const checkOverlayColumnExists = (
       colName: string,
       roleLabel: string,
-      opts?: { readonly requireNotNull?: boolean; readonly requireInteger?: boolean },
+      opts?: {
+        readonly requireNotNull?: boolean;
+        readonly requireInteger?: boolean;
+        readonly requireWritable?: boolean;
+      },
     ): void => {
       const colInfo = tableCols?.get(colName);
       if (colInfo === undefined) {
@@ -1487,6 +1604,31 @@ export function verifyOverlay(
           remediationSql: `-- Change ${qt}.${quoteIdent(colName)} to bigint (or integer) matching queue lease/CAS semantics`,
         });
       }
+      if (opts?.requireWritable === true) {
+        if (
+          colInfo.generated === true ||
+          colInfo.generatedKind === "s" ||
+          colInfo.generatedKind === "v"
+        ) {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "INVALID_QUEUE_COLUMN",
+            object: `column:${key}.${colName}`,
+            message: `Queue ${roleLabel} column ${key}.${colName} is a generated column and cannot be updated by queue executors`,
+            remediationSql: `-- Replace generated column ${qt}.${quoteIdent(colName)} with a regular writable column`,
+          });
+        } else if (colInfo.identity === "a") {
+          diagnostics.push({
+            severity: "error",
+            category: "integrity",
+            code: "INVALID_QUEUE_COLUMN",
+            object: `column:${key}.${colName}`,
+            message: `Queue ${roleLabel} column ${key}.${colName} is GENERATED ALWAYS AS IDENTITY and cannot be directly updated by queue executors`,
+            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} SET GENERATED BY DEFAULT;`,
+          });
+        }
+      }
     };
 
     if (
@@ -1507,8 +1649,15 @@ export function verifyOverlay(
 
     if (tblSpec.lifecycle?.kind === "queue") {
       let normalizedQueueMode: "standard" | "coalescing" = "standard";
+      const rawQueueRev = (tblSpec.lifecycle as { readonly revColumn?: unknown }).revColumn;
+      const rawQueueAttemptedRev = (tblSpec.lifecycle as { readonly attemptedRevColumn?: unknown })
+        .attemptedRevColumn;
       try {
-        normalizedQueueMode = normalizeQueueMode(tblSpec.lifecycle.mode, key);
+        normalizedQueueMode = validateQueueLifecycleFieldCompatibility(key, {
+          mode: tblSpec.lifecycle.mode,
+          revColumn: rawQueueRev,
+          attemptedRevColumn: rawQueueAttemptedRev,
+        });
       } catch (err) {
         diagnostics.push({
           severity: "error",
@@ -1516,8 +1665,13 @@ export function verifyOverlay(
           code: "INVALID_QUEUE_MODE",
           object: `table:${key}`,
           message: err instanceof Error ? err.message : String(err),
-          remediationSql: `-- Fix queue lifecycle.mode on ${qt} to "standard" or "coalescing"`,
+          remediationSql: `-- Fix queue lifecycle mode/columns on ${qt} ("standard" omits revColumn/attemptedRevColumn; "coalescing" requires revColumn)`,
         });
+        try {
+          normalizedQueueMode = normalizeQueueMode(tblSpec.lifecycle.mode, key);
+        } catch {
+          normalizedQueueMode = "standard";
+        }
       }
       const resolvedQueueRoles = {
         statusColumn: tableCols?.has("status") ? "status" : undefined,
@@ -1569,10 +1723,31 @@ export function verifyOverlay(
           }
         }
       }
+      if (resolvedQueueRoles.statusColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.statusColumn, "queue.statusColumn", {
+          requireWritable: true,
+        });
+      }
+      if (resolvedQueueRoles.availableAtColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.availableAtColumn, "queue.availableAtColumn", {
+          requireWritable: true,
+        });
+      }
+      if (resolvedQueueRoles.deliveredAtColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.deliveredAtColumn, "queue.deliveredAtColumn", {
+          requireWritable: true,
+        });
+      }
+      if (resolvedQueueRoles.updatedAtColumn !== undefined) {
+        checkOverlayColumnExists(resolvedQueueRoles.updatedAtColumn, "queue.updatedAtColumn", {
+          requireWritable: true,
+        });
+      }
       if (resolvedQueueRoles.leaseEpochColumn !== undefined) {
         checkOverlayColumnExists(resolvedQueueRoles.leaseEpochColumn, "queue.leaseEpochColumn", {
           requireNotNull: true,
           requireInteger: true,
+          requireWritable: true,
         });
       }
       if (resolvedQueueRoles.attemptedRevColumn !== undefined) {
@@ -1581,6 +1756,7 @@ export function verifyOverlay(
           "queue.attemptedRevColumn",
           {
             requireInteger: true,
+            requireWritable: true,
           },
         );
         if (resolvedQueueRoles.revColumn !== undefined) {
@@ -1612,6 +1788,7 @@ export function verifyOverlay(
         checkOverlayColumnExists(resolvedQueueRoles.attemptsColumn, "queue.attemptsColumn", {
           requireNotNull: true,
           requireInteger: true,
+          requireWritable: true,
         });
       }
       if (tblSpec.lifecycle.ageColumn !== undefined) {
@@ -1622,7 +1799,9 @@ export function verifyOverlay(
         tblSpec.lifecycle.mutableDeliveryColumns.length > 0
       ) {
         for (const col of tblSpec.lifecycle.mutableDeliveryColumns) {
-          checkOverlayColumnExists(col, "queue.mutableDeliveryColumns");
+          checkOverlayColumnExists(col, "queue.mutableDeliveryColumns", {
+            requireWritable: true,
+          });
         }
         const allowedUpdateCols = new Set(tblSpec.lifecycle.mutableDeliveryColumns);
         for (const role of snapshot.runtimeRoles) {
