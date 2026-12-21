@@ -893,7 +893,16 @@ export async function withScope<
   // mutating a shared options object mid-execution can never drop `output`, disable
   // receipt insertion before COMMIT, or alter retry/trace/role behavior mid-flight.
   const operation = options.operation;
-  const outputCodec = options.output;
+  const rawOutputCodec = options.output;
+  // Snapshot callable hooks upfront so even a non-frozen custom output codec object
+  // mutated mid-execution cannot alter receipt persistence or replay serialization.
+  const outputCodec =
+    rawOutputCodec !== undefined
+      ? Object.freeze({
+          toWire: rawOutputCodec.toWire.bind(rawOutputCodec),
+          fromWire: rawOutputCodec.fromWire.bind(rawOutputCodec),
+        })
+      : undefined;
   const idempotencyFn = options.idempotency;
   const requiredRoles =
     options.requiredRoles !== undefined ? [...options.requiredRoles] : undefined;

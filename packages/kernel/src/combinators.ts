@@ -57,7 +57,15 @@ export function whenFilter<T>(
 }
 
 /** Reusable soft-archive predicate (`<col> IS NULL`). */
-export function notArchived(colRef: ColumnExprNode<unknown>): ExprNode<boolean> {
+export function notArchived(
+  colRef: ColumnExprNode<
+    // biome-ignore lint/suspicious/noExplicitAny: accepts column expressions of any nullable codec type
+    any,
+    // biome-ignore lint/suspicious/noExplicitAny: accepts column expressions of any nullable codec type
+    any,
+    boolean
+  >,
+): ExprNode<boolean> {
   return expr.isNull(colRef as AnyExprNode);
 }
 

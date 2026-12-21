@@ -18,6 +18,8 @@ import {
   canonicalJsonStringify,
   codecs,
   formatPgArrayLiteral,
+  isNonOrderablePgType,
+  isPgTextCollateType,
   type LockStrength,
   type OutputShapeField,
   type OutputShapeSpec,
@@ -240,31 +242,11 @@ function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const NON_ORDERABLE_PG_TYPES = new Set([
-  "box",
-  "point",
-  "line",
-  "lseg",
-  "path",
-  "polygon",
-  "circle",
-  "json",
-  "xml",
-]);
-
-function isNonOrderablePgType(pgType: string | undefined): boolean {
-  if (pgType === undefined) return false;
-  const base = pgType
-    .trim()
-    .toLowerCase()
-    .replace(/^pg_catalog\./, "");
-  return NON_ORDERABLE_PG_TYPES.has(base);
-}
-
 function resolveEffectiveOrderBy(
   keyCols: readonly string[],
   requestedOrderBy: readonly string[] | undefined,
   overlayPrimaryKey: readonly string[] | undefined,
+  overlayPrimaryKeyCodecs: Readonly<Record<string, AnyPgCodec>> | undefined,
   knownOrderCodecs: ReadonlyMap<string, AnyPgCodec>,
   qualified: string,
 ): readonly string[] {
@@ -279,6 +261,101 @@ function resolveEffectiveOrderBy(
       out.push(col);
     }
   };
+
+  if (overlayPrimaryKey !== undefined) {
+    // Table-wide canonical lock ordering (deadlock prevention across selectors):
+    // When `overlay.tables[table].primaryKey` is declared, it is ALWAYS the leading
+    // ordering sequence regardless of which filter columns a request selects by, and
+    // its `COLLATE "C"` behavior is governed solely by `overlay.tables[table].primaryKeyCodecs`.
+    for (const pkCol of overlayPrimaryKey) {
+      assertSqlIdentifier(pkCol, `overlay.primaryKey:${pkCol}`);
+      const pkCodec = overlayPrimaryKeyCodecs?.[pkCol];
+      const callerCodec = knownOrderCodecs.get(pkCol);
+      const effectivePgType = pkCodec?.pgType ?? callerCodec?.pgType;
+      if (isNonOrderablePgType(effectivePgType)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNORDERABLE_LOCK_KEY",
+          `Overlay primaryKey column "${pkCol}" on "${qualified}" has non-orderable PostgreSQL type "${effectivePgType}" (no B-tree ordering operator)`,
+          {
+            remediation: `Use an orderable PRIMARY KEY / UNIQUE index on "${qualified}" in overlay.tables["${qualified}"].primaryKey.`,
+          },
+        );
+      }
+      if (
+        pkCodec !== undefined &&
+        callerCodec !== undefined &&
+        isPgTextCollateType(pkCodec.pgType) !== isPgTextCollateType(callerCodec.pgType)
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_CONFLICTING_LOCK_ORDER",
+          `Caller codec for primaryKey column "${pkCol}" on "${qualified}" ("${callerCodec.pgType}") conflicts with overlay.primaryKeyCodecs["${pkCol}"] ("${pkCodec.pgType}")`,
+        );
+      }
+      if (
+        pkCodec === undefined &&
+        callerCodec !== undefined &&
+        isPgTextCollateType(callerCodec.pgType)
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MISSING_PRIMARY_KEY_CODEC",
+          `Table "${qualified}" declares text/varchar primaryKey column "${pkCol}" without overlay.tables["${qualified}"].primaryKeyCodecs["${pkCol}"]`,
+          {
+            remediation: `Add primaryKeyCodecs: { ${pkCol}: codecs.text } to overlay.tables["${qualified}"] so all selectors emit identical COLLATE "C" ordering.`,
+          },
+        );
+      }
+    }
+
+    if (requestedOrderBy !== undefined) {
+      if (requestedOrderBy.length === 0) {
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_LOCK_KEY",
+          `Row lock orderBy on "${qualified}" must contain at least one column`,
+        );
+      }
+      for (const col of requestedOrderBy) {
+        if (!keyColSet.has(col) && !knownOrderCodecs.has(col) && !overlayPkSet.has(col)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_INVALID_LOCK_KEY",
+            `Row lock orderBy column "${col}" on "${qualified}" must be declared in keys, orderByCodecs, or overlay.primaryKey`,
+          );
+        }
+        const codecPgType =
+          overlayPrimaryKeyCodecs?.[col]?.pgType ?? knownOrderCodecs.get(col)?.pgType;
+        if (isNonOrderablePgType(codecPgType)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_UNORDERABLE_LOCK_KEY",
+            `Row lock orderBy column "${col}" on "${qualified}" has non-orderable PostgreSQL type "${codecPgType}" (no B-tree ordering operator)`,
+            {
+              remediation: `Remove "${col}" from orderBy and order by an orderable key or tiebreaker column.`,
+            },
+          );
+        }
+      }
+      const matchesCanonicalPrefix =
+        requestedOrderBy.length >= overlayPrimaryKey.length &&
+        overlayPrimaryKey.every((pkCol, idx) => requestedOrderBy[idx] === pkCol);
+      if (!matchesCanonicalPrefix) {
+        throw new PgCanonInvariantError(
+          "PGCANON_CONFLICTING_LOCK_ORDER",
+          `Row lock orderBy [${requestedOrderBy.join(", ")}] on "${qualified}" conflicts with canonical overlay.primaryKey [${overlayPrimaryKey.join(", ")}]`,
+          {
+            remediation: `Omit orderBy to acquire rows in canonical overlay.primaryKey order across all selectors, or lead orderBy with [${overlayPrimaryKey.join(", ")}].`,
+          },
+        );
+      }
+      for (const col of requestedOrderBy) {
+        push(col, `orderBy:${col}`);
+      }
+      return out;
+    }
+
+    for (const pkCol of overlayPrimaryKey) {
+      push(pkCol, `overlay.primaryKey:${pkCol}`);
+    }
+    return out;
+  }
+
   if (requestedOrderBy !== undefined) {
     if (requestedOrderBy.length === 0) {
       throw new PgCanonInvariantError(
@@ -287,7 +364,7 @@ function resolveEffectiveOrderBy(
       );
     }
     for (const col of requestedOrderBy) {
-      if (!keyColSet.has(col) && !knownOrderCodecs.has(col) && !overlayPkSet.has(col)) {
+      if (!keyColSet.has(col) && !knownOrderCodecs.has(col)) {
         throw new PgCanonInvariantError(
           "PGCANON_INVALID_LOCK_KEY",
           `Row lock orderBy column "${col}" on "${qualified}" must be declared in keys, orderByCodecs, or overlay.primaryKey`,
@@ -306,22 +383,14 @@ function resolveEffectiveOrderBy(
       push(col, `orderBy:${col}`);
     }
   }
-  // Guarantee deterministic, column-name-independent ordering across all orderable key
-  // columns followed by overlay-declared primaryKey columns, excluding non-B-tree types
-  // (such as `box`, `point`, `json`, `xml`) regardless of alphabetical column order.
+  // Without an overlay-declared canonical primaryKey, order deterministically across
+  // all orderable key columns (excluding non-B-tree geometric/JSON/XML types regardless
+  // of alphabetical column order).
   for (const col of keyCols) {
     if (isNonOrderablePgType(knownOrderCodecs.get(col)?.pgType)) {
       continue;
     }
     push(col, `orderBy:${col}`);
-  }
-  if (overlayPrimaryKey !== undefined) {
-    for (const col of overlayPrimaryKey) {
-      if (isNonOrderablePgType(knownOrderCodecs.get(col)?.pgType)) {
-        continue;
-      }
-      push(col, `overlay.primaryKey:${col}`);
-    }
   }
   if (out.length === 0) {
     throw new PgCanonInvariantError(
@@ -333,17 +402,6 @@ function resolveEffectiveOrderBy(
     );
   }
   return out;
-}
-
-function needsCollateC(pgType: string): boolean {
-  const lower = pgType.toLowerCase();
-  return (
-    lower === "text" ||
-    lower === "varchar" ||
-    lower === "character varying" ||
-    lower.startsWith("varchar(") ||
-    lower.startsWith("character varying(")
-  );
 }
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -651,7 +709,10 @@ export function compileOverlayLock(
     resolvedKeyCodecs.set(col, codec);
   }
 
-  const overlayPrimaryKey = options?.overlay?.tables.get(qualified)?.primaryKey;
+  const overlayTable = options?.overlay?.tables.get(qualified);
+  const overlayPrimaryKey = overlayTable?.primaryKey;
+  const overlayPrimaryKeyCodecs = overlayTable?.primaryKeyCodecs;
+  const overlayPkSet = new Set(overlayPrimaryKey ?? []);
   const resolvedOrderByCodecs = new Map<string, AnyPgCodec>();
   if (lock.orderByCodecs !== undefined) {
     for (const [col, codec] of Object.entries(lock.orderByCodecs)) {
@@ -715,6 +776,7 @@ export function compileOverlayLock(
     keyCols,
     lock.orderBy,
     overlayPrimaryKey,
+    overlayPrimaryKeyCodecs,
     knownOrderCodecs,
     qualified,
   );
@@ -773,9 +835,11 @@ export function compileOverlayLock(
 
   const orderByClause = orderByCols
     .map((col) => {
-      const codec = resolvedKeyCodecs.get(col) ?? resolvedOrderByCodecs.get(col);
+      const codec = overlayPkSet.has(col)
+        ? overlayPrimaryKeyCodecs?.[col]
+        : (resolvedKeyCodecs.get(col) ?? resolvedOrderByCodecs.get(col));
       const expr = `t.${quoteDoubleIdent(col)}`;
-      return codec !== undefined && needsCollateC(codec.pgType)
+      return codec !== undefined && isPgTextCollateType(codec.pgType)
         ? `${expr} COLLATE "C" ASC`
         : `${expr} ASC`;
     })
@@ -1000,7 +1064,10 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       tx.runtime,
     );
     const keyCols = Object.keys(normalizedKeys[0] ?? {}).sort(compareCodeUnits);
-    const overlayPk = overlay?.tables.get(qualified)?.primaryKey;
+    const overlayTable = overlay?.tables.get(qualified);
+    const overlayPk = overlayTable?.primaryKey;
+    const overlayPkCodecs = overlayTable?.primaryKeyCodecs;
+    const overlayPkSet = new Set(overlayPk ?? []);
     const knownMemberCodecs = new Map<string, AnyPgCodec>();
     for (const col of keyCols) {
       const c = Object.hasOwn(rowLock.keyCodecs, col) ? rowLock.keyCodecs[col] : codecs.uuid;
@@ -1015,13 +1082,14 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       keyCols,
       rowLock.orderBy,
       overlayPk,
+      overlayPkCodecs,
       knownMemberCodecs,
       qualified,
     );
     const orderBySig = effectiveOrder
       .map((col) => {
-        const c = knownMemberCodecs.get(col);
-        return c !== undefined && needsCollateC(c.pgType) ? `${col}:C` : col;
+        const c = overlayPkSet.has(col) ? overlayPkCodecs?.[col] : knownMemberCodecs.get(col);
+        return c !== undefined && isPgTextCollateType(c.pgType) ? `${col}:C` : col;
       })
       .join(",");
 
@@ -1148,7 +1216,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       if (m === undefined) continue;
       for (const keyObj of m.normalizedKeys) {
         for (const col of first.keyCols) {
-          const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+          const codec: AnyPgCodec = mergedKeyCodecs[col] ?? codecs.uuid;
           encodedColArrays.get(col)?.push(codec.encode(keyObj[col]));
         }
         reqIdxArray.push(memberIdx);
@@ -1202,11 +1270,16 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         return `${guardedExpr} AS ${quoteDoubleIdent(col)}`;
       })
       .join(", ");
+    const mergedOverlayTable = overlay?.tables.get(qualified);
+    const mergedOverlayPkSet = new Set(mergedOverlayTable?.primaryKey ?? []);
+    const mergedOverlayPkCodecs = mergedOverlayTable?.primaryKeyCodecs;
     const orderByClause = first.orderByCols
       .map((col) => {
-        const codec = mergedKeyCodecs[col] ?? mergedOrderByCodecs[col];
+        const codec = mergedOverlayPkSet.has(col)
+          ? mergedOverlayPkCodecs?.[col]
+          : (mergedKeyCodecs[col] ?? mergedOrderByCodecs[col]);
         const expr = `t.${quoteDoubleIdent(col)}`;
-        return codec !== undefined && needsCollateC(codec.pgType)
+        return codec !== undefined && isPgTextCollateType(codec.pgType)
           ? `${expr} COLLATE "C" ASC`
           : `${expr} ASC`;
       })

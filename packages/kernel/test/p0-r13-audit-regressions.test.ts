@@ -12,7 +12,6 @@ import {
   defineCodec,
   isPgCanonInvariantError,
   nullableField,
-  type PgCodec,
   type PgConnection,
 } from "@pgcanon/core";
 import {
@@ -396,10 +395,10 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
       // --- Astra M1 + L2: Mutating caller `options` mid-body cannot skip receipt; initial return matches PG JSONB key order ---
       // PostgreSQL JSONB orders keys by length first, then lexicographically (`"a"` before `"long_key"`).
-      const orderedEntriesCodec: PgCodec<
+      const orderedEntriesCodec = defineCodec<
         readonly (readonly [string, number])[],
         Readonly<Record<string, number>>
-      > = defineCodec({
+      >({
         name: "r13_ordered_entries",
         pgType: "jsonb",
         sqlExpr: (c) => `${c}::text`,

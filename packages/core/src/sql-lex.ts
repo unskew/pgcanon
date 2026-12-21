@@ -602,23 +602,31 @@ export interface CatalogDependentNonTxTarget {
   readonly statementIndex: number;
 }
 
+export interface CreatedPartitionedRelation {
+  readonly schema: string | null;
+  readonly name: string;
+  readonly statementIndex: number;
+}
+
 export interface MigrationExecutionPlan {
   readonly statements: readonly string[];
   readonly hasNonTxDirective: boolean;
   readonly hasExplicitTxControl: boolean;
+  readonly hasPreparedTxControl: boolean;
   readonly hasTransactionScopedOrAdvisorySql: boolean;
   readonly hasUnconditionalNonTx: boolean;
   readonly setsSearchPath: boolean;
   readonly catalogDependentTargets: readonly CatalogDependentNonTxTarget[];
+  readonly createdPartitionedRelations: readonly CreatedPartitionedRelation[];
   readonly hasSameScriptPartitionedUtility: boolean;
 }
 
-interface ParsedRelationIdentity {
+export interface ParsedRelationIdentity {
   readonly schema: string | null;
   readonly name: string;
 }
 
-function parseCanonicalRelationIdentity(target: string): ParsedRelationIdentity {
+export function parseCanonicalRelationIdentity(target: string): ParsedRelationIdentity {
   const parts: string[] = [];
   let cur = "";
   let inQuote = false;
@@ -829,11 +837,13 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
   }
   const statements = splitTopLevelSqlStatements(sql);
   let hasExplicitTxControl = false;
+  let hasPreparedTxControl = false;
   let hasTransactionScopedOrAdvisorySql = false;
   let hasUnconditionalNonTx = false;
   let setsSearchPath = false;
   const createdPartitionedQualified = new Set<string>();
   const createdPartitionedUnqualified = new Set<string>();
+  const createdPartitionedRelations: CreatedPartitionedRelation[] = [];
   const catalogDependentTargets: CatalogDependentNonTxTarget[] = [];
   let hasSameScriptPartitionedUtility = false;
 
@@ -863,13 +873,19 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
     const w1 = t1?.kind === "word" ? t1.upper : undefined;
 
     if (
+      (w0 === "PREPARE" && w1 === "TRANSACTION") ||
+      ((w0 === "COMMIT" || w0 === "ROLLBACK") && w1 === "PREPARED")
+    ) {
+      hasPreparedTxControl = true;
+      hasExplicitTxControl = true;
+      hasTransactionScopedOrAdvisorySql = true;
+    } else if (
       w0 === "BEGIN" ||
       w0 === "COMMIT" ||
       w0 === "END" ||
       w0 === "ROLLBACK" ||
       w0 === "ABORT" ||
-      (w0 === "START" && w1 === "TRANSACTION") ||
-      (w0 === "PREPARE" && w1 === "TRANSACTION")
+      (w0 === "START" && w1 === "TRANSACTION")
     ) {
       hasExplicitTxControl = true;
       hasTransactionScopedOrAdvisorySql = true;
@@ -905,6 +921,11 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
     const createdPart = extractCreatedPartitionedTableTarget(stmt);
     if (createdPart !== undefined) {
       const parsedCreated = parseCanonicalRelationIdentity(createdPart);
+      createdPartitionedRelations.push({
+        schema: parsedCreated.schema,
+        name: parsedCreated.name,
+        statementIndex: i,
+      });
       if (parsedCreated.schema !== null) {
         createdPartitionedQualified.add(`${parsedCreated.schema}\0${parsedCreated.name}`);
       } else {
@@ -937,10 +958,12 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
     statements,
     hasNonTxDirective,
     hasExplicitTxControl,
+    hasPreparedTxControl,
     hasTransactionScopedOrAdvisorySql,
     hasUnconditionalNonTx,
     setsSearchPath,
     catalogDependentTargets,
+    createdPartitionedRelations,
     hasSameScriptPartitionedUtility,
   };
 }

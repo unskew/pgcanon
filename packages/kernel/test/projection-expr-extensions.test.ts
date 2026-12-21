@@ -831,7 +831,12 @@ describe("Slice 2 — Pure golden SQL, codecs, sensitivity, and fail-closed AST"
       "PGCANON_INVALID_CODEC",
     );
     expectInvariantCode(
-      () => expr.case([{ when: expr.eq(textCol, "a"), value: "b" }], undefined, codecs.text),
+      () =>
+        expr.case(
+          [{ when: expr.eq(textCol, "a"), value: "b" }],
+          undefined as unknown as string,
+          codecs.text,
+        ),
       "PGCANON_UNDEFINED_PARAM",
     );
     expectInvariantCode(() => expr.jsonGet(textCol, "k"), "PGCANON_JSON_NON_JSONB");

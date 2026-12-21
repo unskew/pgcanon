@@ -23,6 +23,7 @@ export type {
   PgRawQueryConfig,
   PgRawQueryResult,
   PgStatement,
+  PgTxStatus,
   PolicyCommand,
   ReceiptStoreSpec,
   RoleName,

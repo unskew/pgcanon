@@ -5,6 +5,8 @@
  * contract types with zero runtime cross-coupling.
  */
 
+import type { AnyPgCodec } from "./codecs.js";
+
 export type RoleName =
   | "migrator"
   | "app_web"
@@ -153,8 +155,20 @@ export type OverlayTableLifecycle =
 export interface OverlayTableSpec {
   readonly scope: TableScope;
   readonly lifecycle?: OverlayTableLifecycle | undefined;
-  /** Optional stable unique primary-key columns appended as deterministic tiebreakers during `acquireLocks` / `compileOverlayLock`. */
+  /**
+   * Optional table-wide canonical lock-ordering key matching the table's physical
+   * `PRIMARY KEY` or a valid non-partial `UNIQUE` index (all columns `NOT NULL` and
+   * B-tree orderable, verified by `verifyOverlay`). When declared, `acquireLocks` and
+   * `compileOverlayLock` always lead `ORDER BY` with these columns in exact order across
+   * every selector so concurrent transactions never acquire overlapping rows in opposing orders.
+   */
   readonly primaryKey?: readonly string[] | undefined;
+  /**
+   * Optional codecs for `primaryKey` columns (required for `text`/`varchar` primary-key
+   * columns so every lock selector emits identical `COLLATE "C"` ordering without depending
+   * on call-site `keyCodecs` or `orderByCodecs`).
+   */
+  readonly primaryKeyCodecs?: Readonly<Record<string, AnyPgCodec>> | undefined;
   readonly visibleTo?: Readonly<Record<string, readonly ScopeKind[]>> | undefined;
   readonly sensitive?: readonly string[] | undefined;
   readonly companionOf?: string | undefined;

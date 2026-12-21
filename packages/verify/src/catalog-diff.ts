@@ -1504,24 +1504,10 @@ function resolveColumnAlignmentBytes(col: CatalogColumnInfo): number {
 type InsertRowShapeMode =
   "minimalNotNull" | "matchedDefaults" | "allMatchedPopulated" | "allMatchedPostToast";
 
-function isUnboundedPlainMatchedVarlena(
-  col: CatalogColumnInfo,
-  maxHeapTupleBytes: number,
-): boolean {
+function isVariableLengthPlainMatchedColumn(col: CatalogColumnInfo): boolean {
   if (col.storage !== "p") return false;
   if (resolveFixedColumnByteWidth(col) !== undefined) return false;
   if (extractFixedBitPayloadBytes(col) !== undefined) return false;
-  const bpcharChars = extractFixedCharPaddingBytes(col);
-  if (bpcharChars !== undefined) {
-    // A `character(n)` column in UTF-8 can store up to `4 * n` bytes while its ASCII
-    // minimum is `n` bytes; if `n` fits on a page but `4 * n` exceeds page capacity,
-    // any extra inline overhead shrinks the maximum storable multibyte UTF-8 value.
-    return bpcharChars + 4 <= maxHeapTupleBytes && bpcharChars * 4 + 4 > maxHeapTupleBytes;
-  }
-  const varcharMax = extractVarcharMaxChars(col);
-  if (varcharMax !== undefined && varcharMax * 4 + 4 <= maxHeapTupleBytes) {
-    return false;
-  }
   return true;
 }
 
@@ -1678,26 +1664,29 @@ function estimateSingleInsertShapeInlineBytes(
 
 /**
  * Computes the exact maximum byte payload fitting `<= maxHeapTupleBytes` in a
- * matched `STORAGE PLAIN` column at its real physical position & alignment.
- * Returns `-1` if even a 0-byte payload overflows the heap tuple limit.
+ * matched `STORAGE PLAIN` column at its real physical position & alignment
+ * (across `[minPayloadBytes, upperPayloadBytes]`).
+ * Returns `-1` if even `minPayloadBytes` overflows the heap tuple limit.
  */
 function maxFittingPlainPayloadBytes(
   physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
   shapeMode: InsertRowShapeMode,
   targetColName: string,
+  minPayloadBytes: number,
   upperPayloadBytes: number,
   maxHeapTupleBytes: number,
 ): number {
+  if (minPayloadBytes > upperPayloadBytes) return -1;
   const minSize = estimateSingleInsertShapeInlineBytes(
     physicalCols,
     refColNames,
     shapeMode,
     maxHeapTupleBytes,
-    { colName: targetColName, payloadBytes: 0 },
+    { colName: targetColName, payloadBytes: minPayloadBytes },
   );
   if (minSize > maxHeapTupleBytes) return -1;
-  let lo = 0;
+  let lo = minPayloadBytes;
   let hi = upperPayloadBytes;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
@@ -1780,16 +1769,19 @@ function checkTableAdditiveTupleWidth(
     maxHeapTupleBytes,
   );
 
-  // For each matched unbounded `STORAGE PLAIN` varlena column (e.g. `payload text STORAGE PLAIN`),
-  // evaluate its exact maximum fitting payload at its actual physical position & alignment in
-  // both reference and live tables. Even a 1-byte trailing addition (such as `flag boolean
-  // DEFAULT false`) or null-bitmap growth that shrinks `refMaxPayload` breaks previously valid
-  // large-row INSERTs and is flagged immediately.
+  // For EVERY matched variable-length `STORAGE PLAIN` column (bounded or unbounded,
+  // e.g. `varchar(2034) STORAGE PLAIN`, `character(2034) STORAGE PLAIN`, `text STORAGE PLAIN`),
+  // evaluate its exact maximum fitting payload at its actual physical position & alignment
+  // (including tuple header, null bitmap, and sibling columns) in both reference and live.
+  // Small bounded columns (e.g. `varchar(100)`) keep `liveMax === refMax === 400` (zero
+  // false positives), while boundary columns like `varchar(2034)` (`refMax = 8132`,
+  // `liveMax = 8124` after `ADD COLUMN x bigint DEFAULT 1`) are caught immediately.
   let lostPlainHeadroomBytes = 0;
   for (const col of refPhysical) {
-    if (!isUnboundedPlainMatchedVarlena(col, maxHeapTupleBytes)) continue;
+    if (!isVariableLengthPlainMatchedColumn(col)) continue;
     const bpcharChars = extractFixedCharPaddingBytes(col);
     const varcharMax = extractVarcharMaxChars(col);
+    const minPayloadBytes = bpcharChars ?? 0;
     const upperPayloadBytes =
       bpcharChars !== undefined
         ? Math.min(maxHeapTupleBytes, bpcharChars * 4)
@@ -1805,20 +1797,25 @@ function checkTableAdditiveTupleWidth(
         refColNames,
         mode,
         col.name,
+        minPayloadBytes,
         upperPayloadBytes,
         maxHeapTupleBytes,
       );
-      if (refMax < 0) continue;
+      if (refMax < minPayloadBytes) continue;
       const liveMax = maxFittingPlainPayloadBytes(
         livePhysical,
         refColNames,
         mode,
         col.name,
+        minPayloadBytes,
         upperPayloadBytes,
         maxHeapTupleBytes,
       );
       if (liveMax < refMax) {
-        lostPlainHeadroomBytes = Math.max(lostPlainHeadroomBytes, refMax - Math.max(0, liveMax));
+        lostPlainHeadroomBytes = Math.max(
+          lostPlainHeadroomBytes,
+          refMax - Math.max(minPayloadBytes - 1, liveMax),
+        );
       }
     }
   }

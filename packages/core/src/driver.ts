@@ -11,7 +11,11 @@
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
-import { lexSqlStatementTokens, planMigrationStatements } from "./sql-lex.js";
+import {
+  lexSqlStatementTokens,
+  parseCanonicalRelationIdentity,
+  planMigrationStatements,
+} from "./sql-lex.js";
 
 export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -871,25 +875,42 @@ export interface SqlMigrationExecutionStep {
   readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }
 
-async function hasPartitionedMigrationUtilityTarget(
+async function probeMigrationCatalogContext(
   conn: PgLeasedConnection,
   targets: readonly string[],
-): Promise<boolean> {
-  if (targets.length === 0) return false;
+): Promise<{ readonly hasPartitionedTarget: boolean; readonly currentSchema: string | null }> {
   try {
-    const batch = await conn.query<{ readonly has_part: string }>(
-      `SELECT EXISTS (
-         SELECT 1
-           FROM pg_catalog.unnest($1::text[]) AS t(target)
-           JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.target)
-          WHERE c.relkind IN ('p', 'I')
-       )::text AS has_part`,
+    const batch = await conn.query<{
+      readonly cur_schema: string | null;
+      readonly has_part: string;
+    }>(
+      `SELECT pg_catalog.current_schema()::text AS cur_schema,
+              EXISTS (
+                SELECT 1
+                  FROM pg_catalog.unnest($1::text[]) AS t(target)
+                  JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.target)
+                 WHERE c.relkind IN ('p', 'I')
+              )::text AS has_part`,
       [targets],
     );
-    return batch.rows[0]?.has_part === "t" || batch.rows[0]?.has_part === "true";
+    const row = batch.rows[0];
+    return {
+      hasPartitionedTarget: row?.has_part === "t" || row?.has_part === "true",
+      currentSchema: typeof row?.cur_schema === "string" ? row.cur_schema : null,
+    };
   } catch {
-    // One target may be syntactically invalid for `to_regclass`; probe individually
-    // and ignore malformed target strings so PostgreSQL handles them in SQL execution.
+    // One target may be syntactically invalid for `to_regclass`; fetch `current_schema()`
+    // and probe targets individually so PostgreSQL handles malformed SQL during execution.
+    let currentSchema: string | null = null;
+    try {
+      const schemaRes = await conn.query<{ readonly cur_schema: string | null }>(
+        "SELECT pg_catalog.current_schema()::text AS cur_schema",
+      );
+      const raw = schemaRes.rows[0]?.cur_schema;
+      currentSchema = typeof raw === "string" ? raw : null;
+    } catch {
+      // Ignore probe error.
+    }
     for (const target of targets) {
       try {
         const res = await conn.query<{ readonly relkind: string }>(
@@ -898,13 +919,47 @@ async function hasPartitionedMigrationUtilityTarget(
         );
         const rk = res.rows[0]?.relkind;
         if (rk === "p" || rk === "I") {
-          return true;
+          return { hasPartitionedTarget: true, currentSchema };
         }
       } catch {
         // Ignore unparseable target identifier.
       }
     }
-    return false;
+    return { hasPartitionedTarget: false, currentSchema };
+  }
+}
+
+interface PreparedXactRow {
+  readonly gid: string;
+  readonly owner: string | null;
+}
+
+async function listDatabasePreparedXacts(
+  conn: PgLeasedConnection,
+): Promise<{ readonly rows: readonly PreparedXactRow[]; readonly currentUser: string | null }> {
+  try {
+    const res = await conn.query<{
+      readonly gid: string;
+      readonly owner: string | null;
+      readonly cur_user: string | null;
+    }>(
+      `SELECT px.gid::text AS gid,
+              px.owner::text AS owner,
+              pg_catalog.current_user::text AS cur_user
+         FROM pg_catalog.pg_prepared_xacts px
+        WHERE px.database = pg_catalog.current_database()`,
+    );
+    const rows: PreparedXactRow[] = [];
+    let currentUser: string | null = null;
+    for (const row of res.rows) {
+      if (typeof row.cur_user === "string") currentUser = row.cur_user;
+      if (typeof row.gid === "string" && row.gid.length > 0) {
+        rows.push({ gid: row.gid, owner: typeof row.owner === "string" ? row.owner : null });
+      }
+    }
+    return { rows, currentUser };
+  } catch {
+    return { rows: [], currentUser: null };
   }
 }
 
@@ -1005,8 +1060,21 @@ export async function executeSqlMigrationStep(
   // the script verbatim to PostgreSQL's Simple Query Protocol.
   const plan =
     step.executionMode === "transactional" ? undefined : planMigrationStatements(step.sql);
+  if (plan?.hasPreparedTxControl === true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+      `Migration "${step.name}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
+      {
+        remediation:
+          "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
+      },
+    );
+  }
   const conn = await driver.connect();
   try {
+    const beforePrepared = await listDatabasePreparedXacts(conn);
+    const beforePreparedGids = new Set(beforePrepared.rows.map((r) => r.gid));
+
     let splitStatements = false;
     if (step.executionMode === "statement-by-statement") {
       splitStatements = true;
@@ -1030,7 +1098,34 @@ export async function executeSqlMigrationStep(
                 .map((t) => t.target),
             ),
           ];
-          splitStatements = await hasPartitionedMigrationUtilityTarget(conn, probeTargets);
+          const catalogCtx = await probeMigrationCatalogContext(conn, probeTargets);
+          if (catalogCtx.hasPartitionedTarget) {
+            splitStatements = true;
+          } else if (
+            !plan.setsSearchPath &&
+            catalogCtx.currentSchema !== null &&
+            plan.createdPartitionedRelations.length > 0
+          ) {
+            // Resolve mixed schema-qualified vs unqualified same-script targets
+            // (e.g. `CREATE TABLE items ... PARTITION BY; REINDEX TABLE public.items;`
+            // or Drizzle Kit's `CREATE TABLE "public"."ev" ...; REINDEX TABLE "ev";`)
+            // against PostgreSQL's real `current_schema()` without conflating distinct schemas.
+            const curSchema = catalogCtx.currentSchema;
+            for (const dep of plan.catalogDependentTargets) {
+              const parsedDep = parseCanonicalRelationIdentity(dep.target);
+              const depSchema = parsedDep.schema ?? curSchema;
+              const matchesPriorCreated = plan.createdPartitionedRelations.some(
+                (created) =>
+                  created.statementIndex < dep.statementIndex &&
+                  (created.schema ?? curSchema) === depSchema &&
+                  created.name === parsedDep.name,
+              );
+              if (matchesPriorCreated) {
+                splitStatements = true;
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -1124,6 +1219,29 @@ export async function executeSqlMigrationStep(
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
         `Migration "${step.name}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
+      );
+    }
+
+    // Also verify no new two-phase prepared transaction (`PREPARE TRANSACTION`) was
+    // detached into `pg_prepared_xacts` during this step (even in verbatim `"transactional"`
+    // mode). Roll back ONLY transactions created by this step's own role so other owners'
+    // prepared transactions are never touched and disposable databases can still be dropped.
+    const afterPrepared = await listDatabasePreparedXacts(conn);
+    const newlyPrepared = afterPrepared.rows.filter((row) => !beforePreparedGids.has(row.gid));
+    if (newlyPrepared.length > 0) {
+      for (const row of newlyPrepared) {
+        if (afterPrepared.currentUser !== null && row.owner === afterPrepared.currentUser) {
+          const escapedGid = `'${row.gid.replaceAll("'", "''")}'`;
+          await conn.query(`ROLLBACK PREPARED ${escapedGid}`).catch(() => {});
+        }
+      }
+      throw new PgCanonInvariantError(
+        "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+        `Migration "${step.name}" left ${newlyPrepared.length} unresolved prepared transaction(s) (${newlyPrepared.map((r) => JSON.stringify(r.gid)).join(", ")}); two-phase prepared transactions are unsupported in managed migrations`,
+        {
+          remediation:
+            "Replace PREPARE TRANSACTION with standard single-phase SQL transactions so migrations commit deterministically and disposable databases remain droppable.",
+        },
       );
     }
   } catch (err) {

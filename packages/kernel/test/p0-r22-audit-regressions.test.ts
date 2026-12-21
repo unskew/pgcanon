@@ -617,7 +617,11 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
 
       const uniqueIdxOv = defineOverlay({
         tables: {
-          pk_check_tbl: { scope: { kind: "tenant" }, primaryKey: ["tenant_id", "unique_code"] },
+          pk_check_tbl: {
+            scope: { kind: "tenant" },
+            primaryKey: ["tenant_id", "unique_code"],
+            primaryKeyCodecs: { unique_code: codecs.text },
+          },
         },
       });
       const uniqueIdxReport = verifyOverlay(refSnap, uniqueIdxOv, { mode: "exact" });
@@ -795,6 +799,11 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
       }
 
       // Same-table merge rejects mismatched COLLATE "C" (orderByCodecs present on one, absent on other)
+      const ovNoPk = defineOverlay({
+        tables: {
+          tenant_batch_tbl: { scope: { kind: "tenant" } },
+        },
+      });
       const conflictRes = await withScope(
         web,
         asTenant(TENANT_ID, USER_ID),
@@ -820,7 +829,7 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
                 orderByCodecs: { slug: codecs.integer },
               },
             ],
-            ov,
+            ovNoPk,
           );
         },
       ).catch((err: unknown) => err);

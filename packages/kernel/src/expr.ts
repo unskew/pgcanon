@@ -431,7 +431,7 @@ function caseExpr<TValue, TWire>(
   }[],
   elseExpr: AnyExprNode | TValue | null,
   codec: PgCodec<TValue, TWire>,
-): CaseExprNode {
+): CaseExprNode<TValue | null, TWire | null> {
   assertValidCodec(codec, "expr.case");
   if (branches.length === 0) {
     throw new PgCanonInvariantError(
@@ -461,7 +461,7 @@ function caseExpr<TValue, TWire>(
       ? branchNodes.map((b) => ({ when: b.when, value: markSensitive(b.value) }))
       : branchNodes,
     elseExpr: valueSensitive ? markSensitive(elseNode) : elseNode,
-    codec,
+    codec: codec as unknown as PgCodec<TValue | null, TWire | null>,
     nullable,
   };
 }
@@ -506,7 +506,12 @@ function jsonPathOp(
   op: "->" | "->>",
   target: AnyExprNode,
   keyOrIndex: string | number,
-): JsonPathExprNode {
+): JsonPathExprNode<
+  // biome-ignore lint/suspicious/noExplicitAny: overloaded return type narrows to jsonb vs text
+  any,
+  // biome-ignore lint/suspicious/noExplicitAny: overloaded return type narrows to jsonb vs text
+  any
+> {
   const opName = op === "->" ? "expr.jsonGet" : "expr.jsonText";
   assertJsonbTarget(target, opName);
   const key = assertJsonKeyOrIndex(keyOrIndex, opName);
@@ -583,7 +588,12 @@ function sumAgg<TVal, TWire>(
 function sumAgg(
   target: AnyExprNode,
   options?: { readonly codec: AnyPgCodec; readonly castPgType?: string },
-): AggregateExprNode {
+): AggregateExprNode<
+  // biome-ignore lint/suspicious/noExplicitAny: overloaded return type narrows to PgNumeric or TVal
+  any,
+  // biome-ignore lint/suspicious/noExplicitAny: overloaded return type narrows to PgNumeric or TWire
+  any
+> {
   const codec =
     options !== undefined ? assertValidCodec(options.codec, "expr.sum") : codecs.sumBigInt;
   return {
@@ -617,7 +627,7 @@ function litExpr<TValue extends string | number | boolean, TWire>(
   return {
     kind: "literal",
     value,
-    codec,
+    codec: codec as unknown as PgCodec<TValue | null, TWire | null>,
     nullable: value === null,
   };
 }
@@ -732,7 +742,7 @@ function scalarSubqueryExpr<TTable extends AnyTableDef, TValue, TWire>(spec: {
     selectExpr,
     where,
     scopePredicate: null,
-    codec: spec.codec,
+    codec: spec.codec as unknown as PgCodec<TValue | null, TWire | null>,
     nullable: spec.nullable ?? true,
   };
 }

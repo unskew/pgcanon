@@ -443,7 +443,11 @@ async function withEphemeralReferenceDb<T>(
       try {
         await executeSqlMigrationStep(stepDriver, step);
       } catch (error) {
-        if (isPgCanonInvariantError(error) && error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX") {
+        if (
+          isPgCanonInvariantError(error) &&
+          (error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX" ||
+            error.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED")
+        ) {
           throw error;
         }
         const detail = isPgDatabaseError(error)
@@ -465,6 +469,15 @@ async function withEphemeralReferenceDb<T>(
       applicationName: "pgcanon-ref-introspect",
     });
     try {
+      const prepCheck = await refDriver.query<{ readonly cnt: string }>(
+        "SELECT count(*)::text AS cnt FROM pg_catalog.pg_prepared_xacts WHERE database = pg_catalog.current_database()",
+      );
+      if (Number(prepCheck.rows[0]?.cnt ?? "0") > 0) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+          `Ephemeral reference database "${dbName}" still has ${prepCheck.rows[0]?.cnt} unresolved prepared transaction(s) after migrations`,
+        );
+      }
       if (connectRoles.length > 0) {
         await refDriver.query(`REVOKE ALL ON DATABASE "${dbName}" FROM PUBLIC`);
         const roleList = connectRoles.map((r) => `"${r}"`).join(", ");

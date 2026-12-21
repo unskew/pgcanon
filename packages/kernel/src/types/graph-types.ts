@@ -245,7 +245,7 @@ export type RowOf<TTable extends AnyTableDef> = {
 
 type RequiredInsertKeys<TCols extends Readonly<Record<string, AnyColumnDef>>> = {
   [K in keyof TCols]: TCols[K] extends ColumnDef<
-    unknown,
+    infer _V,
     infer N,
     infer D,
     readonly string[] | undefined,

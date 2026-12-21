@@ -656,6 +656,12 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
     try {
       const ov = defineOverlay({
         tables: {
+          batch_items: { scope: { kind: "tenant" } },
+          box_regions: { scope: { kind: "tenant" } },
+        },
+      });
+      const ovWithPk = defineOverlay({
+        tables: {
           batch_items: { scope: { kind: "tenant" }, primaryKey: ["tenant_id", "id"] },
           box_regions: { scope: { kind: "tenant" } },
         },
@@ -673,7 +679,18 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
         { overlay: ov, scope: asTenant(TENANT_ID, USER_ID) },
       );
       expect(compiledTie.sql).toContain('t."slug" COLLATE "C" ASC');
-      expect(compiledTie.sql).toContain('t."id" ASC');
+
+      const compiledPkCanonical = compileOverlayLock(
+        {
+          kind: "rows",
+          table: "batch_items",
+          keys: [{ batch_id: 7 }],
+          keyCodecs: { batch_id: codecs.integer },
+          returning: { id: codecs.integer, slug: codecs.text },
+        },
+        { overlay: ovWithPk, scope: asTenant(TENANT_ID, USER_ID) },
+      );
+      expect(compiledPkCanonical.sql).toContain('ORDER BY t."tenant_id" ASC, t."id" ASC');
 
       const boxCodec = defineCodec<string, string>({
         name: "box",

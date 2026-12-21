@@ -355,6 +355,9 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
               if (sql.startsWith("SAVEPOINT ")) {
                 throw Object.assign(new Error("no tx"), { code: "25P01" });
               }
+              if (sql.includes("pg_catalog.pg_prepared_xacts")) {
+                return { rows: [], rowCount: 0, command: "SELECT" };
+              }
               if (sql.includes("pg_catalog.to_regclass")) {
                 return {
                   rows: [{ has_part: "t" } as unknown as TRow],

@@ -45,6 +45,7 @@ export type {
   PgRawQueryConfig,
   PgRawQueryResult,
   PgStatement,
+  PgTxStatus,
   PreviewResult,
   ReadFailure,
   ReadResult,

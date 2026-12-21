@@ -50,6 +50,8 @@ export {
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
   formatPgGucSetValue,
   getPgIntegerBitWidth,
+  isNonOrderablePgType,
+  isPgTextCollateType,
   isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   PG_GUC_LIST_QUOTE_PARAMS,
@@ -164,8 +166,10 @@ export {
 } from "./sql-ident.js";
 export type {
   CatalogDependentNonTxTarget,
+  CreatedPartitionedRelation,
   LexSqlOptions,
   MigrationExecutionPlan,
+  ParsedRelationIdentity,
   SqlSegment,
   SqlSegmentKind,
   SqlStatementToken,
@@ -177,6 +181,7 @@ export {
   hasExplicitTransactionControl,
   lexSqlSegments,
   lexSqlStatementTokens,
+  parseCanonicalRelationIdentity,
   planMigrationStatements,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,

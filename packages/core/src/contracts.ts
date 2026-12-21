@@ -815,3 +815,50 @@ export function validateQueueLeaseTimestampColumn(
     );
   }
 }
+
+const NON_ORDERABLE_PG_TYPES = new Set<string>([
+  "box",
+  "point",
+  "line",
+  "lseg",
+  "path",
+  "polygon",
+  "circle",
+  "json",
+  "xml",
+]);
+
+/**
+ * Returns `true` when `pgType` is a built-in PostgreSQL type lacking a default
+ * B-tree `<` ordering operator (`box`, `point`, `line`, `lseg`, `path`, `polygon`,
+ * `circle`, `json`, `xml`). Shared across `@pgcanon/verify` and `@pgcanon/tx`.
+ */
+export function isNonOrderablePgType(pgType: string | undefined): boolean {
+  if (pgType === undefined) return false;
+  const base = pgType
+    .trim()
+    .toLowerCase()
+    .replace(/^pg_catalog\./, "");
+  return NON_ORDERABLE_PG_TYPES.has(base);
+}
+
+/**
+ * Returns `true` when `pgType` is a `text` / `varchar` / `character varying`
+ * column type requiring `COLLATE "C"` for deterministic lock `ORDER BY` sorting.
+ * Shared across `@pgcanon/verify` and `@pgcanon/tx`.
+ */
+export function isPgTextCollateType(pgType: string | undefined): boolean {
+  if (pgType === undefined) return false;
+  const lower = pgType
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^pg_catalog\./, "");
+  return (
+    lower === "text" ||
+    lower === "varchar" ||
+    lower === "character varying" ||
+    lower.startsWith("varchar(") ||
+    lower.startsWith("character varying(")
+  );
+}

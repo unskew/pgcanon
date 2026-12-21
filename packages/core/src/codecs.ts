@@ -41,19 +41,19 @@ export interface PgCodec<TValue = unknown, TWire = unknown> {
   /** Optional PostgreSQL `pg_type.typdelim` array element delimiter (`","` default, `";"` for `box`). */
   readonly arrayDelimiter?: "," | ";" | undefined;
   /** SQL projection expression for a top-level column or expression. */
-  sqlExpr(colRef: string): string;
+  readonly sqlExpr: (colRef: string) => string;
   /** SQL projection expression inside `json_build_object(...)` / `to_json(...)`. */
-  sqlJsonExpr(colRef: string): string;
+  readonly sqlJsonExpr: (colRef: string) => string;
   /** Decode raw PostgreSQL text-wire value into domain JS type. */
-  decode(raw: string): TValue;
+  readonly decode: (raw: string) => TValue;
   /** Decode value parsed from PostgreSQL JSON (`json_agg` / `to_json`) into domain JS type. */
-  decodeJson(raw: unknown): TValue;
+  readonly decodeJson: (raw: unknown) => TValue;
   /** Encode domain JS value into driver bind parameter (never `undefined`). */
-  encode(value: TValue): string | number | boolean;
+  readonly encode: (value: TValue) => string | number | boolean;
   /** Lossless JSON-safe HTTP / receipt wire encoding. */
-  toWire(value: TValue): TWire;
+  readonly toWire: (value: TValue) => TWire;
   /** Restore exact domain JS type from wire encoding (e.g. `command_receipts` replay). */
-  fromWire(wire: unknown): TValue;
+  readonly fromWire: (wire: unknown) => TValue;
 }
 
 export type AnyPgCodec = PgCodec<
@@ -687,8 +687,10 @@ export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCode
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const BYTEA_HEX_RE = /^\\x(?:[0-9a-f]{2})*$/i;
+// Matches PostgreSQL's `DecodeISO8601Interval` grammar (`intervalstyle = 'iso_8601'`):
+// signs belong on individual components (e.g. `P-1DT-2H`, `PT-1.123456S`), never before `P`.
 const INTERVAL_ISO_RE =
-  /^[+-]?P(?:[+-]?\d+Y)?(?:[+-]?\d+M)?(?:[+-]?\d+W)?(?:[+-]?\d+D)?(?:T(?:[+-]?\d+H)?(?:[+-]?\d+M)?(?:[+-]?\d+(?:\.\d+)?S)?)?$/;
+  /^P(?:[+-]?\d+Y)?(?:[+-]?\d+M)?(?:[+-]?\d+W)?(?:[+-]?\d+D)?(?:T(?:[+-]?\d+H)?(?:[+-]?\d+M)?(?:[+-]?\d+(?:\.(\d+))?S)?)?$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TSTZRANGE_RE =
   /^([[(])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?,(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?([\])])$/;
@@ -730,16 +732,32 @@ function assertByteaHex(raw: string, code: string, label: string): string {
 }
 
 function assertIsoInterval(raw: string, code: string, label: string): string {
-  if (
-    typeof raw !== "string" ||
-    !INTERVAL_ISO_RE.test(raw) ||
-    raw.endsWith("T") ||
-    !/\d/.test(raw)
-  ) {
+  if (typeof raw !== "string") {
     throw new PgCanonInvariantError(
       code,
       `Expected ISO-8601 interval for ${label}, got ${JSON.stringify(raw)}`,
     );
+  }
+  const m = INTERVAL_ISO_RE.exec(raw);
+  if (m === null || raw.endsWith("T") || !/\d/.test(raw)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected ISO-8601 interval for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  const frac = m[1];
+  if (frac !== undefined && frac.length > 6) {
+    // PostgreSQL `interval` stores integer microseconds (6 fractional second digits).
+    // Reject any non-zero sub-microsecond digit that PostgreSQL would silently round away,
+    // and canonicalize excess trailing zeroes past 6 fractional digits losslessly.
+    if (!/^0*$/.test(frac.slice(6))) {
+      throw new PgCanonInvariantError(
+        code,
+        `Interval ${label} exceeds PostgreSQL microsecond precision (at most 6 fractional second digits): ${JSON.stringify(raw)}`,
+      );
+    }
+    const dotIdx = raw.lastIndexOf(".");
+    return `${raw.slice(0, dotIdx + 1)}${frac.slice(0, 6)}S`;
   }
   return raw;
 }
@@ -1020,10 +1038,10 @@ function publicArrayCodec<TItem, TItemWire>(
   itemCodec: PgCodec<TItem, TItemWire>,
 ): PgCodec<readonly TItem[], readonly TItemWire[]> {
   assertValidCodec(itemCodec, "codecs.array(itemCodec)");
-  if (itemCodec === textCodec) {
+  if ((itemCodec as AnyPgCodec) === textCodec) {
     return textArrayCodec as unknown as PgCodec<readonly TItem[], readonly TItemWire[]>;
   }
-  if (itemCodec === uuidCodec) {
+  if ((itemCodec as AnyPgCodec) === uuidCodec) {
     return uuidArrayCodec as unknown as PgCodec<readonly TItem[], readonly TItemWire[]>;
   }
   return createArrayCodec(itemCodec);

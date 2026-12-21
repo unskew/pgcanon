@@ -611,6 +611,22 @@ export function queueFromOverlay<
     );
   }
 
+  if (entry.primaryKey !== undefined) {
+    const overlayPkSet = new Set(entry.primaryKey);
+    const specPkSet = new Set(spec.primaryKey);
+    const samePkSet =
+      overlayPkSet.size === specPkSet.size && [...overlayPkSet].every((col) => specPkSet.has(col));
+    if (!samePkSet) {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_PRIMARY_KEY_MISMATCH",
+        `Queue "${qualifiedKey}" primaryKey [${spec.primaryKey.join(", ")}] does not match overlay.tables["${qualifiedKey}"].primaryKey [${entry.primaryKey.join(", ")}]`,
+        {
+          remediation: `Align queueFromOverlay("${tableName}", { primaryKey: [...] }) with overlay.tables["${qualifiedKey}"].primaryKey so queue completions fence on the full verified table identity.`,
+        },
+      );
+    }
+  }
+
   const dot = qualifiedKey.indexOf(".");
   const schema = dot === -1 ? defaultSchema : qualifiedKey.slice(0, dot);
   const name = dot === -1 ? qualifiedKey : qualifiedKey.slice(dot + 1);

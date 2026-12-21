@@ -376,7 +376,8 @@ export async function prepareTemplateDatabase(
           } catch (error) {
             if (
               isPgCanonInvariantError(error) &&
-              error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX"
+              (error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX" ||
+                error.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED")
             ) {
               throw error;
             }
@@ -391,6 +392,19 @@ export async function prepareTemplateDatabase(
           } finally {
             await driver.close();
           }
+        }
+
+        // Verify no unresolved two-phase prepared transactions remain on the template
+        // database (which would also block CREATE DATABASE ... STRATEGY FILE_COPY / DROP DATABASE).
+        const prepCheck = await lockConn.query<{ readonly cnt: string }>(
+          "SELECT count(*)::text AS cnt FROM pg_catalog.pg_prepared_xacts WHERE database = $1::text",
+          [templateName],
+        );
+        if (Number(prepCheck.rows[0]?.cnt ?? "0") > 0) {
+          throw new PgCanonInvariantError(
+            "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+            `Template database "${templateName}" still has ${prepCheck.rows[0]?.cnt} unresolved prepared transaction(s) after migrations`,
+          );
         }
 
         // Apply database-level ACLs on template when connectRoles are declared.

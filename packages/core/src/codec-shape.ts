@@ -48,11 +48,11 @@ export type StringKeyedOutputShapeSpec<TSpec extends OutputShapeSpec> = {
 
 type FieldValue<TField> = [TField] extends [undefined]
   ? undefined
-  : TField extends OutputFieldSpec<infer V, unknown, infer N>
+  : TField extends OutputFieldSpec<infer V, infer _W, infer N>
     ? N extends true
       ? V | null
       : V
-    : TField extends PgCodec<infer V, unknown>
+    : TField extends PgCodec<infer V, infer _W>
       ? V
       : TField extends undefined
         ? undefined
@@ -60,11 +60,11 @@ type FieldValue<TField> = [TField] extends [undefined]
 
 type FieldWire<TField> = [TField] extends [undefined]
   ? undefined
-  : TField extends OutputFieldSpec<unknown, infer W, infer N>
+  : TField extends OutputFieldSpec<infer _V, infer W, infer N>
     ? N extends true
       ? W | null
       : W
-    : TField extends PgCodec<unknown, infer W>
+    : TField extends PgCodec<infer _V, infer W>
       ? W
       : TField extends undefined
         ? undefined

@@ -10,6 +10,7 @@ export type {
   PgDriverConfig,
   PgLeasedConnection,
   PgQueryResult,
+  PgTxStatus,
 } from "@pgcanon/core";
 export { createPgDriver, fromPgPool } from "@pgcanon/core";
 export type { ConnectionUrlOverride, PgClusterHandle } from "./cluster.js";

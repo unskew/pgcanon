@@ -6,7 +6,12 @@
  */
 
 import {
+  assertPgTypeName,
+  assertValidCodec,
   BOOTSTRAP_SECRET_TABLES,
+  isNonOrderablePgType,
+  isPgCodec,
+  isPgTextCollateType,
   isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   type OverlayTableLifecycle,
@@ -86,6 +91,9 @@ function deepFreezeClone<T>(value: T): T {
   if (value === null || typeof value !== "object") {
     return value;
   }
+  if (isPgCodec(value)) {
+    return value;
+  }
   if (Array.isArray(value)) {
     return Object.freeze(value.map((item) => deepFreezeClone(item))) as unknown as T;
   }
@@ -96,6 +104,30 @@ function deepFreezeClone<T>(value: T): T {
     }
   }
   return Object.freeze(out) as T;
+}
+
+function normalizePgTypeAliasForPrimaryKey(pgType: string): string {
+  const norm = pgType
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^pg_catalog\./, "")
+    .replace(/\s*\(\s*/g, "(")
+    .replace(/\s*\)/g, ")");
+  if (norm === "int2") return "smallint";
+  if (norm === "int4" || norm === "int") return "integer";
+  if (norm === "int8") return "bigint";
+  if (norm === "bool") return "boolean";
+  if (norm === "float4") return "real";
+  if (norm === "float8") return "double precision";
+  if (norm === "timestamptz") return "timestamp with time zone";
+  if (norm === "timestamp") return "timestamp without time zone";
+  if (norm === "timetz") return "time with time zone";
+  if (norm === "varchar") return "character varying";
+  if (norm.startsWith("varchar(")) return `character varying${norm.slice("varchar".length)}`;
+  if (norm === "bpchar" || norm === "char") return "character";
+  if (norm.startsWith("char(")) return `character${norm.slice("char".length)}`;
+  return norm;
 }
 
 function createReadonlyMap<K, V>(backing: Map<K, V>): ReadonlyMap<K, V> {
@@ -595,6 +627,30 @@ export function defineOverlay(rawSpec: SemanticOverlaySpec): SemanticOverlay {
         }
         seenPkCols.add(col);
       }
+      if (tblSpec.primaryKeyCodecs !== undefined) {
+        for (const [col, codec] of Object.entries(tblSpec.primaryKeyCodecs)) {
+          assertOverlayIdent(col, `tables[${key}].primaryKeyCodecs`);
+          if (!seenPkCols.has(col)) {
+            throw new PgCanonInvariantError(
+              "PGCANON_INVALID_OVERLAY_TABLE",
+              `tables[${key}].primaryKeyCodecs["${col}"] must reference a column declared in tables[${key}].primaryKey`,
+            );
+          }
+          const validated = assertValidCodec(codec, `tables[${key}].primaryKeyCodecs.${col}`);
+          assertPgTypeName(validated.pgType, `tables[${key}].primaryKeyCodecs.${col}.pgType`);
+          if (isNonOrderablePgType(validated.pgType)) {
+            throw new PgCanonInvariantError(
+              "PGCANON_INVALID_OVERLAY_TABLE",
+              `tables[${key}].primaryKeyCodecs["${col}"] uses non-orderable PostgreSQL type "${validated.pgType}"`,
+            );
+          }
+        }
+      }
+    } else if (tblSpec.primaryKeyCodecs !== undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_OVERLAY_TABLE",
+        `tables[${key}].primaryKeyCodecs requires tables[${key}].primaryKey to be declared`,
+      );
     }
     for (const col of tblSpec.sensitive ?? []) {
       assertOverlayIdent(col, `tables[${key}].sensitive`);
@@ -1701,16 +1757,54 @@ export function verifyOverlay(
         if (colInfo === undefined) {
           allPkColsExistAndNotNull = false;
           checkOverlayColumnExists(pkCol, "table.primaryKey");
-        } else if (!colInfo.notNull) {
-          allPkColsExistAndNotNull = false;
-          diagnostics.push({
-            severity: "error",
-            category: "integrity",
-            code: "INVALID_OVERLAY_PRIMARY_KEY",
-            object: `column:${key}.${pkCol}`,
-            message: `Overlay primaryKey column ${key}.${pkCol} must be NOT NULL`,
-            remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(pkCol)} SET NOT NULL;`,
-          });
+        } else {
+          if (!colInfo.notNull) {
+            allPkColsExistAndNotNull = false;
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "INVALID_OVERLAY_PRIMARY_KEY",
+              object: `column:${key}.${pkCol}`,
+              message: `Overlay primaryKey column ${key}.${pkCol} must be NOT NULL`,
+              remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(pkCol)} SET NOT NULL;`,
+            });
+          }
+          if (isNonOrderablePgType(colInfo.pgType)) {
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "INVALID_OVERLAY_PRIMARY_KEY",
+              object: `column:${key}.${pkCol}`,
+              message: `Overlay primaryKey column ${key}.${pkCol} has non-orderable PostgreSQL type "${colInfo.pgType}" (no B-tree ordering operator)`,
+              remediationSql: `-- Use an orderable PRIMARY KEY / UNIQUE index on ${qt} for canonical lock ordering`,
+            });
+          }
+          const declaredCodec = tblSpec.primaryKeyCodecs?.[pkCol];
+          if (declaredCodec !== undefined) {
+            const declaredNorm = normalizePgTypeAliasForPrimaryKey(declaredCodec.pgType);
+            const liveNorm = normalizePgTypeAliasForPrimaryKey(colInfo.pgType);
+            const bothTextLike =
+              isPgTextCollateType(declaredCodec.pgType) && isPgTextCollateType(colInfo.pgType);
+            if (declaredNorm !== liveNorm && !bothTextLike) {
+              diagnostics.push({
+                severity: "error",
+                category: "integrity",
+                code: "INVALID_OVERLAY_PRIMARY_KEY",
+                object: `column:${key}.${pkCol}`,
+                message: `Overlay primaryKeyCodecs["${pkCol}"] on ${key} declares PostgreSQL type "${declaredCodec.pgType}", but catalog column type is "${colInfo.pgType}"`,
+                remediationSql: `-- Update overlay tables[${JSON.stringify(key)}].primaryKeyCodecs[${JSON.stringify(pkCol)}] to match "${colInfo.pgType}"`,
+              });
+            }
+          } else if (isPgTextCollateType(colInfo.pgType)) {
+            diagnostics.push({
+              severity: "error",
+              category: "integrity",
+              code: "INVALID_OVERLAY_PRIMARY_KEY",
+              object: `column:${key}.${pkCol}`,
+              message: `Overlay primaryKey column ${key}.${pkCol} has text/varchar type "${colInfo.pgType}" without primaryKeyCodecs["${pkCol}"] (required so all lock selectors emit identical COLLATE "C" ordering)`,
+              remediationSql: `-- Add primaryKeyCodecs: { ${pkCol}: codecs.text } to overlay tables[${JSON.stringify(key)}]`,
+            });
+          }
         }
       }
       if (!hasDuplicatePkCol && allPkColsExistAndNotNull) {
@@ -1843,31 +1937,31 @@ export function verifyOverlay(
           }
         }
       }
-      // `claimQueueBatch` binds PostgreSQL system columns `(tableoid, ctid)` to guarantee
-      // exact physical-tuple updates; PostgreSQL requires table-level `SELECT` (column-level
-      // SELECT grants cannot cover system columns). Flag only queue-consumer / claiming roles
-      // (`app_worker` or any runtime role holding UPDATE on the queue table), never read-only
-      // least-privilege web viewers (e.g. `GRANT SELECT (id, status) ON jobs TO app_web`).
+      // `claimQueueBatch` reads scheduling/status columns AND PostgreSQL system columns
+      // `(tableoid, ctid)` to guarantee exact physical-tuple updates; PostgreSQL requires
+      // table-level `SELECT` (neither zero SELECT nor column-level SELECT can cover system
+      // columns). Flag queue-consumer / claiming roles (`app_worker` or any runtime role
+      // holding UPDATE on the queue table), while leaving read-only least-privilege web
+      // viewers (e.g. `GRANT SELECT (id, status) ON jobs TO app_web`) unaffected.
       for (const role of snapshot.runtimeRoles) {
         const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
         const anyColPriv = snapshot.privileges.anyColumnPrivs[key]?.[role];
         const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
-        const isQueueClaimRole =
-          role === "app_worker" ||
+        const canUpdate =
           tblPriv?.["UPDATE"] === true ||
           anyColPriv?.["UPDATE"] === true ||
           (colPriv?.UPDATE.length ?? 0) > 0;
-        const hasColumnOnlySelect =
-          isQueueClaimRole &&
-          tblPriv?.["SELECT"] !== true &&
-          (anyColPriv?.["SELECT"] === true || (colPriv?.SELECT.length ?? 0) > 0);
-        if (hasColumnOnlySelect) {
+        const hasColSelect = anyColPriv?.["SELECT"] === true || (colPriv?.SELECT.length ?? 0) > 0;
+        const isQueueClaimRole = role === "app_worker" || canUpdate;
+        if (isQueueClaimRole && tblPriv?.["SELECT"] !== true) {
           diagnostics.push({
             severity: "error",
             category: "integrity",
             code: "MISSING_QUEUE_TABLE_SELECT",
             object: `table:${key}:${role}`,
-            message: `Queue ${key} grants only column-level SELECT to claiming role "${role}", but claimQueueBatch reads system columns (tableoid, ctid) which require table-level SELECT`,
+            message: hasColSelect
+              ? `Queue ${key} grants only column-level SELECT to claiming role "${role}", but claimQueueBatch reads system columns (tableoid, ctid) which require table-level SELECT`
+              : `Queue ${key} grants no table-level SELECT to claiming role "${role}", but claimQueueBatch reads queue columns and system columns (tableoid, ctid) which require table-level SELECT`,
             remediationSql: `GRANT SELECT ON TABLE ${qt} TO ${quoteIdent(role)};`,
           });
         }
