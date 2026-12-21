@@ -566,11 +566,18 @@ export async function cloneTemplateDatabase(
           );
 
         const aclRes = await queryDbAcl(safeTemplate);
+        const cloneInitialAclRes = await queryDbAcl(safeClone);
+        const cloneOwnerName = cloneInitialAclRes.rows[0]?.owner_name;
+        const safeCloneOwnerIdent =
+          cloneOwnerName !== undefined ? `"${cloneOwnerName.replace(/"/g, '""')}"` : undefined;
         const hasExplicitAcl = aclRes.rows.some((r) => r.has_explicit_acl === "t");
         if (hasExplicitAcl) {
           await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM PUBLIC`);
+          if (safeCloneOwnerIdent !== undefined) {
+            await conn.query(`REVOKE ALL ON DATABASE "${safeClone}" FROM ${safeCloneOwnerIdent}`);
+          }
           for (const row of aclRes.rows) {
-            if (row.no_acl_row === "t" || row.is_owner === "t") continue;
+            if (row.no_acl_row === "t") continue;
             if (
               row.privilege_type !== "CONNECT" &&
               row.privilege_type !== "TEMPORARY" &&
@@ -581,9 +588,11 @@ export async function cloneTemplateDatabase(
             const target =
               row.is_public === "t"
                 ? "PUBLIC"
-                : row.grantee_name !== null
-                  ? `"${row.grantee_name.replace(/"/g, '""')}"`
-                  : undefined;
+                : row.is_owner === "t" && safeCloneOwnerIdent !== undefined
+                  ? safeCloneOwnerIdent
+                  : row.grantee_name !== null
+                    ? `"${row.grantee_name.replace(/"/g, '""')}"`
+                    : undefined;
             if (target === undefined) continue;
             const grantOpt = row.is_grantable === "t" ? " WITH GRANT OPTION" : "";
             await conn.query(
@@ -611,27 +620,29 @@ export async function cloneTemplateDatabase(
               .filter(
                 (r) =>
                   r.no_acl_row !== "t" &&
-                  r.is_owner !== "t" &&
                   (r.privilege_type === "CONNECT" ||
                     r.privilege_type === "TEMPORARY" ||
                     r.privilege_type === "CREATE"),
               )
               .map(
                 (r) =>
-                  `${r.is_public === "t" ? "PUBLIC" : (r.grantee_name ?? "")}:${r.privilege_type}:${r.is_grantable === "t"}`,
+                  `${r.is_public === "t" ? "PUBLIC" : r.is_owner === "t" ? "OWNER" : (r.grantee_name ?? "")}:${r.privilege_type}:${r.is_grantable === "t"}`,
               )
               .sort();
           const cloneAclRes = await queryDbAcl(safeClone);
-          const cloneOwnerName = cloneAclRes.rows[0]?.owner_name;
-          const expectedAclSet = new Set(normalizeAclRows(aclRes.rows));
+          const expectedAclSet = new Set(
+            hasExplicitAcl
+              ? normalizeAclRows(aclRes.rows)
+              : ["OWNER:CONNECT:false", "OWNER:CREATE:false", "OWNER:TEMPORARY:false"],
+          );
           if (connectRoles.length > 0) {
             for (const entry of [...expectedAclSet]) {
               if (entry.startsWith("PUBLIC:")) expectedAclSet.delete(entry);
             }
             for (const r of connectRoles) {
-              if (r === cloneOwnerName) continue;
-              if (!expectedAclSet.has(`${r}:CONNECT:true`)) {
-                expectedAclSet.add(`${r}:CONNECT:false`);
+              const key = r === cloneOwnerName ? "OWNER" : r;
+              if (!expectedAclSet.has(`${key}:CONNECT:true`)) {
+                expectedAclSet.add(`${key}:CONNECT:false`);
               }
             }
           }

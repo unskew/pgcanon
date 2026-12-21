@@ -264,6 +264,8 @@ export interface CatalogIndexInfo {
   readonly isPartitionInherited?: boolean | undefined;
   /** True when `pg_index.indisreplident` marks this index as the relation's `REPLICA IDENTITY USING INDEX`. */
   readonly isReplicaIdentity?: boolean | undefined;
+  /** True when `pg_index.indisclustered` marks this index as the relation's `CLUSTER ON` index. */
+  readonly isClustered?: boolean | undefined;
 }
 
 export type TriggerEvent = "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE";
@@ -372,7 +374,7 @@ export interface CatalogFunctionInfo {
   readonly executeByRole: Readonly<Record<string, boolean>>;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding `EXECUTE`. */
   readonly nonOwnerExecuteGrantees?: readonly string[] | undefined;
-  readonly kind?: "f" | "p" | undefined;
+  readonly kind?: "f" | "p" | "w" | undefined;
   readonly leakproof?: boolean | undefined;
   readonly definition?: string | null | undefined;
   /** Dynamic shared library path (`pg_proc.probin`), relevant for C routines. */

@@ -1077,7 +1077,6 @@ export async function claimQueueBatch(
     attemptedRevCol !== undefined ? quoteDoubleIdent(attemptedRevCol) : undefined;
   const qDeliveredAtCol =
     deliveredAtCol !== undefined ? quoteDoubleIdent(deliveredAtCol) : undefined;
-  const qPkCols = pkCols.map((c) => quoteDoubleIdent(c));
   const qOrderCols = orderCols.map((c) => quoteDoubleIdent(c));
 
   const selectedNameSet = new Set(resolvedSelectCols.map((c) => c.name));
@@ -1086,9 +1085,15 @@ export async function claimQueueBatch(
     availTypeAlias += "_";
   }
   const qAvailTypeAlias = quoteDoubleIdent(availTypeAlias);
+  let inhCheckAlias = "__pgcanon_has_inh_children";
+  while (selectedNameSet.has(inhCheckAlias) || inhCheckAlias === availTypeAlias) {
+    inhCheckAlias += "_";
+  }
+  const qInhCheckAlias = quoteDoubleIdent(inhCheckAlias);
 
   const returningParts = [
     `(SELECT pg_type FROM _pgcanon_avail_col) AS ${qAvailTypeAlias}`,
+    `(SELECT has_non_partition_children FROM _pgcanon_avail_col) AS ${qInhCheckAlias}`,
     ...resolvedSelectCols.map((col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`),
   ];
 
@@ -1117,7 +1122,6 @@ export async function claimQueueBatch(
   const pLease = params.add(options.leaseSeconds, "double precision", false);
   const pLimit = params.add(options.limit, "integer", false);
 
-  const pkJoin = qPkCols.map((c) => `t.${c} = c.${c}`).join(" AND ");
   const hasRevisionAwareAttempts =
     qAttemptsCol !== undefined && qAttemptedRevCol !== undefined && qRevCol !== undefined;
   const setParts = [
@@ -1141,7 +1145,14 @@ export async function claimQueueBatch(
   const sql = [
     opComment(op),
     `WITH _pgcanon_avail_col AS (`,
-    `  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type`,
+    `  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type,`,
+    `         EXISTS (`,
+    `           SELECT 1`,
+    `             FROM pg_catalog.pg_inherits i`,
+    `             JOIN pg_catalog.pg_class ch ON ch.oid = i.inhrelid`,
+    `            WHERE i.inhparent = c.oid`,
+    `              AND NOT ch.relispartition`,
+    `         )::text AS has_non_partition_children`,
     `    FROM pg_catalog.pg_namespace n`,
     `    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid`,
     `    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid`,
@@ -1152,7 +1163,7 @@ export async function claimQueueBatch(
     `     AND NOT a.attisdropped`,
     `),`,
     `claimed AS (`,
-    `  SELECT ${qPkCols.join(", ")}`,
+    `  SELECT tableoid AS _pgcanon_tableoid, ctid AS _pgcanon_ctid`,
     `    FROM ${qSchema}.${qTable}`,
     `   WHERE ${qStatusCol} IN (${pPending}, ${pProcessing})`,
     `     AND ${qAvailCol} <= pg_catalog.clock_timestamp()`,
@@ -1171,7 +1182,8 @@ export async function claimQueueBatch(
     `UPDATE ${qSchema}.${qTable} t`,
     `   SET ${setParts.join(", ")}`,
     `  FROM claimed c`,
-    ` WHERE ${pkJoin}`,
+    ` WHERE t.tableoid = c._pgcanon_tableoid`,
+    `   AND t.ctid = c._pgcanon_ctid`,
     `RETURNING ${returningParts.join(", ")}`,
   ].join("\n");
 
@@ -1187,8 +1199,23 @@ export async function claimQueueBatch(
     params.params,
     params.redactedParams,
     onTrace,
-    (res) =>
-      res.rows.map((raw) => {
+    (res) => {
+      if (res.rows.length > options.limit) {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_CARDINALITY_VIOLATION",
+          `claimQueueBatch("${tbl.schema}.${tbl.name}") updated ${res.rows.length} rows exceeding limit=${options.limit}; rolling back lease`,
+        );
+      }
+      return res.rows.map((raw) => {
+        if (Object.hasOwn(raw, inhCheckAlias)) {
+          const hasInh = raw[inhCheckAlias];
+          if (hasInh === "t" || hasInh === "true") {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_INHERITANCE_UNSUPPORTED",
+              `Queue "${tbl.schema}.${tbl.name}" has non-partition PostgreSQL INHERITS child table(s), which do not enforce relation-wide primary-key uniqueness; rolling back lease`,
+            );
+          }
+        }
         if (Object.hasOwn(raw, availTypeAlias)) {
           validateQueueLeaseTimestampColumn(
             `${tbl.schema}.${tbl.name}`,
@@ -1215,7 +1242,8 @@ export async function claimQueueBatch(
           }
         }
         return decoded;
-      }),
+      });
+    },
     onReleaseError,
   );
   return { items, metrics };
@@ -1484,13 +1512,15 @@ export async function completeCoalescingItem(
     ...(qUpdatedAtCol !== undefined ? [`${qUpdatedAtCol} = pg_catalog.now()`] : []),
   ];
 
+  const pInhSchemaCoal = params.add(tbl.schema, "text", false);
+  const pInhTableCoal = params.add(tbl.name, "text", false);
   const op = `queue.complete_coalescing.${tbl.name}`;
   const sql = [
     opComment(op),
     `UPDATE ${qSchema}.${qTable}`,
     `   SET ${setParts.join(",\n       ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
-    `RETURNING ${statusBinding.sqlExpr(qStatusCol)} AS status_after, ${qRevCol}::text AS rev_after, (${qRevCol} <> ${pClaimedRev})::text AS was_requeued`,
+    `RETURNING ${statusBinding.sqlExpr(qStatusCol)} AS status_after, ${qRevCol}::text AS rev_after, (${qRevCol} <> ${pClaimedRev})::text AS was_requeued, (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_inherits i ON i.inhparent = c.oid JOIN pg_catalog.pg_class ch ON ch.oid = i.inhrelid WHERE n.nspname = ${pInhSchemaCoal} AND c.relname = ${pInhTableCoal} AND NOT ch.relispartition)::text) AS "__pgcanon_has_inh_children"`,
   ].join("\n");
 
   type DecodedCoalescing =
@@ -1506,6 +1536,7 @@ export async function completeCoalescingItem(
       readonly status_after: string | null;
       readonly rev_after: string | null;
       readonly was_requeued?: string | null;
+      readonly __pgcanon_has_inh_children?: string | null;
     },
     DecodedCoalescing
   >(
@@ -1517,9 +1548,24 @@ export async function completeCoalescingItem(
     params.redactedParams,
     options.onTrace,
     (raw) => {
+      if (raw.rows.length > 1) {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_CARDINALITY_VIOLATION",
+          `completeCoalescingItem("${tbl.schema}.${tbl.name}") matched ${raw.rows.length} rows for a single logical key (expected at most 1); rolling back completion`,
+        );
+      }
       const row = raw.rows[0];
       if (row === undefined) {
         return { found: false, requeued: false };
+      }
+      if (
+        Object.hasOwn(row, "__pgcanon_has_inh_children") &&
+        (row.__pgcanon_has_inh_children === "t" || row.__pgcanon_has_inh_children === "true")
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_INHERITANCE_UNSUPPORTED",
+          `Queue "${tbl.schema}.${tbl.name}" has non-partition PostgreSQL INHERITS child table(s), which do not enforce relation-wide primary-key uniqueness; rolling back completion`,
+        );
       }
       if (typeof row.status_after !== "string") {
         throw new PgCanonInvariantError(
@@ -1913,8 +1959,8 @@ export async function completeQueueItem(
 
   const checkAvailTypeOnRetry =
     options.retryDelaySeconds !== undefined && availCol !== undefined && qAvailCol !== undefined;
-  const pRetrySchema = checkAvailTypeOnRetry ? params.add(tbl.schema, "text", false) : undefined;
-  const pRetryTable = checkAvailTypeOnRetry ? params.add(tbl.name, "text", false) : undefined;
+  const pMetaSchema = params.add(tbl.schema, "text", false);
+  const pMetaTable = params.add(tbl.name, "text", false);
   const pRetryAvailCol = checkAvailTypeOnRetry ? params.add(availCol, "text", false) : undefined;
   const returningParts = [
     `${statusBinding.sqlExpr(qStatusCol)} AS status_after`,
@@ -1924,12 +1970,10 @@ export async function completeQueueItem(
     ...(qUpdatedAtCol !== undefined
       ? [`app.canonical_instant(${qUpdatedAtCol}) AS updated_at`]
       : []),
-    ...(checkAvailTypeOnRetry &&
-    pRetrySchema !== undefined &&
-    pRetryTable !== undefined &&
-    pRetryAvailCol !== undefined
+    `(SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_inherits i ON i.inhparent = c.oid JOIN pg_catalog.pg_class ch ON ch.oid = i.inhrelid WHERE n.nspname = ${pMetaSchema} AND c.relname = ${pMetaTable} AND NOT ch.relispartition)::text) AS "__pgcanon_has_inh_children"`,
+    ...(checkAvailTypeOnRetry && pRetryAvailCol !== undefined
       ? [
-          `(SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = ${pRetrySchema} AND c.relname = ${pRetryTable} AND a.attname = ${pRetryAvailCol} AND a.attnum > 0 AND NOT a.attisdropped) AS "__pgcanon_avail_pg_type"`,
+          `(SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = ${pMetaSchema} AND c.relname = ${pMetaTable} AND a.attname = ${pRetryAvailCol} AND a.attnum > 0 AND NOT a.attisdropped) AS "__pgcanon_avail_pg_type"`,
         ]
       : []),
   ];
@@ -1957,6 +2001,7 @@ export async function completeQueueItem(
       readonly delivered_at?: string | null;
       readonly updated_at?: string | null;
       readonly __pgcanon_avail_pg_type?: string | null;
+      readonly __pgcanon_has_inh_children?: string | null;
     },
     DecodedComplete
   >(
@@ -1968,9 +2013,24 @@ export async function completeQueueItem(
     params.redactedParams,
     options.onTrace,
     (raw) => {
+      if (raw.rows.length > 1) {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_CARDINALITY_VIOLATION",
+          `completeQueueItem("${tbl.schema}.${tbl.name}") matched ${raw.rows.length} rows for a single logical key (expected at most 1); rolling back completion`,
+        );
+      }
       const row = raw.rows[0];
       if (row === undefined) {
         return { updated: false };
+      }
+      if (
+        Object.hasOwn(row, "__pgcanon_has_inh_children") &&
+        (row.__pgcanon_has_inh_children === "t" || row.__pgcanon_has_inh_children === "true")
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_QUEUE_INHERITANCE_UNSUPPORTED",
+          `Queue "${tbl.schema}.${tbl.name}" has non-partition PostgreSQL INHERITS child table(s), which do not enforce relation-wide primary-key uniqueness; rolling back completion`,
+        );
       }
       if (
         checkAvailTypeOnRetry &&

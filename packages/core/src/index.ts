@@ -112,6 +112,7 @@ export {
   assertValidScope,
   asTenant,
   asUser,
+  canonicalizeIdentityArg,
   isValidScope,
 } from "./scopes.js";
 export type {

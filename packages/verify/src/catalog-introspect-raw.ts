@@ -284,7 +284,7 @@ export async function runIntrospectionOnConn(
             p.proparallel::text AS proparallel,
             p.proisstrict::text AS proisstrict,
             CASE
-              WHEN p.prokind = 'f' THEN pg_catalog.pg_get_function_result(p.oid)
+              WHEN p.prokind IN ('f', 'w') THEN pg_catalog.pg_get_function_result(p.oid)
               ELSE ''
             END AS return_type,
             pg_catalog.pg_get_functiondef(p.oid) AS definition,
@@ -311,7 +311,7 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
        JOIN pg_catalog.pg_language l ON l.oid = p.prolang
       WHERE ${userNs}
-        AND p.prokind IN ('f', 'p')
+        AND p.prokind IN ('f', 'p', 'w')
         AND NOT EXISTS (
           SELECT 1 FROM pg_catalog.pg_depend d
            WHERE d.classid = 'pg_catalog.pg_proc'::regclass
@@ -507,7 +507,7 @@ export async function runIntrospectionOnConn(
         identityArgs: f.identity_args,
         owner: f.owner,
         securityDefiner: parsePgBool(f.prosecdef),
-        kind: f.prokind === "p" ? "p" : "f",
+        kind: f.prokind === "p" ? "p" : f.prokind === "w" ? "w" : "f",
         leakproof: parsePgBool(f.proleakproof),
         language: f.lanname,
         source: f.prosrc ?? "",

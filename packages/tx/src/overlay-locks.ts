@@ -13,6 +13,7 @@ import {
   assertPgTypeName,
   assertSqlIdentifier,
   assertValidCodec,
+  canonicalizeIdentityArg,
   canonicalJsonStringify,
   codecs,
   type LockStrength,
@@ -407,7 +408,15 @@ export function compileOverlayLock(
 
   const tableOverlay = options?.overlay?.tables.get(qualified);
   const scope = options?.scope;
-  const runtimeTenantId = options?.runtime?.tenantId;
+  const rawRuntimeTenantId =
+    options?.runtime?.tenantId ??
+    (scope !== undefined && "tenantId" in scope && typeof scope.tenantId === "string"
+      ? scope.tenantId
+      : undefined);
+  const runtimeTenantId =
+    rawRuntimeTenantId !== undefined && rawRuntimeTenantId.trim() !== ""
+      ? canonicalizeIdentityArg(rawRuntimeTenantId, `${qualified}.runtimeTenantId`)
+      : rawRuntimeTenantId;
   const resolvedTenantCol =
     tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
   const shouldEnforceTenant =
@@ -429,11 +438,19 @@ export function compileOverlayLock(
       return rawKey;
     }
     if (Object.hasOwn(rawKey, tenantKey)) {
-      if (rawKey[tenantKey] !== runtimeTenantId) {
+      const suppliedTenant = rawKey[tenantKey];
+      const canonicalSupplied =
+        typeof suppliedTenant === "string" && suppliedTenant.trim() !== ""
+          ? canonicalizeIdentityArg(suppliedTenant, `${qualified}.${tenantKey}`)
+          : suppliedTenant;
+      if (canonicalSupplied !== runtimeTenantId) {
         throw new PgCanonInvariantError(
           "PGCANON_TENANT_MISMATCH",
           `Caller-supplied "${qualified}.${tenantKey}" does not match the scope's tenant`,
         );
+      }
+      if (canonicalSupplied !== suppliedTenant) {
+        return { ...rawKey, [tenantKey]: canonicalSupplied };
       }
       return rawKey;
     }

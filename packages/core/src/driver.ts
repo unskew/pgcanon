@@ -147,23 +147,19 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
     params: readonly unknown[] | undefined,
   ): Promise<pg.QueryResult<Record<string, unknown>>> => {
     if (typeof sqlOrConfig === "string") {
-      if (conn.queryRaw !== undefined) {
-        const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
-        return {
-          rows: [...res.rows],
-          rowCount: res.rowCount,
-          command: res.command ?? "",
-          oid: 0,
-          fields: (res.fields ?? []) as pg.FieldDef[],
-        };
+      if (conn.queryRaw === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_RAW_QUERY_UNSUPPORTED",
+          `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing (use tx.query(...) for raw-text drivers)`,
+        );
       }
-      const res = await conn.query<Record<string, unknown>>(sqlOrConfig, params);
+      const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
       return {
         rows: [...res.rows],
         rowCount: res.rowCount,
         command: res.command ?? "",
         oid: 0,
-        fields: [],
+        fields: (res.fields ?? []) as pg.FieldDef[],
       };
     }
     if (
@@ -178,35 +174,19 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
       );
     }
     const cfg = sqlOrConfig as PgRawQueryConfig;
-    if (conn.queryRaw !== undefined) {
-      const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
-      return {
-        rows: [...res.rows],
-        rowCount: res.rowCount,
-        command: res.command ?? "",
-        oid: 0,
-        fields: (res.fields ?? []) as pg.FieldDef[],
-      };
-    }
-    if (cfg.rowMode === "array" || cfg.types !== undefined) {
-      const reason =
-        cfg.rowMode === "array" && cfg.types !== undefined
-          ? `rowMode: "array" and custom types`
-          : cfg.rowMode === "array"
-            ? `rowMode: "array"`
-            : `custom types`;
+    if (conn.queryRaw === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_RAW_QUERY_UNSUPPORTED",
-        `PgConnection does not implement queryRaw, which is required for ${reason} in SQL: ${cfg.text.slice(0, 160)}`,
+        `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing in SQL: ${cfg.text.slice(0, 160)}`,
       );
     }
-    const res = await conn.query<Record<string, unknown>>(cfg.text, params ?? cfg.values);
+    const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
     return {
       rows: [...res.rows],
       rowCount: res.rowCount,
       command: res.command ?? "",
       oid: 0,
-      fields: [],
+      fields: (res.fields ?? []) as pg.FieldDef[],
     };
   };
   const client = {
@@ -764,12 +744,29 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       params?: readonly unknown[],
     ): Promise<PgQueryResult<TRow>> {
       assertNoUndefinedParams(params, sql);
-      const result = await pool.query(buildRawTextQueryConfig(sql, params));
-      return normalizePgQueryResult<TRow>(result as pg.QueryResult | readonly pg.QueryResult[]);
+      const conn = await this.connect();
+      let destroy = false;
+      try {
+        return await conn.query<TRow>(sql, params);
+      } catch (err) {
+        destroy = true;
+        throw err;
+      } finally {
+        safeReleaseConnection(conn, destroy);
+      }
     },
 
     async execScript(sql: string): Promise<void> {
-      await pool.query(buildRawTextQueryConfig(sql, undefined));
+      const conn = await this.connect();
+      let destroy = false;
+      try {
+        await conn.query(sql);
+      } catch (err) {
+        destroy = true;
+        throw err;
+      } finally {
+        safeReleaseConnection(conn, destroy);
+      }
     },
 
     async close(): Promise<void> {
@@ -875,7 +872,6 @@ export async function executeSqlMigrationStep(
     step.executionMode === "statement-by-statement" ||
     (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
   const conn = await driver.connect();
-  let destroy = false;
   try {
     if (splitStatements) {
       for (const stmt of splitTopLevelSqlStatements(step.sql)) {
@@ -902,7 +898,9 @@ export async function executeSqlMigrationStep(
         const isTopLevelPreventInTxBlock =
           isPgDatabaseError(err) &&
           err.code === "25001" &&
-          err.message.toLowerCase().includes("cannot run inside a transaction block");
+          (err.routine !== undefined
+            ? err.routine === "PreventInTransactionBlock"
+            : err.message.toLowerCase().includes("cannot run inside a transaction block"));
         const safety =
           step.executionMode !== "transactional" && isTopLevelPreventInTxBlock
             ? analyzeMigrationRetrySafety(step.sql)
@@ -920,12 +918,10 @@ export async function executeSqlMigrationStep(
             if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
               isIdle = true;
             } else {
-              destroy = true;
               throw err;
             }
           }
           if (!isIdle) {
-            destroy = true;
             throw err;
           }
           for (let i = 0; i < stmts.length; i += 1) {
@@ -934,7 +930,6 @@ export async function executeSqlMigrationStep(
             try {
               await conn.query(stmt);
             } catch (stmtErr) {
-              destroy = true;
               if (i > 0) {
                 throw new PgCanonInvariantError(
                   "PGCANON_MIGRATION_PARTIALLY_APPLIED",
@@ -968,7 +963,6 @@ export async function executeSqlMigrationStep(
       }
     }
     if (leftInTransaction) {
-      destroy = true;
       await conn.query("ROLLBACK").catch(() => {});
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
@@ -976,10 +970,12 @@ export async function executeSqlMigrationStep(
       );
     }
   } catch (err) {
-    destroy = true;
     await conn.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    safeReleaseConnection(conn, destroy);
+    // Always dispose the dedicated migration connection on completion so session-level
+    // DDL side effects (`SET search_path`, prepared statements, or DO-block advisory
+    // locks) can never leak back into a caller's shared connection pool.
+    safeReleaseConnection(conn, true);
   }
 }

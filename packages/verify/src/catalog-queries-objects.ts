@@ -846,6 +846,7 @@ export async function introspectSchemaObjects(
     readonly indisready: string;
     readonly indisunique: string;
     readonly indisreplident: string;
+    readonly indisclustered: string;
     readonly amname: string;
     readonly key_cols: string | null;
     readonly include_cols: string | null;
@@ -862,6 +863,7 @@ export async function introspectSchemaObjects(
             i.indisready::text AS indisready,
             i.indisunique::text AS indisunique,
             i.indisreplident::text AS indisreplident,
+            i.indisclustered::text AS indisclustered,
             am.amname,
             (
               SELECT pg_catalog.array_agg(COALESCE(a.attname, '') ORDER BY k.ord)::text
@@ -1319,6 +1321,7 @@ export async function introspectSchemaObjects(
       hasExpressions: parsePgBool(i.has_expressions),
       isPartitionInherited: parsePgBool(i.is_partition_inherited),
       isReplicaIdentity: parsePgBool(i.indisreplident),
+      isClustered: parsePgBool(i.indisclustered),
     })),
     triggers: triggersRes.rows.map((t) => {
       const decoded = decodeTriggerType(Number.parseInt(t.tgtype, 10));

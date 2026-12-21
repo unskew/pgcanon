@@ -16,6 +16,7 @@ export interface PgDatabaseError extends Error {
   readonly table?: string;
   readonly column?: string;
   readonly constraint?: string;
+  readonly routine?: string;
 }
 
 export class PgCanonInvariantError extends Error {

@@ -38,6 +38,8 @@ export type PgCodecName =
 export interface PgCodec<TValue = unknown, TWire = unknown> {
   readonly name: PgCodecName;
   readonly pgType: string;
+  /** Optional PostgreSQL `pg_type.typdelim` array element delimiter (`","` default, `";"` for `box`). */
+  readonly arrayDelimiter?: "," | ";" | undefined;
   /** SQL projection expression for a top-level column or expression. */
   sqlExpr(colRef: string): string;
   /** SQL projection expression inside `json_build_object(...)` / `to_json(...)`. */
@@ -645,6 +647,19 @@ export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCode
     );
   }
   const pgType = assertPgTypeName(spec.pgType, `defineCodec(${spec.name}).pgType`);
+  if (
+    spec.arrayDelimiter !== undefined &&
+    spec.arrayDelimiter !== "," &&
+    spec.arrayDelimiter !== ";"
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CODEC",
+      `defineCodec(${spec.name}) arrayDelimiter must be "," or ";", got ${JSON.stringify(spec.arrayDelimiter)}`,
+    );
+  }
+  const normalizedBase = pgType.toLowerCase().replace(/^pg_catalog\./, "");
+  const arrayDelimiter: "," | ";" | undefined =
+    spec.arrayDelimiter ?? (normalizedBase === "box" ? ";" : undefined);
   for (const hook of CODEC_HOOK_NAMES) {
     if (typeof spec[hook] !== "function") {
       throw new PgCanonInvariantError(
@@ -657,6 +672,7 @@ export function defineCodec<TValue, TWire>(spec: PgCodec<TValue, TWire>): PgCode
     {
       name: spec.name.trim(),
       pgType,
+      ...(arrayDelimiter !== undefined ? { arrayDelimiter } : {}),
       sqlExpr: spec.sqlExpr,
       sqlJsonExpr: spec.sqlJsonExpr,
       decode: spec.decode,
@@ -753,15 +769,47 @@ function assertTstzRange(raw: string, code: string, label: string): string {
       `Expected canonical tstzrange for ${label}, got ${JSON.stringify(raw)}`,
     );
   }
+  const lowerBracket = m[1];
   const lower = m[2];
   const upper = m[3];
+  const upperBracket = m[4];
+  // PostgreSQL canonicalizes unbounded range ends to exclusive `(` / `)`.
+  if (lower === undefined && lowerBracket !== "(") {
+    throw new PgCanonInvariantError(
+      code,
+      `Unbounded lower tstzrange end must be exclusive '(' for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  if (upper === undefined && upperBracket !== ")") {
+    throw new PgCanonInvariantError(
+      code,
+      `Unbounded upper tstzrange end must be exclusive ')' for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
   if (lower !== undefined) assertCanonicalPgInstant(lower, `${label}.lower`);
   if (upper !== undefined) assertCanonicalPgInstant(upper, `${label}.upper`);
+  if (lower !== undefined && upper !== undefined) {
+    if (lower > upper) {
+      throw new PgCanonInvariantError(
+        code,
+        `Inverted tstzrange (lower > upper) rejected for ${label}: ${JSON.stringify(raw)}`,
+      );
+    }
+    if (lower === upper && (lowerBracket !== "[" || upperBracket !== "]")) {
+      throw new PgCanonInvariantError(
+        code,
+        `Non-canonical empty tstzrange (use "empty" instead of ${JSON.stringify(raw)}) rejected for ${label}`,
+      );
+    }
+  }
   return raw;
 }
 
-function formatPgArrayLiteral(items: readonly (string | number | boolean)[]): string {
-  return `{${items.map((item) => `"${String(item).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
+function formatPgArrayLiteral(
+  items: readonly (string | number | boolean)[],
+  delimiter: "," | ";" = ",",
+): string {
+  return `{${items.map((item) => `"${String(item).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(delimiter)}}`;
 }
 
 // Only recognized built-in scalar codecs whose wire JSON representation matches
@@ -938,6 +986,10 @@ function createArrayCodec<TItem, TItemWire>(
     });
   };
 
+  const normalizedElemBase = itemCodec.pgType.toLowerCase().replace(/^pg_catalog\./, "");
+  const arrayDelim: "," | ";" =
+    itemCodec.arrayDelimiter ?? (normalizedElemBase === "box" ? ";" : ",");
+
   return registerCodec<readonly TItem[], readonly TItemWire[]>({
     name: pgType,
     pgType,
@@ -945,7 +997,7 @@ function createArrayCodec<TItem, TItemWire>(
     sqlJsonExpr: (c) => arrayJsonSql(c),
     decode: (raw) => decodeElements(JSON.parse(raw), pgType, decodeCode),
     decodeJson: (raw) => decodeElements(raw, pgType, jsonCode),
-    encode: (v) => formatPgArrayLiteral(encodeElements(v, pgType)),
+    encode: (v) => formatPgArrayLiteral(encodeElements(v, pgType), arrayDelim),
     toWire: (v) => toWireElements(v, pgType),
     fromWire: (w) => fromWireElements(w, `wire.${pgType}`),
   });

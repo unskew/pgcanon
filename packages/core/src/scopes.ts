@@ -117,7 +117,7 @@ function assertNonEmpty(value: string, field: string): string {
  * construction so receipt principals, system audit tickets, and lock parameters
  * match PostgreSQL everywhere.
  */
-function canonicalizeIdentityArg(value: string, field: string): string {
+export function canonicalizeIdentityArg(value: string, field: string): string {
   const trimmed = assertNonEmpty(value, field);
   const startsBrace = trimmed.startsWith("{");
   const endsBrace = trimmed.endsWith("}");

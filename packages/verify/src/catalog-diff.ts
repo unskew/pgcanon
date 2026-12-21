@@ -1409,10 +1409,12 @@ function resolveColumnAlignmentBytes(col: CatalogColumnInfo): number {
   return FIXED_COLUMN_ALIGN_BYTES[norm] ?? 1;
 }
 
+type InsertRowShapeMode = "minimalNotNull" | "matchedDefaults" | "allMatchedPopulated";
+
 function estimateSingleInsertShapeInlineBytes(
   physicalCols: readonly CatalogColumnInfo[],
   refColNames: ReadonlySet<string>,
-  includeMatchedDefaults: boolean,
+  shapeMode: InsertRowShapeMode,
 ): number {
   let hasProvablyNull = false;
   for (const col of physicalCols) {
@@ -1422,7 +1424,7 @@ function estimateSingleInsertShapeInlineBytes(
       isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr));
     if (!isMatched) {
       if (!hasNonNullDefault) hasProvablyNull = true;
-    } else if (includeMatchedDefaults && !col.notNull && !hasNonNullDefault) {
+    } else if (shapeMode === "matchedDefaults" && !col.notNull && !hasNonNullDefault) {
       hasProvablyNull = true;
     }
   }
@@ -1437,8 +1439,10 @@ function estimateSingleInsertShapeInlineBytes(
       isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr));
     const populatedByDefault = !isMatched
       ? hasNonNullDefault
-      : includeMatchedDefaults && hasNonNullDefault;
-    const populated = isMatched ? col.notNull || populatedByDefault : populatedByDefault;
+      : shapeMode === "matchedDefaults" && hasNonNullDefault;
+    const populated = isMatched
+      ? shapeMode === "allMatchedPopulated" || col.notNull || populatedByDefault
+      : populatedByDefault;
     if (!populated) continue;
 
     const fixedWidth = resolveFixedColumnByteWidth(col);
@@ -1480,21 +1484,57 @@ function estimateSingleInsertShapeInlineBytes(
 }
 
 /**
- * Computes an exact conservative lower bound on the unavoidable inline heap tuple
- * size produced by existing INSERTs — evaluating BOTH minimal named-column INSERTs
- * (matched `NOT NULL` + extra non-null defaults) and default-populated INSERTs
- * (matched non-null defaults + extra non-null defaults) using real `pg_type.typalign`
- * alignment and per-storage (`PLAIN`/`EXTERNAL`/`EXTENDED`/`MAIN`) TOAST bounds.
+ * Evaluates conservative lower-bound inline heap tuple sizes across three existing
+ * INSERT shapes using real `pg_type.typalign` alignment and per-storage TOAST bounds:
+ * 1. Minimal named-column INSERT (matched `NOT NULL` + extra non-null defaults),
+ * 2. Default-populated INSERT (matched non-null defaults + extra non-null defaults),
+ * 3. Full matched-column INSERT (all matched columns populated + extra non-null defaults,
+ *    flagged whenever the shape was physically feasible in reference (`<= 8,160` bytes)
+ *    and extra columns push it past PostgreSQL's 8,160-byte heap tuple limit).
  */
-function estimateMinInlineHeapTupleBytes(
+function checkTableAdditiveTupleWidth(
   liveCols: readonly CatalogColumnInfo[],
-  refColNames: ReadonlySet<string>,
-): number {
-  const physicalCols = liveCols.filter((c) => c.generatedKind !== "v");
-  return Math.max(
-    estimateSingleInsertShapeInlineBytes(physicalCols, refColNames, false),
-    estimateSingleInsertShapeInlineBytes(physicalCols, refColNames, true),
+  refCols: readonly CatalogColumnInfo[],
+): { readonly incompatible: boolean; readonly minInlineBytes: number } {
+  const livePhysical = liveCols.filter((c) => c.generatedKind !== "v");
+  const refPhysical = refCols.filter((c) => c.generatedKind !== "v");
+  const refColNames = new Set(refCols.map((c) => c.name));
+
+  const liveMinimal = estimateSingleInsertShapeInlineBytes(
+    livePhysical,
+    refColNames,
+    "minimalNotNull",
   );
+  const liveDefaults = estimateSingleInsertShapeInlineBytes(
+    livePhysical,
+    refColNames,
+    "matchedDefaults",
+  );
+  const refAllMatched = estimateSingleInsertShapeInlineBytes(
+    refPhysical,
+    refColNames,
+    "allMatchedPopulated",
+  );
+  const liveAllMatched = estimateSingleInsertShapeInlineBytes(
+    livePhysical,
+    refColNames,
+    "allMatchedPopulated",
+  );
+
+  const allMatchedRegressed =
+    refAllMatched <= MAX_PG_HEAP_TUPLE_BYTES && liveAllMatched > MAX_PG_HEAP_TUPLE_BYTES;
+  const minInlineBytes = Math.max(
+    liveMinimal,
+    liveDefaults,
+    allMatchedRegressed ? liveAllMatched : 0,
+  );
+  return {
+    incompatible:
+      liveCols.length > MAX_PG_TUPLE_COLUMNS ||
+      minInlineBytes > MAX_PG_HEAP_TUPLE_BYTES ||
+      allMatchedRegressed,
+    minInlineBytes,
+  };
 }
 
 const MIN_SAFE_IDENTITY_REMAINING = 1_000_000n;
@@ -2017,19 +2057,26 @@ function compareColumns(
     list.push(c);
     liveColsByTable.set(tk, list);
   }
+  const refColsByTable = new Map<string, CatalogColumnInfo[]>();
+  for (const c of refMap.values()) {
+    const tk = tupleKey(c.schema, c.table);
+    const list = refColsByTable.get(tk) ?? [];
+    list.push(c);
+    refColsByTable.set(tk, list);
+  }
   for (const tk of [...matchedTables].sort()) {
     const tCols = liveColsByTable.get(tk);
     if (tCols === undefined || tCols.length === 0) continue;
-    const refEntry = refOrderByTable.get(tk);
-    const refColSet = new Set(refEntry?.cols ?? []);
+    const refCols = refColsByTable.get(tk) ?? [];
+    const refColSet = new Set(refCols.map((c) => c.name));
     const hasExtraCols = tCols.some((c) => !refColSet.has(c.name));
     if (!hasExtraCols) continue;
     const firstCol = tCols[0];
     if (firstCol === undefined) continue;
     const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
     const qt = qTable(firstCol.schema, firstCol.table);
-    const minInlineBytes = estimateMinInlineHeapTupleBytes(tCols, refColSet);
-    if (tCols.length > MAX_PG_TUPLE_COLUMNS || minInlineBytes > MAX_PG_HEAP_TUPLE_BYTES) {
+    const widthCheck = checkTableAdditiveTupleWidth(tCols, refCols);
+    if (widthCheck.incompatible) {
       for (const c of tCols) {
         if (!refColSet.has(c.name)) {
           safeExtraColumns.delete(tupleKey(c.schema, c.table, c.name));
@@ -2040,8 +2087,8 @@ function compareColumns(
         category: "integrity",
         code: "INCOMPATIBLE_TABLE_TUPLE_WIDTH",
         object: `table:${tkDisplay}`,
-        message: `Table ${tkDisplay} additive columns produce at least ${minInlineBytes} unavoidable inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${MAX_PG_HEAP_TUPLE_BYTES}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and will break existing INSERTs`,
-        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so minimum inline tuple width stays within PostgreSQL's 8 KiB heap page limit`,
+        message: `Table ${tkDisplay} additive columns produce at least ${widthCheck.minInlineBytes} inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${MAX_PG_HEAP_TUPLE_BYTES}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
+        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's 8 KiB heap page limit`,
       });
     }
   }
@@ -2427,9 +2474,19 @@ function compareConstraints(
   }
 }
 
-function indexDropRemediation(idx: CatalogIndexInfo, suffix = ""): string {
+function indexDropRemediation(
+  idx: CatalogIndexInfo,
+  isPartitionedOwner = false,
+  suffix = "",
+): string {
   if (idx.backsConstraint === true) {
     return `-- Index ${qTable(idx.schema, idx.name)} backs a constraint; use ALTER TABLE ${qTable(idx.schema, idx.table)} DROP CONSTRAINT / REINDEX instead`;
+  }
+  if (idx.isPartitionInherited === true) {
+    return `-- Index ${qTable(idx.schema, idx.name)} is attached to a parent partitioned index; drop the parent partitioned index instead`;
+  }
+  if (isPartitionedOwner) {
+    return `DROP INDEX ${qTable(idx.schema, idx.name)};${suffix}`;
   }
   return `DROP INDEX CONCURRENTLY ${qTable(idx.schema, idx.name)};${suffix}`;
 }
@@ -2443,6 +2500,13 @@ function compareIndexes(
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
+  const partitionedOwners = new Set<string>();
+  for (const t of live.tables) {
+    if (t.isPartitioned) partitionedOwners.add(tupleKey(t.schema, t.name));
+  }
+  for (const p of live.partitions) {
+    if (p.isPartitioned === true) partitionedOwners.add(tupleKey(p.schema, p.name));
+  }
   const liveMap = new Map<string, CatalogIndexInfo>();
   for (const idx of live.indexes) {
     const tk = tupleKey(idx.schema, idx.table);
@@ -2457,6 +2521,7 @@ function compareIndexes(
   for (const [iKey, l] of liveMap) {
     if (!l.valid || !l.ready) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
+      const isPart = partitionedOwners.has(tupleKey(l.schema, l.table));
       const refIdx = refMap.get(iKey);
       const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
       const writeBreaking =
@@ -2471,7 +2536,7 @@ function compareIndexes(
         code: "INVALID_INDEX",
         object: `index:${displayKey}`,
         message: `Index ${displayKey} is invalid or not ready (indisvalid=${l.valid}, indisready=${l.ready})`,
-        remediationSql: indexDropRemediation(l),
+        remediationSql: indexDropRemediation(l, isPart),
       });
     }
   }
@@ -2490,6 +2555,7 @@ function compareIndexes(
       });
       continue;
     }
+    const isPart = partitionedOwners.has(tupleKey(l.schema, l.table));
     const drifted =
       l.unique !== r.unique ||
       l.method !== r.method ||
@@ -2503,7 +2569,7 @@ function compareIndexes(
         code: "INDEX_DRIFT",
         object: `index:${displayKey}`,
         message: `Index ${displayKey} drifted (live="${l.definition}", reference="${r.definition}")`,
-        remediationSql: indexDropRemediation(l, ` ${r.definition};`),
+        remediationSql: indexDropRemediation(l, isPart, ` ${r.definition};`),
       });
     }
     if (
@@ -2522,11 +2588,28 @@ function compareIndexes(
           : `ALTER TABLE ${qTable(r.schema, r.table)} REPLICA IDENTITY DEFAULT;`,
       });
     }
+    if (
+      l.isClustered !== undefined &&
+      r.isClustered !== undefined &&
+      l.isClustered !== r.isClustered
+    ) {
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "INDEX_CLUSTERED_DRIFT",
+        object: `index:${displayKey}`,
+        message: `Index ${displayKey} CLUSTER ON selection drifted (live indisclustered=${l.isClustered}, reference indisclustered=${r.isClustered})`,
+        remediationSql: r.isClustered
+          ? `ALTER TABLE ${qTable(r.schema, r.table)} CLUSTER ON ${quoteIdent(r.name)};`
+          : `ALTER TABLE ${qTable(r.schema, r.table)} SET WITHOUT CLUSTER;`,
+      });
+    }
   }
 
   for (const [iKey, l] of liveMap) {
     if (!refMap.has(iKey)) {
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
+      const isPart = partitionedOwners.has(tupleKey(l.schema, l.table));
       const hasExpr = isExpressionIndex(l);
       const hasPred = isPartialIndex(l);
       if (l.isReplicaIdentity === true) {
@@ -2539,6 +2622,16 @@ function compareIndexes(
           remediationSql: `ALTER TABLE ${qTable(l.schema, l.table)} REPLICA IDENTITY DEFAULT;`,
         });
       }
+      if (l.isClustered === true) {
+        out.push({
+          severity: extraSeverity,
+          category: "integrity",
+          code: "INDEX_CLUSTERED_DRIFT",
+          object: `index:${displayKey}`,
+          message: `Extra index ${displayKey} is selected via CLUSTER ON (not in reference catalog)`,
+          remediationSql: `ALTER TABLE ${qTable(l.schema, l.table)} SET WITHOUT CLUSTER;`,
+        });
+      }
       if (l.unique) {
         out.push({
           severity: "error",
@@ -2546,7 +2639,7 @@ function compareIndexes(
           code: "INCOMPATIBLE_EXTRA_UNIQUE_INDEX",
           object: `index:${displayKey}`,
           message: `Extra unique index ${displayKey} exists in live database and may reject existing writes`,
-          remediationSql: indexDropRemediation(l),
+          remediationSql: indexDropRemediation(l, isPart),
         });
       } else if (hasExpr || hasPred) {
         const kindDesc =
@@ -2561,7 +2654,7 @@ function compareIndexes(
           code: "INCOMPATIBLE_EXTRA_INDEX",
           object: `index:${displayKey}`,
           message: `Extra ${kindDesc} index ${displayKey} evaluates expressions on writes and may reject existing INSERT/UPDATE statements`,
-          remediationSql: indexDropRemediation(l),
+          remediationSql: indexDropRemediation(l, isPart),
         });
       } else {
         const bounded = isBoundedExtraIndex(l, liveColsByRel, liveEnumTypes);
@@ -2572,7 +2665,7 @@ function compareIndexes(
             code: "INCOMPATIBLE_EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra index ${displayKey} is not provably write-compatible (${bounded.detail ?? "unbounded entry size"})`,
-            remediationSql: indexDropRemediation(l),
+            remediationSql: indexDropRemediation(l, isPart),
           });
         } else {
           out.push({
@@ -2581,7 +2674,7 @@ function compareIndexes(
             code: "EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra index ${displayKey} exists in live database but not in reference catalog`,
-            remediationSql: indexDropRemediation(l),
+            remediationSql: indexDropRemediation(l, isPart),
           });
         }
       }
@@ -3537,6 +3630,7 @@ function compareExtraPartitionsOfMatchedRoots(
       const bounded = inheritedFromParent
         ? { safe: true }
         : isBoundedExtraIndex(idx, colsByRel, liveEnumTypes);
+      const isPartChild = part.isPartitioned === true;
       if (!idx.valid || !idx.ready) {
         out.push({
           severity: idx.unique || hasExpr || hasPred || !bounded.safe ? "error" : extraSeverity,
@@ -3544,7 +3638,7 @@ function compareExtraPartitionsOfMatchedRoots(
           code: "INVALID_INDEX",
           object: `index:${displayKey}`,
           message: `Index ${displayKey} on extra partition ${pDisplay} is invalid or not ready (indisvalid=${idx.valid}, indisready=${idx.ready})`,
-          remediationSql: indexDropRemediation(idx),
+          remediationSql: indexDropRemediation(idx, isPartChild),
         });
       }
       if (!inheritedFromParent) {
@@ -3555,7 +3649,7 @@ function compareExtraPartitionsOfMatchedRoots(
             code: "INCOMPATIBLE_EXTRA_UNIQUE_INDEX",
             object: `index:${displayKey}`,
             message: `Extra partition ${pDisplay} defines local unique index ${idx.name} and may reject parent-routed writes`,
-            remediationSql: indexDropRemediation(idx),
+            remediationSql: indexDropRemediation(idx, isPartChild),
           });
         } else if (hasExpr || hasPred) {
           const kindDesc =
@@ -3570,7 +3664,7 @@ function compareExtraPartitionsOfMatchedRoots(
             code: "INCOMPATIBLE_EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra partition ${pDisplay} defines local ${kindDesc} index ${idx.name} evaluated on writes and may reject parent-routed INSERT/UPDATE statements`,
-            remediationSql: indexDropRemediation(idx),
+            remediationSql: indexDropRemediation(idx, isPartChild),
           });
         } else if (!bounded.safe) {
           out.push({
@@ -3579,7 +3673,7 @@ function compareExtraPartitionsOfMatchedRoots(
             code: "INCOMPATIBLE_EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra partition ${pDisplay} defines local index ${idx.name} that is not provably write-compatible (${bounded.detail ?? "unbounded entry size"})`,
-            remediationSql: indexDropRemediation(idx),
+            remediationSql: indexDropRemediation(idx, isPartChild),
           });
         } else {
           out.push({
@@ -3588,7 +3682,7 @@ function compareExtraPartitionsOfMatchedRoots(
             code: "EXTRA_INDEX",
             object: `index:${displayKey}`,
             message: `Extra partition ${pDisplay} defines local index ${idx.name} not present on parent`,
-            remediationSql: indexDropRemediation(idx),
+            remediationSql: indexDropRemediation(idx, isPartChild),
           });
         }
       }
@@ -4000,7 +4094,7 @@ function compareFunctions(
       } else {
         const fallbackDescriptor = (fn: CatalogFunctionInfo): string =>
           JSON.stringify({
-            source: sha256Hex(fn.source.trim()),
+            source: sha256Hex(fn.source),
             probin: fn.probin ?? null,
             volatility: fn.volatility ?? null,
             parallel: fn.parallel ?? null,
