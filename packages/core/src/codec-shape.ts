@@ -149,10 +149,12 @@ function defineOwnDataProp(target: Record<string, unknown>, key: string, value: 
 }
 
 /**
- * Reads an own property OR a property inherited from a custom prototype (e.g.
- * class-instance DTO getters) while stopping strictly before `Object.prototype`
- * so built-in prototype keys (`__proto__`, `toString`, `constructor`) never leak
- * as missing fields, while own enumerable `"__proto__"` data keys are preserved.
+ * Reads an own property OR an enumerable property / accessor getter inherited
+ * from a custom prototype (e.g. class-instance DTO getters) while stopping
+ * strictly before `Object.prototype` and skipping non-enumerable prototype data
+ * properties/methods (such as `constructor` and class methods) so built-in or
+ * prototype internals never leak as missing fields, while own enumerable
+ * `"__proto__"` data keys are preserved.
  */
 function readNonObjectProtoProp(record: Readonly<Record<string, unknown>>, key: string): unknown {
   if (Object.hasOwn(record, key)) {
@@ -161,7 +163,11 @@ function readNonObjectProtoProp(record: Readonly<Record<string, unknown>>, key: 
   let proto: unknown = Object.getPrototypeOf(record);
   while (proto !== null && proto !== Object.prototype) {
     if (Object.hasOwn(proto as object, key)) {
-      return record[key];
+      const desc = Object.getOwnPropertyDescriptor(proto as object, key);
+      if (desc !== undefined && (desc.enumerable || typeof desc.get === "function")) {
+        return record[key];
+      }
+      return undefined;
     }
     proto = Object.getPrototypeOf(proto);
   }

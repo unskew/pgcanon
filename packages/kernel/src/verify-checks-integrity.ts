@@ -11,14 +11,14 @@
  * `indisvalid AND indisready` index contracts.
  */
 
-import {
-  type CatalogConstraintInfo,
-  type CatalogFunctionInfo,
-  type CatalogIndexInfo,
-  type CatalogSnapshot,
-  type CatalogTriggerInfo,
-  qualifiedName,
+import type {
+  CatalogConstraintInfo,
+  CatalogFunctionInfo,
+  CatalogIndexInfo,
+  CatalogSnapshot,
+  CatalogTriggerInfo,
 } from "@pgcanon/verify";
+import { qualifiedName } from "@pgcanon/verify/internal";
 import type { DeparsedCheckInfo, DeparsedIndexPredicateInfo } from "./catalog-deparse.js";
 import type {
   AnyTableDef,

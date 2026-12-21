@@ -14,10 +14,14 @@ import {
   isConnectionLossError,
   PgCanonInvariantError,
   type PgDriver,
-  safeReleaseConnection,
   validateStandardSchema,
 } from "@pgcanon/core";
-import { enterScopeOnConn, prepareScopedTransaction, securityBreachToThrow } from "@pgcanon/tx";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  enterScopeOnConn,
+  prepareScopedTransaction,
+  securityBreachToThrow,
+} from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
 import type {
   CompiledSqlQuery,

@@ -266,15 +266,20 @@ const KNOWN_PG_SQLSTATE_CLASSES: ReadonlySet<string> = new Set([
 /**
  * Module-private WeakSet branding genuine PostgreSQL server `ErrorResponse`
  * objects observed directly at the `pg` wire-protocol boundary (`createPgDriver`
- * / `fromPgPool`). Unforgeable from outside `@pgcanon/core`.
+ * / `fromPgPool`). Unforgeable from outside `@pgcanon/core` (`markPgServerError`
+ * is package-internal and omitted from `@pgcanon/core`'s public entrypoint).
+ * Note: the WeakSet is per `@pgcanon/core` module instance; if an application
+ * bundles duplicate copies, non-standard custom `ERRCODE`s at `COMMIT` fail
+ * closed safely as `CommitUnknown`.
  */
 const VERIFIED_PG_SERVER_ERRORS = new WeakSet<Error>();
 
 /**
- * Brands an `Error` originating from a real PostgreSQL wire `ErrorResponse`
- * packet (`severity` + `length` + valid SQLSTATE) so `classifyDispatchedCommitError`
- * can distinguish genuine server rollbacks (including custom `RAISE EXCEPTION
- * USING ERRCODE = '...'`) from arbitrary driver-synthesized 5-char codes.
+ * Package-internal helper: brands an `Error` originating from a real PostgreSQL
+ * wire `ErrorResponse` packet (`severity` + `length` + valid SQLSTATE) so
+ * `classifyDispatchedCommitError` and `isConnectionLossError` can distinguish
+ * genuine server errors (including custom `RAISE EXCEPTION USING ERRCODE = '...'`)
+ * from arbitrary driver-synthesized 5-char codes.
  */
 export function markPgServerError(error: unknown): void {
   if (error instanceof Error && isPgDatabaseError(error)) {
@@ -322,9 +327,11 @@ export function isCommitOutcomeUnknownSqlState(code: string | undefined): boolea
 /**
  * Classifies a connection drop: PostgreSQL admin-shutdown (`57P01`/`57P02`/`57P03`),
  * the entire SQLSTATE class `08xxx` (including PgBouncer `08P01`), an explicit Node
- * errno allowlist, or node-postgres connection-loss messages (checked even if a
- * custom driver attaches an arbitrary 5-character code such as `"DBERR"`). Never a
- * substring match on generic words such as "socket".
+ * errno allowlist, or node-postgres connection-loss messages (checked for driver
+ * errors and unverified non-standard 5-character codes such as `"DBERR"`, but NEVER
+ * for genuine PostgreSQL server errors carrying non-connection SQLSTATEs such as
+ * `P0001` `RAISE EXCEPTION 'Connection terminated: ...'`). Never a substring match
+ * on generic words such as "socket".
  */
 export function isConnectionLossError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -332,6 +339,9 @@ export function isConnectionLossError(error: unknown): boolean {
     const code = error.code ?? "";
     if (PG_CLASS_08_SQLSTATE_RE.test(code) || CONNECTION_LOSS_SQLSTATES.has(code)) {
       return true;
+    }
+    if (isVerifiedPgServerError(error) || isKnownPgSqlStateClass(code)) {
+      return false;
     }
   }
   const code = (error as { readonly code?: unknown }).code;

@@ -8,7 +8,8 @@
  * and zero runtime imports from compiler/AST modules.
  */
 
-import { asPgClient, assertPgTypeName } from "@pgcanon/core";
+import { asPgClient } from "@pgcanon/core";
+import { assertPgTypeName } from "@pgcanon/core/internal";
 import { type ScopedTxContext, withScope } from "@pgcanon/tx";
 import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";

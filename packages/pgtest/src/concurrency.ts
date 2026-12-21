@@ -5,7 +5,13 @@
  * settles early instead of blocking.
  */
 
-import { PgCanonInvariantError, type PgConnection, type PgDriver } from "@pgcanon/core";
+import {
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type PgLeasedConnection,
+} from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 
 export interface ActiveLockRow {
   readonly pid: number;
@@ -286,4 +292,118 @@ export async function inspectActiveLocks(
     mode: row.mode,
     granted: row.granted === "t" || row.granted === "true",
   }));
+}
+
+export interface TwoConnectionsContext {
+  readonly c1: PgLeasedConnection;
+  readonly c2: PgLeasedConnection;
+  readonly pid1: number;
+  readonly pid2: number;
+  /**
+   * Registers an in-flight racing query promise (e.g. a blocked `c2.query(...)`) so
+   * `withTwoConnections` settles it cleanly after rolling back any open transactions
+   * if the callback exits early or throws — preventing hung teardowns and unhandled rejections.
+   */
+  track<TResult>(promise: Promise<TResult>): Promise<TResult>;
+}
+
+/**
+ * Leases two direct PostgreSQL connections (`c1`, `c2`) with their backend PIDs
+ * (`pid1`, `pid2`) for deterministic concurrency testing, automatically rolling back
+ * open transactions, settling tracked racing queries, and destroying poisoned
+ * connections in `finally`.
+ */
+export async function withTwoConnections<T>(
+  driver: PgDriver,
+  fn: (ctx: TwoConnectionsContext) => Promise<T>,
+): Promise<T> {
+  const c1 = await driver.connect();
+  let c2: PgLeasedConnection | undefined;
+  let c1Destroy = false;
+  let c2Destroy = false;
+  const trackedPending = new Set<Promise<unknown>>();
+  let hadError = false;
+
+  const track = <TResult>(promise: Promise<TResult>): Promise<TResult> => {
+    trackedPending.add(promise);
+    const cleanup = (): void => {
+      trackedPending.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  };
+
+  try {
+    c2 = await driver.connect();
+    const [pid1, pid2] = await Promise.all([getBackendPid(c1), getBackendPid(c2)]);
+    return await fn({ c1, c2, pid1, pid2, track });
+  } catch (err) {
+    hadError = true;
+    throw err;
+  } finally {
+    const cleanupConn = async (conn: PgLeasedConnection): Promise<boolean> => {
+      const status = conn.txStatus?.();
+      if (status === "I" && !hadError) {
+        return false;
+      }
+      if (status === "T" || status === "E") {
+        try {
+          await conn.query("ROLLBACK");
+          return conn.txStatus?.() !== "I";
+        } catch {
+          return true;
+        }
+      }
+      if (hadError && status === undefined) {
+        try {
+          await conn.query("ROLLBACK");
+          return true;
+        } catch {
+          return true;
+        }
+      }
+      return status !== "I";
+    };
+
+    if (trackedPending.size > 0) {
+      // A tracked racing query is still unsettled (typically blocked on c1 or c2).
+      // Roll back whichever connection is idle-in-transaction so the blocked waiter unblocks,
+      // and destroy both connections on release so no stale state leaks into the pool.
+      c1Destroy = true;
+      c2Destroy = true;
+      const rollbacks: Promise<unknown>[] = [];
+      const s1 = c1.txStatus?.();
+      if (s1 === "T" || s1 === "E") {
+        rollbacks.push(c1.query("ROLLBACK").catch(() => {}));
+      }
+      const s2 = c2?.txStatus?.();
+      if (c2 !== undefined && (s2 === "T" || s2 === "E")) {
+        rollbacks.push(c2.query("ROLLBACK").catch(() => {}));
+      }
+      await Promise.all(rollbacks);
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...trackedPending]),
+          new Promise<void>((resolve) => {
+            settleTimer = setTimeout(resolve, 2_000);
+          }),
+        ]);
+      } finally {
+        if (settleTimer !== undefined) {
+          clearTimeout(settleTimer);
+        }
+      }
+    } else {
+      c1Destroy = await cleanupConn(c1);
+      if (c2 !== undefined) {
+        c2Destroy = await cleanupConn(c2);
+      }
+    }
+
+    if (c2 !== undefined) {
+      safeReleaseConnection(c2, c2Destroy);
+    }
+    safeReleaseConnection(c1, c1Destroy);
+  }
 }

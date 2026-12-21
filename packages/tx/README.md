@@ -34,6 +34,7 @@ import {
   completeQueueItem,
   defineQueue,
   fromPgPool,
+  nullableField,
   queueFromOverlay,
   withScope,
 } from "@pgcanon/tx";
@@ -45,13 +46,24 @@ const workerDriver = fromPgPool(new pg.Pool({ connectionString: process.env["APP
 const outbox = defineQueue({
   table: "outbox",
   primaryKey: ["tenant_id", "id"],
-  columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+  leaseEpochColumn: "lease_epoch",
+  columns: {
+    tenant_id: codecs.uuid,
+    id: codecs.uuid,
+    attempts: codecs.integer,
+    lease_epoch: nullableField(codecs.uuid),
+  },
 });
 // Alternatively, derive the descriptor from a SemanticOverlay so schema, lifecycle, and
 // revColumn/leaseEpochColumn stay in sync with catalog verification:
 // const outbox = queueFromOverlay(overlay, "outbox", {
 //   primaryKey: ["tenant_id", "id"],
-//   columns: { tenant_id: codecs.uuid, id: codecs.uuid, attempts: codecs.integer },
+//   columns: {
+//     tenant_id: codecs.uuid,
+//     id: codecs.uuid,
+//     attempts: codecs.integer,
+//     lease_epoch: nullableField(codecs.uuid),
+//   },
 // });
 
 await withScope(
@@ -79,9 +91,10 @@ await withScope(
 
 // Bare `asSystem(actor)` targets `sink`/`system`-classified cross-tenant queues;
 // for `tenant`-classified queues, use `asSystem("outbox-worker").forTenant(tenantId, reason)`.
-// Prunable queues (declaring retentionDays/pruneFunction or allowing DELETE/CASCADE)
-// require a `uuid` `lease_epoch` column stamped via PG 18 `pg_catalog.uuidv7()` on claim
-// so deleted-and-recreated keys cannot collide with stale completions.
+// Recommended default: include a `uuid` `lease_epoch` column stamped via PG 18
+// `pg_catalog.uuidv7()` on claim (`leaseEpochColumn: "lease_epoch"`), protecting
+// against stale completions across retention pruning, DELETE/CASCADE, and PK-mutating FKs.
+// (Immutable non-pruned standard queues without `lease_epoch` fence on `expectedAttempts`.)
 const workerScope = asSystem("outbox-worker");
 const { items } = await claimQueueBatch(workerDriver, outbox, {
   scope: workerScope,
@@ -93,8 +106,7 @@ for (const item of items) {
     scope: workerScope,
     key: { tenant_id: item.tenant_id, id: item.id },
     outcome: "delivered",
-    // Pass `expectedLeaseEpoch: item.lease_epoch` whenever `lease_epoch` is declared
-    // (required on prunable queues); non-pruned queues without `lease_epoch` fence on `expectedAttempts`.
+    expectedLeaseEpoch: item.lease_epoch!,
     expectedAttempts: item.attempts,
   });
 }

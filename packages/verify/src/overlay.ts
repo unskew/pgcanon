@@ -6,31 +6,33 @@
  */
 
 import {
-  assertPgTypeName,
   assertValidCodec,
-  BOOTSTRAP_SECRET_TABLES,
-  isNonOrderablePgType,
   isPgCodec,
-  isPgTextCollateType,
-  isValidQueueLeaseTimestampPgType,
-  normalizeQueueMode,
   type OverlayTableLifecycle,
   type OverlayTableSpec,
   PgCanonInvariantError,
   type PolicyCommand,
-  QUEUE_INTEGER_PG_TYPES,
-  resolveOverlayTableKey,
-  resolveReceiptStoreSpec,
   type SemanticOverlay,
   type SemanticOverlaySpec,
   type VerifyDiagnostic,
   type VerifyMode,
+} from "@pgcanon/core";
+import {
+  assertPgTypeName,
+  BOOTSTRAP_SECRET_TABLES,
+  isNonOrderablePgType,
+  isPgTextCollateType,
+  isValidQueueLeaseTimestampPgType,
+  normalizeQueueMode,
+  QUEUE_INTEGER_PG_TYPES,
+  resolveOverlayTableKey,
+  resolveReceiptStoreSpec,
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
   validateQueueLifecycleFieldCompatibility,
   validateReceiptTableColumns,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
   assertVerifyMode,
@@ -50,6 +52,59 @@ export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pg
 const PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_QUALIFIED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const WHEN_FALSE_RE = /\bWHEN\s*\(\s*false\s*\)/i;
+const NON_MUTATING_FK_ACTIONS = new Set(["a", "r", " ", ""]);
+
+function formatFkActionName(code: string | undefined): string {
+  switch (code) {
+    case "c":
+      return "CASCADE";
+    case "n":
+      return "SET NULL";
+    case "d":
+      return "SET DEFAULT";
+    default:
+      return `action(${JSON.stringify(code ?? "")})`;
+  }
+}
+
+function classifyQueueFkIdentityRisk(
+  fk: CatalogConstraintInfo,
+  pkColSet: ReadonlySet<string>,
+): { readonly mutatesRowOrPk: false } | { readonly mutatesRowOrPk: true; readonly reason: string } {
+  if (fk.type !== "f") return { mutatesRowOrPk: false };
+  const reasons: string[] = [];
+
+  const del = fk.deleteAction;
+  if (!NON_MUTATING_FK_ACTIONS.has(del)) {
+    if (del === "c") {
+      reasons.push(`ON DELETE CASCADE (${fk.name})`);
+    } else if (del === "d" || del === "n") {
+      const affectedCols =
+        fk.deleteSetColumns !== undefined && fk.deleteSetColumns.length > 0
+          ? fk.deleteSetColumns
+          : fk.columns;
+      if (pkColSet.size === 0 || affectedCols.some((col) => pkColSet.has(col))) {
+        reasons.push(`PK-mutating ON DELETE ${formatFkActionName(del)} (${fk.name})`);
+      }
+    } else {
+      reasons.push(`unrecognized ON DELETE ${formatFkActionName(del)} (${fk.name})`);
+    }
+  }
+
+  const upd = fk.updateAction ?? " ";
+  if (!NON_MUTATING_FK_ACTIONS.has(upd)) {
+    if (upd === "c" || upd === "d" || upd === "n") {
+      if (pkColSet.size === 0 || fk.columns.some((col) => pkColSet.has(col))) {
+        reasons.push(`PK-mutating ON UPDATE ${formatFkActionName(upd)} (${fk.name})`);
+      }
+    } else {
+      reasons.push(`unrecognized ON UPDATE ${formatFkActionName(upd)} (${fk.name})`);
+    }
+  }
+
+  if (reasons.length === 0) return { mutatesRowOrPk: false };
+  return { mutatesRowOrPk: true, reason: reasons.join(" & ") };
+}
 
 /**
  * Checks whether a trigger's `WHEN (...)` predicate is statically neutered to `false`.
@@ -1657,14 +1712,20 @@ export function verifyOverlay(
       tblSpec.lifecycle?.kind === "appendOnlyWithRetention"
     ) {
       for (const fk of cons) {
-        if (fk.type === "f" && (fk.deleteAction === "c" || fk.deleteAction === "n")) {
+        if (fk.type !== "f") continue;
+        const delMutates = !NON_MUTATING_FK_ACTIONS.has(fk.deleteAction);
+        const updMutates = !NON_MUTATING_FK_ACTIONS.has(fk.updateAction ?? " ");
+        if (delMutates || updMutates) {
+          const actionParts: string[] = [];
+          if (delMutates) actionParts.push(`ON DELETE ${formatFkActionName(fk.deleteAction)}`);
+          if (updMutates) actionParts.push(`ON UPDATE ${formatFkActionName(fk.updateAction)}`);
           diagnostics.push({
             severity: "error",
             category: "security",
             code: "APPEND_ONLY_CASCADE_FK",
             object: `constraint:${key}.${fk.name}`,
-            message: `Append-only table ${key} FK ${fk.name} uses ON DELETE ${fk.deleteAction === "c" ? "CASCADE" : "SET NULL"}, which mutates/deletes immutable rows`,
-            remediationSql: `-- Change FK ${quoteIdent(fk.name)} on ${qt} to ON DELETE RESTRICT`,
+            message: `Append-only table ${key} FK ${fk.name} uses ${actionParts.join(" / ")}, which mutates/deletes immutable rows`,
+            remediationSql: `-- Change FK ${quoteIdent(fk.name)} on ${qt} to ON DELETE RESTRICT ON UPDATE RESTRICT`,
           });
         }
       }
@@ -2029,15 +2090,19 @@ export function verifyOverlay(
           });
         }
       }
-      // Astra R24 H2, R25 H3 & R26 H1/H2: Row-local `attempts` and integer `lease_epoch`
-      // counters reset whenever a queue row is deleted/pruned OR its primary key is moved
-      // via `ON UPDATE CASCADE`/`SET NULL`/`SET DEFAULT` or direct runtime PK `UPDATE`,
-      // allowing a delayed stale completion to clobber or falsely deliver newly enqueued
-      // work. EVERY queue whose identity rows can be deleted, cascaded, or PK-updated MUST:
-      // 1. Have a `uuid` (`pg_catalog.uuidv7()`) `leaseEpochColumn` in PostgreSQL, AND
-      // 2. Explicitly declare `lifecycle.leaseEpochColumn` in the `SemanticOverlay` so
-      //    `queueFromOverlay` enforces the UUID fence at execution time (never silently
-      //    relying on an implicit physical column that consumers could omit from codecs).
+      // Row-local `attempts` and integer `lease_epoch` counters reset whenever a queue row
+      // is deleted/pruned or its primary key is moved via cascading/SET DEFAULT/SET NULL FKs
+      // or explicit PK UPDATE grants, allowing a delayed stale completion to clobber or
+      // falsely deliver newly enqueued work.
+      // - Hard error (`UNSAFE_QUEUE_PRUNING` / `UNSAFE_COALESCING_QUEUE_PRUNING`):
+      //   retention/pruneFunction, DELETE grants, ON DELETE CASCADE, PK-mutating ON DELETE
+      //   SET DEFAULT/SET NULL (respecting PG 15+ `confdelsetcols`), PK-mutating ON UPDATE
+      //   actions, explicit column-level PK UPDATE grants, or coalescing queues with broad
+      //   table-level UPDATE.
+      // - Actionable warning (`BROAD_QUEUE_UPDATE_GRANT`):
+      //   table-level `GRANT UPDATE ON <table>` on an otherwise unpruned, immutable-FK standard
+      //   queue without `uuid` `lease_epoch` (encouraging either column-level UPDATE grants or
+      //   a `uuid` `lease_epoch` column without breaking standard Postgres schemas on day 1).
       {
         const explicitOverlayLeaseCol = tblSpec.lifecycle.leaseEpochColumn;
         const leaseColInfo =
@@ -2058,51 +2123,54 @@ export function verifyOverlay(
         const rolesWithDelete = [...deleteCheckRoles].filter(
           (role) => snapshot.privileges.tablePrivs[key]?.[role]?.["DELETE"] === true,
         );
-        const cascadeFks = cons.filter((c) => c.type === "f" && c.deleteAction === "c");
         const pkColSet = new Set(queueIdentityCols);
-        const pkMutatingUpdateFks = cons.filter(
-          (c) =>
-            c.type === "f" &&
-            (c.updateAction === "c" || c.updateAction === "n" || c.updateAction === "d") &&
-            (pkColSet.size === 0 || c.columns.some((col) => pkColSet.has(col))),
-        );
-        const rolesWithPkUpdate =
+        const fkIdentityRiskReasons = cons
+          .map((c) => classifyQueueFkIdentityRisk(c, pkColSet))
+          .filter(
+            (r): r is { readonly mutatesRowOrPk: true; readonly reason: string } =>
+              r.mutatesRowOrPk,
+          );
+        const rolesWithExplicitPkColUpdate =
           pkColSet.size > 0
             ? snapshot.runtimeRoles.filter((role) => {
                 const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
                 const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
                 return (
-                  tblPriv?.["UPDATE"] === true ||
+                  tblPriv?.["UPDATE"] !== true &&
                   (colPriv?.UPDATE ?? []).some((col) => pkColSet.has(col))
                 );
               })
             : [];
-        const canReuseOrMoveKeys =
+        const rolesWithTableUpdate =
+          pkColSet.size > 0
+            ? snapshot.runtimeRoles.filter(
+                (role) => snapshot.privileges.tablePrivs[key]?.[role]?.["UPDATE"] === true,
+              )
+            : [];
+        const isCoalescing = normalizedQueueMode === "coalescing";
+        const hasHardIdentityRisk =
           hasRetentionConfig ||
           rolesWithDelete.length > 0 ||
-          cascadeFks.length > 0 ||
-          pkMutatingUpdateFks.length > 0 ||
-          rolesWithPkUpdate.length > 0;
-        if (canReuseOrMoveKeys && (!hasUuidLeaseToken || explicitOverlayLeaseCol === undefined)) {
+          fkIdentityRiskReasons.length > 0 ||
+          rolesWithExplicitPkColUpdate.length > 0 ||
+          (isCoalescing && rolesWithTableUpdate.length > 0);
+        if (hasHardIdentityRisk && (!hasUuidLeaseToken || explicitOverlayLeaseCol === undefined)) {
           const reasons: string[] = [];
           if (hasRetentionConfig) reasons.push("declares retentionDays/pruneFunction");
           if (rolesWithDelete.length > 0) {
             reasons.push(`grants DELETE to [${rolesWithDelete.join(", ")}]`);
           }
-          if (cascadeFks.length > 0) {
+          if (fkIdentityRiskReasons.length > 0) {
             reasons.push(
-              `has ON DELETE CASCADE FK(s) [${cascadeFks.map((c) => c.name).join(", ")}]`,
+              `has identity-mutating FK(s) [${fkIdentityRiskReasons.map((r) => r.reason).join(", ")}]`,
             );
           }
-          if (pkMutatingUpdateFks.length > 0) {
-            reasons.push(
-              `has PK-mutating ON UPDATE FK(s) [${pkMutatingUpdateFks.map((c) => c.name).join(", ")}]`,
-            );
+          if (rolesWithExplicitPkColUpdate.length > 0) {
+            reasons.push(`grants PK column UPDATE to [${rolesWithExplicitPkColUpdate.join(", ")}]`);
           }
-          if (rolesWithPkUpdate.length > 0) {
-            reasons.push(`grants PK UPDATE to [${rolesWithPkUpdate.join(", ")}]`);
+          if (isCoalescing && rolesWithTableUpdate.length > 0) {
+            reasons.push(`grants table-level UPDATE to [${rolesWithTableUpdate.join(", ")}]`);
           }
-          const isCoalescing = normalizedQueueMode === "coalescing";
           const code = isCoalescing ? "UNSAFE_COALESCING_QUEUE_PRUNING" : "UNSAFE_QUEUE_PRUNING";
           if (hasUuidLeaseToken && explicitOverlayLeaseCol === undefined) {
             diagnostics.push({
@@ -2122,9 +2190,22 @@ export function verifyOverlay(
               message: isCoalescing
                 ? `Coalescing queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
                 : `Queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
-              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) and set lifecycle.leaseEpochColumn: "lease_epoch" in the overlay, OR keep queue rows and PKs immutable (remove retentionDays/pruneFunction, REVOKE DELETE and PK UPDATE, and avoid ON DELETE/ON UPDATE CASCADE)`,
+              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) and set lifecycle.leaseEpochColumn: "lease_epoch" in the overlay, OR keep queue rows and PKs immutable (remove retentionDays/pruneFunction, REVOKE DELETE and PK UPDATE, and use ON DELETE/ON UPDATE RESTRICT)`,
             });
           }
+        } else if (
+          !isCoalescing &&
+          rolesWithTableUpdate.length > 0 &&
+          (!hasUuidLeaseToken || explicitOverlayLeaseCol === undefined)
+        ) {
+          diagnostics.push({
+            severity: "warning",
+            category: "integrity",
+            code: "BROAD_QUEUE_UPDATE_GRANT",
+            object: `table:${key}`,
+            message: `Standard queue ${key} grants table-level UPDATE to [${rolesWithTableUpdate.join(", ")}] without an explicitly declared uuid leaseEpochColumn; if application SQL updates primary-key columns, stale completions could collide with reused keys`,
+            remediationSql: `-- Either restrict runtime UPDATE to mutable delivery columns (REVOKE UPDATE ON TABLE ${qt} FROM ...; GRANT UPDATE (status, attempts, available_at, delivered_at, updated_at) ON TABLE ${qt} TO ...), OR add a uuid lease_epoch column and declare lifecycle.leaseEpochColumn: "lease_epoch" in the overlay`,
+          });
         }
       }
       if (resolvedQueueRoles.attemptedRevColumn !== undefined) {

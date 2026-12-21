@@ -234,6 +234,12 @@ export interface CatalogConstraintInfo {
   readonly deleteAction: string;
   /** `pg_constraint.confupdtype` ('a' | 'r' | 'c' | 'n' | 'd' | ' ') for foreign keys. */
   readonly updateAction?: string | undefined;
+  /**
+   * PG 15+ subset of referencing columns modified by `ON DELETE SET NULL (cols)`
+   * or `ON DELETE SET DEFAULT (cols)` (`pg_constraint.confdelsetcols`). Empty/omitted
+   * when `confdelsetcols IS NULL` (meaning all `columns` are affected).
+   */
+  readonly deleteSetColumns?: readonly string[] | undefined;
   readonly columns: readonly string[];
   readonly refSchema: string | null;
   readonly refTable: string | null;

@@ -11,30 +11,32 @@
 import {
   type AnyPgCodec,
   type AnyScope,
-  assertPgTypeName,
   assertSqlIdentifier,
   assertValidCodec,
-  canonicalizeIdentityArg,
   canonicalJsonStringify,
   codecs,
-  extractStrictPlainEntries,
-  formatPgArrayLiteral,
-  isNonOrderablePgType,
-  isPgTextCollateType,
   type LockStrength,
   type OutputShapeField,
   type OutputShapeSpec,
   type OutputValueOf,
-  opComment,
   PgCanonInvariantError,
   quoteDoubleIdent,
+  type ScopeRuntimeContext,
+  type SemanticOverlay,
+} from "@pgcanon/core";
+import {
+  assertPgTypeName,
+  canonicalizeIdentityArg,
+  extractStrictPlainEntries,
+  formatPgArrayLiteral,
+  isNonOrderablePgType,
+  isPgTextCollateType,
+  opComment,
   resolveCodecArrayDelimiter,
   resolveOverlayTableKey,
   resolveOverlayTenantColumn,
-  type ScopeRuntimeContext,
-  type SemanticOverlay,
   validateOverlayLockOrder,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import type { ScopedTxQueryContext } from "./exec-with-scope.js";
 
 export type OverlayLockStrength =
@@ -248,6 +250,22 @@ function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function ownCodec(
+  record: Readonly<Record<string, AnyPgCodec>> | undefined,
+  col: string,
+): AnyPgCodec | undefined {
+  return record !== undefined && Object.hasOwn(record, col) ? record[col] : undefined;
+}
+
+function defineOwnDataProp<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function resolveEffectiveOrderBy(
   keyCols: readonly string[],
   requestedOrderBy: readonly string[] | undefined,
@@ -275,7 +293,7 @@ function resolveEffectiveOrderBy(
     // its `COLLATE "C"` behavior is governed solely by `overlay.tables[table].primaryKeyCodecs`.
     for (const pkCol of overlayPrimaryKey) {
       assertSqlIdentifier(pkCol, `overlay.primaryKey:${pkCol}`);
-      const pkCodec = overlayPrimaryKeyCodecs?.[pkCol];
+      const pkCodec = ownCodec(overlayPrimaryKeyCodecs, pkCol);
       const callerCodec = knownOrderCodecs.get(pkCol);
       const effectivePgType = pkCodec?.pgType ?? callerCodec?.pgType;
       if (isNonOrderablePgType(effectivePgType)) {
@@ -327,7 +345,7 @@ function resolveEffectiveOrderBy(
           );
         }
         const codecPgType =
-          overlayPrimaryKeyCodecs?.[col]?.pgType ?? knownOrderCodecs.get(col)?.pgType;
+          ownCodec(overlayPrimaryKeyCodecs, col)?.pgType ?? knownOrderCodecs.get(col)?.pgType;
         if (isNonOrderablePgType(codecPgType)) {
           throw new PgCanonInvariantError(
             "PGCANON_UNORDERABLE_LOCK_KEY",
@@ -782,8 +800,8 @@ export function compileOverlayLock(
     for (const col of keyCols) {
       const codec = resolvedKeyCodecs.get(col);
       if (codec !== undefined) {
-        returnCodecsObj[col] = codec;
-        returnNullableObj[col] = false;
+        defineOwnDataProp(returnCodecsObj, col, codec);
+        defineOwnDataProp(returnNullableObj, col, false);
       }
     }
   }
@@ -807,14 +825,14 @@ export function compileOverlayLock(
 
   // Encode, deduplicate, and deterministically sort key tuples before emitting SQL.
   const seen = new Set<string>();
-  const uniqueRows: Record<string, string | number | boolean>[] = [];
+  const uniqueRows: Map<string, string | number | boolean>[] = [];
   for (let i = 0; i < normalizedKeys.length; i += 1) {
     const keyObj = normalizedKeys[i];
     if (keyObj === undefined) continue;
-    const encodedRow: Record<string, string | number | boolean> = {};
+    const encodedRow = new Map<string, string | number | boolean>();
     const tuple: (string | number | boolean)[] = [];
     for (const col of keyCols) {
-      const rawVal = keyObj[col];
+      const rawVal = Object.hasOwn(keyObj, col) ? keyObj[col] : undefined;
       if (rawVal === undefined || rawVal === null) {
         throw new PgCanonInvariantError(
           "PGCANON_INVALID_LOCK_KEY",
@@ -829,7 +847,7 @@ export function compileOverlayLock(
         );
       }
       const encoded = codec.encode(rawVal);
-      encodedRow[col] = encoded;
+      encodedRow.set(col, encoded);
       tuple.push(encoded);
     }
     const sig = canonicalJsonStringify(tuple);
@@ -840,11 +858,11 @@ export function compileOverlayLock(
 
   uniqueRows.sort((a, b) => {
     for (const col of orderByCols) {
-      const diff = compareCodeUnits(String(a[col] ?? ""), String(b[col] ?? ""));
+      const diff = compareCodeUnits(String(a.get(col) ?? ""), String(b.get(col) ?? ""));
       if (diff !== 0) return diff;
     }
     for (const col of keyCols) {
-      const diff = compareCodeUnits(String(a[col] ?? ""), String(b[col] ?? ""));
+      const diff = compareCodeUnits(String(a.get(col) ?? ""), String(b.get(col) ?? ""));
       if (diff !== 0) return diff;
     }
     return 0;
@@ -860,7 +878,7 @@ export function compileOverlayLock(
   const orderByClause = orderByCols
     .map((col) => {
       const codec = overlayPkSet.has(col)
-        ? overlayPrimaryKeyCodecs?.[col]
+        ? ownCodec(overlayPrimaryKeyCodecs, col)
         : (resolvedKeyCodecs.get(col) ?? resolvedOrderByCodecs.get(col));
       const expr = `t.${quoteDoubleIdent(col)}`;
       return codec !== undefined && isPgTextCollateType(codec.pgType)
@@ -879,7 +897,7 @@ export function compileOverlayLock(
     const whereParts = keyCols.map((col, idx) => {
       const codec = resolvedKeyCodecs.get(col);
       const pgType = codec?.pgType ?? "text";
-      params.push(onlyRow?.[col]);
+      params.push(onlyRow?.get(col));
       return `t.${quoteDoubleIdent(col)} = $${idx + 1}::${pgType}`;
     });
     sqlLines = [
@@ -901,11 +919,11 @@ export function compileOverlayLock(
       const rawPgType = codec?.pgType ?? "text";
       if (rawPgType.endsWith("[]")) {
         assertPgTypeName(rawPgType, `keyCodecs.${col}`);
-        params.push(uniqueRows.map((row) => String(row[col])));
+        params.push(uniqueRows.map((row) => String(row.get(col))));
         return `$${idx + 1}::text[]`;
       }
       const arrType = assertPgTypeName(`${rawPgType}[]`, `keyCodecs.${col}[]`);
-      const colVals = uniqueRows.map((row) => row[col] as string | number | boolean);
+      const colVals = uniqueRows.map((row) => row.get(col) as string | number | boolean);
       const arrayDelim = codec !== undefined ? resolveCodecArrayDelimiter(codec) : ",";
       // Custom PostgreSQL scalar types with non-comma `typdelim` (e.g. `box` using `";"`)
       // MUST bind a delimiter-aware PG array literal rather than a JS array (which `pg`
@@ -1165,10 +1183,10 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     if (idx === undefined || members.length <= 1) continue;
     const first = members[0];
     if (first === undefined) continue;
-    const mergedKeyCodecs: Record<string, AnyPgCodec> = {};
-    const mergedOrderByCodecs: Record<string, AnyPgCodec> = {};
-    const mergedReturnCodecs: Record<string, AnyPgCodec> = {};
-    const mergedReturnNullable: Record<string, boolean> = {};
+    const mergedKeyCodecs = new Map<string, AnyPgCodec>();
+    const mergedOrderByCodecs = new Map<string, AnyPgCodec>();
+    const mergedReturnCodecs = new Map<string, AnyPgCodec>();
+    const mergedReturnNullable = new Map<string, boolean>();
     const returnColRequestingMembers = new Map<string, number[]>();
 
     for (let memberIdx = 0; memberIdx < members.length; memberIdx += 1) {
@@ -1180,14 +1198,14 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
           `acquireLocks("${qualified}").orderByCodecs`,
           "PGCANON_INVALID_LOCK_KEY",
         )) {
-          const prevOrd = mergedOrderByCodecs[col];
+          const prevOrd = mergedOrderByCodecs.get(col);
           if (prevOrd !== undefined && prevOrd !== codec) {
             throw new PgCanonInvariantError(
               "PGCANON_SPLIT_TABLE_LOCK",
               `Conflicting multi-request orderByCodecs on "${qualified}.${col}": same-table merged requests must use identical ordering codecs.`,
             );
           }
-          mergedOrderByCodecs[col] = codec;
+          mergedOrderByCodecs.set(col, codec);
         }
       }
       for (const col of m.keyCols) {
@@ -1195,33 +1213,36 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
           ? m.item.lock.keyCodecs[col]
           : codecs.uuid;
         if (codec === undefined) continue;
-        const prevKeyCodec = mergedKeyCodecs[col];
+        const prevKeyCodec = mergedKeyCodecs.get(col);
         if (prevKeyCodec !== undefined && prevKeyCodec !== codec) {
           throw new PgCanonInvariantError(
             "PGCANON_SPLIT_TABLE_LOCK",
             `Conflicting multi-request keyCodecs on "${qualified}.${col}": same-table merged requests must use identical codecs for shared key columns.`,
           );
         }
-        mergedKeyCodecs[col] = codec;
+        mergedKeyCodecs.set(col, codec);
       }
       for (const [col, codec] of Object.entries(m.compiled.returnCodecs)) {
-        const isNullable = m.compiled.returnNullable?.[col] === true;
-        const prev = mergedReturnCodecs[col];
+        const isNullable =
+          m.compiled.returnNullable !== undefined &&
+          Object.hasOwn(m.compiled.returnNullable, col) &&
+          m.compiled.returnNullable[col] === true;
+        const prev = mergedReturnCodecs.get(col);
         if (prev !== undefined && prev !== codec) {
           throw new PgCanonInvariantError(
             "PGCANON_SPLIT_TABLE_LOCK",
             `Conflicting multi-request return codecs on "${qualified}.${col}": same-table merged requests must use identical codecs for shared returned columns.`,
           );
         }
-        mergedReturnCodecs[col] = codec;
-        mergedReturnNullable[col] = isNullable || mergedReturnNullable[col] === true;
+        mergedReturnCodecs.set(col, codec);
+        mergedReturnNullable.set(col, isNullable || mergedReturnNullable.get(col) === true);
         const reqList = returnColRequestingMembers.get(col) ?? [];
         reqList.push(memberIdx);
         returnColRequestingMembers.set(col, reqList);
       }
       for (const col of m.keyCols) {
-        const keyCodec = mergedKeyCodecs[col] ?? codecs.uuid;
-        const existingRet = mergedReturnCodecs[col];
+        const keyCodec = mergedKeyCodecs.get(col) ?? codecs.uuid;
+        const existingRet = mergedReturnCodecs.get(col);
         if (existingRet !== undefined && existingRet !== keyCodec) {
           throw new PgCanonInvariantError(
             "PGCANON_SPLIT_TABLE_LOCK",
@@ -1231,10 +1252,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       }
     }
 
-    const existingColNames = new Set<string>([
-      ...first.keyCols,
-      ...Object.keys(mergedReturnCodecs),
-    ]);
+    const existingColNames = new Set<string>([...first.keyCols, ...mergedReturnCodecs.keys()]);
     const reqIdxCol = chooseUniqueAlias(existingColNames, "__pgcanon_req_idx");
     existingColNames.add(reqIdxCol);
     const reqIdxsAlias = chooseUniqueAlias(existingColNames, "__pgcanon_req_idxs");
@@ -1252,8 +1270,10 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       if (m === undefined) continue;
       for (const keyObj of m.normalizedKeys) {
         for (const col of first.keyCols) {
-          const codec: AnyPgCodec = mergedKeyCodecs[col] ?? codecs.uuid;
-          encodedColArrays.get(col)?.push(codec.encode(keyObj[col]));
+          const codec: AnyPgCodec = mergedKeyCodecs.get(col) ?? codecs.uuid;
+          encodedColArrays
+            .get(col)
+            ?.push(codec.encode(Object.hasOwn(keyObj, col) ? keyObj[col] : undefined));
         }
         reqIdxArray.push(memberIdx);
       }
@@ -1267,7 +1287,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const qOrdCol = quoteDoubleIdent(ordCol);
     // Keep merged lock parameters O(K + 1) regardless of row count (even for array-valued keys).
     const unnestArgs = first.keyCols.map((col, colIdx) => {
-      const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+      const codec = mergedKeyCodecs.get(col) ?? codecs.uuid;
       if (codec.pgType.endsWith("[]")) {
         assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
         params.push((encodedColArrays.get(col) ?? []).map((v) => String(v)));
@@ -1289,10 +1309,10 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     }
     const mergedFromSql = `unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
 
-    const allRawCols = [...new Set([...first.keyCols, ...Object.keys(mergedReturnCodecs)])];
+    const allRawCols = [...new Set([...first.keyCols, ...mergedReturnCodecs.keys()])];
     const innerRawSelectList = allRawCols.map((col) => `t.${quoteDoubleIdent(col)}`).join(", ");
     const lockedRawSelectList = allRawCols.map((col) => `_s.${quoteDoubleIdent(col)}`).join(", ");
-    const selectList = Object.entries(mergedReturnCodecs)
+    const selectList = [...mergedReturnCodecs.entries()]
       .map(([col, codec]) => {
         const expr = codec.sqlExpr(`_l.${quoteDoubleIdent(col)}`);
         const reqMembers = returnColRequestingMembers.get(col) ?? [];
@@ -1312,8 +1332,8 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const orderByClause = first.orderByCols
       .map((col) => {
         const codec = mergedOverlayPkSet.has(col)
-          ? mergedOverlayPkCodecs?.[col]
-          : (mergedKeyCodecs[col] ?? mergedOrderByCodecs[col]);
+          ? ownCodec(mergedOverlayPkCodecs, col)
+          : (mergedKeyCodecs.get(col) ?? mergedOrderByCodecs.get(col));
         const expr = `t.${quoteDoubleIdent(col)}`;
         return codec !== undefined && isPgTextCollateType(codec.pgType)
           ? `${expr} COLLATE "C" ASC`
@@ -1329,7 +1349,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const uKeySelectCols = first.keyCols
       .map((col) => {
         const qCol = quoteDoubleIdent(col);
-        const codec = mergedKeyCodecs[col] ?? codecs.uuid;
+        const codec = mergedKeyCodecs.get(col) ?? codecs.uuid;
         if (codec.pgType.endsWith("[]")) {
           const safeType = assertPgTypeName(codec.pgType, `keyCodecs.${col}`);
           return `_u.${qCol}::${safeType} AS ${qCol}`;
@@ -1375,6 +1395,15 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       `ORDER BY _l.${qOrdCol} ASC`,
     ];
 
+    const frozenMergedReturnCodecs: Record<string, AnyPgCodec> = {};
+    for (const [col, codec] of mergedReturnCodecs) {
+      defineOwnDataProp(frozenMergedReturnCodecs, col, codec);
+    }
+    const frozenMergedReturnNullable: Record<string, boolean> = {};
+    for (const [col, nullable] of mergedReturnNullable) {
+      defineOwnDataProp(frozenMergedReturnNullable, col, nullable);
+    }
+
     groups[idx] = {
       kind: "rows",
       qualified,
@@ -1382,8 +1411,8 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       mergedCompiled: {
         sql: sqlLines.join("\n"),
         params,
-        returnCodecs: Object.freeze(mergedReturnCodecs),
-        returnNullable: Object.freeze(mergedReturnNullable),
+        returnCodecs: Object.freeze(frozenMergedReturnCodecs),
+        returnNullable: Object.freeze(frozenMergedReturnNullable),
         isNoop: false,
       },
       members,
@@ -1425,7 +1454,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
               );
             }
             if (rawVal === null) {
-              if (returnNullable[col] !== true) {
+              if (!Object.hasOwn(returnNullable, col) || returnNullable[col] !== true) {
                 throw new PgCanonInvariantError(
                   "PGCANON_LOCK_NULL_COLUMN",
                   `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,
@@ -1491,7 +1520,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
             );
           }
           if (rawVal === null) {
-            if (memberNullable[col] !== true) {
+            if (!Object.hasOwn(memberNullable, col) || memberNullable[col] !== true) {
               throw new PgCanonInvariantError(
                 "PGCANON_LOCK_NULL_COLUMN",
                 `Lock query on "${group.qualified}" returned SQL NULL for non-nullable column "${col}"`,

@@ -20,10 +20,11 @@ import {
   isConnectionLossError,
   isPgDatabaseError,
   PgCanonInvariantError,
-  safeReleaseConnection,
   toPrivilegeMisconfigError,
   validateStandardSchema,
 } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
+import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
@@ -33,10 +34,9 @@ import {
   lockAndLookupReceipt,
   prepareScopedTransaction,
   type ScopeEntryResult,
-  type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
-} from "@pgcanon/tx";
+} from "@pgcanon/tx/internal";
 import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
 import {

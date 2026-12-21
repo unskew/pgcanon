@@ -379,8 +379,19 @@ export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementTok
       out.push({ kind: "ident", raw: seg.text, upper: seg.text.toUpperCase() });
       continue;
     }
+    if (seg.kind === "dollar") {
+      const closeIdx = seg.text.indexOf("$", 1);
+      const tagLen = closeIdx === -1 ? 0 : closeIdx + 1;
+      const inner = trimPgAsciiWhitespace(seg.text.slice(tagLen, seg.text.length - tagLen));
+      out.push({
+        kind: "string",
+        raw: inner.length <= 64 ? seg.text : "$$$$",
+        upper: inner.length <= 64 ? inner.toUpperCase() : "",
+      });
+      continue;
+    }
     if (seg.kind === "string") {
-      const inner = seg.text.slice(1, -1).replaceAll("''", "'").trim();
+      const inner = trimPgAsciiWhitespace(seg.text.slice(1, -1).replaceAll("''", "'"));
       out.push({
         kind: "string",
         raw: inner.length <= 64 ? seg.text : "''",
@@ -569,17 +580,32 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
     let idx = 1;
     if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") {
       let depth = 1;
+      let atOptionName = true;
       idx += 1;
       while (idx < tokens.length && depth > 0) {
-        if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") depth += 1;
-        else if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ")") depth -= 1;
-        else if (tokens[idx]?.kind === "word" && tokens[idx]?.upper === "CONCURRENTLY") {
+        if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === "(") {
+          depth += 1;
+          atOptionName = false;
+        } else if (tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ")") {
+          depth -= 1;
+          atOptionName = false;
+        } else if (depth === 1 && tokens[idx]?.kind === "punct" && tokens[idx]?.raw === ",") {
+          atOptionName = true;
+        } else if (
+          depth === 1 &&
+          atOptionName &&
+          tokens[idx]?.kind === "word" &&
+          tokens[idx]?.upper === "CONCURRENTLY"
+        ) {
+          atOptionName = false;
           const optVal = tokens[idx + 1]?.upper;
           if (optVal !== undefined && PG_FALSE_LITERALS.has(optVal)) {
             idx += 2;
             continue;
           }
           return true;
+        } else {
+          atOptionName = false;
         }
         idx += 1;
       }

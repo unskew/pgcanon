@@ -7,12 +7,8 @@
  * `PGCxx` security breach ALWAYS destroys the connection.
  */
 
-import {
-  isCommitOutcomeUnknownError,
-  isKnownPgSqlStateClass,
-  isPgDatabaseError,
-  isVerifiedPgServerError,
-} from "@pgcanon/core";
+import { isCommitOutcomeUnknownError, isPgDatabaseError } from "@pgcanon/core";
+import { isKnownPgSqlStateClass, isVerifiedPgServerError } from "@pgcanon/core/internal";
 
 export type TxConnPhase =
   "clean" | "begin_dispatched" | "open" | "commit_dispatched" | "ended" | "poisoned";

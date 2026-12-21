@@ -53,9 +53,9 @@ import {
   isPgDatabaseError,
   nullableField,
   outputShape,
-  requiresNonTransactionalExecution,
   shape,
 } from "@pgcanon/core";
+import { requiresNonTransactionalExecution } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,

@@ -425,3 +425,27 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
     );
   }
 }
+
+/**
+ * Boots (or connects to) a PostgreSQL 18+ cluster, runs `fn`, and guarantees
+ * `cluster.stop()` runs in `finally` without masking a primary failure from `fn`.
+ */
+export async function withPg18Cluster<T>(fn: (cluster: PgClusterHandle) => Promise<T>): Promise<T> {
+  const cluster = await ensurePg18Cluster();
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  try {
+    return await fn(cluster);
+  } catch (err) {
+    primaryError = err;
+    hasPrimaryError = true;
+    throw err;
+  } finally {
+    if (hasPrimaryError) {
+      await cluster.stop().catch(() => {});
+    } else {
+      await cluster.stop();
+    }
+    void primaryError;
+  }
+}

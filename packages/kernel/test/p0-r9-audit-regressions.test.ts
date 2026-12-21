@@ -44,8 +44,8 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
   shape,
-  splitTopLevelSqlStatements,
 } from "@pgcanon/core";
+import { splitTopLevelSqlStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

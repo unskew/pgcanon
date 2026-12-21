@@ -42,9 +42,9 @@ import {
   outputShape,
   type PgConnection,
   type PgDriver,
-  requiresNonTransactionalExecution,
   shape,
 } from "@pgcanon/core";
+import { requiresNonTransactionalExecution } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
@@ -55,13 +55,13 @@ import {
 } from "@pgcanon/pgtest";
 import {
   acquireLocks,
-  buildApplicationNameStatement,
   claimQueueBatch,
   completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   withScope,
 } from "@pgcanon/tx";
+import { buildApplicationNameStatement } from "@pgcanon/tx/internal";
 import {
   defineOverlay,
   diffCatalogSnapshots,
@@ -355,7 +355,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             if (sql.includes("FROM public.command_receipts")) {
               if (curAttempt === 1) return { rows: [], rowCount: 0, command: "SELECT" } as never;
               // Attempt 2: return committed receipt matching canonical fingerprint
-              const { computeCommandFingerprint } = await import("@pgcanon/tx");
+              const { computeCommandFingerprint } = await import("@pgcanon/tx/internal");
               const fp = computeCommandFingerprint({ x: 1 });
               return {
                 rows: [

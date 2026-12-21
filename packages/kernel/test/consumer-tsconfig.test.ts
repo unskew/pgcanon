@@ -625,6 +625,10 @@ import {
   inspectActiveLocks,
   prepareTemplateDatabase,
   waitUntilBlockedBy,
+  withClonedDatabase,
+  withPg18Cluster,
+  withTemplateDatabase,
+  withTwoConnections,
 } from "@pgcanon/pgtest";
 
 const overlay = defineOverlay({
@@ -817,6 +821,10 @@ void [
   getBackendPid,
   inspectActiveLocks,
   waitUntilBlockedBy,
+  withPg18Cluster,
+  withTemplateDatabase,
+  withClonedDatabase,
+  withTwoConnections,
 ];
 `,
         "utf8",

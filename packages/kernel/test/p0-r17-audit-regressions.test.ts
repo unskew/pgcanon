@@ -41,9 +41,9 @@ import {
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
-  isValidQueueLeaseTimestampPgType,
   outputShape,
 } from "@pgcanon/core";
+import { isValidQueueLeaseTimestampPgType } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

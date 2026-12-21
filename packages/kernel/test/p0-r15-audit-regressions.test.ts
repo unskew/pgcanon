@@ -38,8 +38,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  requiresNonTransactionalExecution,
 } from "@pgcanon/core";
+import { requiresNonTransactionalExecution } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

@@ -8,7 +8,6 @@ export type {
   AnyPgCodec,
   FromPgPoolOptions,
   GraphInvariant,
-  InsufficientPrivilegeKind,
   OverlayTableLifecycle,
   PgClientLike,
   PgCodec,
@@ -36,22 +35,13 @@ export type {
   VerifySeverity,
 } from "@pgcanon/core";
 export {
-  asPgClient,
-  assertNever,
-  assertSqlIdentifier,
-  assertValidCodec,
-  classifyInsufficientPrivilege,
   codecs,
   createPgDriver,
   defineCodec,
   fromPgPool,
-  functionBodySha256,
   isPgCanonInvariantError,
-  isPgCodec,
   isPgDatabaseError,
   PgCanonInvariantError,
-  sha256Hex,
-  toPrivilegeMisconfigError,
 } from "@pgcanon/core";
 export type {
   KernelBootstrapOptions,
@@ -68,19 +58,7 @@ export {
 export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
 export { diffCatalogSnapshots } from "./catalog-diff.js";
 export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
-export {
-  assertPg18Connection,
-  assertPg18Server,
-  CATALOG_SESSION_PIN_SQL,
-  FALLBACK_RUNTIME_ROLES,
-  FALLBACK_TRACKED_ROLES,
-  introspectCatalogRaw,
-  parseRoleSettings,
-  runIntrospectionOnConn,
-  withCatalogSession,
-} from "./catalog-introspect-raw.js";
-export type { CatalogObjectsPart } from "./catalog-queries-objects.js";
-export { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
+export { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
 export type {
   CatalogColumnInfo,
   CatalogConstraintInfo,
@@ -108,15 +86,6 @@ export type {
   ColumnPrivilegeSets,
   TablePrivilegeFlags,
   TriggerEvent,
-} from "./catalog-types.js";
-export {
-  assertVerifyMode,
-  decodeTriggerType,
-  mapPgPolicyCmd,
-  parsePgBool,
-  parsePgTextArray,
-  qualifiedName,
-  quoteIdent,
 } from "./catalog-types.js";
 export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "./overlay.js";
 export { defineOverlay, verifyOverlay } from "./overlay.js";

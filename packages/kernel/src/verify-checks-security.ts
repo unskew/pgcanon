@@ -14,7 +14,8 @@ import {
   type VerifyDiagnostic,
   type VerifySeverity,
 } from "@pgcanon/core";
-import { type CatalogSnapshot, qualifiedName } from "@pgcanon/verify";
+import type { CatalogSnapshot } from "@pgcanon/verify";
+import { qualifiedName } from "@pgcanon/verify/internal";
 import { graphRoleSets } from "./catalog-introspect.js";
 import type { AnyTableDef, Graph, RoleTableGrant } from "./types/graph-types.js";
 

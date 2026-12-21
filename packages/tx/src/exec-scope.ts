@@ -8,18 +8,20 @@ import {
   type AnyScope,
   assertCanonicalPgInstant,
   assertNever,
-  assertOperationLabel,
   assertValidScope,
-  isSecurityBreachError,
-  opComment,
   PgCanonInvariantError,
   type PgConnection,
   type PgInstant,
   type PgStatement,
   type ScopeRuntimeContext,
+} from "@pgcanon/core";
+import {
+  assertOperationLabel,
+  isSecurityBreachError,
+  opComment,
   toSecurityBreachError,
   UTF8,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 
 export const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
 

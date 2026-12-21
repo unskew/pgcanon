@@ -8,16 +8,15 @@
  */
 
 import type { PgConnection } from "@pgcanon/core";
+import type { CatalogPolicyInfo, CatalogSnapshot } from "@pgcanon/verify";
 import {
-  type CatalogPolicyInfo,
-  type CatalogSnapshot,
   mapPgPolicyCmd,
   parsePgBool,
   parsePgTextArray,
   qualifiedName,
   quoteIdent,
   userSchemaPredicate,
-} from "@pgcanon/verify";
+} from "@pgcanon/verify/internal";
 import type { AnyTableDef, Graph, PolicyDef } from "./types/graph-types.js";
 
 export interface DeparsedCheckInfo {

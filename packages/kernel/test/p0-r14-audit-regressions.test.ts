@@ -34,8 +34,8 @@ import {
   type PgRawQueryConfig,
   type PgRawQueryResult,
   type PgStatement,
-  safeReleaseConnection,
 } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

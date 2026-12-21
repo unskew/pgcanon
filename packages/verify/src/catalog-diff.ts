@@ -7,13 +7,12 @@
  */
 
 import {
-  formatPgGucSetValue,
-  quotePgGucName,
   sha256Hex,
   type VerifyDiagnostic,
   type VerifyMode,
   type VerifySeverity,
 } from "@pgcanon/core";
+import { formatPgGucSetValue, quotePgGucName } from "@pgcanon/core/internal";
 import {
   assertVerifyMode,
   type CatalogColumnInfo,
@@ -3170,6 +3169,8 @@ function compareConstraints(
       l.refTable !== r.refTable ||
       !sameStringArray(l.refColumns, r.refColumns) ||
       l.deleteAction !== r.deleteAction ||
+      (l.updateAction ?? " ") !== (r.updateAction ?? " ") ||
+      !sameStringArray(l.deleteSetColumns ?? [], r.deleteSetColumns ?? []) ||
       l.deferrable !== r.deferrable ||
       l.initDeferred !== r.initDeferred;
     if (drifted) {
@@ -3260,6 +3261,8 @@ function compareConstraints(
             sameStringArray(l.columns, refRoot.columns) &&
             sameStringArray(l.refColumns, refRoot.refColumns) &&
             l.deleteAction === refRoot.deleteAction &&
+            (l.updateAction ?? " ") === (refRoot.updateAction ?? " ") &&
+            sameStringArray(l.deleteSetColumns ?? [], refRoot.deleteSetColumns ?? []) &&
             l.deferrable === refRoot.deferrable &&
             l.initDeferred === refRoot.initDeferred
           ) {

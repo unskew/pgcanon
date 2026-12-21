@@ -15,8 +15,8 @@ import {
   PgCanonInvariantError,
   type PgLeasedConnection,
   rewritePgConnectionString,
-  safeReleaseConnection,
 } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 
 export interface PgBouncerUserEntry {
   readonly username: string;

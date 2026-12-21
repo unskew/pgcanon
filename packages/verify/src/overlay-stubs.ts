@@ -11,15 +11,17 @@
 
 import {
   assertSqlIdentifier,
-  BOOTSTRAP_SECRET_TABLES,
-  CANONICAL_APP_SCHEMA,
-  MAX_PG_IDENT_BYTES,
   type OverlayTableSpec,
   PgCanonInvariantError,
   type SemanticOverlay,
   sha256Hex,
-  UTF8,
 } from "@pgcanon/core";
+import {
+  BOOTSTRAP_SECRET_TABLES,
+  CANONICAL_APP_SCHEMA,
+  MAX_PG_IDENT_BYTES,
+  UTF8,
+} from "@pgcanon/core/internal";
 import { quoteIdent } from "./catalog-types.js";
 
 export interface OverlayPolicyStubsOptions {

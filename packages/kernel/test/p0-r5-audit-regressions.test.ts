@@ -45,11 +45,13 @@ import {
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
-  lexSqlSegments,
   outputShape,
+} from "@pgcanon/core";
+import {
+  lexSqlSegments,
   resolveReceiptStoreSpec,
   splitTopLevelSqlStatements,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,

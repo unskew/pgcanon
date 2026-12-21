@@ -216,7 +216,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
       for (const spec of specs) {
         if (spec.startsWith(".")) continue;
         expect(
-          spec === "@pgcanon/core" || spec === "node:crypto",
+          spec === "@pgcanon/core" || spec === "@pgcanon/core/internal" || spec === "node:crypto",
           `packages/tx/src/${relative(txSrcDir, file)} has disallowed runtime import "${spec}"`,
         ).toBe(true);
       }
@@ -230,6 +230,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
 
     const allowedExternals = new Set([
       "@pgcanon/core",
+      "@pgcanon/core/internal",
       "node:crypto",
       "node:fs/promises",
       "node:path",
@@ -255,6 +256,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
 
     const allowedExternals = new Set([
       "@pgcanon/core",
+      "@pgcanon/core/internal",
       "node:child_process",
       "node:crypto",
       "node:fs",

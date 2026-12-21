@@ -53,8 +53,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  splitTopLevelSqlStatements,
 } from "@pgcanon/core";
+import { splitTopLevelSqlStatements } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,

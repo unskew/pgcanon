@@ -10,7 +10,6 @@ import { randomUUID } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
-  BOOTSTRAP_SECRET_TABLES,
   createPgDriver,
   executeSqlMigrationStep,
   isPgCanonInvariantError,
@@ -18,11 +17,11 @@ import {
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
-  resolveReceiptStoreSpec,
   rewritePgConnectionString,
   type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
+import { BOOTSTRAP_SECRET_TABLES, resolveReceiptStoreSpec } from "@pgcanon/core/internal";
 import { type VerifyKernelContractOptions, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
 import {
   type CatalogDiffOptions,

@@ -56,7 +56,6 @@ import {
   asTenant,
   canonicalJsonStringify,
   codecs,
-  containsPreparedTxControl,
   createPgDriver,
   executeSqlMigrationStep,
   isCommitOutcomeUnknownSqlState,
@@ -68,8 +67,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  safeReleaseConnection,
 } from "@pgcanon/core";
+import { containsPreparedTxControl, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

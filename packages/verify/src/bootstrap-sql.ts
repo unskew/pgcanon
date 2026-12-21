@@ -11,16 +11,18 @@
 
 import {
   assertSqlIdentifier,
-  CANONICAL_APP_SCHEMA,
-  MAX_PG_IDENT_BYTES,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
   sha256Hex,
-  UTF8,
   type VerifyDiagnostic,
-  validateReceiptTableColumns,
 } from "@pgcanon/core";
+import {
+  CANONICAL_APP_SCHEMA,
+  MAX_PG_IDENT_BYTES,
+  UTF8,
+  validateReceiptTableColumns,
+} from "@pgcanon/core/internal";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
 

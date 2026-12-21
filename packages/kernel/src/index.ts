@@ -6,6 +6,7 @@
 
 export * from "@pgcanon/core";
 export * from "@pgcanon/tx";
+export * from "@pgcanon/tx/internal";
 export * from "@pgcanon/verify";
 export type {
   AggregateExprNode,

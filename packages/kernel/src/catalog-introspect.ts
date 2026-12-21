@@ -14,14 +14,9 @@
  * so `verifySchema` never trusts a self-snapshot of the database under test.
  */
 
+import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 import {
-  type PgConnection,
-  type PgDriver,
-  type PgLeasedConnection,
-  safeReleaseConnection,
-} from "@pgcanon/core";
-import {
-  CATALOG_SESSION_PIN_SQL,
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogDefaultAclInfo,
@@ -38,12 +33,15 @@ import {
   type CatalogTableInfo,
   type CatalogTriggerInfo,
   type CatalogViewInfo,
-  FALLBACK_RUNTIME_ROLES,
-  FALLBACK_TRACKED_ROLES,
   type IntrospectCatalogRawOptions,
   introspectCatalogRaw,
-  runIntrospectionOnConn,
 } from "@pgcanon/verify";
+import {
+  CATALOG_SESSION_PIN_SQL,
+  FALLBACK_RUNTIME_ROLES,
+  FALLBACK_TRACKED_ROLES,
+  runIntrospectionOnConn,
+} from "@pgcanon/verify/internal";
 import {
   type DeparsedDeclaredDefinitions,
   deparseOnConn,

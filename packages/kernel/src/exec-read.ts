@@ -26,10 +26,11 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgDatabaseError,
-  safeReleaseConnection,
   toPrivilegeMisconfigError,
   validateStandardSchema,
 } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
+import type { ReadTraceEvent, SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
@@ -38,11 +39,9 @@ import {
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
   prepareScopedTransaction,
-  type ReadTraceEvent,
   type ScopeEntryResult,
-  type SystemAuditTicket,
   securityBreachToThrow,
-} from "@pgcanon/tx";
+} from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
 import type {
   AnyProjection,
@@ -54,19 +53,21 @@ import type {
 } from "./types/projection-types.js";
 
 // Import compatibility re-exports for `packages/kernel/src/index.ts` until Wave B.
+export type {
+  ReadTraceEvent,
+  SystemAuditTicket,
+  TxAccessMode,
+} from "@pgcanon/tx";
 export {
   applyLocalApplicationName,
   enterScopeOnConn,
   enterSystemScopeWithAudit,
   issueSystemAuditTicket,
   prepareScopedTransaction,
-  type ReadTraceEvent,
   type ScopedTxPlan,
   type ScopeEntryResult,
-  type SystemAuditTicket,
   securityBreachToThrow,
-  type TxAccessMode,
-} from "@pgcanon/tx";
+} from "@pgcanon/tx/internal";
 
 const PG_LSN_RE = /^[0-9A-Fa-f]+\/[0-9A-Fa-f]+$/;
 

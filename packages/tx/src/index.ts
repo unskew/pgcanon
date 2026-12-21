@@ -1,10 +1,9 @@
 /**
  * `@pgcanon/tx` — Standalone, Graph-free PostgreSQL 18+ Custody & Transaction
- * Execution Envelope (`withScope`, zero-cast `asPgClient`, overlay lock planner,
- * lease-fenced queues, receipts, scopes, codecs).
+ * Execution Envelope (`withScope`, `createTxRunner`, zero-cast `asPgClient`,
+ * typed deterministic `acquireLocks`, lease-fenced queues, scopes, codecs).
  *
- * Depends ONLY on `@pgcanon/core` and `pg`. Zero runtime imports of
- * `@pgcanon/kernel`, `Graph`, `Projection`, or `expr` AST (ADR-005).
+ * Depends ONLY on `@pgcanon/core` and `pg` (ADR-005).
  */
 
 export type {
@@ -131,40 +130,8 @@ export {
   defineQueue,
   queueFromOverlay,
 } from "./exec-queues.js";
-export type {
-  InsertedCommandReceipt,
-  KernelReceiptDescriptor,
-  KernelReceiptLookup,
-} from "./exec-receipts.js";
-export {
-  computeCommandFingerprint,
-  insertCommandReceipt,
-  insertCommandReceiptWithCanonicalJson,
-  lockAndLookupReceipt,
-  mintUuidV7,
-  receiptAdvisoryKey,
-  serializeReceiptOutcome,
-} from "./exec-receipts.js";
-export type {
-  PreparedScopeEntryStatement,
-  ReadTraceEvent,
-  ScopedTxPlan,
-  ScopeEntryResult,
-  SystemAuditTicket,
-  TxAccessMode,
-} from "./exec-scope.js";
-export {
-  applyLocalApplicationName,
-  buildApplicationNameStatement,
-  buildPreEntryRuntimeContext,
-  buildScopeEntryStatement,
-  enterScopeOnConn,
-  enterSystemScopeWithAudit,
-  FATAL_TIMEOUT_CODES,
-  issueSystemAuditTicket,
-  prepareScopedTransaction,
-  securityBreachToThrow,
-} from "./exec-scope.js";
+export { mintUuidV7 } from "./exec-receipts.js";
+export type { ReadTraceEvent, SystemAuditTicket, TxAccessMode } from "./exec-scope.js";
 export type {
   ScopedTxContext,
   ScopedTxQueryContext,

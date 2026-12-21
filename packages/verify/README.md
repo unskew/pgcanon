@@ -15,7 +15,7 @@ pnpm add -D @pgcanon/verify
 - **Reference-DB Catalog Oracle:** `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertPg18Server`, `loadSqlMigrationsFromDir`
 - **Compact Semantic Overlay & Starter Stubs:** `defineOverlay`, `verifyOverlay`, `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
 - **Bootstrap & Runtime Contract:** `emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`
-- **Introspection primitives:** `withCatalogSession`, `runIntrospectionOnConn`, `introspectSchemaObjects`, `userSchemaPredicate`, `FALLBACK_TRACKED_ROLES`, `FALLBACK_RUNTIME_ROLES`, `qualifiedName`, `quoteIdent`, `parsePgBool`, `parsePgTextArray`, `mapPgPolicyCmd`
+- **Internal subpath (`@pgcanon/verify/internal`):** unstable low-level introspection helpers (`withCatalogSession`, `runIntrospectionOnConn`, `introspectSchemaObjects`, `userSchemaPredicate`, `qualifiedName`, `quoteIdent`, etc.) shared across workspace packages.
 
 Pure modules (`catalog-diff.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`) perform zero I/O and never import `pg`.
 

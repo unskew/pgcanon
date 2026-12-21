@@ -17,13 +17,11 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createPgDriver, isPgCanonInvariantError, rewritePgConnectionString } from "@pgcanon/core";
 import {
-  createPgDriver,
-  isPgCanonInvariantError,
   requiresNonTransactionalExecution,
-  rewritePgConnectionString,
   splitTopLevelSqlStatements,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   ensurePg18Cluster,

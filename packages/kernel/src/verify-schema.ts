@@ -11,7 +11,7 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
-import { assertVerifyMode, qualifiedName } from "@pgcanon/verify";
+import { assertVerifyMode, qualifiedName } from "@pgcanon/verify/internal";
 import type {
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,

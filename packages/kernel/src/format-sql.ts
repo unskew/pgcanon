@@ -10,19 +10,21 @@
 import {
   type AnyScope,
   assertNever,
-  assertOperationLabel,
-  assertPgTypeName,
-  assertQualifiedFunctionName,
   assertSqlIdentifier,
   assertValidCodec,
-  MAX_PG_IDENT_BYTES,
-  opComment,
   ParamCollector,
   PgCanonInvariantError,
   quoteDoubleIdent,
+} from "@pgcanon/core";
+import {
+  assertOperationLabel,
+  assertPgTypeName,
+  assertQualifiedFunctionName,
+  MAX_PG_IDENT_BYTES,
+  opComment,
   SAFE_IDENT_RE,
   UTF8,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import {
   assertNoRawPlaceholders,

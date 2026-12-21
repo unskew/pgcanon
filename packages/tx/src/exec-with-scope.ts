@@ -12,7 +12,6 @@
 import {
   type AnyScope,
   asPgClient,
-  assertOperationLabel,
   assertValidScope,
   classifyInsufficientPrivilege,
   type IdempotencyDescriptor,
@@ -20,8 +19,6 @@ import {
   isConnectionLossError,
   isPgCanonInvariantError,
   isPgDatabaseError,
-  lexSqlSegments,
-  opComment,
   PgCanonInvariantError,
   type PgClientLike,
   type PgConnection,
@@ -33,16 +30,21 @@ import {
   type PgRawQueryResult,
   type PgStatement,
   type ReceiptStoreSpec,
-  type ResolvedReceiptStore,
   type RoundTripMetrics,
-  resolveReceiptStoreSpec,
   type ScopeKind,
   type ScopeRuntimeContext,
-  safeReleaseConnection,
   type TransitionFailure,
   type TransitionIsolation,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
+import {
+  assertOperationLabel,
+  lexSqlSegments,
+  opComment,
+  type ResolvedReceiptStore,
+  resolveReceiptStoreSpec,
+  safeReleaseConnection,
+} from "@pgcanon/core/internal";
 import {
   computeCommandFingerprint,
   insertCommandReceiptWithCanonicalJson,
@@ -1004,6 +1006,7 @@ export async function withScope<
     await conn.query("ROLLBACK");
   };
 
+  const RETRY_ATTEMPT = Symbol("pgcanon.retryAttempt");
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     let rawConn: PgLeasedConnection | undefined;
     let trackedConn: PgConnection | undefined;
@@ -1014,576 +1017,587 @@ export async function withScope<
     let isKeyedIdempotent = false;
     let insertingReceipt = false;
 
-    try {
-      rawConn = await driver.connect();
-      trackedConn = wrapTrackedConnection(rawConn, dbOriginErrors);
+    const attemptOutcome: WithScopeResult<TValue, TGuard, TConstraint> | typeof RETRY_ATTEMPT =
+      await (async () => {
+        try {
+          rawConn = await driver.connect();
+          trackedConn = wrapTrackedConnection(rawConn, dbOriginErrors);
 
-      const plan = await prepareScopedTransaction(trackedConn, effectiveScope, operation, {
-        readOnly: accessMode === "READ ONLY",
-        ticket: systemTicket,
-        onEnvelopeQuery: onEnvelope,
-        onTrace,
-      });
-      systemTicket = plan.ticket;
-
-      const beginLabel = `${operation}${isPreview ? ".preview" : ""}`;
-      const beginSql = `${opComment(beginLabel)} BEGIN ISOLATION LEVEL ${isolation} ${accessMode}`;
-      traceEnvelope(`${beginLabel}.begin`, beginSql, []);
-      onEnvelope();
-      lease.markBeginDispatched();
-      await (trackedConn.querySingleStatement !== undefined
-        ? trackedConn.querySingleStatement(beginSql)
-        : trackedConn.query(beginSql));
-      lease.markBeginConfirmed();
-
-      if (lockTimeoutMs !== undefined) {
-        const timeoutSql = `${opComment(`${operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
-        const timeoutParams = [`${lockTimeoutMs}ms`];
-        traceEnvelope(`${operation}.lock_timeout`, timeoutSql, timeoutParams);
-        onEnvelope();
-        await trackedConn.query(timeoutSql, timeoutParams);
-      }
-
-      await applyLocalApplicationName(trackedConn, operation, applicationName, onEnvelope, onTrace);
-
-      onEnvelope();
-      const entry: ScopeEntryResult | null = await enterScopeOnConn(
-        trackedConn,
-        effectiveScope,
-        operation,
-        onTrace,
-        plan.ticket,
-      );
-      if (entry === null) {
-        const activeConn = trackedConn;
-        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-        return {
-          status: "rejected",
-          reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      if (!actorRoleSatisfiesRoles(requiredRoles, effectiveScope.kind, entry.actorRole)) {
-        const activeConn = trackedConn;
-        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-        return {
-          status: "rejected",
-          reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      let receiptDesc: KernelReceiptDescriptor | undefined;
-      let fingerprint: string | undefined;
-      let lockedOutputCodec: NonNullable<typeof outputCodec> | undefined;
-      if (lockedIdempotency === undefined) {
-        const idem = idempotencyFn?.({
-          scope: effectiveScope,
-          runtime: entry.runtimeContext,
-        });
-        if (idem !== undefined) {
-          if (outputCodec === undefined) {
-            throw new PgCanonInvariantError(
-              "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
-              `withScope("${operation}") specified idempotency without a canonical output codec shape`,
-            );
-          }
-          const desc = toReceiptDescriptor(
-            effectiveScope,
-            entry.runtimeContext,
-            operation,
-            idem,
-            receiptStore,
-          );
-          const fp = computeCommandFingerprint(desc.canonicalInput);
-          lockedIdempotency = {
-            hasIdempotency: true,
-            desc,
-            fingerprint: fp,
-            output: outputCodec,
-          };
-        } else {
-          lockedIdempotency = { hasIdempotency: false };
-        }
-      }
-      if (lockedIdempotency.hasIdempotency) {
-        const activeOutput = lockedIdempotency.output;
-        lockedOutputCodec = activeOutput;
-        isKeyedIdempotent = true;
-        receiptDesc = lockedIdempotency.desc;
-        const lookup = await lockAndLookupReceipt(
-          trackedConn,
-          receiptDesc,
-          (wire) => activeOutput.fromWire(wire),
-          {
-            preview: isPreview,
+          const plan = await prepareScopedTransaction(trackedConn, effectiveScope, operation, {
+            readOnly: accessMode === "READ ONLY",
+            ticket: systemTicket,
             onEnvelopeQuery: onEnvelope,
-            onBodyQuery: onBody,
-            precomputedFingerprint: lockedIdempotency.fingerprint,
-          },
-        );
-        if (lookup.kind === "contended") {
-          const activeConn = trackedConn;
-          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-          return {
-            status: "rejected",
-            reason: commitUncertain
-              ? { kind: "CommitUnknown" }
-              : { kind: "Contended", code: "55P03" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        if (lookup.kind === "conflict") {
-          commitUncertain = false;
-          const activeConn = trackedConn;
-          // Durable conflict is already confirmed; cleanup failure poisons the connection
-          // without altering the logical outcome.
-          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-          return {
-            status: "rejected",
-            reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        if (lookup.kind === "replay") {
-          commitUncertain = false;
-          const activeConn = trackedConn;
-          // Durable committed receipt is already decoded; cleanup failure poisons the
-          // connection but NEVER downgrades a confirmed replay to ConnectionLost.
-          await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-          return {
-            status: "applied",
-            value: lookup.value,
-            replayed: true,
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        fingerprint = lockedIdempotency.fingerprint;
-      }
+            onTrace,
+          });
+          systemTicket = plan.ticket;
 
-      const guard = createGuardedConnection(trackedConn, operation, onBody, onTrace);
-      let latchedReject:
-        | { readonly guard: string; readonly detail?: string | undefined }
-        | undefined;
-      const tx: ScopedTxContext<TGuard> = {
-        conn: guard.guarded,
-        pgClient: asPgClient(guard.guarded, {
-          onQueryPromise(promise) {
-            void promise.catch(() => {});
-          },
-        }),
-        query<TRow = Record<string, unknown>>(
-          sql: string,
-          params?: readonly unknown[],
-        ): Promise<PgQueryResult<TRow>> {
-          return guard.guarded.query<TRow>(sql, params);
-        },
-        scope: effectiveScope,
-        nowUtc: entry.nowUtc,
-        runtime: entry.runtimeContext,
-        ...(entry.actorRole !== undefined ? { actorRole: entry.actorRole } : {}),
-        ...(entry.auditId !== undefined ? { auditId: entry.auditId } : {}),
-        preview: isPreview,
-        reject(guardCode: TGuard, detail?: string): never {
-          if (latchedReject === undefined) {
-            latchedReject = { guard: guardCode, detail };
+          const beginLabel = `${operation}${isPreview ? ".preview" : ""}`;
+          const beginSql = `${opComment(beginLabel)} BEGIN ISOLATION LEVEL ${isolation} ${accessMode}`;
+          traceEnvelope(`${beginLabel}.begin`, beginSql, []);
+          onEnvelope();
+          lease.markBeginDispatched();
+          await (trackedConn.querySingleStatement !== undefined
+            ? trackedConn.querySingleStatement(beginSql)
+            : trackedConn.query(beginSql));
+          lease.markBeginConfirmed();
+
+          if (lockTimeoutMs !== undefined) {
+            const timeoutSql = `${opComment(`${operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
+            const timeoutParams = [`${lockTimeoutMs}ms`];
+            traceEnvelope(`${operation}.lock_timeout`, timeoutSql, timeoutParams);
+            onEnvelope();
+            await trackedConn.query(timeoutSql, timeoutParams);
           }
-          throw new WithScopeRejectSignal(guardCode, detail);
-        },
-      };
 
-      const checkDrainedAndBreach = async (cause?: unknown): Promise<void> => {
-        guard.markFinished();
-        const remaining = guard.getInFlightCount();
-        if (remaining > 0) {
-          const settled = await guard.drainPending();
-          let drainedBreach: PgCanonInvariantError | undefined;
-          for (const item of settled) {
-            if (item.status === "rejected" && isFromThisConn(item.reason)) {
-              const maybeBreach = securityBreachToThrow(item.reason);
-              if (maybeBreach !== undefined) {
-                lease.markPoisoned();
-                drainedBreach ??= maybeBreach;
-              } else if (
-                isConnectionLossError(item.reason) ||
-                (isPgDatabaseError(item.reason) && FATAL_TIMEOUT_CODES.has(item.reason.code ?? ""))
-              ) {
-                lease.markPoisoned();
+          await applyLocalApplicationName(
+            trackedConn,
+            operation,
+            applicationName,
+            onEnvelope,
+            onTrace,
+          );
+
+          onEnvelope();
+          const entry: ScopeEntryResult | null = await enterScopeOnConn(
+            trackedConn,
+            effectiveScope,
+            operation,
+            onTrace,
+            plan.ticket,
+          );
+          if (entry === null) {
+            const activeConn = trackedConn;
+            await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
+            return {
+              status: "rejected",
+              reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+
+          if (!actorRoleSatisfiesRoles(requiredRoles, effectiveScope.kind, entry.actorRole)) {
+            const activeConn = trackedConn;
+            await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
+            return {
+              status: "rejected",
+              reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+
+          let receiptDesc: KernelReceiptDescriptor | undefined;
+          let fingerprint: string | undefined;
+          let lockedOutputCodec: NonNullable<typeof outputCodec> | undefined;
+          if (lockedIdempotency === undefined) {
+            const idem = idempotencyFn?.({
+              scope: effectiveScope,
+              runtime: entry.runtimeContext,
+            });
+            if (idem !== undefined) {
+              if (outputCodec === undefined) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
+                  `withScope("${operation}") specified idempotency without a canonical output codec shape`,
+                );
               }
+              const desc = toReceiptDescriptor(
+                effectiveScope,
+                entry.runtimeContext,
+                operation,
+                idem,
+                receiptStore,
+              );
+              const fp = computeCommandFingerprint(desc.canonicalInput);
+              lockedIdempotency = {
+                hasIdempotency: true,
+                desc,
+                fingerprint: fp,
+                output: outputCodec,
+              };
+            } else {
+              lockedIdempotency = { hasIdempotency: false };
             }
           }
-          const breach = drainedBreach ?? guard.getFatalBreach();
+          if (lockedIdempotency.hasIdempotency) {
+            const activeOutput = lockedIdempotency.output;
+            lockedOutputCodec = activeOutput;
+            isKeyedIdempotent = true;
+            receiptDesc = lockedIdempotency.desc;
+            const lookup = await lockAndLookupReceipt(
+              trackedConn,
+              receiptDesc,
+              (wire) => activeOutput.fromWire(wire),
+              {
+                preview: isPreview,
+                onEnvelopeQuery: onEnvelope,
+                onBodyQuery: onBody,
+                precomputedFingerprint: lockedIdempotency.fingerprint,
+              },
+            );
+            if (lookup.kind === "contended") {
+              const activeConn = trackedConn;
+              await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
+              return {
+                status: "rejected",
+                reason: commitUncertain
+                  ? { kind: "CommitUnknown" }
+                  : { kind: "Contended", code: "55P03" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            if (lookup.kind === "conflict") {
+              commitUncertain = false;
+              const activeConn = trackedConn;
+              // Durable conflict is already confirmed; cleanup failure poisons the connection
+              // without altering the logical outcome.
+              await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
+              return {
+                status: "rejected",
+                reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            if (lookup.kind === "replay") {
+              commitUncertain = false;
+              const activeConn = trackedConn;
+              // Durable committed receipt is already decoded; cleanup failure poisons the
+              // connection but NEVER downgrades a confirmed replay to ConnectionLost.
+              await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
+              return {
+                status: "applied",
+                value: lookup.value,
+                replayed: true,
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            fingerprint = lockedIdempotency.fingerprint;
+          }
+
+          const guard = createGuardedConnection(trackedConn, operation, onBody, onTrace);
+          let latchedReject:
+            | { readonly guard: string; readonly detail?: string | undefined }
+            | undefined;
+          const tx: ScopedTxContext<TGuard> = {
+            conn: guard.guarded,
+            pgClient: asPgClient(guard.guarded, {
+              onQueryPromise(promise) {
+                void promise.catch(() => {});
+              },
+            }),
+            query<TRow = Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<PgQueryResult<TRow>> {
+              return guard.guarded.query<TRow>(sql, params);
+            },
+            scope: effectiveScope,
+            nowUtc: entry.nowUtc,
+            runtime: entry.runtimeContext,
+            ...(entry.actorRole !== undefined ? { actorRole: entry.actorRole } : {}),
+            ...(entry.auditId !== undefined ? { auditId: entry.auditId } : {}),
+            preview: isPreview,
+            reject(guardCode: TGuard, detail?: string): never {
+              if (latchedReject === undefined) {
+                latchedReject = { guard: guardCode, detail };
+              }
+              throw new WithScopeRejectSignal(guardCode, detail);
+            },
+          };
+
+          const checkDrainedAndBreach = async (cause?: unknown): Promise<void> => {
+            guard.markFinished();
+            const remaining = guard.getInFlightCount();
+            if (remaining > 0) {
+              const settled = await guard.drainPending();
+              let drainedBreach: PgCanonInvariantError | undefined;
+              for (const item of settled) {
+                if (item.status === "rejected" && isFromThisConn(item.reason)) {
+                  const maybeBreach = securityBreachToThrow(item.reason);
+                  if (maybeBreach !== undefined) {
+                    lease.markPoisoned();
+                    drainedBreach ??= maybeBreach;
+                  } else if (
+                    isConnectionLossError(item.reason) ||
+                    (isPgDatabaseError(item.reason) &&
+                      FATAL_TIMEOUT_CODES.has(item.reason.code ?? ""))
+                  ) {
+                    lease.markPoisoned();
+                  }
+                }
+              }
+              const breach = drainedBreach ?? guard.getFatalBreach();
+              if (breach !== undefined) {
+                lease.markPoisoned();
+                throw breach;
+              }
+              throw new PgCanonInvariantError(
+                "PGCANON_UNAWAITED_EFFECT",
+                `Operation "${operation}" exited while ${remaining} async query(s) were still in flight`,
+                cause !== undefined ? { cause } : undefined,
+              );
+            }
+            const breach = guard.getFatalBreach();
+            if (breach !== undefined) {
+              lease.markPoisoned();
+              throw breach;
+            }
+          };
+
+          let value: TValue;
+          let rejectedSignal: WithScopeRejectSignal | undefined;
+          try {
+            value = await body(tx);
+            await checkDrainedAndBreach();
+          } catch (bodyError) {
+            await checkDrainedAndBreach(bodyError);
+            if (isRejectSignal(bodyError)) {
+              rejectedSignal = bodyError;
+              value = undefined as TValue;
+            } else {
+              throw bodyError;
+            }
+          }
+
+          if (rejectedSignal === undefined && latchedReject !== undefined) {
+            rejectedSignal = new WithScopeRejectSignal(latchedReject.guard, latchedReject.detail);
+          }
+
+          if (rejectedSignal !== undefined) {
+            const activeConn = trackedConn;
+            await lease.rollbackSafe(() =>
+              rollbackQuietly(activeConn, `${operation}.reject_rollback`),
+            );
+            return {
+              status: "rejected",
+              reason: commitUncertain
+                ? { kind: "CommitUnknown" }
+                : {
+                    kind: "GuardFailed",
+                    guard: rejectedSignal.guard as TGuard,
+                    ...(rejectedSignal.detail !== undefined
+                      ? { detail: rejectedSignal.detail }
+                      : {}),
+                  },
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+
+          if (isPreview) {
+            let previewValue = value;
+            const previewCodec = lockedOutputCodec ?? outputCodec;
+            if (previewCodec !== undefined) {
+              const serializedOutcome = serializeReceiptOutcome(previewCodec.toWire(value));
+              previewValue = previewCodec.fromWire(JSON.parse(serializedOutcome));
+            }
+            const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
+            traceEnvelope(`${operation}.preview_constraints`, checkSql, []);
+            onEnvelope();
+            await trackedConn.query(checkSql);
+            const activeConn = trackedConn;
+            await lease.rollbackSafe(() =>
+              rollbackQuietly(activeConn, `${operation}.preview_rollback`),
+            );
+            return {
+              status: "previewed",
+              value: previewValue,
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+
+          let appliedValue = value;
+          if (receiptDesc !== undefined && fingerprint !== undefined) {
+            if (lockedOutputCodec === undefined) {
+              throw new PgCanonInvariantError(
+                "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
+                `withScope("${operation}") entered keyed idempotency path without a locked output codec`,
+              );
+            }
+            const wireValue = lockedOutputCodec.toWire(value);
+            // Serialize ONCE, validate decode before inserting, persist into JSONB, and decode the
+            // returned canonical `outcome_json::text` so initial execution and receipt replay match
+            // PostgreSQL's exact JSONB representation (including key ordering) with zero extra RTTs.
+            const serializedOutcome = serializeReceiptOutcome(wireValue);
+            lockedOutputCodec.fromWire(JSON.parse(serializedOutcome));
+            insertingReceipt = true;
+            const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
+              trackedConn,
+              receiptDesc,
+              fingerprint,
+              wireValue,
+              onBody,
+              serializedOutcome,
+            );
+            insertingReceipt = false;
+            appliedValue = lockedOutputCodec.fromWire(JSON.parse(insertedReceipt.outcomeJson));
+          } else if (outputCodec !== undefined) {
+            const serializedOutcome = serializeReceiptOutcome(outputCodec.toWire(value));
+            appliedValue = outputCodec.fromWire(JSON.parse(serializedOutcome));
+          }
+
+          traceEnvelope(`${operation}.commit`, "COMMIT", []);
+          onEnvelope();
+          lease.markCommitDispatched();
+          const commitRes = await trackedConn.query("COMMIT");
+          const commitOutcome = lease.reconcileCommitResult(commitRes.command);
+          if (commitOutcome === "rolled_back") {
+            throw unexpectedRollbackCommitTagError(operation);
+          }
+          if (commitOutcome === "unknown") {
+            commitUncertain = true;
+            return {
+              status: "rejected",
+              reason: {
+                kind: "CommitUnknown",
+                cause: inconclusiveCommitTagError(commitRes.command, operation),
+              },
+              metrics: { envelopeRoundTrips, bodyRoundTrips },
+            };
+          }
+          commitUncertain = false;
+
+          return {
+            status: "applied",
+            value: appliedValue,
+            replayed: false,
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        } catch (error) {
+          const wasCommitDispatched = lease.isCommitDispatched;
+          const breach = findInCauseChain(error, (e) =>
+            isFromThisConn(e) ? securityBreachToThrow(e) : undefined,
+          );
           if (breach !== undefined) {
             lease.markPoisoned();
+            if (commitUncertain) {
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown", cause: breach },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
             throw breach;
           }
-          throw new PgCanonInvariantError(
-            "PGCANON_UNAWAITED_EFFECT",
-            `Operation "${operation}" exited while ${remaining} async query(s) were still in flight`,
-            cause !== undefined ? { cause } : undefined,
+
+          const connectionLost =
+            findInCauseChain(error, (e) =>
+              isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
+            ) === true;
+          const commitOutcomeUnknownOnConn =
+            connectionLost ||
+            findInCauseChain(error, (e) =>
+              isFromThisConn(e) && isPgDatabaseError(e) && isCommitOutcomeUnknownSqlState(e.code)
+                ? true
+                : undefined,
+            ) === true;
+          const pgError = findInCauseChain(error, (e) =>
+            isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
           );
-        }
-        const breach = guard.getFatalBreach();
-        if (breach !== undefined) {
-          lease.markPoisoned();
-          throw breach;
-        }
-      };
 
-      let value: TValue;
-      let rejectedSignal: WithScopeRejectSignal | undefined;
-      try {
-        value = await body(tx);
-        await checkDrainedAndBreach();
-      } catch (bodyError) {
-        await checkDrainedAndBreach(bodyError);
-        if (isRejectSignal(bodyError)) {
-          rejectedSignal = bodyError;
-          value = undefined as TValue;
-        } else {
-          throw bodyError;
-        }
-      }
-
-      if (rejectedSignal === undefined && latchedReject !== undefined) {
-        rejectedSignal = new WithScopeRejectSignal(latchedReject.guard, latchedReject.detail);
-      }
-
-      if (rejectedSignal !== undefined) {
-        const activeConn = trackedConn;
-        await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.reject_rollback`));
-        return {
-          status: "rejected",
-          reason: commitUncertain
-            ? { kind: "CommitUnknown" }
-            : {
-                kind: "GuardFailed",
-                guard: rejectedSignal.guard as TGuard,
-                ...(rejectedSignal.detail !== undefined ? { detail: rejectedSignal.detail } : {}),
-              },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      if (isPreview) {
-        let previewValue = value;
-        const previewCodec = lockedOutputCodec ?? outputCodec;
-        if (previewCodec !== undefined) {
-          const serializedOutcome = serializeReceiptOutcome(previewCodec.toWire(value));
-          previewValue = previewCodec.fromWire(JSON.parse(serializedOutcome));
-        }
-        const checkSql = "SET CONSTRAINTS ALL IMMEDIATE";
-        traceEnvelope(`${operation}.preview_constraints`, checkSql, []);
-        onEnvelope();
-        await trackedConn.query(checkSql);
-        const activeConn = trackedConn;
-        await lease.rollbackSafe(() =>
-          rollbackQuietly(activeConn, `${operation}.preview_rollback`),
-        );
-        return {
-          status: "previewed",
-          value: previewValue,
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      let appliedValue = value;
-      if (receiptDesc !== undefined && fingerprint !== undefined) {
-        if (lockedOutputCodec === undefined) {
-          throw new PgCanonInvariantError(
-            "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
-            `withScope("${operation}") entered keyed idempotency path without a locked output codec`,
+          // Check kernel invariant errors BEFORE ordinary connection-loss / PG SQLSTATE
+          // inspection so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors)
+          // can never be masked or retried via its `.cause` — EXCEPT when COMMIT was
+          // already dispatched on this attempt without a definitive PostgreSQL SQLSTATE
+          // abort response (e.g. a custom PgDriver wrapping a lost COMMIT socket error,
+          // `08xxx` including PgBouncer `08P01`, or `40003` in PgCanonInvariantError):
+          // in that phase the durable outcome is unknown, so we poison the lease and return
+          // CommitUnknown preserving the wrapper in `cause`.
+          const dispatchedCommitClass = wasCommitDispatched
+            ? classifyDispatchedCommitError(error)
+            : undefined;
+          const invariant = findInCauseChain(error, (e) =>
+            isPgCanonInvariantError(e) ? e : undefined,
           );
-        }
-        const wireValue = lockedOutputCodec.toWire(value);
-        // Serialize ONCE, validate decode before inserting, persist into JSONB, and decode the
-        // returned canonical `outcome_json::text` so initial execution and receipt replay match
-        // PostgreSQL's exact JSONB representation (including key ordering) with zero extra RTTs.
-        const serializedOutcome = serializeReceiptOutcome(wireValue);
-        lockedOutputCodec.fromWire(JSON.parse(serializedOutcome));
-        insertingReceipt = true;
-        const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
-          trackedConn,
-          receiptDesc,
-          fingerprint,
-          wireValue,
-          onBody,
-          serializedOutcome,
-        );
-        insertingReceipt = false;
-        appliedValue = lockedOutputCodec.fromWire(JSON.parse(insertedReceipt.outcomeJson));
-      } else if (outputCodec !== undefined) {
-        const serializedOutcome = serializeReceiptOutcome(outputCodec.toWire(value));
-        appliedValue = outputCodec.fromWire(JSON.parse(serializedOutcome));
-      }
-
-      traceEnvelope(`${operation}.commit`, "COMMIT", []);
-      onEnvelope();
-      lease.markCommitDispatched();
-      const commitRes = await trackedConn.query("COMMIT");
-      const commitOutcome = lease.reconcileCommitResult(commitRes.command);
-      if (commitOutcome === "rolled_back") {
-        throw unexpectedRollbackCommitTagError(operation);
-      }
-      if (commitOutcome === "unknown") {
-        commitUncertain = true;
-        return {
-          status: "rejected",
-          reason: {
-            kind: "CommitUnknown",
-            cause: inconclusiveCommitTagError(commitRes.command, operation),
-          },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-      commitUncertain = false;
-
-      return {
-        status: "applied",
-        value: appliedValue,
-        replayed: false,
-        metrics: { envelopeRoundTrips, bodyRoundTrips },
-      };
-    } catch (error) {
-      const wasCommitDispatched = lease.isCommitDispatched;
-      const breach = findInCauseChain(error, (e) =>
-        isFromThisConn(e) ? securityBreachToThrow(e) : undefined,
-      );
-      if (breach !== undefined) {
-        lease.markPoisoned();
-        if (commitUncertain) {
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown", cause: breach },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        throw breach;
-      }
-
-      const connectionLost =
-        findInCauseChain(error, (e) =>
-          isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
-        ) === true;
-      const commitOutcomeUnknownOnConn =
-        connectionLost ||
-        findInCauseChain(error, (e) =>
-          isFromThisConn(e) && isPgDatabaseError(e) && isCommitOutcomeUnknownSqlState(e.code)
-            ? true
-            : undefined,
-        ) === true;
-      const pgError = findInCauseChain(error, (e) =>
-        isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
-      );
-
-      // Check kernel invariant errors BEFORE ordinary connection-loss / PG SQLSTATE
-      // inspection so PGCANON_UNAWAITED_EFFECT (or wrapped tx-control / escaped errors)
-      // can never be masked or retried via its `.cause` — EXCEPT when COMMIT was
-      // already dispatched on this attempt without a definitive PostgreSQL SQLSTATE
-      // abort response (e.g. a custom PgDriver wrapping a lost COMMIT socket error,
-      // `08xxx` including PgBouncer `08P01`, or `40003` in PgCanonInvariantError):
-      // in that phase the durable outcome is unknown, so we poison the lease and return
-      // CommitUnknown preserving the wrapper in `cause`.
-      const dispatchedCommitClass = wasCommitDispatched
-        ? classifyDispatchedCommitError(error)
-        : undefined;
-      const invariant = findInCauseChain(error, (e) =>
-        isPgCanonInvariantError(e) ? e : undefined,
-      );
-      if (invariant !== undefined) {
-        if (wasCommitDispatched && dispatchedCommitClass === "commit_unknown") {
-          lease.markPoisoned();
-          commitUncertain = true;
-          if (commitOutcomeUnknownOnConn && isKeyedIdempotent && attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
+          if (invariant !== undefined) {
+            if (wasCommitDispatched && dispatchedCommitClass === "commit_unknown") {
+              lease.markPoisoned();
+              commitUncertain = true;
+              if (commitOutcomeUnknownOnConn && isKeyedIdempotent && attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown", cause: invariant },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            if (lease.isOpen && trackedConn !== undefined) {
+              const activeConn = trackedConn;
+              await lease.rollbackSafe(() =>
+                rollbackQuietly(activeConn, `${operation}.error_rollback`),
+              );
+            } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+              lease.markPoisoned();
+            }
+            if (commitUncertain) {
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown", cause: invariant },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            throw invariant;
           }
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown", cause: invariant },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        if (lease.isOpen && trackedConn !== undefined) {
-          const activeConn = trackedConn;
-          await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${operation}.error_rollback`),
-          );
-        } else if (lease.phase !== "clean" && lease.phase !== "ended") {
-          lease.markPoisoned();
-        }
-        if (commitUncertain) {
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown", cause: invariant },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        throw invariant;
-      }
 
-      if (rawConn === undefined || trackedConn === undefined) {
-        if (commitUncertain) {
-          if (attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
+          if (rawConn === undefined || trackedConn === undefined) {
+            if (commitUncertain) {
+              if (attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            throw error;
           }
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        throw error;
-      }
 
-      if (connectionLost) {
-        lease.markPoisoned();
-        if (wasCommitDispatched) {
-          commitUncertain = true;
-        }
-        if (!wasCommitDispatched) {
-          if (attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
-          }
-          return {
-            status: "rejected",
-            reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        if (isKeyedIdempotent && attempt < maxRetries) {
-          await sleepRetryBackoff(attempt);
-          continue;
-        }
-        return {
-          status: "rejected",
-          reason: { kind: "CommitUnknown" },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      if (wasCommitDispatched) {
-        if (dispatchedCommitClass === "commit_unknown" || pgError === undefined) {
-          commitUncertain = true;
-          lease.markPoisoned();
-          if (isKeyedIdempotent && attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
-          }
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        // PostgreSQL already aborted/rolled back a COMMIT that returned a definitive SQLSTATE error.
-        if (
-          dispatchedCommitClass === "aborted_fatal" ||
-          FATAL_TIMEOUT_CODES.has(pgError.code ?? "")
-        ) {
-          lease.markPoisoned();
-        } else {
-          lease.markEnded();
-        }
-      } else if (lease.isOpen) {
-        if (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
-          lease.markPoisoned();
-        } else {
-          const activeConn = trackedConn;
-          await lease.rollbackSafe(() =>
-            rollbackQuietly(activeConn, `${operation}.error_rollback`),
-          );
-        }
-      } else if (lease.phase !== "clean" && lease.phase !== "ended") {
-        // Unacknowledged BEGIN (e.g. client-side query_timeout) or already-poisoned state:
-        // NEVER return a potentially open transaction to the pool.
-        lease.markPoisoned();
-      }
-
-      if (pgError !== undefined) {
-        const isReceiptCollision =
-          insertingReceipt &&
-          isKeyedIdempotent &&
-          pgError.code === "23505" &&
-          pgError.constraint === receiptStore.uniqueConstraint &&
-          (pgError.table === undefined || pgError.table === receiptTableName) &&
-          (pgError.schema === undefined || pgError.schema === receiptSchemaName);
-        if (isReceiptCollision) {
-          lastContendedCode = "23505";
-          if (attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
-          }
-          if (commitUncertain) {
+          if (connectionLost) {
+            lease.markPoisoned();
+            if (wasCommitDispatched) {
+              commitUncertain = true;
+            }
+            if (!wasCommitDispatched) {
+              if (attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+              return {
+                status: "rejected",
+                reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            if (isKeyedIdempotent && attempt < maxRetries) {
+              return RETRY_ATTEMPT;
+            }
             return {
               status: "rejected",
               reason: { kind: "CommitUnknown" },
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
-          const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
-          if (mapped !== undefined) {
+
+          if (wasCommitDispatched) {
+            if (dispatchedCommitClass === "commit_unknown" || pgError === undefined) {
+              commitUncertain = true;
+              lease.markPoisoned();
+              if (isKeyedIdempotent && attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            // PostgreSQL already aborted/rolled back a COMMIT that returned a definitive SQLSTATE error.
+            if (
+              dispatchedCommitClass === "aborted_fatal" ||
+              FATAL_TIMEOUT_CODES.has(pgError.code ?? "")
+            ) {
+              lease.markPoisoned();
+            } else {
+              lease.markEnded();
+            }
+          } else if (lease.isOpen) {
+            if (pgError !== undefined && FATAL_TIMEOUT_CODES.has(pgError.code ?? "")) {
+              lease.markPoisoned();
+            } else {
+              const activeConn = trackedConn;
+              await lease.rollbackSafe(() =>
+                rollbackQuietly(activeConn, `${operation}.error_rollback`),
+              );
+            }
+          } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+            // Unacknowledged BEGIN (e.g. client-side query_timeout) or already-poisoned state:
+            // NEVER return a potentially open transaction to the pool.
+            lease.markPoisoned();
+          }
+
+          if (pgError !== undefined) {
+            const isReceiptCollision =
+              insertingReceipt &&
+              isKeyedIdempotent &&
+              pgError.code === "23505" &&
+              pgError.constraint === receiptStore.uniqueConstraint &&
+              (pgError.table === undefined || pgError.table === receiptTableName) &&
+              (pgError.schema === undefined || pgError.schema === receiptSchemaName);
+            if (isReceiptCollision) {
+              lastContendedCode = "23505";
+              if (attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+              if (commitUncertain) {
+                return {
+                  status: "rejected",
+                  reason: { kind: "CommitUnknown" },
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
+              }
+              const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
+              if (mapped !== undefined) {
+                return {
+                  status: "rejected",
+                  reason: mapped,
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
+              }
+              return {
+                status: "rejected",
+                reason: { kind: "Contended", code: "23505" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            if (pgError.code === "40001" || pgError.code === "40P01" || pgError.code === "55P03") {
+              lastContendedCode = pgError.code;
+              if (attempt < maxRetries) {
+                return RETRY_ATTEMPT;
+              }
+            }
+            // Unresolved commit state ALWAYS takes precedence over every subsequent
+            // DB-error classifier (including throwing privilege/misconfiguration branches
+            // such as `42501 permission denied for table command_receipts`).
+            if (commitUncertain) {
+              return {
+                status: "rejected",
+                reason: { kind: "CommitUnknown" },
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+            const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
+            if (mapped !== undefined) {
+              return {
+                status: "rejected",
+                reason: mapped,
+                metrics: { envelopeRoundTrips, bodyRoundTrips },
+              };
+            }
+          }
+
+          // Never discard an unresolved CommitUnknown regardless of what error aborted
+          // a subsequent retry (including unmapped DB errors like 42P01 or a throwing
+          // trace observer). Retain non-DB failures in `cause` for diagnostics without
+          // triggering additional retries on observer bugs.
+          if (commitUncertain) {
             return {
               status: "rejected",
-              reason: mapped,
+              reason:
+                pgError !== undefined || isFromThisConn(error)
+                  ? { kind: "CommitUnknown" }
+                  : { kind: "CommitUnknown", cause: error },
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
-          return {
-            status: "rejected",
-            reason: { kind: "Contended", code: "23505" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        if (pgError.code === "40001" || pgError.code === "40P01" || pgError.code === "55P03") {
-          lastContendedCode = pgError.code;
-          if (attempt < maxRetries) {
-            await sleepRetryBackoff(attempt);
-            continue;
-          }
-        }
-        // Unresolved commit state ALWAYS takes precedence over every subsequent
-        // DB-error classifier (including throwing privilege/misconfiguration branches
-        // such as `42501 permission denied for table command_receipts`).
-        if (commitUncertain) {
-          return {
-            status: "rejected",
-            reason: { kind: "CommitUnknown" },
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
-        if (mapped !== undefined) {
-          return {
-            status: "rejected",
-            reason: mapped,
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-      }
 
-      // Never discard an unresolved CommitUnknown regardless of what error aborted
-      // a subsequent retry (including unmapped DB errors like 42P01 or a throwing
-      // trace observer). Retain non-DB failures in `cause` for diagnostics without
-      // triggering additional retries on observer bugs.
-      if (commitUncertain) {
-        return {
-          status: "rejected",
-          reason:
-            pgError !== undefined || isFromThisConn(error)
-              ? { kind: "CommitUnknown" }
-              : { kind: "CommitUnknown", cause: error },
-          metrics: { envelopeRoundTrips, bodyRoundTrips },
-        };
-      }
-
-      throw error;
-    } finally {
-      safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
+          throw error;
+        } finally {
+          safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
+        }
+      })();
+    if (attemptOutcome !== RETRY_ATTEMPT) {
+      return attemptOutcome;
     }
+    await sleepRetryBackoff(attempt);
   }
 
   return {

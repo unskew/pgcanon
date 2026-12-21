@@ -39,9 +39,9 @@ import {
   outputShape,
   type PgConnection,
   type PgDriver,
-  requiresNonTransactionalExecution,
   rewritePgConnectionString,
 } from "@pgcanon/core";
+import { requiresNonTransactionalExecution } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
@@ -51,18 +51,20 @@ import {
 } from "@pgcanon/pgtest";
 import {
   acquireLocks,
-  buildApplicationNameStatement,
-  buildPreEntryRuntimeContext,
-  buildScopeEntryStatement,
   claimQueueBatch,
   completeCoalescingItem,
   createTxRunner,
   defineQueue,
+  withScope,
+} from "@pgcanon/tx";
+import {
+  buildApplicationNameStatement,
+  buildPreEntryRuntimeContext,
+  buildScopeEntryStatement,
   enterScopeOnConn,
   issueSystemAuditTicket,
   prepareScopedTransaction,
-  withScope,
-} from "@pgcanon/tx";
+} from "@pgcanon/tx/internal";
 import {
   defineOverlay,
   diffCatalogSnapshots,

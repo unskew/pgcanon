@@ -13,22 +13,18 @@ import {
   type AnyPgCodec,
   type AnyScope,
   assertCanonicalPgInstant,
-  assertPgTypeName,
   assertSqlIdentifier,
   assertValidCodec,
   assertValidScope,
   canonicalJsonStringify,
   classifyInsufficientPrivilege,
   codecs,
-  extractStrictPlainEntries,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgDatabaseError,
-  normalizeQueueMode,
   type OutputShapeField,
   type OutputShapeSpec,
   type OutputValueOf,
-  opComment,
   ParamCollector,
   PgCanonCommitUnknownError,
   PgCanonInvariantError,
@@ -37,18 +33,24 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
   parsePgBigInt,
-  QUEUE_INTEGER_PG_TYPES,
   quoteDoubleIdent,
   type RoundTripMetrics,
-  resolveOverlayTableKey,
   type SemanticOverlay,
-  safeReleaseConnection,
   type TableLifecycle,
+} from "@pgcanon/core";
+import {
+  assertPgTypeName,
+  extractStrictPlainEntries,
+  normalizeQueueMode,
+  opComment,
+  QUEUE_INTEGER_PG_TYPES,
+  resolveOverlayTableKey,
+  safeReleaseConnection,
   validateCoalescingAttemptedRevCompatibility,
   validateQueueColumnRoleDisjointness,
   validateQueueLeaseTimestampColumn,
   validateQueueLifecycleFieldCompatibility,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import {
   enterScopeOnConn,
   prepareScopedTransaction,
@@ -274,7 +276,9 @@ function assertLeaseEpochQueueColumn(
 function normalizeExpectedLeaseEpochParam(
   value: bigint | number | string,
   isUuid: boolean,
-): { readonly paramValue: string; readonly pgType: "uuid" | "bigint" } {
+  columns?: Readonly<Record<string, QueueColumnDef>>,
+  leaseEpochCol?: string,
+): { readonly paramValue: string; readonly pgType: "uuid" | "smallint" | "integer" | "bigint" } {
   if (isUuid) {
     if (typeof value !== "string") {
       throw new PgCanonInvariantError(
@@ -292,6 +296,7 @@ function normalizeExpectedLeaseEpochParam(
       );
     }
   }
+  let intVal: bigint;
   if (typeof value === "bigint") {
     if (value < 0n) {
       throw new PgCanonInvariantError(
@@ -299,15 +304,44 @@ function normalizeExpectedLeaseEpochParam(
         "expectedLeaseEpoch must be a non-negative integer",
       );
     }
-    return { paramValue: value.toString(), pgType: "bigint" };
+    intVal = value;
+  } else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    intVal = BigInt(value);
+  } else {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LEASE_FENCE",
+      "expectedLeaseEpoch must be a non-negative safe integer or bigint",
+    );
   }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return { paramValue: BigInt(value).toString(), pgType: "bigint" };
+  const colType =
+    columns !== undefined && leaseEpochCol !== undefined && Object.hasOwn(columns, leaseEpochCol)
+      ? columns[leaseEpochCol]?.codec.pgType.toLowerCase()
+      : undefined;
+  if (colType === "smallint" || colType === "int2") {
+    if (intVal > PG_INT2_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        `expectedLeaseEpoch (${intVal.toString()}) exceeds PostgreSQL smallint range`,
+      );
+    }
+    return { paramValue: intVal.toString(), pgType: "smallint" };
   }
-  throw new PgCanonInvariantError(
-    "PGCANON_INVALID_LEASE_FENCE",
-    "expectedLeaseEpoch must be a non-negative safe integer or bigint",
-  );
+  if (colType === "integer" || colType === "int4" || colType === "int") {
+    if (intVal > PG_INT4_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_LEASE_FENCE",
+        `expectedLeaseEpoch (${intVal.toString()}) exceeds PostgreSQL integer range`,
+      );
+    }
+    return { paramValue: intVal.toString(), pgType: "integer" };
+  }
+  if (intVal > PG_INT8_MAX) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LEASE_FENCE",
+      `expectedLeaseEpoch (${intVal.toString()}) exceeds PostgreSQL bigint range`,
+    );
+  }
+  return { paramValue: intVal.toString(), pgType: "bigint" };
 }
 
 function defineOwnDataProp(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -429,9 +463,54 @@ function validateResolvedQueueRoles(
   }
 }
 
+const PG_INT2_MIN = -32_768n;
 const PG_INT2_MAX = 32_767n;
+const PG_INT4_MIN = -2_147_483_648n;
 const PG_INT4_MAX = 2_147_483_647n;
+const PG_INT8_MIN = -9_223_372_036_854_775_808n;
 const PG_INT8_MAX = 9_223_372_036_854_775_807n;
+
+function addClaimedRevParam(
+  params: ParamCollector,
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  revCol: string,
+  claimedRev: unknown,
+): string {
+  if (typeof claimedRev !== "bigint") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CLAIMED_REV",
+      `claimedRev must be a bigint (got ${typeof claimedRev}); JavaScript numbers lose precision above Number.MAX_SAFE_INTEGER`,
+    );
+  }
+  const pgType = Object.hasOwn(columns, revCol)
+    ? columns[revCol]?.codec.pgType.toLowerCase()
+    : undefined;
+  if (pgType === "smallint" || pgType === "int2") {
+    if (claimedRev < PG_INT2_MIN || claimedRev > PG_INT2_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CLAIMED_REV",
+        `claimedRev (${claimedRev.toString()}) is outside PostgreSQL smallint range`,
+      );
+    }
+    return params.add(Number(claimedRev), "smallint", false);
+  }
+  if (pgType === "integer" || pgType === "int4" || pgType === "int") {
+    if (claimedRev < PG_INT4_MIN || claimedRev > PG_INT4_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CLAIMED_REV",
+        `claimedRev (${claimedRev.toString()}) is outside PostgreSQL integer range`,
+      );
+    }
+    return params.add(Number(claimedRev), "integer", false);
+  }
+  if (claimedRev < PG_INT8_MIN || claimedRev > PG_INT8_MAX) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CLAIMED_REV",
+      `claimedRev (${claimedRev.toString()}) is outside PostgreSQL bigint range`,
+    );
+  }
+  return params.add(claimedRev.toString(), "bigint", false);
+}
 
 function normalizeQueueIntegerParam(
   value: bigint | number,
@@ -465,7 +544,9 @@ function addAttemptsParam(
   label: string,
   errorCode: string,
 ): string {
-  const pgType = columns[attemptsCol]?.codec.pgType.toLowerCase();
+  const pgType = Object.hasOwn(columns, attemptsCol)
+    ? columns[attemptsCol]?.codec.pgType.toLowerCase()
+    : undefined;
   if (pgType === "bigint" || pgType === "int8") {
     if (value > PG_INT8_MAX) {
       throw new PgCanonInvariantError(
@@ -1671,7 +1752,7 @@ export async function completeCoalescingItem(
   const leaseEpochIsUuid =
     leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   let expectedLeaseEpochParam:
-    | { readonly paramValue: string; readonly pgType: "uuid" | "bigint" }
+    | { readonly paramValue: string; readonly pgType: "uuid" | "smallint" | "integer" | "bigint" }
     | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
     if (leaseEpochCol === undefined) {
@@ -1683,6 +1764,8 @@ export async function completeCoalescingItem(
     expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
       options.expectedLeaseEpoch,
       leaseEpochIsUuid,
+      tbl.columns,
+      leaseEpochCol,
     );
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
@@ -1763,7 +1846,7 @@ export async function completeCoalescingItem(
     options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   const claimedRev = options.claimedRev;
   const params = new ParamCollector();
-  const pClaimedRev = params.add(claimedRev.toString(), "bigint", false);
+  const pClaimedRev = addClaimedRevParam(params, tbl.columns, revCol, claimedRev);
   const pDone = params.add(encodedStatuses.get("doneStatus"), statusBinding.pgType, false);
   const pPending = params.add(encodedStatuses.get("pendingStatus"), statusBinding.pgType, false);
 
@@ -2119,7 +2202,7 @@ export async function completeQueueItem(
   const leaseEpochIsUuid =
     leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   let expectedLeaseEpochParam:
-    | { readonly paramValue: string; readonly pgType: "uuid" | "bigint" }
+    | { readonly paramValue: string; readonly pgType: "uuid" | "smallint" | "integer" | "bigint" }
     | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
     if (leaseEpochCol === undefined) {
@@ -2131,6 +2214,8 @@ export async function completeQueueItem(
     expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
       options.expectedLeaseEpoch,
       leaseEpochIsUuid,
+      tbl.columns,
+      leaseEpochCol,
     );
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
@@ -2199,23 +2284,54 @@ export async function completeQueueItem(
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
   const statusBinding = resolveStatusBinding(tbl, statusCol);
-  const statusCheckEntries: [string, string][] = [["processingStatus", processingStatus]];
-  if (options.doneStatus !== undefined) {
-    statusCheckEntries.push(["doneStatus", doneStatus]);
-  }
-  if (options.failedStatus !== undefined) {
-    statusCheckEntries.push(["failedStatus", failedStatus]);
-  }
-  if (options.pendingStatus !== undefined) {
-    statusCheckEntries.push(["pendingStatus", pendingStatus]);
+  // Strictly encode `processingStatus`, the active target status, and any explicitly supplied
+  // status options; try-encode omitted non-active defaults so lowercasing/custom codecs still
+  // catch collisions against effective defaults (e.g. `doneStatus: "PENDING"` vs omitted
+  // `pendingStatus = "pending"`), while skipping unused defaults outside custom enum domains.
+  const activeRoleLabel =
+    options.outcome === "delivered"
+      ? "doneStatus"
+      : options.outcome === "failed"
+        ? "failedStatus"
+        : options.outcome === "retry"
+          ? "pendingStatus"
+          : options.status === "delivered"
+            ? "doneStatus"
+            : options.status === "failed"
+              ? "failedStatus"
+              : options.status === "pending"
+                ? "pendingStatus"
+                : undefined;
+  const strictStatusEntries: [string, string][] = [["processingStatus", processingStatus]];
+  const optionalDefaultEntries: [string, string][] = [];
+  const registerRole = (label: string, raw: string, explicit: boolean): void => {
+    if (explicit || activeRoleLabel === label) {
+      strictStatusEntries.push([label, raw]);
+    } else {
+      optionalDefaultEntries.push([label, raw]);
+    }
+  };
+  registerRole("doneStatus", doneStatus, options.doneStatus !== undefined);
+  registerRole("failedStatus", failedStatus, options.failedStatus !== undefined);
+  registerRole("pendingStatus", pendingStatus, options.pendingStatus !== undefined);
+  for (const [label, raw] of optionalDefaultEntries) {
+    try {
+      statusBinding.encode(raw);
+      strictStatusEntries.push([label, raw]);
+    } catch {
+      // Unused omitted default outside this custom enum/codec domain; skip safely.
+    }
   }
   const encodedStatuses = assertDistinctEncodedQueueStatuses(
     `completeQueueItem("${tbl.name}")`,
     statusBinding,
-    statusCheckEntries,
+    strictStatusEntries,
   );
-  const encodedNextStatus = statusBinding.encode(nextStatus);
   const encodedProcessingStatus = encodedStatuses.get("processingStatus");
+  const encodedNextStatus =
+    activeRoleLabel !== undefined && encodedStatuses.has(activeRoleLabel)
+      ? encodedStatuses.get(activeRoleLabel)
+      : statusBinding.encode(nextStatus);
   if (
     canonicalQueueStatusKey(statusBinding.pgType, encodedNextStatus) ===
     canonicalQueueStatusKey(statusBinding.pgType, encodedProcessingStatus)
@@ -2261,7 +2377,7 @@ export async function completeQueueItem(
     );
   }
   whereParts.push(
-    `${qStatusCol} = ${params.add(statusBinding.encode(processingStatus), statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedProcessingStatus, statusBinding.pgType, false)}`,
   );
   if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(

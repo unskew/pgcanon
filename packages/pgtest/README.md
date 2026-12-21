@@ -14,100 +14,53 @@ pnpm add -D @pgcanon/pgtest pg
 
 ```ts
 import {
-  buildConnectionUrl,
-  cloneTemplateDatabase,
-  createPgDriver,
-  ensurePg18Cluster,
-  getBackendPid,
   inspectActiveLocks,
-  prepareTemplateDatabase,
   waitUntilBlockedBy,
+  withClonedDatabase,
+  withPg18Cluster,
+  withTemplateDatabase,
+  withTwoConnections,
 } from "@pgcanon/pgtest";
 
 // Boots a disposable local PG 18 cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
-const cluster = await ensurePg18Cluster();
-try {
-  const template = await prepareTemplateDatabase({
-    adminUrl: cluster.adminUrl,
-    templateName: "pgc_quickstart_tpl",
-    migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
-  });
-  try {
-    const clone = await cloneTemplateDatabase(template, "pgc_quickstart_run");
-    try {
-      // Preserve the supplied admin identity/credentials and override only the database name.
-      // Use max >= 3 (or a separate observer driver) so waitUntilBlockedBy has an idle connection.
-      const driver = createPgDriver({
-        connectionString: buildConnectionUrl(cluster.adminUrl, { database: clone.dbName }),
-        max: 4,
-      });
-      try {
+await withPg18Cluster(async (cluster) => {
+  await withTemplateDatabase(
+    {
+      adminUrl: cluster.adminUrl,
+      templateName: "pgc_quickstart_tpl",
+      migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
+    },
+    async (template) => {
+      await withClonedDatabase(template, "pgc_quickstart_run", async ({ driver }) => {
         await driver.query("INSERT INTO items (id) VALUES (1)");
-        const c1 = await driver.connect();
-        let c1Destroy = false;
-        let c1TxOpen = false;
-        try {
-          const c2 = await driver.connect();
-          let c2Destroy = false;
-          let racer: Promise<unknown> | undefined;
-          try {
-            const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
-            await c1.query("BEGIN ISOLATION LEVEL READ COMMITTED");
-            c1TxOpen = true;
-            await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-            racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-            await waitUntilBlockedBy({
-              observer: driver,
-              blockedPid: pid2,
-              expectedBlockerPid: pid1,
-              racingPromise: racer,
-            });
-            const locks = await inspectActiveLocks(driver, [pid1, pid2]);
-            await c1.query("COMMIT");
-            c1TxOpen = false;
-            await racer;
-            racer = undefined;
-            console.log("Verified locks:", locks.length);
-          } catch (error) {
-            c2Destroy = true;
-            if (c1TxOpen) {
-              try {
-                await c1.query("ROLLBACK");
-                c1TxOpen = false;
-              } catch {
-                c1Destroy = true;
-              }
-            }
-            if (racer !== undefined) {
-              await racer.catch(() => {});
-            }
-            throw error;
-          } finally {
-            c2.release(c2Destroy);
-          }
-        } finally {
-          c1.release(c1Destroy || c1TxOpen);
-        }
-      } finally {
-        await driver.close();
-      }
-    } finally {
-      await clone.drop();
-    }
-  } finally {
-    await template.drop();
-  }
-} finally {
-  await cluster.stop();
-}
+        await withTwoConnections(driver, async ({ c1, c2, pid1, pid2, track }) => {
+          await c1.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+          await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+          const racer = track(c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE"));
+          await waitUntilBlockedBy({
+            observer: driver,
+            blockedPid: pid2,
+            expectedBlockerPid: pid1,
+            racingPromise: racer,
+          });
+          const locks = await inspectActiveLocks(driver, [pid1, pid2]);
+          await c1.query("COMMIT");
+          await racer;
+          console.log("Verified locks:", locks.length);
+        });
+      });
+    },
+  );
+});
 ```
 
 ## Exports
 
+- **Scoped lifecycle helpers (recommended):** `withPg18Cluster`, `withTemplateDatabase`, `withClonedDatabase`, `withTwoConnections` — handle setup, rollback of open transactions, settlement of tracked racing queries, and teardown automatically.
 - **Driver (`@pgcanon/core` re-exports):** `createPgDriver`, `fromPgPool`, `PgDriver`, `PgConnection`, `PgDriverConfig`, `FromPgPoolOptions`
-- **Cluster (`cluster.ts`):** `ensurePg18Cluster`, `verifyPg18Server`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster (checking `initdb --version` upfront and verifying `server_version_num >= 180000`).
-- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `assertPgIdentifier`, `SqlMigrationStep`, `PrepareTemplateOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` if an unowned DB exists unless `replaceExisting: true`, serializing create/terminate/drop critical sections per database name via PostgreSQL advisory locks on one shared `coordinationDatabase` — defaulting to `"postgres"` and failing closed with `PGCANON_COORDINATION_DB_UNAVAILABLE` rather than silently falling back to `template1` or divergent caller databases — cleaning up on failure, binding handle teardown strictly to the created database OID, and working with non-superuser `CREATEDB` admin URLs) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic fallback to `'copy'` on unsupported builds/filesystems). External non-`pgtest` tools sharing a cluster should use distinct database names so they do not race with `pgtest` lifecycle locks.
-- **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps, with a bounded observer deadline and immediate failure if a racing query settles early.
+- **Cluster (`cluster.ts`):** `ensurePg18Cluster`, `verifyPg18Server`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster.
+- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `assertPgIdentifier`, `isRecoverableCloneMethodError`, `SqlMigrationStep`, `PrepareTemplateOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` unless `replaceExisting: true`, serializing lifecycle sections via advisory locks on `coordinationDatabase`, and binding teardown to the created database OID) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic `'copy'` fallback and full `datacl` / `pg_db_role_setting` parity).
+- **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps.
 - **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port.
 
 ## Environment Variables

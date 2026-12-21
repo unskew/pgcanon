@@ -42,8 +42,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  resolveOverlayTableKey,
 } from "@pgcanon/core";
+import { resolveOverlayTableKey } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

@@ -10,12 +10,8 @@
  * inside string literals, dollar-quoted bodies, or comments.
  */
 
-import {
-  lexSqlSegments,
-  PgCanonInvariantError,
-  type SqlSegment,
-  type SqlSegmentKind,
-} from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { lexSqlSegments, type SqlSegment, type SqlSegmentKind } from "@pgcanon/core/internal";
 
 export { lexSqlSegments, type SqlSegment, type SqlSegmentKind };
 

@@ -46,23 +46,25 @@ import { join, resolve } from "node:path";
 import {
   asPgClient,
   asSystem,
-  assertOperationLabel,
   asTenant,
   codecs,
   createPgDriver,
   defineCodec,
   isPgCanonInvariantError,
   nullableField,
-  opComment,
   outputShape,
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  requiresNonTransactionalExecution,
   shape,
-  splitTopLevelSqlStatements,
 } from "@pgcanon/core";
+import {
+  assertOperationLabel,
+  opComment,
+  requiresNonTransactionalExecution,
+  splitTopLevelSqlStatements,
+} from "@pgcanon/core/internal";
 import { apply, col, defineGraph, defineTable, transition } from "@pgcanon/kernel";
 import {
   buildConnectionUrl,

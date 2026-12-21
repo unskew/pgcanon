@@ -41,9 +41,9 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  planMigrationStatements,
   shape,
 } from "@pgcanon/core";
+import { planMigrationStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

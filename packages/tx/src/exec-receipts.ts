@@ -12,8 +12,8 @@ import {
   PgCanonInvariantError,
   type PgConnection,
   quoteDoubleIdent,
-  resolveReceiptStoreSpec,
 } from "@pgcanon/core";
+import { resolveReceiptStoreSpec } from "@pgcanon/core/internal";
 
 /** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
 export function mintUuidV7(nowMs = Date.now()): string {

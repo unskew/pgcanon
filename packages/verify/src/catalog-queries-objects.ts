@@ -6,7 +6,8 @@
  * excluding extension-owned objects and temp relations.
  */
 
-import { lexSqlSegments, type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
+import { type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
+import { lexSqlSegments } from "@pgcanon/core/internal";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -792,6 +793,7 @@ export async function introspectSchemaObjects(
     readonly condeferred: string;
     readonly confdeltype: string;
     readonly confupdtype: string;
+    readonly del_set_cols: string | null;
     readonly cols: string | null;
     readonly ref_schema: string | null;
     readonly ref_table: string | null;
@@ -812,6 +814,11 @@ export async function introspectSchemaObjects(
             con.condeferred::text AS condeferred,
             con.confdeltype::text AS confdeltype,
             con.confupdtype::text AS confupdtype,
+            (
+              SELECT pg_catalog.array_agg(a.attname ORDER BY ord)::text
+                FROM unnest(con.confdelsetcols) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+            ) AS del_set_cols,
             (
               SELECT pg_catalog.array_agg(a.attname ORDER BY ord)::text
                 FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
@@ -1387,6 +1394,7 @@ export async function introspectSchemaObjects(
       initDeferred: parsePgBool(c.condeferred),
       deleteAction: c.confdeltype,
       updateAction: c.confupdtype,
+      deleteSetColumns: parsePgTextArray(c.del_set_cols),
       columns: parsePgTextArray(c.cols),
       refSchema: c.ref_schema,
       refTable: c.ref_table,

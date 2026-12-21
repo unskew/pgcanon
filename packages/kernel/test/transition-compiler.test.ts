@@ -9,12 +9,11 @@
 
 import {
   classifyInsufficientPrivilege,
-  compareCodePoints,
   isConnectionLossError,
-  isSecurityBreachError,
   validateStandardSchema,
 } from "@pgcanon/core";
-import { computeCommandFingerprint } from "@pgcanon/tx";
+import { compareCodePoints, isSecurityBreachError } from "@pgcanon/core/internal";
+import { computeCommandFingerprint } from "@pgcanon/tx/internal";
 import { describe, expect, it } from "vitest";
 import { assertCounterAnchorsLocked, resolveReceiptStore } from "../src/exec-transition-core.js";
 import {

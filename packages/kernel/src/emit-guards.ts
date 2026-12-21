@@ -6,13 +6,8 @@
  */
 
 import { PgCanonInvariantError } from "@pgcanon/core";
-import {
-  type CatalogPolicyInfo,
-  type CatalogSnapshot,
-  type CatalogTriggerInfo,
-  qualifiedName,
-  quoteIdent,
-} from "@pgcanon/verify";
+import type { CatalogPolicyInfo, CatalogSnapshot, CatalogTriggerInfo } from "@pgcanon/verify";
+import { qualifiedName, quoteIdent } from "@pgcanon/verify/internal";
 import { validateGraph } from "./graph.js";
 import type {
   AnyTableDef,

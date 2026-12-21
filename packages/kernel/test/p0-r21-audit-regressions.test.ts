@@ -50,9 +50,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  planMigrationStatements,
-  requiresNonTransactionalExecution,
 } from "@pgcanon/core";
+import { planMigrationStatements, requiresNonTransactionalExecution } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,

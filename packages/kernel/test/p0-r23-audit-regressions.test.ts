@@ -50,8 +50,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  planMigrationStatements,
 } from "@pgcanon/core";
+import { planMigrationStatements } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   createBarrier,

@@ -13,12 +13,12 @@ import {
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import type { KernelReceiptDescriptor } from "@pgcanon/tx";
+import type { KernelReceiptDescriptor } from "@pgcanon/tx/internal";
 import type { Graph } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { AnyTransition, IdempotencyDescriptor } from "./types/transition-types.js";
 
-export { FATAL_TIMEOUT_CODES } from "@pgcanon/tx";
+export { FATAL_TIMEOUT_CODES } from "@pgcanon/tx/internal";
 export { type BodyOutcome, executeTransitionBody } from "./exec-effects.js";
 export {
   assertCounterAnchorsLocked,

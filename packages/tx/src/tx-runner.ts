@@ -6,16 +6,16 @@
  * `withScope`, `acquireLocks`, and queue operations.
  */
 
-import {
-  type AnyScope,
-  type OutputShapeSpec,
-  type PgDriver,
-  type ReceiptStoreSpec,
-  type RoundTripMetrics,
-  resolveReceiptStoreSpec,
-  type SemanticOverlay,
-  type TransitionIsolation,
+import type {
+  AnyScope,
+  OutputShapeSpec,
+  PgDriver,
+  ReceiptStoreSpec,
+  RoundTripMetrics,
+  SemanticOverlay,
+  TransitionIsolation,
 } from "@pgcanon/core";
+import { resolveReceiptStoreSpec } from "@pgcanon/core/internal";
 import {
   type ClaimDescriptorQueueOptions,
   type ClaimedQueueRowOf,

@@ -7,14 +7,12 @@
 import {
   createPgDriver,
   executeSqlMigrationStep,
-  formatPgGucSetValue,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
-  quotePgGucName,
-  safeReleaseConnection,
 } from "@pgcanon/core";
+import { formatPgGucSetValue, quotePgGucName, safeReleaseConnection } from "@pgcanon/core/internal";
 import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -802,4 +800,88 @@ export async function cloneTemplateDatabase(
     },
     drop: createIdempotentDropper(adminUrl, safeClone, cloneOid, coordinationDatabase),
   });
+}
+
+export interface WithClonedDatabaseOptions {
+  /** Optional PostgreSQL role to connect as (defaults to the template's admin identity). */
+  readonly role?: string | undefined;
+  /** Optional password paired with `role`. */
+  readonly password?: string | undefined;
+  /** Maximum pool size for the managed `PgDriver` (default `4` so 2 connections + observer fit cleanly). */
+  readonly max?: number | undefined;
+}
+
+export interface ClonedDatabaseContext {
+  readonly clone: ClonedDatabaseHandle;
+  readonly driver: ReturnType<typeof createPgDriver>;
+  readonly connectionString: string;
+}
+
+/**
+ * Prepares a migrated PostgreSQL 18 template database, invokes `fn`, and
+ * guarantees `template.drop()` runs in `finally` without masking failures from `fn`.
+ */
+export async function withTemplateDatabase<T>(
+  options: PrepareTemplateOptions,
+  fn: (template: TemplateDatabaseHandle) => Promise<T>,
+): Promise<T> {
+  const template = await prepareTemplateDatabase(options);
+  let hasPrimaryError = false;
+  try {
+    return await fn(template);
+  } catch (err) {
+    hasPrimaryError = true;
+    throw err;
+  } finally {
+    if (hasPrimaryError) {
+      await template.drop().catch(() => {});
+    } else {
+      await template.drop();
+    }
+  }
+}
+
+/**
+ * Clones a template database via `STRATEGY FILE_COPY`, opens a managed `PgDriver`
+ * (default `max: 4` so 2 racing connections plus an observer fit cleanly), invokes `fn`,
+ * and guarantees both `driver.close()` and `clone.drop()` run cleanly in `finally`.
+ */
+export async function withClonedDatabase<T>(
+  template: TemplateDatabaseHandle,
+  dbName: string,
+  fn: (ctx: ClonedDatabaseContext) => Promise<T>,
+  options?: WithClonedDatabaseOptions,
+): Promise<T> {
+  const role = options?.role;
+  const password = options?.password;
+  const max = options?.max ?? 4;
+  const clone = await cloneTemplateDatabase(template, dbName);
+  const connectionString =
+    role !== undefined
+      ? clone.urlFor(role, password)
+      : buildConnectionUrl(template.adminUrl, { database: clone.dbName });
+  let driver: ReturnType<typeof createPgDriver> | undefined;
+  let result!: T;
+  const teardownErrors: unknown[] = [];
+  try {
+    driver = createPgDriver({ connectionString, max });
+    result = await fn({ clone, driver, connectionString });
+  } finally {
+    if (driver !== undefined) {
+      try {
+        await driver.close();
+      } catch (err) {
+        teardownErrors.push(err);
+      }
+    }
+    try {
+      await clone.drop();
+    } catch (err) {
+      teardownErrors.push(err);
+    }
+  }
+  if (teardownErrors.length > 0) {
+    throw teardownErrors[0];
+  }
+  return result;
 }

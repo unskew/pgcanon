@@ -14,8 +14,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type RoleName,
-  safeReleaseConnection,
 } from "@pgcanon/core";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
 import {
   type CatalogSnapshot,
