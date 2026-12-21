@@ -28,20 +28,33 @@ export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
 export { assertValidCodec, codecs, defineCodec, isPgCodec } from "./codecs.js";
 export type { PgConnectionStringOverrides } from "./conn-url.js";
 export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
-export type { QueueColumnRoles, ResolvedReceiptStore } from "./contracts.js";
+export type {
+  QueueColumnRoles,
+  ReceiptColumnContract,
+  ReceiptColumnInfoLike,
+  ReceiptColumnIssue,
+  ResolvedReceiptStore,
+} from "./contracts.js";
 export {
   BOOTSTRAP_SECRET_TABLES,
   CANONICAL_APP_SCHEMA,
   DEFAULT_RECEIPT_TABLE,
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
+  formatPgGucSetValue,
   getPgIntegerBitWidth,
   normalizeQueueMode,
+  PG_GUC_LIST_QUOTE_PARAMS,
   QUEUE_INTEGER_PG_TYPES,
+  quotePgGucName,
+  RECEIPT_TABLE_INSERTED_COLUMNS,
+  RECEIPT_TABLE_REQUIRED_COLUMNS,
   resolveOverlayTableKey,
+  resolveOverlayTenantColumn,
   resolveReceiptStoreSpec,
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
+  validateReceiptTableColumns,
 } from "./contracts.js";
 export type {
   AsPgClientOptions,

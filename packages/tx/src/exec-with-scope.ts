@@ -209,13 +209,21 @@ export type WithScopeResult<
       readonly metrics: RoundTripMetrics;
     };
 
-function assertCommitTag(res: PgQueryResult<unknown>, operation: string): void {
-  if (res.command !== "COMMIT") {
-    throw new PgCanonInvariantError(
-      "PGCANON_UNEXPECTED_COMMIT_TAG",
-      `COMMIT for "${operation}" answered command tag ${JSON.stringify(res.command ?? null)} (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
-    );
-  }
+function unexpectedRollbackCommitTagError(operation: string): PgCanonInvariantError {
+  return new PgCanonInvariantError(
+    "PGCANON_UNEXPECTED_COMMIT_TAG",
+    `COMMIT for "${operation}" answered command tag "ROLLBACK" (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
+  );
+}
+
+function inconclusiveCommitTagError(
+  command: string | undefined,
+  operation: string,
+): PgCanonInvariantError {
+  return new PgCanonInvariantError(
+    "PGCANON_UNEXPECTED_COMMIT_TAG",
+    `COMMIT for "${operation}" returned missing or inconclusive command tag ${JSON.stringify(command ?? null)} (expected "COMMIT"); transaction outcome is unknown (transactional PgDriver adapters must populate PgQueryResult.command)`,
+  );
 }
 
 function intersectRequiredRoles(
@@ -552,6 +560,9 @@ function wrapTrackedConnection(conn: PgConnection, dbOriginErrors: WeakSet<objec
           },
         }
       : {}),
+    ...(conn.supportsProtocolPipelining !== undefined
+      ? { supportsProtocolPipelining: conn.supportsProtocolPipelining }
+      : {}),
     ...(pipelineFn !== undefined
       ? {
           async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
@@ -582,7 +593,7 @@ function wrapTrackedConnection(conn: PgConnection, dbOriginErrors: WeakSet<objec
 function createGuardedConnection(
   conn: PgConnection,
   operation: string,
-  onBodyQuery: () => void,
+  onBodyQuery: (count?: number) => void,
   onTrace: ((event: ReadTraceEvent) => void) | undefined,
 ): {
   readonly guarded: PgConnection;
@@ -692,10 +703,16 @@ function createGuardedConnection(
           },
         }
       : {}),
+    ...(conn.supportsProtocolPipelining !== undefined
+      ? { supportsProtocolPipelining: conn.supportsProtocolPipelining }
+      : {}),
     ...(pipelineFn !== undefined
       ? {
           pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
             return track("tx.pipeline", async () => {
+              if (queries.length === 0) {
+                return [];
+              }
               for (const stmt of queries) {
                 assertNoTxOrRoleControl(stmt.sql, operation);
               }
@@ -710,7 +727,10 @@ function createGuardedConnection(
                   });
                 }
               }
-              onBodyQuery();
+              // Drivers implementing true single-RTT wire pipelining set
+              // `supportsProtocolPipelining: true`; sequential adapters (like
+              // node-postgres) execute one round trip per statement.
+              onBodyQuery(conn.supportsProtocolPipelining === true ? 1 : queries.length);
               try {
                 return await pipelineFn.call(
                   conn,
@@ -884,8 +904,8 @@ export async function withScope<
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
   };
-  const onBody = (): void => {
-    bodyRoundTrips += 1;
+  const onBody = (count = 1): void => {
+    bodyRoundTrips += count;
   };
   const traceEnvelope = (label: string, sql: string, redactedParams: readonly unknown[]): void => {
     onTrace?.({
@@ -1232,8 +1252,21 @@ export async function withScope<
       onEnvelope();
       lease.markCommitDispatched();
       const commitRes = await trackedConn.query("COMMIT");
-      lease.markEnded();
-      assertCommitTag(commitRes, operation);
+      const commitOutcome = lease.reconcileCommitResult(commitRes.command);
+      if (commitOutcome === "rolled_back") {
+        throw unexpectedRollbackCommitTagError(operation);
+      }
+      if (commitOutcome === "unknown") {
+        commitUncertain = true;
+        return {
+          status: "rejected",
+          reason: {
+            kind: "CommitUnknown",
+            cause: inconclusiveCommitTagError(commitRes.command, operation),
+          },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
+      }
       commitUncertain = false;
 
       return {

@@ -380,13 +380,16 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
   }
   if (t0 === "DROP" && t1 === "INDEX" && t2 === "CONCURRENTLY") return true;
   if (t0 === "ALTER" && t1 === "TABLE") {
-    const detachIdx = tokens.indexOf("DETACH", 2);
-    if (
-      detachIdx !== -1 &&
-      tokens[detachIdx + 1] === "PARTITION" &&
-      tokens.indexOf("CONCURRENTLY", detachIdx + 2) !== -1
-    ) {
-      return true;
+    // Scan every `DETACH` occurrence so tables literally named `detach`
+    // (e.g. `ALTER TABLE detach DETACH PARTITION p1 CONCURRENTLY`) are classified accurately.
+    for (let i = 2; i < tokens.length; i += 1) {
+      if (
+        tokens[i] === "DETACH" &&
+        tokens[i + 1] === "PARTITION" &&
+        tokens.indexOf("CONCURRENTLY", i + 2) !== -1
+      ) {
+        return true;
+      }
     }
   }
   if (t0 === "REINDEX") {

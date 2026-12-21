@@ -732,6 +732,7 @@ export function assertDenseArray(
 }
 
 const MULTIDIM_JSON_SENTINEL_KEY = "__pgcanon_multidim_array__";
+const NON_DEFAULT_BOUNDS_JSON_SENTINEL_KEY = "__pgcanon_non_default_array_bounds__";
 const NULL_ELEMENT_JSON_SENTINEL_KEY = "__pgcanon_null_array_element__";
 
 function createArrayCodec<TItem, TItemWire>(
@@ -756,13 +757,14 @@ function createArrayCodec<TItem, TItemWire>(
   const useDirectToJson = !itemIsJson && isBuiltinToJsonSafeCodec(itemCodec);
 
   const arrayJsonSql = (c: string): string => {
+    const dimAndBoundGuard = `WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN '{"${MULTIDIM_JSON_SENTINEL_KEY}":true}'::json WHEN pg_catalog.array_lower(${c}, 1) IS NOT NULL AND pg_catalog.array_lower(${c}, 1) <> 1 THEN '{"${NON_DEFAULT_BOUNDS_JSON_SENTINEL_KEY}":true}'::json`;
     if (useDirectToJson) {
-      return `pg_catalog.to_json(${c})`;
+      return `(CASE ${dimAndBoundGuard} ELSE pg_catalog.to_json(${c}) END)`;
     }
     const nullElemBranch = itemIsJson
       ? ` WHEN EXISTS (SELECT 1 FROM pg_catalog.unnest(${c}) AS __pgc_null_chk WHERE __pgc_null_chk IS NULL) THEN '{"${NULL_ELEMENT_JSON_SENTINEL_KEY}":true}'::json`
       : "";
-    return `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN '{"${MULTIDIM_JSON_SENTINEL_KEY}":true}'::json${nullElemBranch} ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
+    return `(CASE ${dimAndBoundGuard}${nullElemBranch} ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
   };
 
   const decodeElements = (arr: unknown, label: string, code: string): readonly TItem[] => {
@@ -772,6 +774,12 @@ function createArrayCodec<TItem, TItemWire>(
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected for ${label}`,
+        );
+      }
+      if (sentinel[NON_DEFAULT_BOUNDS_JSON_SENTINEL_KEY] === true) {
+        throw new PgCanonInvariantError(
+          "PGCANON_NON_DEFAULT_ARRAY_BOUNDS",
+          `Non-1-based PostgreSQL array lower bound rejected for ${label}; normalize to 1-based arrays before decoding`,
         );
       }
       if (sentinel[NULL_ELEMENT_JSON_SENTINEL_KEY] === true) {

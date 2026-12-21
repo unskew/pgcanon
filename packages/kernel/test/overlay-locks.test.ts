@@ -485,15 +485,30 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
       "PGCANON_TENANT_MISMATCH",
     );
 
-    // Sink table also enforces tenant_id under tenant scope.
-    const sinkOverlay = defineOverlay({
-      tables: { outbox: { scope: { kind: "sink" } } },
+    // Sink table enforces tenant_id ONLY when scope.tenantKey is explicitly declared.
+    const tenantSinkOverlay = defineOverlay({
+      tables: { outbox: { scope: { kind: "sink", tenantKey: "tenant_id" } } },
     });
     const sinkCompiled = compileOverlayLock(
       { kind: "rows", table: "outbox", keys: [{ id: WALLET_A }], keyCodecs: { id: codecs.uuid } },
-      { overlay: sinkOverlay, scope: asTenant(TENANT_A, USER_A), runtime: runtimeForA },
+      { overlay: tenantSinkOverlay, scope: asTenant(TENANT_A, USER_A), runtime: runtimeForA },
     );
     expect(sinkCompiled.params).toEqual([WALLET_A, TENANT_A]);
+
+    // Global sink without tenantKey never fabricates an undeclared tenant_id predicate.
+    const globalSinkOverlay = defineOverlay({
+      tables: { outbox: { scope: { kind: "sink" } } },
+    });
+    const globalSinkCompiled = compileOverlayLock(
+      { kind: "rows", table: "outbox", keys: [{ id: WALLET_A }], keyCodecs: { id: codecs.uuid } },
+      {
+        overlay: globalSinkOverlay,
+        scope: asSystem("worker").forTenant(TENANT_A, "sink-lock"),
+        runtime: runtimeForA,
+      },
+    );
+    expect(globalSinkCompiled.sql).not.toContain("tenant_id");
+    expect(globalSinkCompiled.params).toEqual([WALLET_A]);
 
     // Worker scope has no tenantId, so tenant_id is not auto-injected.
     const workerCompiled = compileOverlayLock(

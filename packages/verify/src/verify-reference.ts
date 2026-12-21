@@ -522,12 +522,15 @@ async function withEphemeralReferenceDb<T>(
 }
 
 const KERNEL_RECEIPT_REQUIRED_COLS = [
+  "id",
   "tenant_id",
   "scope_kind",
   "principal_key",
   "transition_name",
   "idempotency_key",
   "command_fingerprint",
+  "fingerprint_version",
+  "outcome_schema_version",
   "outcome_json",
 ] as const;
 

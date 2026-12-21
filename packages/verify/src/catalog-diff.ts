@@ -7,6 +7,8 @@
  */
 
 import {
+  formatPgGucSetValue,
+  quotePgGucName,
   sha256Hex,
   type VerifyDiagnostic,
   type VerifyMode,
@@ -1138,7 +1140,17 @@ function formatIdentitySequenceSummary(
   seq: CatalogIdentitySequenceInfo | null | undefined,
 ): string {
   if (seq === null || seq === undefined) return "null";
-  return `${seq.dataType} start=${seq.start} inc=${seq.increment} min=${seq.minValue} max=${seq.maxValue} cache=${seq.cache} cycle=${seq.cycle} persistence=${seq.persistence}`;
+  const runtimeParts: string[] = [];
+  if (seq.readable === false) {
+    runtimeParts.push("readable=false");
+  } else if (seq.lastValue !== undefined && seq.lastValue !== null) {
+    runtimeParts.push(`last=${seq.lastValue}`);
+    if (seq.isCalled !== undefined) {
+      runtimeParts.push(`called=${seq.isCalled}`);
+    }
+  }
+  const suffix = runtimeParts.length > 0 ? ` ${runtimeParts.join(" ")}` : "";
+  return `${seq.dataType} start=${seq.start} inc=${seq.increment} min=${seq.minValue} max=${seq.maxValue} cache=${seq.cache} cycle=${seq.cycle} persistence=${seq.persistence}${suffix}`;
 }
 
 const PROVABLY_NULL_DEFAULT_RE = new RegExp(`^NULL(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i");
@@ -1187,25 +1199,33 @@ function isColumnStorageAtLeastAsPermissive(
   return false;
 }
 
+const MIN_SAFE_IDENTITY_REMAINING = 1_000_000n;
+const MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS = 1_000n;
+
 function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
   if (col.identity !== "a" && col.identity !== "d") return false;
   const seq = col.identitySequence;
   if (seq === undefined || seq === null) return false;
   if (seq.persistence !== "p") return false;
   if (seq.readable === false) return false;
+  // `smallint` identity sequences have at most 65,535 values total and are never
+  // considered high-capacity for uncoordinated expand-phase writes (even with CYCLE).
+  if (normalizePgTypeForDefaultCheck(seq.dataType) === "smallint") {
+    return false;
+  }
   try {
     const start = BigInt(seq.start);
     const inc = BigInt(seq.increment);
     const min = BigInt(seq.minValue);
     const max = BigInt(seq.maxValue);
-    if (inc === 0n || start < min || start > max || min > max) return false;
+    const cache = BigInt(seq.cache);
+    if (inc === 0n || cache < 1n || start < min || start > max || min > max) return false;
+    const absInc = inc > 0n ? inc : -inc;
     if (seq.cycle) {
-      return (max - min) / (inc > 0n ? inc : -inc) + 1n >= 1n;
-    }
-    // `smallint` identity sequences have at most 65,535 values total and are never
-    // considered high-capacity for uncoordinated expand-phase writes.
-    if (normalizePgTypeForDefaultCheck(seq.dataType) === "smallint") {
-      return false;
+      const span = (max - min) / absInc + 1n;
+      return (
+        span >= MIN_SAFE_IDENTITY_REMAINING && span / cache >= MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS
+      );
     }
     let remaining: bigint;
     if (seq.lastValue !== undefined && seq.lastValue !== null) {
@@ -1232,7 +1252,10 @@ function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
     } else {
       remaining = inc > 0n ? (max - start) / inc + 1n : (start - min) / -inc + 1n;
     }
-    return remaining >= 1_000_000n;
+    return (
+      remaining >= MIN_SAFE_IDENTITY_REMAINING &&
+      remaining / cache >= MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS
+    );
   } catch {
     return false;
   }
@@ -2799,21 +2822,49 @@ function compareExtraPartitionsOfMatchedRoots(
     return undefined;
   };
 
-  const refLeafReplicaIdentitiesByAncestor = new Map<string, Set<"d" | "n" | "f" | "i">>();
+  type EffectiveReplicaIdentity = "full" | "index" | "pk" | "nothing";
+  const resolveEffectiveReplicaIdentity = (
+    ri: "d" | "n" | "f" | "i",
+    hasPk: boolean,
+    hasValidReplicaIdx: boolean,
+  ): EffectiveReplicaIdentity => {
+    if (ri === "f") return "full";
+    if (ri === "i") return hasValidReplicaIdx ? "index" : "nothing";
+    if (ri === "d") return hasPk ? "pk" : "nothing";
+    return "nothing";
+  };
+
+  const refHasPkByRel = new Set<string>();
+  for (const c of reference.constraints) {
+    if (c.type === "p") refHasPkByRel.add(tupleKey(c.schema, c.table));
+  }
+  const refHasValidReplicaIdxByRel = new Set<string>();
+  for (const idx of reference.indexes) {
+    if (idx.isReplicaIdentity === true && idx.valid && idx.ready) {
+      refHasValidReplicaIdxByRel.add(tupleKey(idx.schema, idx.table));
+    }
+  }
+
+  const refLeafEffectiveReplicaByAncestor = new Map<string, Set<EffectiveReplicaIdentity>>();
   for (const [rpKey, rp] of refPartitions) {
     if (rp.isForeign === true || rp.isPartitioned === true || rp.replicaIdentity === undefined) {
       continue;
     }
+    const eff = resolveEffectiveReplicaIdentity(
+      rp.replicaIdentity,
+      refHasPkByRel.has(rpKey),
+      refHasValidReplicaIdxByRel.has(rpKey),
+    );
     let curParentKey = tupleKey(rp.parentSchema, rp.parentName);
     const seenAnc = new Set<string>([rpKey]);
     while (!seenAnc.has(curParentKey)) {
       seenAnc.add(curParentKey);
-      let set = refLeafReplicaIdentitiesByAncestor.get(curParentKey);
+      let set = refLeafEffectiveReplicaByAncestor.get(curParentKey);
       if (set === undefined) {
         set = new Set();
-        refLeafReplicaIdentitiesByAncestor.set(curParentKey, set);
+        refLeafEffectiveReplicaByAncestor.set(curParentKey, set);
       }
-      set.add(rp.replicaIdentity);
+      set.add(eff);
       const parentRefPart = refPartitions.get(curParentKey);
       if (parentRefPart === undefined) break;
       curParentKey = tupleKey(parentRefPart.parentSchema, parentRefPart.parentName);
@@ -2827,9 +2878,10 @@ function compareExtraPartitionsOfMatchedRoots(
     const qt = qTable(part.schema, part.name);
 
     // 0a. Live-only partitions descending from a matched durable (LOGGED) relation must
-    //     preserve permanent persistence, and extra leaf partitions must preserve a
-    //     valid REPLICA IDENTITY matching their reference sibling leaves (PostgreSQL
-    //     never propagates partitioned-root `relreplident` down to leaf partitions).
+    //     preserve permanent persistence, and extra leaf partitions must preserve an
+    //     effective REPLICA IDENTITY compatible with their reference sibling leaves
+    //     (DEFAULT without a PK or USING INDEX without a valid index is effectively
+    //     NOTHING and breaks UPDATE/DELETE under publications).
     if (part.isForeign !== true) {
       const matchedAncKey = findMatchedAncestorKey(part);
       const refAnc =
@@ -2858,50 +2910,54 @@ function compareExtraPartitionsOfMatchedRoots(
           (idx) => idx.isReplicaIdentity === true && idx.valid && idx.ready,
         );
         const hasPk = (consByRel.get(pKey) ?? []).some((c) => c.type === "p");
-        const siblingModes =
+        const liveEffective = resolveEffectiveReplicaIdentity(
+          part.replicaIdentity,
+          hasPk,
+          hasValidReplicaIdx,
+        );
+        const siblingEffective =
           matchedAncKey !== undefined
-            ? refLeafReplicaIdentitiesByAncestor.get(matchedAncKey)
+            ? refLeafEffectiveReplicaByAncestor.get(matchedAncKey)
             : undefined;
-        if (part.replicaIdentity === "i" && !hasValidReplicaIdx) {
-          out.push({
-            severity: "error",
-            category: "integrity",
-            code: "PARTITION_REPLICA_IDENTITY_DRIFT",
-            object: `partition:${pDisplay}`,
-            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY USING INDEX but has no valid replica-identity index`,
-            remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY FULL;`,
-          });
-        } else if (siblingModes !== undefined && siblingModes.size > 0) {
-          if (!siblingModes.has(part.replicaIdentity)) {
-            const targetMode: "d" | "n" | "f" | "i" = siblingModes.has("f")
-              ? "f"
-              : ([...siblingModes][0] ?? "d");
-            const expectedDesc = [...siblingModes].map(formatReplicaIdentityLabel).join(" | ");
+        if (liveEffective === "nothing") {
+          const siblingsAllowNothing =
+            siblingEffective !== undefined && siblingEffective.size > 0
+              ? siblingEffective.has("nothing")
+              : refAnc?.replicaIdentity === "n";
+          if (!siblingsAllowNothing) {
+            const detail =
+              part.replicaIdentity === "d"
+                ? "REPLICA IDENTITY DEFAULT without a PRIMARY KEY (effectively NOTHING)"
+                : part.replicaIdentity === "i"
+                  ? "REPLICA IDENTITY USING INDEX without a valid replica-identity index (effectively NOTHING)"
+                  : "REPLICA IDENTITY NOTHING";
             out.push({
               severity: "error",
               category: "integrity",
               code: "PARTITION_REPLICA_IDENTITY_DRIFT",
               object: `partition:${pDisplay}`,
-              message: `Extra leaf partition ${pDisplay} REPLICA IDENTITY (${formatReplicaIdentityLabel(part.replicaIdentity)}) differs from reference sibling leaf partitions (${expectedDesc})`,
-              remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${formatReplicaIdentitySql(targetMode)};`,
+              message: `Extra leaf partition ${pDisplay} uses ${detail}, which breaks UPDATE/DELETE under logical replication publications`,
+              remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${hasPk ? "DEFAULT" : "FULL"};`,
             });
           }
-        } else if (part.replicaIdentity === "n" && refAnc?.replicaIdentity !== "n") {
+        } else if (siblingEffective !== undefined && siblingEffective.size > 0) {
+          if (siblingEffective.has("full") && liveEffective !== "full") {
+            out.push({
+              severity: "error",
+              category: "integrity",
+              code: "PARTITION_REPLICA_IDENTITY_DRIFT",
+              object: `partition:${pDisplay}`,
+              message: `Extra leaf partition ${pDisplay} effective REPLICA IDENTITY (${liveEffective}) does not match reference sibling leaf partitions requiring FULL`,
+              remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY FULL;`,
+            });
+          }
+        } else if (refAnc?.replicaIdentity === "f" && liveEffective !== "full") {
           out.push({
             severity: "error",
             category: "integrity",
             code: "PARTITION_REPLICA_IDENTITY_DRIFT",
             object: `partition:${pDisplay}`,
-            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY NOTHING while reference ancestor has no leaf partitions permitting NOTHING`,
-            remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY ${hasPk ? "DEFAULT" : "FULL"};`,
-          });
-        } else if (part.replicaIdentity === "d" && !hasPk && refAnc?.replicaIdentity === "f") {
-          out.push({
-            severity: "error",
-            category: "integrity",
-            code: "PARTITION_REPLICA_IDENTITY_DRIFT",
-            object: `partition:${pDisplay}`,
-            message: `Extra leaf partition ${pDisplay} uses REPLICA IDENTITY DEFAULT without a PRIMARY KEY while reference ancestor specifies FULL`,
+            message: `Extra leaf partition ${pDisplay} effective REPLICA IDENTITY (${liveEffective}) does not match reference ancestor specifying FULL`,
             remediationSql: `ALTER TABLE ${qt} REPLICA IDENTITY FULL;`,
           });
         }
@@ -4345,7 +4401,7 @@ function compareRolesAndAcls(
         const rGlobal = normalizeRoleSettings(r.globalSettings);
         for (const k of [...new Set([...Object.keys(lGlobal), ...Object.keys(rGlobal)])].sort()) {
           if (lGlobal[k] !== rGlobal[k]) {
-            const qk = quoteIdent(k);
+            const qk = quotePgGucName(k);
             const refVal = rGlobal[k];
             out.push({
               severity: "error",
@@ -4355,7 +4411,7 @@ function compareRolesAndAcls(
               message: `Role "${name}" global setting "${k}" drifted (live=${JSON.stringify(lGlobal[k] ?? null)}, reference=${JSON.stringify(refVal ?? null)})`,
               remediationSql:
                 refVal !== undefined
-                  ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  ? `ALTER ROLE ${qr} SET ${qk} = ${formatPgGucSetValue(k, refVal)};`
                   : `ALTER ROLE ${qr} RESET ${qk};`,
             });
           }
@@ -4364,7 +4420,7 @@ function compareRolesAndAcls(
         const rDb = normalizeRoleSettings(r.databaseSettings);
         for (const k of [...new Set([...Object.keys(lDb), ...Object.keys(rDb)])].sort()) {
           if (lDb[k] !== rDb[k]) {
-            const qk = quoteIdent(k);
+            const qk = quotePgGucName(k);
             const refVal = rDb[k];
             const scopeNote =
               live.currentDatabase !== undefined
@@ -4373,10 +4429,10 @@ function compareRolesAndAcls(
             const remediationSql =
               live.currentDatabase !== undefined
                 ? refVal !== undefined
-                  ? `ALTER ROLE ${qr} IN DATABASE ${quoteIdent(live.currentDatabase)} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  ? `ALTER ROLE ${qr} IN DATABASE ${quoteIdent(live.currentDatabase)} SET ${qk} = ${formatPgGucSetValue(k, refVal)};`
                   : `ALTER ROLE ${qr} IN DATABASE ${quoteIdent(live.currentDatabase)} RESET ${qk};`
                 : refVal !== undefined
-                  ? `-- Update per-database setting ${qk} for role ${qr}: ALTER ROLE ${qr} IN DATABASE <db> SET ${qk} = ${sqlStringLiteral(refVal)};`
+                  ? `-- Update per-database setting ${qk} for role ${qr}: ALTER ROLE ${qr} IN DATABASE <db> SET ${qk} = ${formatPgGucSetValue(k, refVal)};`
                   : `-- Reset per-database setting ${qk} for role ${qr}: ALTER ROLE ${qr} IN DATABASE <db> RESET ${qk};`;
             out.push({
               severity: "error",
@@ -4401,7 +4457,7 @@ function compareRolesAndAcls(
         const keys = new Set([...Object.keys(ls), ...Object.keys(rs)]);
         for (const k of [...keys].sort()) {
           if (ls[k] !== rs[k]) {
-            const qk = quoteIdent(k);
+            const qk = quotePgGucName(k);
             const refVal = rs[k];
             let remediationSql: string;
             let scopeNote = "";
@@ -4416,13 +4472,13 @@ function compareRolesAndAcls(
                 if (live.currentDatabase !== undefined) {
                   const qDb = quoteIdent(live.currentDatabase);
                   if (hasRefDbOverride && refVal !== undefined) {
-                    remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} SET ${qk} = ${sqlStringLiteral(refVal)};`;
+                    remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} SET ${qk} = ${formatPgGucSetValue(k, refVal)};`;
                   } else if (hasLiveDbOverride && lGlobal?.[k] === refVal) {
                     remediationSql = `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk};`;
                   } else {
                     const globalFix =
                       refVal !== undefined
-                        ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                        ? `ALTER ROLE ${qr} SET ${qk} = ${formatPgGucSetValue(k, refVal)};`
                         : `ALTER ROLE ${qr} RESET ${qk};`;
                     remediationSql = hasLiveDbOverride
                       ? `ALTER ROLE ${qr} IN DATABASE ${qDb} RESET ${qk}; ${globalFix}`
@@ -4434,11 +4490,11 @@ function compareRolesAndAcls(
               } else {
                 remediationSql =
                   refVal !== undefined
-                    ? `ALTER ROLE ${qr} SET ${qk} = ${sqlStringLiteral(refVal)};`
+                    ? `ALTER ROLE ${qr} SET ${qk} = ${formatPgGucSetValue(k, refVal)};`
                     : `ALTER ROLE ${qr} RESET ${qk};`;
               }
             } else {
-              remediationSql = `-- Align effective setting ${qk} for role ${qr} (check both ALTER ROLE ${qr} SET and ALTER ROLE ${qr} IN DATABASE <db> SET; expected ${refVal !== undefined ? sqlStringLiteral(refVal) : "unset"})`;
+              remediationSql = `-- Align effective setting ${qk} for role ${qr} (check both ALTER ROLE ${qr} SET and ALTER ROLE ${qr} IN DATABASE <db> SET; expected ${refVal !== undefined ? formatPgGucSetValue(k, refVal) : "unset"})`;
             }
             out.push({
               severity: "error",
@@ -4481,8 +4537,8 @@ function compareRolesAndAcls(
           message: `Database setting "${k}" drifted (live=${JSON.stringify(ldb[k] ?? null)}, reference=${JSON.stringify(rdb[k] ?? null)})`,
           remediationSql:
             rdb[k] !== undefined
-              ? `-- Run against target DB: ALTER DATABASE "<database_name>" SET ${quoteIdent(k)} = ${sqlStringLiteral(rdb[k])};`
-              : `-- Run against target DB: ALTER DATABASE "<database_name>" RESET ${quoteIdent(k)};`,
+              ? `-- Run against target DB: ALTER DATABASE "<database_name>" SET ${quotePgGucName(k)} = ${formatPgGucSetValue(k, rdb[k])};`
+              : `-- Run against target DB: ALTER DATABASE "<database_name>" RESET ${quotePgGucName(k)};`,
         });
       }
     }

@@ -60,6 +60,28 @@ export class TxLeaseController {
     }
   }
 
+  /**
+   * Reconciles the command tag returned by PostgreSQL for `COMMIT` and transitions
+   * the lease state atomically:
+   * - `"COMMIT"` -> `"ended"` (`"committed"`)
+   * - `"ROLLBACK"` -> `"ended"` (`"rolled_back"` — definitive server-side abort)
+   * - missing / any other tag -> `"poisoned"` (`"unknown"` — durable outcome cannot
+   *   be established, so the connection must be destroyed and callers must receive
+   *   `CommitUnknown` rather than a false rollback).
+   */
+  reconcileCommitResult(command: string | undefined): "committed" | "rolled_back" | "unknown" {
+    if (command === "COMMIT") {
+      this.markEnded();
+      return "committed";
+    }
+    if (command === "ROLLBACK") {
+      this.markEnded();
+      return "rolled_back";
+    }
+    this.markPoisoned();
+    return "unknown";
+  }
+
   /** Permanently marks the leased connection unusable; it will be destroyed on release. */
   markPoisoned(): void {
     this._phase = "poisoned";

@@ -23,6 +23,7 @@ import {
   PgCanonInvariantError,
   quoteDoubleIdent,
   resolveOverlayTableKey,
+  resolveOverlayTenantColumn,
   type SemanticOverlay,
   validateOverlayLockOrder,
 } from "@pgcanon/core";
@@ -407,16 +408,14 @@ export function compileOverlayLock(
   const tableOverlay = options?.overlay?.tables.get(qualified);
   const scope = options?.scope;
   const runtimeTenantId = options?.runtime?.tenantId;
+  const resolvedTenantCol =
+    tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
   const shouldEnforceTenant =
-    tableOverlay !== undefined &&
-    (tableOverlay.scope.kind === "tenant" || tableOverlay.scope.kind === "sink") &&
+    resolvedTenantCol !== undefined &&
     scope !== undefined &&
     (scope.kind === "tenant" || scope.kind === "system" || scope.kind === "invite") &&
     runtimeTenantId !== undefined;
-  const tenantKey =
-    tableOverlay?.scope.kind === "tenant" || tableOverlay?.scope.kind === "sink"
-      ? (tableOverlay.scope.tenantKey ?? "tenant_id")
-      : "tenant_id";
+  const tenantKey = resolvedTenantCol ?? "tenant_id";
 
   let injectedTenantKey: string | undefined;
   const normalizedKeys: Readonly<Record<string, unknown>>[] = lock.keys.map((rawKey, idx) => {
@@ -819,13 +818,11 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const { schema, table, qualified } = qualifyTable(rowLock.table, rowLock.schema, overlay);
     const strength = rowLock.strength ?? "FOR NO KEY UPDATE";
     const tableOverlay = overlay?.tables.get(qualified);
-    const tenantKey =
-      tableOverlay?.scope.kind === "tenant" || tableOverlay?.scope.kind === "sink"
-        ? (tableOverlay.scope.tenantKey ?? "tenant_id")
-        : "tenant_id";
+    const resolvedTenantCol =
+      tableOverlay !== undefined ? resolveOverlayTenantColumn(tableOverlay.scope) : undefined;
+    const tenantKey = resolvedTenantCol ?? "tenant_id";
     const shouldEnforceTenant =
-      tableOverlay !== undefined &&
-      (tableOverlay.scope.kind === "tenant" || tableOverlay.scope.kind === "sink") &&
+      resolvedTenantCol !== undefined &&
       (tx.scope.kind === "tenant" || tx.scope.kind === "system" || tx.scope.kind === "invite") &&
       tx.runtime.tenantId !== undefined;
     const normalizedKeys = rowLock.keys.map((k) =>
@@ -936,6 +933,8 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const reqIdxsAlias = chooseUniqueAlias(existingColNames, "__pgcanon_req_idxs");
     existingColNames.add(reqIdxsAlias);
     const reqArrCol = chooseUniqueAlias(existingColNames, "__pgcanon_req_arr");
+    existingColNames.add(reqArrCol);
+    const ordCol = chooseUniqueAlias(existingColNames, "__pgcanon_ord");
 
     const encodedColArrays = new Map<string, (string | number | boolean)[]>();
     for (const col of first.keyCols) encodedColArrays.set(col, []);
@@ -958,6 +957,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const qReqIdxCol = quoteDoubleIdent(reqIdxCol);
     const qReqIdxsAlias = quoteDoubleIdent(reqIdxsAlias);
     const qReqArrCol = quoteDoubleIdent(reqArrCol);
+    const qOrdCol = quoteDoubleIdent(ordCol);
     // Keep merged lock parameters O(K + 1) regardless of row count (even for array-valued keys).
     const unnestArgs = first.keyCols.map((col, colIdx) => {
       const codec = mergedKeyCodecs[col] ?? codecs.uuid;
@@ -980,9 +980,12 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     }
     const mergedFromSql = `unnest(${unnestArgs.join(", ")}) AS _u(${[...qKeyCols, qReqIdxCol].join(", ")})`;
 
+    const allRawCols = [...new Set([...first.keyCols, ...Object.keys(mergedReturnCodecs)])];
+    const innerRawSelectList = allRawCols.map((col) => `t.${quoteDoubleIdent(col)}`).join(", ");
+    const lockedRawSelectList = allRawCols.map((col) => `_s.${quoteDoubleIdent(col)}`).join(", ");
     const selectList = Object.entries(mergedReturnCodecs)
       .map(([col, codec]) => {
-        const expr = codec.sqlExpr(`t.${quoteDoubleIdent(col)}`);
+        const expr = codec.sqlExpr(`_l.${quoteDoubleIdent(col)}`);
         const reqMembers = returnColRequestingMembers.get(col) ?? [];
         // Guard SQL-side codec evaluation by requesting-member membership so unrequested
         // columns (e.g. `app.canonical_instant` on an `'infinity'` timestamp) are never
@@ -1006,6 +1009,9 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
     const rkMatchSql = first.keyCols
       .map((col) => `t.${quoteDoubleIdent(col)} = _rk.${quoteDoubleIdent(col)}`)
       .join(" AND ");
+    const lockedRkMatchSql = first.keyCols
+      .map((col) => `_l.${quoteDoubleIdent(col)} = _rk.${quoteDoubleIdent(col)}`)
+      .join(" AND ");
     const uKeySelectCols = first.keyCols
       .map((col) => {
         const qCol = quoteDoubleIdent(col);
@@ -1017,30 +1023,42 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         return `_u.${qCol}`;
       })
       .join(", ");
-    // Match target rows via `WHERE EXISTS` + per-row `LATERAL` membership
-    // aggregation so equality uses target-column collation (including
-    // nondeterministic case-insensitive collations) and every physical row in
-    // `t` is locked and returned at most once across all merged requests.
+    // Lock each physical row in `t` at most once in deterministic order via
+    // `WHERE EXISTS` (evaluating equality under target-column collation, including
+    // nondeterministic ICU collations), assign a partition-safe ordinal via
+    // `row_number() OVER ()`, and compute per-request membership with one O(N + K)
+    // hash/merge join rather than an O(N * K) per-row LATERAL scan.
     const sqlLines = [
       opComment(`acquire_locks.lock.${first.table}`),
       `WITH _req_keys AS MATERIALIZED (`,
       `  SELECT ${uKeySelectCols}, _u.${qReqIdxCol}`,
       `    FROM ${mergedFromSql}`,
+      `),`,
+      `_locked AS MATERIALIZED (`,
+      `  SELECT pg_catalog.row_number() OVER () AS ${qOrdCol}, ${lockedRawSelectList}`,
+      `    FROM (`,
+      `      SELECT ${innerRawSelectList}`,
+      `        FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,
+      `       WHERE EXISTS (`,
+      `         SELECT 1`,
+      `           FROM _req_keys _rk`,
+      `          WHERE ${rkMatchSql}`,
+      `       )`,
+      `       ORDER BY ${orderByClause}`,
+      `         ${formatLockClause(first.strength, qualified, "t")}`,
+      `    ) _s`,
+      `),`,
+      `_membership AS (`,
+      `  SELECT _l.${qOrdCol},`,
+      `         pg_catalog.array_agg(DISTINCT _rk.${qReqIdxCol} ORDER BY _rk.${qReqIdxCol}) AS ${qReqArrCol}`,
+      `    FROM _locked _l`,
+      `    INNER JOIN _req_keys _rk ON ${lockedRkMatchSql}`,
+      `   GROUP BY _l.${qOrdCol}`,
       `)`,
       `SELECT ${selectList}, _m.${qReqArrCol}::text AS ${qReqIdxsAlias}`,
-      `FROM ${quoteDoubleIdent(first.schema)}.${quoteDoubleIdent(first.table)} t`,
-      `CROSS JOIN LATERAL (`,
-      `  SELECT pg_catalog.array_agg(DISTINCT _rk.${qReqIdxCol} ORDER BY _rk.${qReqIdxCol}) AS ${qReqArrCol}`,
-      `    FROM _req_keys _rk`,
-      `   WHERE ${rkMatchSql}`,
-      `) _m`,
-      `WHERE EXISTS (`,
-      `  SELECT 1`,
-      `    FROM _req_keys _rk`,
-      `   WHERE ${rkMatchSql}`,
-      `)`,
-      `ORDER BY ${orderByClause}`,
-      `  ${formatLockClause(first.strength, qualified, "t")}`,
+      `FROM _locked _l`,
+      `INNER JOIN _membership _m ON _m.${qOrdCol} = _l.${qOrdCol}`,
+      `ORDER BY _l.${qOrdCol} ASC`,
     ];
 
     groups[idx] = {

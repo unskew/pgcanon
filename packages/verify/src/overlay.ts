@@ -22,6 +22,7 @@ import {
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
+  validateReceiptTableColumns,
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
@@ -1755,6 +1756,23 @@ export function verifyOverlay(
             remediationSql: `-- Recreate ${quoteIdent(uniqueConstraint)} on ${qTableKey(table)} as UNIQUE NULLS NOT DISTINCT (${EXPECTED_RECEIPT_UNIQUE_COLS.join(", ")})`,
           });
         }
+      }
+      // Verify the complete column contract required by `@pgcanon/tx`'s receipt lookup
+      // and insert queries (including `outcome_schema_version`, types, nullability, and
+      // `id` DEFAULT/IDENTITY) so incomplete receipt tables never pass exact verification.
+      const receiptColsMap = columnsByTable.get(table);
+      const receiptColIssues = validateReceiptTableColumns(
+        receiptColsMap !== undefined ? [...receiptColsMap.values()] : [],
+      );
+      for (const issue of receiptColIssues) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_RECEIPT_COLUMN",
+          object: `column:${table}.${issue.column}`,
+          message: `Receipt store ${table}: ${issue.reason}`,
+          remediationSql: `-- Align ${qTableKey(table)} with the pgcanon command_receipts column contract (see emitKernelBootstrapSql)`,
+        });
       }
     }
   }

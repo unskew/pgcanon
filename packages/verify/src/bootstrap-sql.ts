@@ -19,6 +19,7 @@ import {
   sha256Hex,
   UTF8,
   type VerifyDiagnostic,
+  validateReceiptTableColumns,
 } from "@pgcanon/core";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
@@ -3650,6 +3651,50 @@ export async function verifyKernelRuntimeContract(
             `constraint:${ts}.command_receipts_idempotency_unique`,
             `command_receipts_idempotency_unique must be a validated, enforced UNIQUE NULLS NOT DISTINCT over (${expectedReceiptCols.join(", ")}) (got cols=[${cols.join(", ")}], def=${JSON.stringify(def)})`,
             "-- Re-create command_receipts_idempotency_unique with NULLS NOT DISTINCT over all 5 identity columns",
+            "integrity",
+          );
+        }
+
+        const receiptColRes = await conn.query<{
+          readonly attname: string;
+          readonly pg_type: string;
+          readonly attnotnull: string;
+          readonly atthasdef: string;
+          readonly attgenerated: string;
+          readonly attidentity: string;
+        }>(
+          `SELECT a.attname,
+                  pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type,
+                  a.attnotnull::text AS attnotnull,
+                  a.atthasdef::text AS atthasdef,
+                  a.attgenerated::text AS attgenerated,
+                  a.attidentity::text AS attidentity
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1::text
+              AND c.relname = 'command_receipts'
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ORDER BY a.attnum`,
+          [ts],
+        );
+        const receiptIssues = validateReceiptTableColumns(
+          receiptColRes.rows.map((r) => ({
+            name: r.attname,
+            pgType: r.pg_type,
+            notNull: parsePgBool(r.attnotnull),
+            hasDefault: parsePgBool(r.atthasdef),
+            generated: r.attgenerated !== "",
+            identity: r.attidentity === "a" || r.attidentity === "d" ? r.attidentity : "",
+          })),
+        );
+        for (const issue of receiptIssues) {
+          push(
+            "KERNEL_RECEIPT_COLUMN",
+            `column:${ts}.command_receipts.${issue.column}`,
+            `Kernel table ${ts}.command_receipts: ${issue.reason}`,
+            `-- Re-run emitKernelBootstrapSql() to restore the command_receipts column contract on ${qts}.command_receipts`,
             "integrity",
           );
         }

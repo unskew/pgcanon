@@ -764,11 +764,17 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
     onEnvelope();
     lease.markCommitDispatched();
     const commitRes = await conn.query("COMMIT");
-    lease.markEnded();
-    if (commitRes.command !== "COMMIT") {
+    const commitOutcome = lease.reconcileCommitResult(commitRes.command);
+    if (commitOutcome === "rolled_back") {
       throw new PgCanonInvariantError(
         "PGCANON_UNEXPECTED_COMMIT_TAG",
-        `COMMIT for "${op}" answered command tag ${JSON.stringify(commitRes.command ?? null)}`,
+        `COMMIT for "${op}" answered command tag "ROLLBACK" (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
+      );
+    }
+    if (commitOutcome === "unknown") {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNEXPECTED_COMMIT_TAG",
+        `COMMIT for "${op}" returned missing or inconclusive command tag ${JSON.stringify(commitRes.command ?? null)} (expected "COMMIT"); lease outcome is unknown and the connection was destroyed`,
       );
     }
     return { res: decoded, metrics: { envelopeRoundTrips, bodyRoundTrips } };
@@ -981,6 +987,12 @@ export async function claimQueueBatch(
     options.processingStatus ?? "processing",
     "processingStatus",
   );
+  if (pendingStatus === processingStatus) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `claimQueueBatch("${tbl.name}") requires distinct pendingStatus and processingStatus (both resolved to ${JSON.stringify(pendingStatus)})`,
+    );
+  }
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
   if (options.orderByColumns !== undefined && options.orderByColumns.length === 0) {
     throw new PgCanonInvariantError(
@@ -1347,6 +1359,16 @@ export async function completeCoalescingItem(
     options.processingStatus ?? "processing",
     "processingStatus",
   );
+  if (
+    doneStatus === pendingStatus ||
+    doneStatus === processingStatus ||
+    pendingStatus === processingStatus
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `completeCoalescingItem("${tbl.name}") requires distinct doneStatus, pendingStatus, and processingStatus (got done=${JSON.stringify(doneStatus)}, pending=${JSON.stringify(pendingStatus)}, processing=${JSON.stringify(processingStatus)})`,
+    );
+  }
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
@@ -1577,6 +1599,23 @@ export async function completeQueueItem(
     options.pendingStatus ?? "pending",
     "pendingStatus",
   );
+  const processingStatus = assertNonEmptyQueueStatus(
+    options.processingStatus ?? "processing",
+    "processingStatus",
+  );
+  if (
+    doneStatus === pendingStatus ||
+    doneStatus === failedStatus ||
+    doneStatus === processingStatus ||
+    failedStatus === pendingStatus ||
+    failedStatus === processingStatus ||
+    pendingStatus === processingStatus
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `completeQueueItem("${tbl.name}") requires distinct lifecycle status values (got done=${JSON.stringify(doneStatus)}, failed=${JSON.stringify(failedStatus)}, pending=${JSON.stringify(pendingStatus)}, processing=${JSON.stringify(processingStatus)})`,
+    );
+  }
   if (
     (options.status === undefined && options.outcome === undefined) ||
     (options.status !== undefined && options.outcome !== undefined)
@@ -1587,16 +1626,20 @@ export async function completeQueueItem(
     );
   }
   let nextStatus: string;
+  let isDone: boolean;
   if (options.outcome !== undefined) {
     switch (options.outcome) {
       case "delivered":
         nextStatus = doneStatus;
+        isDone = true;
         break;
       case "failed":
         nextStatus = failedStatus;
+        isDone = false;
         break;
       case "retry":
         nextStatus = pendingStatus;
+        isDone = false;
         break;
       default:
         throw new PgCanonInvariantError(
@@ -1614,8 +1657,8 @@ export async function completeQueueItem(
           : rawStatus === "pending"
             ? pendingStatus
             : rawStatus;
+    isDone = rawStatus === "delivered" || nextStatus === doneStatus;
   }
-  const isDone = nextStatus === doneStatus;
 
   const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
   // Resolve scheduling column consistently with claimQueueBatch (`"available_at"` default)
@@ -1747,10 +1790,6 @@ export async function completeQueueItem(
       `retryDelaySeconds must be a finite non-negative number, got ${String(options.retryDelaySeconds)}`,
     );
   }
-  const processingStatus = assertNonEmptyQueueStatus(
-    options.processingStatus ?? "processing",
-    "processingStatus",
-  );
 
   const qSchema = quoteDoubleIdent(assertSqlIdentifier(tbl.schema, "queueSchema"));
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));

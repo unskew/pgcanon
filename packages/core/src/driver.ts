@@ -18,9 +18,12 @@ export interface PgQueryResult<TRow = Record<string, unknown>> {
   readonly rowCount: number | null;
   /**
    * PostgreSQL command tag verb (`SELECT`, `UPDATE`, `COMMIT`, `ROLLBACK`, ...).
-   * Executors verify `COMMIT` answered `COMMIT` (PostgreSQL answers `ROLLBACK`
-   * without raising when the transaction was already aborted). Adapters that omit
-   * it make every commit fail closed with `PGCANON_UNEXPECTED_COMMIT_TAG`.
+   * Executors verify `COMMIT` answered `COMMIT`: an explicit `ROLLBACK` tag fails
+   * closed with `PGCANON_UNEXPECTED_COMMIT_TAG`, whereas an omitted or inconclusive
+   * tag poisons the connection and yields `CommitUnknown` (with
+   * `PGCANON_UNEXPECTED_COMMIT_TAG` as `cause`) so durable commits are never
+   * misreported as rolled back. Transactional custom `PgDriver` adapters must
+   * populate `command`.
    */
   readonly command?: string | undefined;
   /**
@@ -84,6 +87,14 @@ export interface PgConnection {
   ): Promise<PgRawQueryResult<TRow>>;
   /** Executes a parameterless multi-statement SQL script via Simple Query protocol. */
   execScript?(sql: string): Promise<void>;
+  /**
+   * Set to `true` only by drivers implementing true single-round-trip PostgreSQL
+   * wire pipelining (e.g. libpq pipeline mode). When omitted or `false` (including
+   * the bundled `pg` adapter, which dispatches queries sequentially on
+   * `ReadyForQuery`), `withScope` counts `pipeline(queries)` as `queries.length`
+   * round trips (0 for empty batches).
+   */
+  readonly supportsProtocolPipelining?: boolean | undefined;
   pipeline?(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]>;
 }
 
@@ -623,6 +634,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
             throw error;
           }
         },
+        supportsProtocolPipelining: false,
         async pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
           if (released) {
             throw new PgCanonInvariantError(

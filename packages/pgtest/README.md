@@ -44,13 +44,18 @@ try {
       try {
         await driver.query("INSERT INTO items (id) VALUES (1)");
         const c1 = await driver.connect();
+        let c1Destroy = false;
+        let c1TxOpen = false;
         try {
           const c2 = await driver.connect();
+          let c2Destroy = false;
+          let racer: Promise<unknown> | undefined;
           try {
             const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
-            await c1.query("BEGIN");
+            await c1.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+            c1TxOpen = true;
             await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-            const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+            racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
             await waitUntilBlockedBy({
               observer: driver,
               blockedPid: pid2,
@@ -59,13 +64,29 @@ try {
             });
             const locks = await inspectActiveLocks(driver, [pid1, pid2]);
             await c1.query("COMMIT");
+            c1TxOpen = false;
             await racer;
+            racer = undefined;
             console.log("Verified locks:", locks.length);
+          } catch (error) {
+            c2Destroy = true;
+            if (c1TxOpen) {
+              try {
+                await c1.query("ROLLBACK");
+                c1TxOpen = false;
+              } catch {
+                c1Destroy = true;
+              }
+            }
+            if (racer !== undefined) {
+              await racer.catch(() => {});
+            }
+            throw error;
           } finally {
-            c2.release();
+            c2.release(c2Destroy);
           }
         } finally {
-          c1.release();
+          c1.release(c1Destroy || c1TxOpen);
         }
       } finally {
         await driver.close();

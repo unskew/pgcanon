@@ -7,41 +7,17 @@
 import {
   createPgDriver,
   executeSqlMigrationStep,
+  formatPgGucSetValue,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
+  quotePgGucName,
   safeReleaseConnection,
 } from "@pgcanon/core";
 import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
-
-/**
- * PostgreSQL `GUC_LIST_QUOTE` parameters whose `pg_db_role_setting.setconfig` values
- * are already stored in pre-quoted SQL list syntax (matching `pg_dump` `dumputils.c`).
- */
-const PG_GUC_LIST_QUOTE_PARAMS = new Set([
-  "local_preload_libraries",
-  "search_path",
-  "session_preload_libraries",
-  "shared_preload_libraries",
-  "temp_tablespaces",
-]);
-
-function quoteGucName(paramName: string): string {
-  return paramName
-    .split(".")
-    .map((segment) => `"${segment.replaceAll('"', '""')}"`)
-    .join(".");
-}
-
-function formatGucSetValue(paramName: string, rawValue: string): string {
-  if (rawValue.length > 0 && PG_GUC_LIST_QUOTE_PARAMS.has(paramName.toLowerCase())) {
-    return rawValue;
-  }
-  return `'${rawValue.replaceAll("'", "''")}'`;
-}
 
 async function queryDbRoleSettings(
   conn: PgLeasedConnection,
@@ -632,8 +608,8 @@ export async function cloneTemplateDatabase(
             }
             const paramName = row.entry.slice(0, eqIdx);
             const rawValue = row.entry.slice(eqIdx + 1);
-            const qParam = quoteGucName(paramName);
-            const sqlVal = formatGucSetValue(paramName, rawValue);
+            const qParam = quotePgGucName(paramName);
+            const sqlVal = formatPgGucSetValue(paramName, rawValue);
             if (row.roleOid === "0") {
               await conn.query(`ALTER DATABASE "${safeClone}" SET ${qParam} TO ${sqlVal}`);
             } else {

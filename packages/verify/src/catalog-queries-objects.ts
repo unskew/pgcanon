@@ -568,16 +568,30 @@ export async function introspectSchemaObjects(
                 sc.relpersistence::text AS seq_persistence,
                 sn.nspname AS seq_schema,
                 sc.relname AS seq_name,
-                pg_catalog.has_sequence_privilege(seq.seqrelid, 'SELECT')::text AS seq_readable
+                (
+                  pg_catalog.has_schema_privilege(sn.oid, 'USAGE')
+                  AND pg_catalog.has_sequence_privilege(seq.seqrelid, 'SELECT')
+                )::text AS seq_readable
            FROM pg_catalog.pg_depend dep
            JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = dep.objid
            JOIN pg_catalog.pg_class sc ON sc.oid = seq.seqrelid
            JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
+           LEFT JOIN pg_catalog.pg_attribute ra
+             ON ra.attrelid = pg_catalog.pg_partition_root(a.attrelid)
+            AND ra.attname = a.attname
+            AND NOT ra.attisdropped
           WHERE dep.classid = 'pg_catalog.pg_class'::regclass
             AND dep.refclassid = 'pg_catalog.pg_class'::regclass
-            AND dep.refobjid = a.attrelid
-            AND dep.refobjsubid = a.attnum
             AND dep.deptype = 'i'
+            AND (
+              (dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum)
+              OR (
+                ra.attrelid IS NOT NULL
+                AND dep.refobjid = ra.attrelid
+                AND dep.refobjsubid = ra.attnum
+              )
+            )
+          ORDER BY CASE WHEN dep.refobjid = a.attrelid THEN 0 ELSE 1 END
           LIMIT 1
        ) idseq ON a.attidentity IN ('a', 'd')
       WHERE ${userNs}

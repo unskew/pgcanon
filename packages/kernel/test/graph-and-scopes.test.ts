@@ -687,7 +687,10 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(codecs.textArray.encode(weirdTexts)).toBe(
       '{"alpha","has \\"quote\\"","has,comma","back\\\\slash","NULL",""}',
     );
-    expect(codecs.textArray.sqlExpr("tags")).toBe("pg_catalog.to_json(tags)::text");
+    // 1. Direct codec SQL expressions (1D built-in arrays guard dimensionality & 1-based lower bounds)
+    expect(codecs.textArray.sqlExpr("tags")).toContain("pg_catalog.array_ndims(tags) > 1");
+    expect(codecs.textArray.sqlExpr("tags")).toContain("pg_catalog.array_lower(tags, 1)");
+    expect(codecs.textArray.sqlExpr("tags")).toContain("pg_catalog.to_json(tags)");
 
     const u1 = "01960000-0000-7000-8000-000000000001";
     const u2 = "01960000-0000-7000-8000-000000000002";

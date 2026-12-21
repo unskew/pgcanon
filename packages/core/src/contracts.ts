@@ -6,7 +6,12 @@
  */
 
 import { PgCanonInvariantError } from "./errors.js";
-import type { OverlayTableSpec, ReceiptStoreSpec, SemanticOverlaySpec } from "./shared-types.js";
+import type {
+  OverlayTableSpec,
+  ReceiptStoreSpec,
+  SemanticOverlaySpec,
+  TableScope,
+} from "./shared-types.js";
 import { assertSqlIdentifier } from "./sql-ident.js";
 
 export const CANONICAL_APP_SCHEMA = "app";
@@ -74,6 +79,245 @@ export function validateCoalescingAttemptedRevCompatibility(
       `Queue "${tableLabel}" attemptedRevColumn "${attemptedRevColumn}" (${attemptedRevPgType}, ${attemptedBits}-bit) cannot represent the full domain of revColumn "${revColumn}" (${revPgType}, ${revBits}-bit); widen "${attemptedRevColumn}" to match or exceed "${revColumn}"`,
     );
   }
+}
+
+/**
+ * PostgreSQL `GUC_LIST_QUOTE` parameters whose `pg_db_role_setting.setconfig` values
+ * are already stored in pre-quoted SQL list syntax (matching `pg_dump` `dumputils.c`).
+ */
+export const PG_GUC_LIST_QUOTE_PARAMS: ReadonlySet<string> = new Set([
+  "local_preload_libraries",
+  "search_path",
+  "session_preload_libraries",
+  "shared_preload_libraries",
+  "temp_tablespaces",
+]);
+
+/** Quotes a possibly schema/extension-qualified PostgreSQL GUC parameter name (e.g. `app.tenant_id`). */
+export function quotePgGucName(paramName: string): string {
+  return paramName
+    .split(".")
+    .map((segment) => `"${segment.replaceAll('"', '""')}"`)
+    .join(".");
+}
+
+/**
+ * Formats a PostgreSQL GUC value for `ALTER ROLE/DATABASE ... SET param = <value>`,
+ * preserving pre-quoted `GUC_LIST_QUOTE` list syntax (such as `search_path = sales, public`)
+ * instead of wrapping the entire list in a single SQL string literal.
+ */
+export function formatPgGucSetValue(paramName: string, rawValue: string): string {
+  if (rawValue.length > 0 && PG_GUC_LIST_QUOTE_PARAMS.has(paramName.trim().toLowerCase())) {
+    return rawValue;
+  }
+  return `'${rawValue.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Single canonical tenant-key resolver shared across overlay verification,
+ * policy-stub emission, and row-lock planning/compilation.
+ *
+ * - `tenant` tables always have a tenant key (defaulting to `"tenant_id"`).
+ * - `sink` tables have a tenant key ONLY when explicitly declared via `scope.tenantKey`.
+ * - `principal`, `system`, `global`, and `world` tables have no tenant key.
+ */
+export function resolveOverlayTenantColumn(scope: TableScope): string | undefined {
+  if (scope.kind === "tenant") {
+    return scope.tenantKey ?? "tenant_id";
+  }
+  if (scope.kind === "sink") {
+    return scope.tenantKey;
+  }
+  return undefined;
+}
+
+export interface ReceiptColumnContract {
+  readonly name: string;
+  readonly allowedPgTypes: ReadonlySet<string>;
+  readonly expectedTypeLabel: string;
+  readonly mustBeNotNull: boolean;
+  /** True when the column MUST accept SQL NULL (e.g. `principal_key` for shared-scope receipts). */
+  readonly mustAllowNull?: boolean | undefined;
+  /** True when omitted from `INSERT` and therefore must have a `DEFAULT` or `IDENTITY`. */
+  readonly requiresDefaultOrIdentity?: boolean | undefined;
+}
+
+const PG_TEXT_COMPAT_TYPES: ReadonlySet<string> = new Set(["text", "character varying", "varchar"]);
+const PG_UUID_COMPAT_TYPES: ReadonlySet<string> = new Set(["uuid"]);
+const PG_JSONB_COMPAT_TYPES: ReadonlySet<string> = new Set(["jsonb"]);
+
+/**
+ * Complete pure column contract required by `@pgcanon/tx`'s receipt lookup and
+ * insert queries (`exec-receipts.ts`), shared identically by `verifyOverlay`,
+ * `verifyKernelRuntimeContract`, and `verifyAgainstReference` provenance checks.
+ */
+export const RECEIPT_TABLE_REQUIRED_COLUMNS: readonly ReceiptColumnContract[] = Object.freeze([
+  {
+    name: "id",
+    allowedPgTypes: PG_UUID_COMPAT_TYPES,
+    expectedTypeLabel: "uuid",
+    mustBeNotNull: true,
+    requiresDefaultOrIdentity: true,
+  },
+  {
+    name: "tenant_id",
+    allowedPgTypes: PG_UUID_COMPAT_TYPES,
+    expectedTypeLabel: "uuid",
+    mustBeNotNull: true,
+  },
+  {
+    name: "scope_kind",
+    allowedPgTypes: PG_TEXT_COMPAT_TYPES,
+    expectedTypeLabel: "text",
+    mustBeNotNull: true,
+  },
+  {
+    name: "principal_key",
+    allowedPgTypes: PG_TEXT_COMPAT_TYPES,
+    expectedTypeLabel: "text",
+    mustBeNotNull: false,
+    mustAllowNull: true,
+  },
+  {
+    name: "transition_name",
+    allowedPgTypes: PG_TEXT_COMPAT_TYPES,
+    expectedTypeLabel: "text",
+    mustBeNotNull: true,
+  },
+  {
+    name: "idempotency_key",
+    allowedPgTypes: PG_TEXT_COMPAT_TYPES,
+    expectedTypeLabel: "text",
+    mustBeNotNull: true,
+  },
+  {
+    name: "command_fingerprint",
+    allowedPgTypes: PG_TEXT_COMPAT_TYPES,
+    expectedTypeLabel: "text",
+    mustBeNotNull: true,
+  },
+  {
+    name: "fingerprint_version",
+    allowedPgTypes: QUEUE_INTEGER_PG_TYPES,
+    expectedTypeLabel: "integer",
+    mustBeNotNull: true,
+  },
+  {
+    name: "outcome_schema_version",
+    allowedPgTypes: QUEUE_INTEGER_PG_TYPES,
+    expectedTypeLabel: "integer",
+    mustBeNotNull: true,
+  },
+  {
+    name: "outcome_json",
+    allowedPgTypes: PG_JSONB_COMPAT_TYPES,
+    expectedTypeLabel: "jsonb",
+    mustBeNotNull: true,
+  },
+]);
+
+/** Columns explicitly populated by `exec-receipts.ts` `INSERT INTO command_receipts (...)`. */
+export const RECEIPT_TABLE_INSERTED_COLUMNS: ReadonlySet<string> = new Set([
+  "tenant_id",
+  "scope_kind",
+  "principal_key",
+  "transition_name",
+  "idempotency_key",
+  "command_fingerprint",
+  "fingerprint_version",
+  "outcome_schema_version",
+  "outcome_json",
+]);
+
+export interface ReceiptColumnInfoLike {
+  readonly name: string;
+  readonly pgType: string;
+  readonly notNull: boolean;
+  readonly hasDefault: boolean;
+  readonly generated?: boolean | undefined;
+  readonly identity?: "" | "a" | "d" | undefined;
+}
+
+export interface ReceiptColumnIssue {
+  readonly column: string;
+  readonly reason: string;
+}
+
+function normalizeReceiptBasePgType(pgType: string): string {
+  return pgType
+    .trim()
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, "")
+    .replace(/\s+/g, " ");
+}
+
+/**
+ * Validates that a catalog table's columns satisfy every requirement of
+ * `@pgcanon/tx`'s receipt lookup and insert SQL (`exec-receipts.ts`).
+ */
+export function validateReceiptTableColumns(
+  columns: readonly ReceiptColumnInfoLike[],
+): readonly ReceiptColumnIssue[] {
+  const issues: ReceiptColumnIssue[] = [];
+  const byName = new Map<string, ReceiptColumnInfoLike>();
+  for (const col of columns) {
+    byName.set(col.name, col);
+  }
+  for (const req of RECEIPT_TABLE_REQUIRED_COLUMNS) {
+    const col = byName.get(req.name);
+    if (col === undefined) {
+      issues.push({
+        column: req.name,
+        reason: `missing required receipt column "${req.name}" (${req.expectedTypeLabel})`,
+      });
+      continue;
+    }
+    const normType = normalizeReceiptBasePgType(col.pgType);
+    if (!req.allowedPgTypes.has(normType)) {
+      issues.push({
+        column: req.name,
+        reason: `receipt column "${req.name}" has incompatible type "${col.pgType}" (expected ${req.expectedTypeLabel})`,
+      });
+    }
+    if (req.mustBeNotNull && !col.notNull) {
+      issues.push({
+        column: req.name,
+        reason: `receipt column "${req.name}" must be NOT NULL`,
+      });
+    }
+    if (req.mustAllowNull === true && col.notNull) {
+      issues.push({
+        column: req.name,
+        reason: `receipt column "${req.name}" must allow NULL for shared-scope receipts`,
+      });
+    }
+    const hasAutoValue = col.hasDefault || col.identity === "a" || col.identity === "d";
+    if (req.requiresDefaultOrIdentity === true && !hasAutoValue) {
+      issues.push({
+        column: req.name,
+        reason: `receipt column "${req.name}" is omitted on INSERT and must declare a DEFAULT (e.g. pg_catalog.uuidv7()) or IDENTITY`,
+      });
+    }
+    if (col.generated === true && RECEIPT_TABLE_INSERTED_COLUMNS.has(req.name)) {
+      issues.push({
+        column: req.name,
+        reason: `receipt column "${req.name}" is written on INSERT and cannot be a generated column`,
+      });
+    }
+  }
+  for (const col of columns) {
+    if (RECEIPT_TABLE_INSERTED_COLUMNS.has(col.name)) continue;
+    if (col.name === "id") continue;
+    const hasAutoValue =
+      col.hasDefault || col.generated === true || col.identity === "a" || col.identity === "d";
+    if (col.notNull && !hasAutoValue) {
+      issues.push({
+        column: col.name,
+        reason: `extra NOT NULL column "${col.name}" on receipt table lacks a DEFAULT/IDENTITY/GENERATED value and will reject receipt inserts`,
+      });
+    }
+  }
+  return issues;
 }
 
 export interface ResolvedReceiptStore {
