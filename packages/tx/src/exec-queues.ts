@@ -165,6 +165,53 @@ function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescri
   return "kind" in target && target.kind === "pgcanon.queue";
 }
 
+const INTEGER_QUEUE_PG_TYPES = new Set(["bigint", "int8", "integer", "int4", "smallint", "int2"]);
+
+function assertNonNullIntegerQueueColumn(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string,
+  roleLabel: string,
+  schema: string,
+  name: string,
+  missingCode: string,
+): void {
+  const def = Object.hasOwn(columns, colName) ? columns[colName] : undefined;
+  if (def === undefined) {
+    throw new PgCanonInvariantError(
+      missingCode,
+      `Queue "${schema}.${name}" ${roleLabel} "${colName}" must be declared in columns`,
+    );
+  }
+  if (def.isNullable === true) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_SPEC",
+      `Queue "${schema}.${name}" ${roleLabel} "${colName}" cannot be nullable`,
+    );
+  }
+  const pgType = def.codec.pgType.toLowerCase();
+  if (!INTEGER_QUEUE_PG_TYPES.has(pgType)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_SPEC",
+      `Queue "${schema}.${name}" ${roleLabel} "${colName}" must use an integer/bigint codec, got "${def.codec.pgType}"`,
+    );
+  }
+}
+
+function assertRevColumnDisjoint(
+  tableLabel: string,
+  revCol: string,
+  mutatedCols: ReadonlyArray<readonly [string, string | undefined]>,
+): void {
+  for (const [role, col] of mutatedCols) {
+    if (col !== undefined && col === revCol) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Coalescing queue "${tableLabel}" revColumn "${revCol}" cannot collide with mutated ${role} column "${col}"`,
+      );
+    }
+  }
+}
+
 function unwrapQueueColumnField(
   field: OutputShapeField,
   label: string,
@@ -262,6 +309,7 @@ export function defineQueue<
 
   const mode = spec.mode ?? "standard";
   let lifecycle: QueueTableDescriptor["lifecycle"];
+  let revCol: string | undefined;
   if (mode === "coalescing") {
     if (spec.revColumn === undefined) {
       throw new PgCanonInvariantError(
@@ -269,34 +317,15 @@ export function defineQueue<
         `Coalescing queue "${schema}.${name}" requires revColumn`,
       );
     }
-    const revCol = assertSqlIdentifier(spec.revColumn, "queue.revColumn");
-    const revDef = Object.hasOwn(columns, revCol) ? columns[revCol] : undefined;
-    if (revDef === undefined) {
-      throw new PgCanonInvariantError(
-        "PGCANON_NOT_COALESCING_QUEUE",
-        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" must be declared in columns`,
-      );
-    }
-    if (revDef.isNullable === true) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_QUEUE_SPEC",
-        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" cannot be nullable`,
-      );
-    }
-    const revPgType = revDef.codec.pgType.toLowerCase();
-    if (
-      revPgType !== "bigint" &&
-      revPgType !== "int8" &&
-      revPgType !== "integer" &&
-      revPgType !== "int4" &&
-      revPgType !== "smallint" &&
-      revPgType !== "int2"
-    ) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_QUEUE_SPEC",
-        `Coalescing queue "${schema}.${name}" revColumn "${revCol}" must use an integer/bigint codec, got "${revDef.codec.pgType}"`,
-      );
-    }
+    revCol = assertSqlIdentifier(spec.revColumn, "queue.revColumn");
+    assertNonNullIntegerQueueColumn(
+      columns,
+      revCol,
+      "revColumn",
+      schema,
+      name,
+      "PGCANON_NOT_COALESCING_QUEUE",
+    );
     lifecycle = Object.freeze({ kind: "queue", mode: "coalescing", revColumn: revCol });
   } else if (mode === "standard") {
     if (spec.revColumn !== undefined) {
@@ -316,14 +345,35 @@ export function defineQueue<
   let leaseEpochColumn: string | undefined;
   if (spec.leaseEpochColumn !== undefined) {
     leaseEpochColumn = assertSqlIdentifier(spec.leaseEpochColumn, "queue.leaseEpochColumn");
-    if (!Object.hasOwn(columns, leaseEpochColumn)) {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNKNOWN_COLUMN",
-        `Queue "${schema}.${name}" leaseEpochColumn "${leaseEpochColumn}" must be declared in columns`,
-      );
-    }
+    assertNonNullIntegerQueueColumn(
+      columns,
+      leaseEpochColumn,
+      "leaseEpochColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+    );
   } else if (Object.hasOwn(columns, "lease_epoch")) {
     leaseEpochColumn = "lease_epoch";
+    assertNonNullIntegerQueueColumn(
+      columns,
+      leaseEpochColumn,
+      "leaseEpochColumn",
+      schema,
+      name,
+      "PGCANON_UNKNOWN_COLUMN",
+    );
+  }
+
+  if (revCol !== undefined) {
+    assertRevColumnDisjoint(`${schema}.${name}`, revCol, [
+      ["statusColumn", "status"],
+      ["availableAtColumn", "available_at"],
+      ["attemptsColumn", Object.hasOwn(columns, "attempts") ? "attempts" : undefined],
+      ["leaseEpochColumn", leaseEpochColumn],
+      ["updatedAtColumn", Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined],
+      ["deliveredAtColumn", Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined],
+    ]);
   }
 
   return Object.freeze({
@@ -396,15 +446,24 @@ function resolveStatusBinding(
 ): {
   readonly pgType: string;
   readonly encode: (val: string) => unknown;
+  readonly sqlExpr: (colRef: string) => string;
+  readonly decode: (raw: string) => string;
 } {
   const colDef = Object.hasOwn(tbl.columns, statusCol) ? tbl.columns[statusCol] : undefined;
   if (colDef === undefined) {
-    return { pgType: "text", encode: (v) => v };
+    return {
+      pgType: "text",
+      encode: (v) => v,
+      sqlExpr: (c) => `${c}::text`,
+      decode: (raw) => raw,
+    };
   }
   const pgType = assertPgTypeName(colDef.codec.pgType, `queue.${tbl.name}.${statusCol}`);
   return {
     pgType,
     encode: (v) => colDef.codec.encode(v),
+    sqlExpr: (c) => colDef.codec.sqlExpr(c),
+    decode: (raw) => String(colDef.codec.decode(raw)),
   };
 }
 
@@ -672,6 +731,20 @@ export async function claimQueueBatch(
       : tbl.columns["delivered_at"] !== undefined
         ? "delivered_at"
         : undefined;
+  if (
+    tbl.lifecycle.kind === "queue" &&
+    tbl.lifecycle.mode === "coalescing" &&
+    "revColumn" in tbl.lifecycle &&
+    tbl.lifecycle.revColumn !== undefined
+  ) {
+    assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, tbl.lifecycle.revColumn, [
+      ["statusColumn", statusCol],
+      ["availableAtColumn", availCol],
+      ["attemptsColumn", attemptsCol],
+      ["leaseEpochColumn", leaseEpochCol],
+      ["deliveredAtColumn", deliveredAtCol],
+    ]);
+  }
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
   const pkCols = tbl.primaryKey.map((c) => assertSqlIdentifier(c, "pkCol"));
@@ -819,8 +892,9 @@ export interface CompleteCoalescingOptions {
    */
   readonly expectedLeaseEpoch?: bigint | number | undefined;
   /**
-   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required whenever
-   * the queue table declares an `attempts` column (or no fence column exists) unless `unsafeAllowUnfenced: true`.
+   * Optional secondary lease fence on `attempts` (never required on its own for
+   * coalescing queues, which require monotonic `expectedLeaseEpoch` by default
+   * unless `unsafeAllowUnfenced: true` because `attempts` resets to `0`).
    */
   readonly expectedAttempts?: number | undefined;
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
@@ -961,6 +1035,14 @@ export async function completeCoalescingItem(
     }
   }
 
+  assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, revCol, [
+    ["statusColumn", statusCol],
+    ["availableAtColumn", availCol],
+    ["attemptsColumn", attemptsCol],
+    ["leaseEpochColumn", leaseEpochCol],
+    ["updatedAtColumn", updatedAtCol],
+  ]);
+
   const doneStatus = options.doneStatus ?? "done";
   const pendingStatus = options.pendingStatus ?? "pending";
   const processingStatus = options.processingStatus ?? "processing";
@@ -1025,7 +1107,7 @@ export async function completeCoalescingItem(
     `UPDATE ${qSchema}.${qTable}`,
     `   SET ${setParts.join(",\n       ")}`,
     ` WHERE ${whereParts.join(" AND ")}`,
-    `RETURNING ${qStatusCol}::text AS status_after, ${qRevCol}::text AS rev_after`,
+    `RETURNING ${statusBinding.sqlExpr(qStatusCol)} AS status_after, ${qRevCol}::text AS rev_after, (${qRevCol} <> ${pClaimedRev})::text AS was_requeued`,
   ].join("\n");
 
   type DecodedCoalescing =
@@ -1037,7 +1119,11 @@ export async function completeCoalescingItem(
         readonly requeued: boolean;
       };
   const { res, metrics } = await runQueueStatement<
-    { readonly status_after: string | null; readonly rev_after: string | null },
+    {
+      readonly status_after: string | null;
+      readonly rev_after: string | null;
+      readonly was_requeued?: string | null;
+    },
     DecodedCoalescing
   >(driver, validScope, op, sql, params.params, params.redactedParams, options.onTrace, (raw) => {
     const row = raw.rows[0];
@@ -1057,11 +1143,16 @@ export async function completeCoalescingItem(
       );
     }
     const revAfter = parsePgBigInt(row.rev_after, "rev_after");
+    const statusAfter = statusBinding.decode(row.status_after);
+    const requeued =
+      row.was_requeued !== undefined && row.was_requeued !== null
+        ? row.was_requeued === "t" || row.was_requeued === "true"
+        : statusAfter === pendingStatus;
     return {
       found: true,
-      statusAfter: row.status_after,
+      statusAfter,
       revAfter,
-      requeued: row.status_after === pendingStatus,
+      requeued,
     };
   });
   return { ...res, metrics };
@@ -1091,8 +1182,9 @@ export interface CompleteQueueOptions {
   /** Monotonic lease generation returned by `claimQueueBatch` when `lease_epoch` / `leaseEpochColumn` is declared. */
   readonly expectedLeaseEpoch?: bigint | number | undefined;
   /**
-   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required whenever
-   * the queue table declares an `attempts` column (or no fence column exists) unless `unsafeAllowUnfenced: true`.
+   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required when
+   * `attempts` is declared and `expectedLeaseEpoch` is not supplied (if `lease_epoch`
+   * is declared, `expectedLeaseEpoch` is required instead), unless `unsafeAllowUnfenced: true`.
    */
   readonly expectedAttempts?: number | undefined;
   /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
@@ -1214,6 +1306,21 @@ export async function completeQueueItem(
         : tbl.columns["lease_epoch"] !== undefined
           ? "lease_epoch"
           : undefined;
+  if (
+    tbl.lifecycle.kind === "queue" &&
+    tbl.lifecycle.mode === "coalescing" &&
+    "revColumn" in tbl.lifecycle &&
+    tbl.lifecycle.revColumn !== undefined
+  ) {
+    assertRevColumnDisjoint(`${tbl.schema}.${tbl.name}`, tbl.lifecycle.revColumn, [
+      ["statusColumn", statusCol],
+      ["availableAtColumn", availCol],
+      ["attemptsColumn", attemptsCol],
+      ["leaseEpochColumn", leaseEpochCol],
+      ["deliveredAtColumn", deliveredAtCol],
+      ["updatedAtColumn", updatedAtCol],
+    ]);
+  }
   let expectedLeaseEpochBigInt: bigint | undefined;
   if (options.expectedLeaseEpoch !== undefined) {
     if (typeof options.expectedLeaseEpoch === "bigint") {
@@ -1349,7 +1456,7 @@ export async function completeQueueItem(
   }
 
   const returningParts = [
-    `${qStatusCol}::text AS status_after`,
+    `${statusBinding.sqlExpr(qStatusCol)} AS status_after`,
     ...(qDeliveredAtCol !== undefined
       ? [`app.canonical_instant(${qDeliveredAtCol}) AS delivered_at`]
       : []),
@@ -1395,7 +1502,7 @@ export async function completeQueueItem(
     }
     return {
       updated: true,
-      statusAfter: row.status_after,
+      statusAfter: statusBinding.decode(row.status_after),
       ...(deliveredAtCol !== undefined
         ? {
             deliveredAt:

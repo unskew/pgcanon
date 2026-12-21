@@ -169,7 +169,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
         }
         out[key] = null;
       } else {
-        out[key] = isWire ? codec.fromWire(v) : codec.decodeJson(v);
+        out[key] = codec.fromWire(v);
       }
     }
     return out as OutputValueOf<TSpec>;
@@ -237,7 +237,7 @@ function createArrayShapeCodec<TItem extends OutputShapeField>(
         }
         out[idx] = null as FieldValue<TItem>;
       } else {
-        out[idx] = (isWire ? codec.fromWire(v) : codec.decodeJson(v)) as FieldValue<TItem>;
+        out[idx] = codec.fromWire(v) as FieldValue<TItem>;
       }
     }
     return out;

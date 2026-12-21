@@ -191,10 +191,11 @@ export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly S
   return out;
 }
 
-const SQL_CODE_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_$]*|;/g;
-const STATEMENT_HEAD_TOKEN_RE = /[A-Za-z_][A-Za-z0-9_$]*|[()]/g;
+const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|;/g;
+const STATEMENT_HEAD_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|\d+|[(),]/g;
 const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
 const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
+const PG_FALSE_LITERALS = new Set(["FALSE", "OFF", "0"]);
 
 /**
  * Splits a SQL script into individual top-level statements using
@@ -295,12 +296,21 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
 function statementRequiresNonTransactionalExecution(stmt: string): boolean {
   const tokens: string[] = [];
   for (const seg of lexSqlSegments(stmt)) {
+    if (seg.kind === "string") {
+      // Preserve short single-quoted boolean literals (e.g. `REINDEX (CONCURRENTLY 'false')`).
+      const inner = seg.text.slice(1, -1).replaceAll("''", "'").trim().toUpperCase();
+      if (inner.length > 0 && inner.length <= 8) {
+        tokens.push(inner);
+      }
+      if (tokens.length >= 32) break;
+      continue;
+    }
     if (seg.kind !== "code") continue;
     for (const match of seg.text.matchAll(STATEMENT_HEAD_TOKEN_RE)) {
       tokens.push(match[0].toUpperCase());
-      if (tokens.length >= 24) break;
+      if (tokens.length >= 32) break;
     }
-    if (tokens.length >= 24) break;
+    if (tokens.length >= 32) break;
   }
   const t0 = tokens[0];
   const t1 = tokens[1];
@@ -336,7 +346,14 @@ function statementRequiresNonTransactionalExecution(stmt: string): boolean {
       while (idx < tokens.length && depth > 0) {
         if (tokens[idx] === "(") depth += 1;
         else if (tokens[idx] === ")") depth -= 1;
-        else if (tokens[idx] === "CONCURRENTLY") return true;
+        else if (tokens[idx] === "CONCURRENTLY") {
+          const optVal = tokens[idx + 1];
+          if (optVal !== undefined && PG_FALSE_LITERALS.has(optVal)) {
+            idx += 2;
+            continue;
+          }
+          return true;
+        }
         idx += 1;
       }
     }

@@ -165,6 +165,13 @@ export interface SemanticOverlaySpec {
   readonly trackedRoles?: readonly string[] | undefined;
   readonly runtimeRoles?: readonly string[] | undefined;
   /**
+   * Non-runtime roles (e.g. a managed-PG IaC bootstrap admin) explicitly permitted
+   * to hold `pg_auth_members` memberships in tracked owner roles (`migrator`,
+   * `invariant_owner`, `audit_writer`, etc.) when diffing against an ephemeral
+   * superuser-built reference DB. Runtime roles can never be allowlisted here.
+   */
+  readonly allowedRoleMembers?: readonly string[] | undefined;
+  /**
    * Tables excluded from overlay `UNCLASSIFIED_TABLE` checks ONLY — they remain
    * structurally and privilege-diffed by `diffCatalogSnapshots` (safe for
    * bootstrap secret tables such as `app._scope_secret`).

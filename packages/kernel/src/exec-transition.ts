@@ -691,6 +691,13 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
+        if (commitUncertain) {
+          return {
+            status: "rejected",
+            reason: { kind: "CommitUnknown" },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
+        }
       }
 
       throw error;

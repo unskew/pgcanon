@@ -41,24 +41,37 @@ export function assertQualifiedFunctionName(fnName: string): string {
 }
 
 const SAFE_OP_LABEL_RE = /^[A-Za-z0-9_.:-]+$/;
+const MAX_OP_LABEL_LEN = 200;
+const MAX_OP_COMMENT_LEN = 280;
 
 /**
  * Validates an operation label embedded in `/* pgcanon:op=... *\/` attribution
  * comments so caller-supplied names can never close the comment or smuggle SQL.
  */
 export function assertOperationLabel(label: string): string {
-  if (!SAFE_OP_LABEL_RE.test(label) || label.length > 200) {
+  if (!SAFE_OP_LABEL_RE.test(label) || label.length > MAX_OP_LABEL_LEN) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_OPERATION_NAME",
-      `Operation name must match ${SAFE_OP_LABEL_RE.source} (max 200 chars): ${JSON.stringify(label)}`,
+      `Operation name must match ${SAFE_OP_LABEL_RE.source} (max ${MAX_OP_LABEL_LEN} chars): ${JSON.stringify(label)}`,
     );
   }
   return label;
 }
 
-/** Formats a validated `/* pgcanon:op=<label> *\/` attribution comment. */
+/**
+ * Formats a validated `/* pgcanon:op=<label> *\/` attribution comment.
+ * Allows bounded internal suffix headroom (up to 280 chars) beyond the 200-char
+ * public operation-name limit so valid 200-char operations never fail when
+ * phase suffixes (`.enter_tenant_user`, `.lock_timeout`, `.lock.<table>`) are appended.
+ */
 export function opComment(label: string): string {
-  return `/* pgcanon:op=${assertOperationLabel(label)} */`;
+  if (!SAFE_OP_LABEL_RE.test(label) || label.length > MAX_OP_COMMENT_LEN) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OPERATION_NAME",
+      `Operation comment label must match ${SAFE_OP_LABEL_RE.source} (max ${MAX_OP_COMMENT_LEN} chars): ${JSON.stringify(label)}`,
+    );
+  }
+  return `/* pgcanon:op=${label} */`;
 }
 
 const SAFE_PG_TYPE_RE =

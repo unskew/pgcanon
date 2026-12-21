@@ -121,19 +121,8 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
   };
   const runQuery = async (
     sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
-    params: readonly unknown[] | ((err: Error, res: unknown) => void) | undefined,
-    extraArgs: readonly unknown[],
+    params: readonly unknown[] | undefined,
   ): Promise<pg.QueryResult<Record<string, unknown>>> => {
-    if (
-      typeof sqlOrConfig === "function" ||
-      typeof params === "function" ||
-      extraArgs.some((arg) => typeof arg === "function")
-    ) {
-      throw new PgCanonInvariantError(
-        "PGCANON_RAW_QUERY_UNSUPPORTED",
-        "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
-      );
-    }
     if (typeof sqlOrConfig === "string") {
       if (conn.queryRaw !== undefined) {
         const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
@@ -157,6 +146,7 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
     if (
       typeof sqlOrConfig !== "object" ||
       sqlOrConfig === null ||
+      typeof (sqlOrConfig as { readonly submit?: unknown }).submit === "function" ||
       typeof (sqlOrConfig as { readonly text?: unknown }).text !== "string"
     ) {
       throw new PgCanonInvariantError(
@@ -202,7 +192,29 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
       params?: readonly unknown[] | ((err: Error, res: unknown) => void),
       ...extraArgs: readonly unknown[]
     ): Promise<pg.QueryResult<Record<string, unknown>>> {
-      return notify(runQuery(sqlOrConfig, params, extraArgs));
+      // Reject callback-style queries and Submittable objects synchronously so
+      // non-awaiting callback callers fail loudly rather than hanging silently.
+      if (
+        typeof sqlOrConfig === "function" ||
+        typeof params === "function" ||
+        extraArgs.some((arg) => typeof arg === "function")
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_RAW_QUERY_UNSUPPORTED",
+          "Callback-style pgClient.query() is not supported inside pgcanon; await the returned Promise.",
+        );
+      }
+      if (
+        typeof sqlOrConfig === "object" &&
+        sqlOrConfig !== null &&
+        typeof (sqlOrConfig as { readonly submit?: unknown }).submit === "function"
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_RAW_QUERY_UNSUPPORTED",
+          "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
+        );
+      }
+      return notify(runQuery(sqlOrConfig, params));
     },
     release(): void {
       lifecycleOwned("release");
@@ -397,6 +409,32 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       };
       client.on("error", onClientError);
 
+      // Observe server-pushed PostgreSQL ParameterStatus ('S') frames with zero extra
+      // round-trips so session-persisted `standard_conforming_strings = off` (e.g. via
+      // `set_config('standard_conforming_strings', 'off', false)` or inside PL/pgSQL)
+      // always destroys the pooled connection on release instead of poisoning later leases.
+      let reportedStandardConformingStrings: string | undefined;
+      const wireConn = (
+        client as unknown as {
+          readonly connection?: {
+            on?(event: string, listener: (msg: unknown) => void): void;
+            off?(event: string, listener: (msg: unknown) => void): void;
+            removeListener?(event: string, listener: (msg: unknown) => void): void;
+          };
+        }
+      ).connection;
+      const onParamStatus = (msg: unknown): void => {
+        if (typeof msg !== "object" || msg === null) return;
+        const rec = msg as { readonly parameterName?: unknown; readonly parameterValue?: unknown };
+        if (
+          rec.parameterName === "standard_conforming_strings" &&
+          typeof rec.parameterValue === "string"
+        ) {
+          reportedStandardConformingStrings = rec.parameterValue.toLowerCase();
+        }
+      };
+      wireConn?.on?.("parameterStatus", onParamStatus);
+
       let released = false;
       return {
         async query<TRow = Record<string, unknown>>(
@@ -550,7 +588,15 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           }
           released = true;
           client.off("error", onClientError);
-          client.release(destroy || asyncFatalError !== undefined);
+          if (wireConn?.off !== undefined) {
+            wireConn.off("parameterStatus", onParamStatus);
+          } else {
+            wireConn?.removeListener?.("parameterStatus", onParamStatus);
+          }
+          const sessionGucPoisoned =
+            reportedStandardConformingStrings !== undefined &&
+            reportedStandardConformingStrings !== "on";
+          client.release(destroy || asyncFatalError !== undefined || sessionGucPoisoned);
         },
       };
     },

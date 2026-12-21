@@ -273,8 +273,25 @@ function buildOverlayTopoRank(overlay: SemanticOverlay | undefined): ReadonlyMap
 }
 
 function canonicalRowTieKey(lock: OverlayRowLockRequest): string {
-  const encodedKeys = lock.keys.map((k) => canonicalJsonStringify(k)).sort(compareCodeUnits);
-  return canonicalJsonStringify(encodedKeys);
+  const encodedKeys = lock.keys
+    .map((rawKey) => {
+      if (!isPlainRecord(rawKey)) {
+        return canonicalJsonStringify(rawKey);
+      }
+      const cols = Object.keys(rawKey).sort(compareCodeUnits);
+      const tuple: (readonly [string, unknown])[] = cols.map((col) => {
+        const val = rawKey[col];
+        const codec = Object.hasOwn(lock.keyCodecs, col) ? lock.keyCodecs[col] : undefined;
+        if (codec !== undefined && val !== undefined && val !== null) {
+          assertValidCodec(codec, `keyCodecs.${col}`);
+          return [col, codec.encode(val)] as const;
+        }
+        return [col, val] as const;
+      });
+      return JSON.stringify(tuple);
+    })
+    .sort(compareCodeUnits);
+  return JSON.stringify(encodedKeys);
 }
 
 /**

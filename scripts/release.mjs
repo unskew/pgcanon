@@ -13,8 +13,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const PUBLISHABLE_PACKAGES = [
@@ -24,13 +24,25 @@ const PUBLISHABLE_PACKAGES = [
   { name: "@pgcanon/verify", dir: "packages/verify" },
 ];
 
-const PRIVATE_WORKSPACE_PACKAGES = [
-  "packages/kernel",
-  "examples/anti-todo",
-  "examples/drizzle-starter",
-  "examples/kysely-sqlc",
-  "rosetta/suite",
-];
+const PUBLISHABLE_DIR_SET = new Set(PUBLISHABLE_PACKAGES.map((p) => p.dir));
+const WORKSPACE_ROOTS = ["packages", "examples", "rosetta"];
+
+function enumeratePrivateWorkspaceDirs() {
+  const dirs = [];
+  for (const root of WORKSPACE_ROOTS) {
+    const absRoot = resolve(root);
+    if (!existsSync(absRoot)) continue;
+    for (const entry of readdirSync(absRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const rel = `${root}/${entry.name}`;
+      if (PUBLISHABLE_DIR_SET.has(rel)) continue;
+      if (existsSync(join(absRoot, entry.name, "package.json"))) {
+        dirs.push(rel);
+      }
+    }
+  }
+  return dirs.sort();
+}
 
 // Strict SemVer 2.0.0 validation (no leading zeros on numeric identifiers).
 const SEMVER_RE =
@@ -125,10 +137,9 @@ const manifests = PUBLISHABLE_PACKAGES.map((pkg) => ({
   ...readManifest(pkg.dir),
 }));
 
-// Verify non-publishable workspace packages remain strictly private.
-for (const dir of PRIVATE_WORKSPACE_PACKAGES) {
-  const path = resolve(dir, "package.json");
-  if (!existsSync(path)) continue;
+// Verify EVERY non-publishable workspace package across packages/*, examples/*,
+// and rosetta/* remains strictly private (zero hardcoded omission drift).
+for (const dir of enumeratePrivateWorkspaceDirs()) {
   const manifest = readManifest(dir);
   if (manifest.data.private !== true) {
     console.error(`Error: ${dir}/package.json must keep "private": true.`);

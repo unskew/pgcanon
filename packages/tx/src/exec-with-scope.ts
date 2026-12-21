@@ -1377,6 +1377,16 @@ export async function withScope<
         }
       }
 
+      // Never discard an unresolved CommitUnknown when a subsequent retry fails on
+      // an unmapped connection-originated DB error (e.g. 42P01 during receipt lookup).
+      if (commitUncertain && (pgError !== undefined || isFromThisConn(error))) {
+        return {
+          status: "rejected",
+          reason: { kind: "CommitUnknown" },
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
+      }
+
       throw error;
     } finally {
       rawConn?.release(lease.shouldDestroy());

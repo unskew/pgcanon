@@ -678,6 +678,8 @@ export function assertDenseArray(
   return value;
 }
 
+const MULTIDIM_JSON_SENTINEL_KEY = "__pgcanon_multidim_array__";
+
 function createArrayCodec<TItem, TItemWire>(
   itemCodec: PgCodec<TItem, TItemWire>,
   opts?: InternalArrayCodecOptions,
@@ -694,17 +696,29 @@ function createArrayCodec<TItem, TItemWire>(
   const jsonCode = opts?.jsonCode ?? "PGCANON_JSON_ARRAY";
   const wireCode = opts?.wireCode ?? "PGCANON_WIRE_ARRAY";
   const validateItem = opts?.validateItem;
-  const useDirectToJson = isBuiltinToJsonSafeCodec(itemCodec);
+  const itemIsJson = itemCodec.pgType === "jsonb" || itemCodec.pgType === "json";
+  const useDirectToJson = !itemIsJson && isBuiltinToJsonSafeCodec(itemCodec);
 
   const arrayJsonSql = (c: string): string =>
     useDirectToJson
       ? `pg_catalog.to_json(${c})`
-      : `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN pg_catalog.to_json(${c}) ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
+      : `(CASE WHEN (${c}) IS NULL THEN NULL WHEN pg_catalog.array_ndims(${c}) > 1 THEN '{"${MULTIDIM_JSON_SENTINEL_KEY}":true}'::json ELSE COALESCE((SELECT pg_catalog.json_agg(${itemCodec.sqlJsonExpr("__pgc_el")} ORDER BY __pgc_ord) FROM pg_catalog.unnest(${c}) WITH ORDINALITY AS __pgc_arr(__pgc_el, __pgc_ord)), '[]'::json) END)`;
 
   const decodeElements = (arr: unknown, label: string, code: string): readonly TItem[] => {
+    if (
+      typeof arr === "object" &&
+      arr !== null &&
+      !Array.isArray(arr) &&
+      (arr as Record<string, unknown>)[MULTIDIM_JSON_SENTINEL_KEY] === true
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_MULTIDIM_ARRAY",
+        `Nested multi-dimensional array rejected for ${label}`,
+      );
+    }
     const dense = assertDenseArray(arr, code, "PGCANON_JSON_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (Array.isArray(item)) {
+      if (!itemIsJson && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -720,7 +734,7 @@ function createArrayCodec<TItem, TItemWire>(
   const encodeElements = (arr: unknown, label: string): readonly (string | number | boolean)[] => {
     const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (Array.isArray(item)) {
+      if (!itemIsJson && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -736,7 +750,7 @@ function createArrayCodec<TItem, TItemWire>(
   const toWireElements = (arr: unknown, label: string): readonly TItemWire[] => {
     const dense = assertDenseArray(arr, decodeCode, "PGCANON_OUTPUT_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (Array.isArray(item)) {
+      if (!itemIsJson && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -756,7 +770,7 @@ function createArrayCodec<TItem, TItemWire>(
   const fromWireElements = (arr: unknown, label: string): readonly TItem[] => {
     const dense = assertDenseArray(arr, wireCode, "PGCANON_WIRE_SPARSE_ARRAY", label);
     return dense.map((item, idx) => {
-      if (Array.isArray(item)) {
+      if (!itemIsJson && Array.isArray(item)) {
         throw new PgCanonInvariantError(
           "PGCANON_MULTIDIM_ARRAY",
           `Nested multi-dimensional array rejected at ${label}[${idx}]`,
@@ -969,7 +983,7 @@ function createJsonArrayCodec<TItem, TItemWire>(
       "PGCANON_JSON_SPARSE_ARRAY",
       label,
     );
-    return dense.map((item) => itemCodec.decodeJson(item));
+    return dense.map((item) => itemCodec.fromWire(item));
   };
   const mapToWire = (items: unknown): readonly TItemWire[] => {
     const dense = assertDenseArray(
