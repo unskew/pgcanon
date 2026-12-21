@@ -239,11 +239,8 @@ async function runIsolatedQuery<T extends Record<string, unknown>>(
     return res.rows[0];
   } catch {
     if (usedSavepoint) {
-      await driverOrConn
-        .query(
-          `ROLLBACK TO SAVEPOINT ${CLUSTER_ID_SAVEPOINT}; RELEASE SAVEPOINT ${CLUSTER_ID_SAVEPOINT}`,
-        )
-        .catch(() => {});
+      await driverOrConn.query(`ROLLBACK TO SAVEPOINT ${CLUSTER_ID_SAVEPOINT}`).catch(() => {});
+      await driverOrConn.query(`RELEASE SAVEPOINT ${CLUSTER_ID_SAVEPOINT}`).catch(() => {});
     }
     return undefined;
   }
@@ -584,11 +581,22 @@ export async function verifyAgainstReference(
     .map(normalizeIgnore)
     .filter((t) => !protectedTables.has(t));
 
+  const mergedAllowedRoleMembers = [
+    ...new Set([
+      ...(options?.allowedRoleMembers ?? []),
+      ...(options?.overlay?.spec.allowedRoleMembers ?? []),
+    ]),
+  ];
+
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...options,
     defaultSchema,
     ignoreSchemas: mergedIgnoreSchemas,
     ignoreTables: mergedCatalogIgnoreTables,
+    protectedTables: [...protectedTables],
+    ...(mergedAllowedRoleMembers.length > 0
+      ? { allowedRoleMembers: mergedAllowedRoleMembers }
+      : {}),
   });
   const overlayReport =
     options?.overlay !== undefined
@@ -665,10 +673,14 @@ export async function verifyAgainstReference(
       "public";
     const derivedIncludeSystemTables =
       explicitContract.includeSystemTables ?? refSystemTable !== undefined;
+    const contractAllowedMembers = [
+      ...new Set([...(explicitContract.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
+    ];
     const contractReport = await verifyKernelRuntimeContract(liveDriverOrConn, {
       ...explicitContract,
       tableSchema: derivedTableSchema,
       includeSystemTables: derivedIncludeSystemTables,
+      ...(contractAllowedMembers.length > 0 ? { allowedRoleMembers: contractAllowedMembers } : {}),
     });
     extraDiagnostics.push(...contractReport.diagnostics);
   }

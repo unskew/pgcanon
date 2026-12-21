@@ -38,6 +38,14 @@ export interface CatalogDiffOptions {
   readonly defaultSchema?: string | undefined;
   readonly ignoreSchemas?: readonly string[] | undefined;
   readonly ignoreTables?: readonly string[] | undefined;
+  /** Tables exempt from `ignoreSchemas` / `ignoreTables` (always merged with bootstrap secret tables). */
+  readonly protectedTables?: readonly string[] | undefined;
+  /**
+   * Non-runtime admin/provisioning roles permitted to hold extra memberships in
+   * tracked roles on the live cluster (e.g. managed-host admin role `mgadmin`).
+   * Runtime roles (`live.runtimeRoles`) are never exempted.
+   */
+  readonly allowedRoleMembers?: readonly string[] | undefined;
   readonly ignoreOwners?: boolean | undefined;
   readonly checkFunctionBodies?: boolean | undefined;
   readonly checkComments?: boolean | undefined;
@@ -265,7 +273,8 @@ function compareSchemas(
 }
 
 function compareTables(
-  live: CatalogSnapshot,
+  liveSnap: CatalogSnapshot,
+  refSnap: CatalogSnapshot,
   liveTables: ReadonlyMap<string, CatalogTableInfo>,
   refTables: ReadonlyMap<string, CatalogTableInfo>,
   extraSeverity: VerifySeverity,
@@ -274,6 +283,10 @@ function compareTables(
   out: VerifyDiagnostic[],
 ): string[] {
   const matched: string[] = [];
+  const trackedRoleSet = new Set([
+    ...liveSnap.roles.map((r) => r.name),
+    ...refSnap.roles.map((r) => r.name),
+  ]);
 
   for (const [tKey, ref] of refTables) {
     const live = liveTables.get(tKey);
@@ -360,6 +373,39 @@ function compareTables(
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
+    if (live.nonOwnerGrantees !== undefined && ref.nonOwnerGrantees !== undefined) {
+      const isProtectedSecret = PROTECTED_CATALOG_TABLES.has(displayKey);
+      const refGranteeSet = new Set(ref.nonOwnerGrantees);
+      const liveGranteeSet = new Set(live.nonOwnerGrantees);
+      for (const grantee of live.nonOwnerGrantees) {
+        if (grantee === "PUBLIC") continue;
+        if (!isProtectedSecret && trackedRoleSet.has(grantee)) continue;
+        if (!refGranteeSet.has(grantee)) {
+          out.push({
+            severity: "error",
+            category: "security",
+            code: "UNTRACKED_TABLE_GRANT",
+            object: `table:${displayKey}:${grantee}`,
+            message: `Table ${displayKey} grants direct privileges to non-owner role "${grantee}" not present in reference catalog`,
+            remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${quoteIdent(grantee)};`,
+          });
+        }
+      }
+      for (const grantee of ref.nonOwnerGrantees) {
+        if (grantee === "PUBLIC") continue;
+        if (!isProtectedSecret && trackedRoleSet.has(grantee)) continue;
+        if (!liveGranteeSet.has(grantee)) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "MISSING_UNTRACKED_TABLE_GRANT",
+            object: `table:${displayKey}:${grantee}`,
+            message: `Table ${displayKey} is missing reference privilege grant for role "${grantee}"`,
+            remediationSql: `-- Restore reference grants on ${qt} for ${quoteIdent(grantee)}`,
+          });
+        }
+      }
+    }
     if (
       live.persistence !== undefined &&
       ref.persistence !== undefined &&
@@ -432,9 +478,9 @@ function compareTables(
   for (const [tKey, tbl] of liveTables) {
     if (!refTables.has(tKey)) {
       const displayKey = qualifiedName(tbl.schema, tbl.name);
-      const tablePrivByRole = live.privileges.tablePrivs[displayKey] ?? {};
-      const anyColPrivByRole = live.privileges.anyColumnPrivs[displayKey] ?? {};
-      const runtimeGrantRoles = live.runtimeRoles.filter((role) => {
+      const tablePrivByRole = liveSnap.privileges.tablePrivs[displayKey] ?? {};
+      const anyColPrivByRole = liveSnap.privileges.anyColumnPrivs[displayKey] ?? {};
+      const runtimeGrantRoles = liveSnap.runtimeRoles.filter((role) => {
         if (role === tbl.owner) return false;
         const tFlags = tablePrivByRole[role];
         const cFlags = anyColPrivByRole[role];
@@ -443,12 +489,16 @@ function compareTables(
           (cFlags !== undefined && Object.values(cFlags).some(Boolean))
         );
       });
+      const extraNonOwnerGrantees = (tbl.nonOwnerGrantees ?? []).filter(
+        (g) => g !== "PUBLIC" && g !== tbl.owner && !runtimeGrantRoles.includes(g),
+      );
+      const allGrantRoles = [...runtimeGrantRoles, ...extraNonOwnerGrantees];
       const unprotected =
         !tbl.rlsEnabled ||
         !tbl.rlsForced ||
         tbl.hasPublicGrants ||
         tbl.hasPublicColumnGrants === true ||
-        runtimeGrantRoles.length > 0;
+        allGrantRoles.length > 0;
       const qt = qTable(tbl.schema, tbl.name);
       out.push({
         severity: unprotected ? "error" : extraSeverity,
@@ -456,10 +506,10 @@ function compareTables(
         code: unprotected ? "EXTRA_UNPROTECTED_TABLE" : "EXTRA_TABLE",
         object: `table:${displayKey}`,
         message: unprotected
-          ? `Extra unprotected table ${displayKey} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true}, runtimeGrants=[${runtimeGrantRoles.join(", ")}])`
+          ? `Extra unprotected table ${displayKey} exists in live database (rlsEnabled=${tbl.rlsEnabled}, rlsForced=${tbl.rlsForced}, hasPublicGrants=${tbl.hasPublicGrants}, hasPublicColumnGrants=${tbl.hasPublicColumnGrants === true}, nonOwnerGrants=[${allGrantRoles.join(", ")}])`
           : `Extra table ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: unprotected
-          ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC${runtimeGrantRoles.length > 0 ? `, ${runtimeGrantRoles.map(quoteIdent).join(", ")}` : ""};`
+          ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC${allGrantRoles.length > 0 ? `, ${allGrantRoles.map(quoteIdent).join(", ")}` : ""};`
           : `-- Confirm whether ${qt} belongs in migrations or lock it down / drop it`,
       });
     }
@@ -675,6 +725,77 @@ function comparePartitions(
   return { matched, liveMap, refMap };
 }
 
+const PG_SINGLE_QUOTED_STR = `'(?:''|[^'])*'`;
+const PG_IDENT_PART = `(?:"(?:""|[^"])+"|[a-z_][a-z0-9_$]*)`;
+const PG_TYPE_SUFFIX = `(?:\\(\\s*\\d+(?:\\s*,\\s*\\d+)?\\s*\\))?(?:\\s*\\[\\s*\\])*`;
+const PG_BUILTIN_MULTIWORD_TYPE = `(?:character\\s+varying|double\\s+precision|timestamp(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+with(?:out)?\\s+time\\s+zone|time(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+with(?:out)?\\s+time\\s+zone|bit\\s+varying)`;
+const PG_SINGLE_CAST_TYPE = `(?:${PG_BUILTIN_MULTIWORD_TYPE}|(?:${PG_IDENT_PART}\\.)?${PG_IDENT_PART})${PG_TYPE_SUFFIX}`;
+const PG_BUILTIN_NUMERIC_CAST = `(?:pg_catalog\\.)?(?:smallint|integer|bigint|int2|int4|int8|numeric|decimal|real|float4|float8|double\\s+precision|oid)${PG_TYPE_SUFFIX}`;
+
+const PROVABLY_NON_NULL_DEFAULT_PATTERNS: readonly RegExp[] = [
+  // Single-quoted literal with at most one ::type cast (PG invokes typinput, which never returns NULL)
+  new RegExp(`^${PG_SINGLE_QUOTED_STR}(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i"),
+  // Numeric literal with optional built-in numeric cast
+  new RegExp(
+    `^(?:[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)|\\(\\s*[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)\\s*\\))(?:\\s*::\\s*${PG_BUILTIN_NUMERIC_CAST})?$`,
+    "i",
+  ),
+  // Boolean literal
+  /^(?:true|false)(?:\s*::\s*(?:pg_catalog\.)?bool(?:ean)?)?$/i,
+  // Empty array literal with cast
+  new RegExp(`^ARRAY\\s*\\[\\s*\\]\\s*::\\s*${PG_SINGLE_CAST_TYPE}$`, "i"),
+  // Sequence nextval('seq'::regclass)
+  new RegExp(
+    `^(?:pg_catalog\\.)?nextval\\(\\s*${PG_SINGLE_QUOTED_STR}(?:\\s*::\\s*(?:pg_catalog\\.)?regclass)?\\s*\\)$`,
+    "i",
+  ),
+  // Built-in non-null timestamp / UUID generators
+  /^(?:pg_catalog\.)?(?:now|clock_timestamp|statement_timestamp|transaction_timestamp|gen_random_uuid|uuidv4|uuidv7)\(\s*\)$/i,
+  /^(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)(?:\(\s*\d+\s*\))?$/i,
+];
+
+function stripBalancedOuterParens(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let inQuote = false;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (inQuote) {
+        if (ch === "'") {
+          if (s[i + 1] === "'") {
+            i += 1;
+          } else {
+            inQuote = false;
+          }
+        }
+        continue;
+      }
+      if (ch === "'") {
+        inQuote = true;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsWhole || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isProvablyNonNullDefaultExpr(defaultExpr: string | null | undefined): boolean {
+  if (typeof defaultExpr !== "string" || defaultExpr.trim() === "") return false;
+  const normalized = stripBalancedOuterParens(defaultExpr);
+  return PROVABLY_NON_NULL_DEFAULT_PATTERNS.some((re) => re.test(normalized));
+}
+
 function compareColumns(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
@@ -827,14 +948,14 @@ function compareColumns(
     if (!refMap.has(cKey)) {
       const colDisplay = `${qualifiedName(col.schema, col.table)}.${col.name}`;
       // PostgreSQL sets `atthasdef = true` on generated columns too (pg_attrdef holds
-      // the generation expression), and a generation expression can evaluate to NULL
-      // and break existing INSERTs/UPDATEs. Only non-generated, non-null DEFAULT or
-      // IDENTITY columns are provably write-compatible for extra NOT NULL columns.
-      const hasNonNullDefault =
-        col.hasDefault &&
-        !col.generated &&
-        !/^\s*null(?:::[a-z0-9_.\s[\]"]+)?\s*$/i.test(col.defaultExpr ?? "");
-      const writeBreaking = col.notNull && !hasNonNullDefault && (col.identity ?? "") === "";
+      // the generation expression), and arbitrary DEFAULT expressions (e.g. `NULLIF(1, 1)`)
+      // or generated columns can evaluate to NULL and reject existing INSERTs/UPDATEs.
+      // Fail closed unless the column is an IDENTITY column or has a provably non-null
+      // deparsed DEFAULT expression.
+      const hasProvablyNonNullDefault =
+        col.hasDefault && !col.generated && isProvablyNonNullDefaultExpr(col.defaultExpr);
+      const isIdentity = col.identity === "a" || col.identity === "d";
+      const writeBreaking = col.notNull && !hasProvablyNonNullDefault && !isIdentity;
       if (!writeBreaking) {
         safeExtraColumns.add(cKey);
       }
@@ -846,7 +967,7 @@ function compareColumns(
         message: writeBreaking
           ? col.generated
             ? `Extra generated column ${colDisplay} is NOT NULL and may reject existing INSERTs/UPDATEs when its generation expression evaluates to NULL`
-            : `Extra column ${colDisplay} is NOT NULL with no non-null DEFAULT or IDENTITY and will break existing INSERTs`
+            : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
           ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a DEFAULT / drop column`
@@ -1464,6 +1585,40 @@ function compareFunctions(
         });
       }
     }
+    if (l.nonOwnerExecuteGrantees !== undefined && r.nonOwnerExecuteGrantees !== undefined) {
+      const trackedRoleSet = new Set([
+        ...live.roles.map((r) => r.name),
+        ...ref.roles.map((r) => r.name),
+      ]);
+      const refGranteeSet = new Set(r.nonOwnerExecuteGrantees);
+      const liveGranteeSet = new Set(l.nonOwnerExecuteGrantees);
+      for (const grantee of l.nonOwnerExecuteGrantees) {
+        if (grantee === "PUBLIC" || trackedRoleSet.has(grantee)) continue;
+        if (!refGranteeSet.has(grantee)) {
+          out.push({
+            severity: "error",
+            category: "security",
+            code: "FUNCTION_EXECUTE_DRIFT",
+            object: `function:${sig}:${grantee}`,
+            message: `${kindWord} ${sig} grants EXECUTE to untracked role "${grantee}" not present in reference catalog`,
+            remediationSql: `REVOKE EXECUTE ON ${kindWord} ${qsig} FROM ${quoteIdent(grantee)};`,
+          });
+        }
+      }
+      for (const grantee of r.nonOwnerExecuteGrantees) {
+        if (grantee === "PUBLIC" || trackedRoleSet.has(grantee)) continue;
+        if (!liveGranteeSet.has(grantee)) {
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "FUNCTION_EXECUTE_DRIFT",
+            object: `function:${sig}:${grantee}`,
+            message: `${kindWord} ${sig} is missing reference EXECUTE grant for untracked role "${grantee}"`,
+            remediationSql: `GRANT EXECUTE ON ${kindWord} ${qsig} TO ${quoteIdent(grantee)};`,
+          });
+        }
+      }
+    }
     if (checkFunctionBodies) {
       if (
         l.definition !== undefined &&
@@ -1506,7 +1661,10 @@ function compareFunctions(
     if (!refMap.has(fKey)) {
       const sig = fnKey(fn);
       const securityBearing =
-        fn.securityDefiner || fn.publicExecute || Object.values(fn.executeByRole).some(Boolean);
+        fn.securityDefiner ||
+        fn.publicExecute ||
+        Object.values(fn.executeByRole).some(Boolean) ||
+        (fn.nonOwnerExecuteGrantees?.length ?? 0) > 0;
       const kindWord = fnWord(fn);
       const qsig = qFnSig(fn);
       out.push({
@@ -1535,6 +1693,8 @@ function compareViewsAndMatviews(
   readonly matchedMatviews: readonly string[];
   readonly liveViews: ReadonlyMap<string, CatalogViewInfo>;
   readonly refViews: ReadonlyMap<string, CatalogViewInfo>;
+  readonly liveMvs: ReadonlyMap<string, CatalogMatviewInfo>;
+  readonly refMvs: ReadonlyMap<string, CatalogMatviewInfo>;
 } {
   const matchedViews: string[] = [];
   const matchedMatviews: string[] = [];
@@ -1775,7 +1935,12 @@ function compareViewsAndMatviews(
           : `REVOKE ALL ON ${qm} FROM PUBLIC;`,
       });
     }
-    if (l.selectByRole !== undefined && r.selectByRole !== undefined) {
+    const hasMatviewPrivMatrix =
+      live.privileges.tablePrivs[key] !== undefined ||
+      ref.privileges.tablePrivs[key] !== undefined ||
+      live.privileges.columnPrivs[key] !== undefined ||
+      ref.privileges.columnPrivs[key] !== undefined;
+    if (!hasMatviewPrivMatrix && l.selectByRole !== undefined && r.selectByRole !== undefined) {
       const roles = new Set([...Object.keys(l.selectByRole), ...Object.keys(r.selectByRole)]);
       for (const role of [...roles].sort()) {
         const liveHas = l.selectByRole[role] === true;
@@ -1808,21 +1973,29 @@ function compareViewsAndMatviews(
   for (const [mKey, m] of liveMvs) {
     if (!refMvs.has(mKey)) {
       const key = qualifiedName(m.schema, m.name);
+      const mvPrivByRole = live.privileges.tablePrivs[key] ?? {};
+      const hasAnyRuntimePriv = live.runtimeRoles.some((role) => {
+        if (role === m.owner) return false;
+        const flags = mvPrivByRole[role];
+        return flags !== undefined && Object.values(flags).some(Boolean);
+      });
       const securityBearing =
-        m.hasPublicGrants === true || Object.values(m.selectByRole ?? {}).some(Boolean);
+        m.hasPublicGrants === true ||
+        Object.values(m.selectByRole ?? {}).some(Boolean) ||
+        hasAnyRuntimePriv;
       out.push({
         severity: securityBearing ? "error" : extraSeverity,
         category: "security",
         code: "EXTRA_MATVIEW",
         object: `matview:${key}`,
         message: securityBearing
-          ? `Extra materialized view ${key} grants PUBLIC or runtime-role SELECT (materialized views bypass RLS)`
+          ? `Extra materialized view ${key} grants PUBLIC or runtime-role privileges (materialized views bypass RLS)`
           : `Extra materialized view ${key} exists in live database but not in reference catalog`,
         remediationSql: `DROP MATERIALIZED VIEW ${qTable(m.schema, m.name)};`,
       });
     }
   }
-  return { matchedViews, matchedMatviews, liveViews, refViews };
+  return { matchedViews, matchedMatviews, liveViews, refViews, liveMvs, refMvs };
 }
 
 const CASE_INSENSITIVE_PG_SETTINGS = new Set([
@@ -1920,6 +2093,7 @@ function compareRolesAndAcls(
   ref: CatalogSnapshot,
   ignoreSchemas: ReadonlySet<string>,
   checkRoleSettings: boolean,
+  allowedRoleMembers: ReadonlySet<string>,
   out: VerifyDiagnostic[],
 ): void {
   const liveRoles = new Map<string, CatalogRoleInfo>(live.roles.map((r) => [r.name, r]));
@@ -2059,6 +2233,7 @@ function compareRolesAndAcls(
     }
   }
 
+  const runtimeRoleSet = new Set([...live.runtimeRoles, ...ref.runtimeRoles]);
   const liveMemberList = live.trackedMemberships ?? live.runtimeMemberships;
   const refMemberList = ref.trackedMemberships ?? ref.runtimeMemberships;
   const liveMembers = new Map<string, CatalogRoleMembershipInfo>(
@@ -2071,6 +2246,11 @@ function compareRolesAndAcls(
     const displayKey = `${m.member}->${m.granted}`;
     const r = refMembers.get(mKey);
     if (r === undefined) {
+      // Managed-host provisioning/admin roles (explicitly allowlisted via allowedRoleMembers)
+      // may hold membership in tracked owner roles; runtime roles are never exempted.
+      if (allowedRoleMembers.has(m.member) && !runtimeRoleSet.has(m.member)) {
+        continue;
+      }
       out.push({
         severity: "error",
         category: "security",
@@ -2195,7 +2375,7 @@ function compareRolesAndAcls(
 }
 
 interface PrivilegeRelationTarget {
-  readonly kind: "table" | "partition" | "view";
+  readonly kind: "table" | "partition" | "view" | "matview";
   readonly tupleKey: string;
   readonly schema: string;
   readonly name: string;
@@ -2283,9 +2463,11 @@ function comparePrivileges(
     const liveOwner = target.liveOwner;
     const refCols = refColsByTable.get(target.tupleKey) ?? new Set<string>();
     const liveCols = liveColsByTable.get(target.tupleKey) ?? new Set<string>();
-    const hasKnownCols = target.kind !== "view" && (refCols.size > 0 || liveCols.size > 0);
+    const hasKnownCols =
+      (target.kind === "table" || target.kind === "partition") &&
+      (refCols.size > 0 || liveCols.size > 0);
     const objPrefix = target.kind;
-    const sqlTarget = target.kind === "view" ? qt : `TABLE ${qt}`;
+    const sqlTarget = target.kind === "view" || target.kind === "matview" ? qt : `TABLE ${qt}`;
 
     const roles = new Set([
       ...Object.keys(refByRole),
@@ -2315,9 +2497,11 @@ function comparePrivileges(
               ? VIEW_WRITE_PRIVS.has(priv)
                 ? "VIEW_WRITE_PRIVILEGE_DRIFT"
                 : "VIEW_PRIVILEGE_DRIFT"
-              : target.kind === "partition"
-                ? "PARTITION_DIRECT_GRANT_ESCALATION"
-                : "TABLE_PRIVILEGE_ESCALATION";
+              : target.kind === "matview"
+                ? "MATVIEW_PRIVILEGE_DRIFT"
+                : target.kind === "partition"
+                  ? "PARTITION_DIRECT_GRANT_ESCALATION"
+                  : "TABLE_PRIVILEGE_ESCALATION";
           out.push({
             severity: "error",
             category: "security",
@@ -2332,12 +2516,15 @@ function comparePrivileges(
               ? VIEW_WRITE_PRIVS.has(priv)
                 ? "VIEW_WRITE_PRIVILEGE_DRIFT"
                 : "VIEW_PRIVILEGE_DRIFT"
-              : target.kind === "partition"
-                ? "MISSING_PARTITION_PRIVILEGE"
-                : "MISSING_TABLE_PRIVILEGE";
+              : target.kind === "matview"
+                ? "MATVIEW_PRIVILEGE_DRIFT"
+                : target.kind === "partition"
+                  ? "MISSING_PARTITION_PRIVILEGE"
+                  : "MISSING_TABLE_PRIVILEGE";
           out.push({
             severity: "error",
-            category: target.kind === "view" ? "security" : "integrity",
+            category:
+              target.kind === "view" || target.kind === "matview" ? "security" : "integrity",
             code,
             object: `${objPrefix}:${tk}:${role}`,
             message: `Role "${role}" is missing reference ${priv} privilege on ${target.kind} ${tk}`,
@@ -2378,7 +2565,9 @@ function comparePrivileges(
               ? VIEW_WRITE_PRIVS.has(priv)
                 ? "VIEW_WRITE_PRIVILEGE_DRIFT"
                 : "VIEW_PRIVILEGE_DRIFT"
-              : "COLUMN_PRIVILEGE_ESCALATION";
+              : target.kind === "matview"
+                ? "MATVIEW_PRIVILEGE_DRIFT"
+                : "COLUMN_PRIVILEGE_ESCALATION";
           out.push({
             severity: "error",
             category: "security",
@@ -2394,10 +2583,13 @@ function comparePrivileges(
               ? VIEW_WRITE_PRIVS.has(priv)
                 ? "VIEW_WRITE_PRIVILEGE_DRIFT"
                 : "VIEW_PRIVILEGE_DRIFT"
-              : "MISSING_COLUMN_PRIVILEGE";
+              : target.kind === "matview"
+                ? "MATVIEW_PRIVILEGE_DRIFT"
+                : "MISSING_COLUMN_PRIVILEGE";
           out.push({
             severity: "error",
-            category: target.kind === "view" ? "security" : "integrity",
+            category:
+              target.kind === "view" || target.kind === "matview" ? "security" : "integrity",
             code,
             object: `column:${tk}.${missing.join(",")}:${role}`,
             message: `Role "${role}" is missing reference ${priv} privilege on ${target.kind} ${tk} column(s) [${missing.join(", ")}]`,
@@ -2423,21 +2615,30 @@ export function diffCatalogSnapshots(
 ): CatalogDiffReport {
   const mode: VerifyMode = options?.mode ?? "exact";
   const extraSeverity: VerifySeverity = mode === "exact" ? "error" : "warning";
+  const defaultSchema = options?.defaultSchema ?? "public";
+  const protectedTables = new Set<string>([
+    ...PROTECTED_CATALOG_TABLES,
+    ...normalizeTableSet(options?.protectedTables, defaultSchema),
+  ]);
   const ignoreSchemas = new Set(
     (options?.ignoreSchemas ?? []).filter((s) => !PROTECTED_CATALOG_SCHEMAS.has(s)),
   );
   const ignoreTables = new Set(
-    [...normalizeTableSet(options?.ignoreTables, options?.defaultSchema ?? "public")].filter(
-      (t) => !PROTECTED_CATALOG_TABLES.has(t),
+    [...normalizeTableSet(options?.ignoreTables, defaultSchema)].filter(
+      (t) => !protectedTables.has(t),
     ),
   );
+  const allowedRoleMembers = new Set(options?.allowedRoleMembers ?? []);
   const ignoreOwners = options?.ignoreOwners === true;
   const checkFunctionBodies = options?.checkFunctionBodies ?? true;
   const checkComments = options?.checkComments ?? true;
   const checkRoleSettings = options?.checkRoleSettings ?? true;
 
-  const isIgnored = (schema: string, name: string): boolean =>
-    ignoreSchemas.has(schema) || ignoreTables.has(qualifiedName(schema, name));
+  const isIgnored = (schema: string, name: string): boolean => {
+    const fq = qualifiedName(schema, name);
+    if (protectedTables.has(fq)) return false;
+    return ignoreSchemas.has(schema) || ignoreTables.has(fq);
+  };
 
   const liveTables = new Map<string, CatalogTableInfo>();
   for (const t of live.tables) {
@@ -2454,6 +2655,7 @@ export function diffCatalogSnapshots(
   const matched = new Set(
     compareTables(
       live,
+      reference,
       liveTables,
       refTables,
       extraSeverity,
@@ -2468,14 +2670,8 @@ export function diffCatalogSnapshots(
     refMap: refPartitions,
   } = comparePartitions(live, reference, isIgnored, extraSeverity, diagnostics);
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
-  const { matchedViews, matchedMatviews, liveViews, refViews } = compareViewsAndMatviews(
-    live,
-    reference,
-    isIgnored,
-    extraSeverity,
-    ignoreOwners,
-    diagnostics,
-  );
+  const { matchedViews, matchedMatviews, liveViews, refViews, liveMvs, refMvs } =
+    compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedIndexOwners = new Set([...matchedRelations, ...matchedMatviews]);
   const matchedTriggerAndRuleOwners = new Set([...matchedRelations, ...matchedViews]);
 
@@ -2509,7 +2705,14 @@ export function diffCatalogSnapshots(
     ignoreOwners,
     diagnostics,
   );
-  compareRolesAndAcls(live, reference, ignoreSchemas, checkRoleSettings, diagnostics);
+  compareRolesAndAcls(
+    live,
+    reference,
+    ignoreSchemas,
+    checkRoleSettings,
+    allowedRoleMembers,
+    diagnostics,
+  );
 
   const privilegeTargets: PrivilegeRelationTarget[] = [];
   for (const tKey of matched) {
@@ -2551,6 +2754,20 @@ export function diffCatalogSnapshots(
         name: refView.name,
         refOwner: refView.owner,
         liveOwner: liveView.owner,
+      });
+    }
+  }
+  for (const mKey of matchedMatviews) {
+    const refMv = refMvs.get(mKey);
+    const liveMv = liveMvs.get(mKey);
+    if (refMv !== undefined && liveMv !== undefined) {
+      privilegeTargets.push({
+        kind: "matview",
+        tupleKey: mKey,
+        schema: refMv.schema,
+        name: refMv.name,
+        refOwner: refMv.owner,
+        liveOwner: liveMv.owner,
       });
     }
   }

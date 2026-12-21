@@ -731,6 +731,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
           notNull: true,
           hasDefault: true,
           generated: false,
+          defaultExpr: "'v1'::text",
         },
       ],
     };

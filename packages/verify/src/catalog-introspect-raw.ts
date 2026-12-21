@@ -252,6 +252,7 @@ export async function runIntrospectionOnConn(
     readonly proconfig: string | null;
     readonly pub_exec: string;
     readonly exec_roles: string | null;
+    readonly non_owner_exec_grantees: string | null;
   }>(
     `SELECT n.nspname,
             p.proname,
@@ -272,7 +273,18 @@ export async function runIntrospectionOnConn(
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_function_privilege(rr, p.oid, 'EXECUTE')
-            ) AS exec_roles
+            ) AS exec_roles,
+            (
+              SELECT pg_catalog.array_agg(DISTINCT g ORDER BY g)::text
+                FROM (
+                  SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS g
+                    FROM pg_catalog.aclexplode(
+                      CASE WHEN pg_catalog.array_ndims(p.proacl) = 1 THEN p.proacl ELSE NULL::aclitem[] END
+                    ) a
+                   WHERE a.grantee <> p.proowner
+                     AND a.privilege_type = 'EXECUTE'
+                ) grantees
+            ) AS non_owner_exec_grantees
        FROM pg_catalog.pg_proc p
        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
        JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
@@ -303,7 +315,9 @@ export async function runIntrospectionOnConn(
             d.defaclacl::text AS acl,
             EXISTS (
               SELECT 1
-                FROM pg_catalog.aclexplode(COALESCE(d.defaclacl, ARRAY[]::aclitem[])) a
+                FROM pg_catalog.aclexplode(
+                  CASE WHEN pg_catalog.array_ndims(d.defaclacl) = 1 THEN d.defaclacl ELSE NULL::aclitem[] END
+                ) a
                WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
             )::text AS grants_public_exec
        FROM pg_catalog.pg_default_acl d
@@ -399,7 +413,7 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        CROSS JOIN unnest($1::text[]) AS rr
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p', 'v')
+        AND c.relkind IN ('r', 'p', 'v', 'm')
         AND c.relpersistence <> 't'`,
     [existingTracked],
   );
@@ -473,6 +487,7 @@ export async function runIntrospectionOnConn(
         proconfig: parsePgTextArray(f.proconfig),
         publicExecute: parsePgBool(f.pub_exec),
         executeByRole,
+        nonOwnerExecuteGrantees: parsePgTextArray(f.non_owner_exec_grantees),
       };
     }),
     defaultAcls: defaultAclRes.rows.map((d) => ({
@@ -573,18 +588,16 @@ export async function withCatalogSession<T>(
     if (ownTransaction) {
       await conn.query("ROLLBACK").catch(() => {});
     } else {
-      await conn
-        .query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`)
-        .catch(() => {});
+      await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
+      await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
     }
     throw err;
   }
   if (ownTransaction) {
     await conn.query("ROLLBACK");
   } else {
-    await conn.query(
-      `ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`,
-    );
+    await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`);
+    await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`);
   }
   return result;
 }

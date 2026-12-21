@@ -159,18 +159,16 @@ async function withCatalogSession<T>(
     if (ownTransaction) {
       await conn.query("ROLLBACK").catch(() => {});
     } else {
-      await conn
-        .query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`)
-        .catch(() => {});
+      await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
+      await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
     }
     throw err;
   }
   if (ownTransaction) {
     await conn.query("ROLLBACK");
   } else {
-    await conn.query(
-      `ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}; RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`,
-    );
+    await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`);
+    await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`);
   }
   return result;
 }
@@ -207,14 +205,12 @@ export async function introspectCatalogWithDeparse(
     await conn.query(`SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
     try {
       const deparsed = await deparseOnConn(conn, graph, snapshot);
-      await conn.query(
-        `ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer; RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`,
-      );
+      await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
+      await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
       return { snapshot, deparsed };
     } catch (err) {
-      await conn.query(
-        `ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer; RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`,
-      );
+      await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
+      await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
       return {
         snapshot,
         deparsed: {

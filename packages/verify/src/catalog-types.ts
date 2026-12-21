@@ -32,8 +32,10 @@ export interface CatalogTableInfo {
   readonly partitionKey?: string | null | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
-  /** Ordinary (non-partition) inheritance parent relations (`schema.table`) ordered by `pg_inherits.inhseqno`. */
+  /** Ordinary (non-partition) inheritance parent relations (`quote_ident(schema).quote_ident(table)`) ordered by `pg_inherits.inhseqno`. */
   readonly inherits?: readonly string[] | undefined;
+  /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
+  readonly nonOwnerGrantees?: readonly string[] | undefined;
 }
 
 export interface CatalogPartitionInfo {
@@ -229,6 +231,8 @@ export interface CatalogFunctionInfo {
   readonly proconfig: readonly string[];
   readonly publicExecute: boolean;
   readonly executeByRole: Readonly<Record<string, boolean>>;
+  /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding `EXECUTE`. */
+  readonly nonOwnerExecuteGrantees?: readonly string[] | undefined;
   readonly kind?: "f" | "p" | undefined;
   readonly leakproof?: boolean | undefined;
   readonly definition?: string | null | undefined;

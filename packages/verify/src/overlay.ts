@@ -343,6 +343,10 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     ignoreSchemas.add(rawSchema);
   }
 
+  for (const rawMember of spec.allowedRoleMembers ?? []) {
+    assertOverlayIdent(rawMember, "allowedRoleMembers");
+  }
+
   validateOverlayLockOrder(spec, tables);
 
   return Object.freeze({
@@ -709,6 +713,18 @@ export function verifyOverlay(
           });
         }
       }
+      const runtimeRoleSet = new Set(snapshot.runtimeRoles);
+      for (const grantee of live.nonOwnerGrantees ?? []) {
+        if (grantee === "PUBLIC" || runtimeRoleSet.has(grantee)) continue;
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "SECRET_TABLE_UNTRACKED_GRANT",
+          object: `table:${key}:${grantee}`,
+          message: `Bootstrap secret table ${key} must be strictly owner-only; non-owner role "${grantee}" holds direct privileges`,
+          remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${quoteIdent(grantee)};`,
+        });
+      }
     }
     // Config-only overlays (`tables.size === 0`) do not require classifying every table.
     if (
@@ -781,6 +797,25 @@ export function verifyOverlay(
           object: `partition:${key}:${role}`,
           message: `Runtime role "${role}" holds RLS-bypassing privilege(s) [${forbidden.join(", ")}] on partition ${key}`,
           remediationSql: `REVOKE ${forbidden.join(", ")} ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+        });
+      }
+    }
+  }
+
+  for (const mv of snapshot.matviews) {
+    const key = qualifiedName(mv.schema, mv.name);
+    if (isCatalogIgnored(mv.schema, key)) continue;
+    const qm = `${quoteIdent(mv.schema)}.${quoteIdent(mv.name)}`;
+    for (const role of snapshot.runtimeRoles) {
+      const mvPriv = snapshot.privileges.tablePrivs[key]?.[role];
+      if (mvPriv?.["MAINTAIN"] === true) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "FORBIDDEN_RUNTIME_PRIVILEGE",
+          object: `matview:${key}:${role}`,
+          message: `Runtime role "${role}" holds MAINTAIN privilege on materialized view ${key} (allows REFRESH / ACCESS EXCLUSIVE lock)`,
+          remediationSql: `REVOKE MAINTAIN ON ${qm} FROM ${quoteIdent(role)};`,
         });
       }
     }
@@ -1225,7 +1260,6 @@ export function verifyOverlay(
       roleLabel: string,
       opts?: { readonly requireNotNull?: boolean; readonly requireInteger?: boolean },
     ): void => {
-      if (snapshot.columns.length === 0) return;
       const colInfo = tableCols?.get(colName);
       if (colInfo === undefined) {
         diagnostics.push({

@@ -560,12 +560,25 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             // Re-run tenantEntrySql idempotently as NOSUPERUSER too!
             await nonSuperDrv.execScript?.(tenantEntrySql);
 
-            // Verify contract passes AND zero definer roles retain CREATE on schema app!
+            // Verify un-allowlisted secret-owner memberships fail closed while allowlisting
+            // the managed-host admin role passes cleanly AND zero definer roles retain CREATE on app!
+            const strictContract = await verifyKernelRuntimeContract(nonSuperDrv, {
+              tableSchema: "app",
+              pinRoleSettings: false,
+              allowSearchOwnerBypassRls: false,
+              allowMigratorBypassRls: false,
+            });
+            expect(strictContract.ok).toBe(false);
+            expect(strictContract.diagnostics.map((d) => d.code)).toContain(
+              "KERNEL_SECRET_OWNER_MEMBERSHIP",
+            );
+
             const contract = await verifyKernelRuntimeContract(nonSuperDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,
               allowMigratorBypassRls: false,
+              allowedRoleMembers: ["managed_admin"],
             });
             expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);
             const createCheck = await nonSuperDrv.query<{

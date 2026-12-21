@@ -124,6 +124,7 @@ Options:
   --ignore-table <t1,t2>    Comma-separated unmodeled tables to exclude (e.g. public._prisma_migrations; never hides kernel secret tables)
   --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
   --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
+  --allow-member <r1,r2>    Non-runtime admin roles allowed to hold memberships in tracked owner roles (e.g. managed-host admin role)
   --ignore-owners           Ignore schema/table/view/function owner differences (e.g. managed DB vs local Docker)
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
   --no-runtime-contract     Skip automatic verifyKernelRuntimeContract when app._scope_secret exists
@@ -547,6 +548,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "ignore-table": { type: "string" },
       "tracked-roles": { type: "string" },
       "runtime-roles": { type: "string" },
+      "allow-member": { type: "string" },
       "table-schema": { type: "string" },
       "ignore-owners": { type: "boolean", default: false },
       "runtime-contract": { type: "boolean", default: true },
@@ -613,6 +615,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
   const ignoreTables = parseCsvList(values["ignore-table"]);
   const trackedRoles = parseCsvList(values["tracked-roles"]);
   const runtimeRoles = parseCsvList(values["runtime-roles"]);
+  const allowedRoleMembers = parseCsvList(values["allow-member"]);
 
   const liveDriver = createPgDriver({
     connectionString: liveUrl,
@@ -647,7 +650,8 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       !values["pin-role-settings"] ||
       !values["search-bypass-rls"] ||
       !values["migrator-bypass-rls"] ||
-      values["allow-runtime-temp"];
+      values["allow-runtime-temp"] ||
+      allowedRoleMembers !== undefined;
     const report = await verifyAgainstReference(liveDriver, reference, {
       mode,
       allowSameCluster: values["allow-same-cluster"],
@@ -662,6 +666,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
               allowSearchOwnerBypassRls: values["search-bypass-rls"],
               allowMigratorBypassRls: values["migrator-bypass-rls"],
               allowRuntimeTempTables: values["allow-runtime-temp"],
+              ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
             }
           : "auto"
         : false,
@@ -670,6 +675,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ...(ignoreTables !== undefined ? { ignoreTables } : {}),
       ...(trackedRoles !== undefined ? { trackedRoles } : {}),
       ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
+      ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
     });
 
     if (values.json) {

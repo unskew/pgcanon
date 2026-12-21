@@ -73,6 +73,10 @@ function classHasPublicGrantsExpr(alias: string): string {
             END)`;
 }
 
+function safeAclExpr(aclSql: string): string {
+  return `(CASE WHEN pg_catalog.array_ndims(${aclSql}) = 1 THEN ${aclSql} ELSE NULL::aclitem[] END)`;
+}
+
 function classHasPublicColumnGrantsExpr(alias: string): string {
   return `EXISTS (
               SELECT 1
@@ -83,9 +87,30 @@ function classHasPublicColumnGrantsExpr(alias: string): string {
                  AND pa.attacl IS NOT NULL
                  AND EXISTS (
                    SELECT 1
-                     FROM pg_catalog.aclexplode(pa.attacl) ac
+                     FROM pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
                     WHERE ac.grantee = 0
                  )
+            )`;
+}
+
+function classNonOwnerGranteesExpr(alias: string): string {
+  const relAcl = `pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)`;
+  return `(
+              SELECT pg_catalog.array_agg(DISTINCT g ORDER BY g)::text
+                FROM (
+                  SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS g
+                    FROM pg_catalog.aclexplode(${safeAclExpr(relAcl)}) a
+                   WHERE a.grantee <> ${alias}.relowner
+                  UNION
+                  SELECT CASE WHEN ac.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(ac.grantee) END AS g
+                    FROM pg_catalog.pg_attribute pa
+                    CROSS JOIN LATERAL pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
+                   WHERE pa.attrelid = ${alias}.oid
+                     AND pa.attnum > 0
+                     AND NOT pa.attisdropped
+                     AND pa.attacl IS NOT NULL
+                     AND ac.grantee <> ${alias}.relowner
+                ) grantees
             )`;
 }
 
@@ -172,6 +197,7 @@ export async function introspectSchemaObjects(
     readonly partition_key: string | null;
     readonly persistence: string;
     readonly inherits: string | null;
+    readonly non_owner_grantees: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -185,12 +211,16 @@ export async function introspectSchemaObjects(
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
             c.relpersistence::text AS persistence,
             (
-              SELECT pg_catalog.array_agg(pn.nspname || '.' || p.relname ORDER BY i.inhseqno)::text
+              SELECT pg_catalog.array_agg(
+                pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname)
+                ORDER BY i.inhseqno
+              )::text
                 FROM pg_catalog.pg_inherits i
                 JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
                WHERE i.inhrelid = c.oid
-            ) AS inherits
+            ) AS inherits,
+            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -394,7 +424,7 @@ export async function introspectSchemaObjects(
             pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
             CASE
               WHEN a.attcollation = 0 THEN NULL
-              ELSE cn.nspname || '.' || coll.collname
+              ELSE pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(coll.collname)
             END AS collation_name
        FROM pg_catalog.pg_attribute a
        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
@@ -672,6 +702,7 @@ export async function introspectSchemaObjects(
       partitionKey: t.partition_key,
       persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
       inherits: parsePgTextArray(t.inherits),
+      nonOwnerGrantees: parsePgTextArray(t.non_owner_grantees),
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,

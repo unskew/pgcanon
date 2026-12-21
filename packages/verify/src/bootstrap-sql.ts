@@ -12,9 +12,12 @@
 import {
   assertSqlIdentifier,
   CANONICAL_APP_SCHEMA,
+  MAX_PG_IDENT_BYTES,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
+  sha256Hex,
+  UTF8,
   type VerifyDiagnostic,
 } from "@pgcanon/core";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
@@ -69,6 +72,12 @@ export interface VerifyKernelContractOptions {
   /** Allow `PUBLIC`, `app_web`, or `app_worker` to hold database-level `TEMPORARY` privilege (default `false`). */
   readonly allowRuntimeTempTables?: boolean;
   /**
+   * Non-runtime admin/provisioning roles permitted to hold memberships in kernel
+   * secret-owner roles (`invariant_owner`, `audit_writer`) on managed hosts
+   * (e.g. `mgadmin`). Runtime roles (`app_web`, `app_worker`) are never exempted.
+   */
+  readonly allowedRoleMembers?: readonly string[];
+  /**
    * Explicit opt-in permitting verification on an already-open caller `PgConnection`
    * transaction with isolation weaker than `REPEATABLE READ` (default `false`).
    */
@@ -118,6 +127,7 @@ function assertCanonicalHelperSchema(schema: string | undefined, label: string):
 
 const LOWER_UNQUOTED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const UNQUOTED_KERNEL_SCHEMAS = new Set(["public", "app"]);
+const DEFAULT_ENTRY_COLUMNS = new Set(["id", "tenant_id", "user_id", "role"]);
 
 function sqlSchemaIdent(ident: string): string {
   return UNQUOTED_KERNEL_SCHEMAS.has(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
@@ -125,6 +135,25 @@ function sqlSchemaIdent(ident: string): string {
 
 function sqlIdent(ident: string): string {
   return LOWER_UNQUOTED_IDENT_RE.test(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
+}
+
+function sqlEntryColIdent(ident: string): string {
+  return DEFAULT_ENTRY_COLUMNS.has(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
+}
+
+function boundedBootstrapPolicyName(tableName: string, suffix: string): string {
+  const full = `${tableName}_${suffix}`;
+  if (UTF8.encode(full).length <= MAX_PG_IDENT_BYTES) {
+    return full;
+  }
+  const hash = sha256Hex(full).slice(0, 8);
+  const tail = `_${suffix}_${hash}`;
+  const budget = MAX_PG_IDENT_BYTES - UTF8.encode(tail).length;
+  let prefix = tableName;
+  while (prefix.length > 0 && UTF8.encode(prefix).length > budget) {
+    prefix = prefix.slice(0, -1);
+  }
+  return `${prefix}${tail}`;
 }
 
 function sqlLit(value: string): string {
@@ -1896,18 +1925,20 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       "emitTenantEntrySql requires at least one of usersTable, membersTable, tenantsTable, or actorsTable",
     );
   }
-  const userIdCol = assertSqlIdentifier(options.userIdColumn ?? "id", "tenantEntry.userIdColumn");
-  const memberTenantCol = assertSqlIdentifier(
-    options.memberTenantIdColumn ?? "tenant_id",
-    "tenantEntry.memberTenantIdColumn",
+  const userIdColSql = sqlEntryColIdent(
+    assertSqlIdentifier(options.userIdColumn ?? "id", "tenantEntry.userIdColumn"),
   );
-  const memberUserCol = assertSqlIdentifier(
-    options.memberUserIdColumn ?? "user_id",
-    "tenantEntry.memberUserIdColumn",
+  const memberTenantColSql = sqlEntryColIdent(
+    assertSqlIdentifier(
+      options.memberTenantIdColumn ?? "tenant_id",
+      "tenantEntry.memberTenantIdColumn",
+    ),
   );
-  const memberRoleCol = assertSqlIdentifier(
-    options.memberRoleColumn ?? "role",
-    "tenantEntry.memberRoleColumn",
+  const memberUserColSql = sqlEntryColIdent(
+    assertSqlIdentifier(options.memberUserIdColumn ?? "user_id", "tenantEntry.memberUserIdColumn"),
+  );
+  const memberRoleColSql = sqlEntryColIdent(
+    assertSqlIdentifier(options.memberRoleColumn ?? "role", "tenantEntry.memberRoleColumn"),
   );
 
   const splitQualified = (fq: string): readonly [string, string] => {
@@ -1930,13 +1961,13 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       createPolicyIfNotExistsSql(
         tSchema,
         tName,
-        `${tName}_invariant_select`,
+        boundedBootstrapPolicyName(tName, "invariant_select"),
         "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
       ),
       createPolicyIfNotExistsSql(
         tSchema,
         tName,
-        `${tName}_audit_select`,
+        boundedBootstrapPolicyName(tName, "audit_select"),
         "AS PERMISSIVE FOR SELECT TO audit_writer USING (true)",
       ),
       "",
@@ -1950,7 +1981,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       createPolicyIfNotExistsSql(
         aSchema,
         aName,
-        `${aName}_invariant_select`,
+        boundedBootstrapPolicyName(aName, "invariant_select"),
         "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
       ),
       "",
@@ -1964,7 +1995,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       createPolicyIfNotExistsSql(
         uSchema,
         uName,
-        `${uName}_invariant_select`,
+        boundedBootstrapPolicyName(uName, "invariant_select"),
         "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
       ),
       "",
@@ -1988,7 +2019,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  IF p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'User id must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
-          `  IF NOT EXISTS (SELECT 1 FROM ${usersTable} u WHERE u.${userIdCol} = p_user_id) THEN`,
+          `  IF NOT EXISTS (SELECT 1 FROM ${usersTable} u WHERE u.${userIdColSql} = p_user_id) THEN`,
           "    RAISE EXCEPTION 'User not found' USING ERRCODE = 'P0002';",
           "  END IF;",
           `  PERFORM pg_catalog.pg_advisory_xact_lock_shared(${WEB_PIN_CLASS_ID}, pg_catalog.pg_backend_pid());`,
@@ -2020,7 +2051,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
       createPolicyIfNotExistsSql(
         mSchema,
         mName,
-        `${mName}_invariant_select`,
+        boundedBootstrapPolicyName(mName, "invariant_select"),
         "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
       ),
       "",
@@ -2050,11 +2081,11 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  IF p_tenant_id IS NULL OR p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'Tenant and user ids must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
-          `  SELECT tm.${memberRoleCol}`,
+          `  SELECT tm.${memberRoleColSql}`,
           "    INTO v_role",
           `    FROM ${membersTable} tm`,
-          `   WHERE tm.${memberTenantCol} = p_tenant_id`,
-          `     AND tm.${memberUserCol} = p_user_id;`,
+          `   WHERE tm.${memberTenantColSql} = p_tenant_id`,
+          `     AND tm.${memberUserColSql} = p_user_id;`,
           "  IF NOT FOUND THEN",
           "    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';",
           "  END IF;",
@@ -2153,6 +2184,47 @@ function safeSearchPath(rawConfig: string | null, schema: string): boolean {
   return true;
 }
 
+function isConstantBoolPolicyExpr(expr: string | null, expected: "true" | "false"): boolean {
+  if (expr === null) return false;
+  let s = expr.trim().toLowerCase();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    s = s.slice(1, -1).trim();
+  }
+  return s === expected;
+}
+
+function isSoundSystemRestrictiveCeiling(
+  pol: {
+    readonly cmd: string;
+    readonly qual: string | null;
+    readonly withCheck: string | null;
+    readonly referencedFunctions: readonly string[];
+  },
+  expectedProofFn: string,
+  weakPinnedFns: ReadonlySet<string>,
+): boolean {
+  const denyAll =
+    pol.cmd === "a"
+      ? isConstantBoolPolicyExpr(pol.withCheck, "false")
+      : pol.cmd === "r" || pol.cmd === "d"
+        ? isConstantBoolPolicyExpr(pol.qual, "false")
+        : isConstantBoolPolicyExpr(pol.qual, "false") &&
+          (pol.withCheck === null || isConstantBoolPolicyExpr(pol.withCheck, "false"));
+  if (denyAll) return true;
+
+  if (pol.referencedFunctions.some((fn) => weakPinnedFns.has(fn))) return false;
+  if (!pol.referencedFunctions.includes(expectedProofFn)) return false;
+
+  if (pol.cmd !== "a" && isConstantBoolPolicyExpr(pol.qual, "true")) return false;
+  if (
+    (pol.cmd === "*" || pol.cmd === "a" || pol.cmd === "w") &&
+    isConstantBoolPolicyExpr(pol.withCheck, "true")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Verifies a live PostgreSQL 18+ database carries the required `pgcanon`
  * bootstrap roles, session defaults, default ACLs, owner-only secret tables,
@@ -2169,6 +2241,7 @@ export async function verifyKernelRuntimeContract(
   const allowMigratorBypassRls = options?.allowMigratorBypassRls ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
   const allowRuntimeTempTables = options?.allowRuntimeTempTables ?? false;
+  const allowedRoleMembers = new Set(options?.allowedRoleMembers ?? []);
 
   const allowNonRepeatableSnapshot = options?.allowNonRepeatableSnapshot === true;
   const qts = sqlSchemaIdent(ts);
@@ -2354,8 +2427,34 @@ export async function verifyKernelRuntimeContract(
           "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
           `role_membership:${row.member}->${row.granted}`,
           `Runtime role "${row.member}" must hold zero role memberships (member of "${row.granted}")`,
-          `REVOKE ${row.granted} FROM ${row.member};`,
+          `REVOKE ${sqlIdent(row.granted)} FROM ${sqlIdent(row.member)};`,
         );
+      }
+
+      const secretOwnerMembersRes = await conn.query<{
+        readonly member: string;
+        readonly granted: string;
+      }>(
+        `SELECT m.rolname AS member, g.rolname AS granted
+         FROM pg_catalog.pg_auth_members am
+         JOIN pg_catalog.pg_roles m ON m.oid = am.member
+         JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+        WHERE g.rolname IN ('invariant_owner', 'audit_writer')
+        ORDER BY m.rolname, g.rolname`,
+      );
+      for (const row of secretOwnerMembersRes.rows) {
+        if (
+          row.member === "app_web" ||
+          row.member === "app_worker" ||
+          !allowedRoleMembers.has(row.member)
+        ) {
+          push(
+            "KERNEL_SECRET_OWNER_MEMBERSHIP",
+            `role_membership:${row.member}->${row.granted}`,
+            `Role "${row.member}" holds membership in secret-owner role "${row.granted}" (can read signing secrets and forge scope proofs)`,
+            `REVOKE ${sqlIdent(row.granted)} FROM ${sqlIdent(row.member)};`,
+          );
+        }
       }
 
       const aclRes = await conn.query<{ readonly public_exec: string }>(
@@ -2363,7 +2462,9 @@ export async function verifyKernelRuntimeContract(
          SELECT 1
            FROM pg_catalog.pg_default_acl d
            JOIN pg_catalog.pg_roles r ON r.oid = d.defaclrole
-           CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
+           CROSS JOIN LATERAL pg_catalog.aclexplode(
+             CASE WHEN pg_catalog.array_ndims(d.defaclacl) = 1 THEN d.defaclacl ELSE NULL::aclitem[] END
+           ) a
           WHERE r.rolname = 'migrator'
             AND d.defaclobjtype = 'f'
             AND a.grantee = 0
@@ -2400,7 +2501,10 @@ export async function verifyKernelRuntimeContract(
               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
               (
                 EXISTS (
-                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+                  SELECT 1
+                    FROM pg_catalog.aclexplode(
+                      CASE WHEN pg_catalog.array_ndims(c.relacl) = 1 THEN c.relacl ELSE NULL::aclitem[] END
+                    ) a
                    WHERE a.grantee = 0
                 )
                 OR EXISTS (
@@ -2411,22 +2515,48 @@ export async function verifyKernelRuntimeContract(
                      AND NOT pa.attisdropped
                      AND pa.attacl IS NOT NULL
                      AND EXISTS (
-                       SELECT 1 FROM pg_catalog.aclexplode(pa.attacl) ac WHERE ac.grantee = 0
+                       SELECT 1
+                         FROM pg_catalog.aclexplode(
+                           CASE WHEN pg_catalog.array_ndims(pa.attacl) = 1 THEN pa.attacl ELSE NULL::aclitem[] END
+                         ) ac
+                        WHERE ac.grantee = 0
                      )
                 )
               )::text AS public_priv,
               (
-                SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
-                  FROM unnest($3::text[]) AS rr
-                 WHERE rr <> pg_catalog.pg_get_userbyid(c.relowner)
-                   AND (
-                     pg_catalog.has_table_privilege(
-                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
-                     )
-                     OR pg_catalog.has_any_column_privilege(
-                       rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
-                     )
-                   )
+                SELECT pg_catalog.array_agg(DISTINCT rr ORDER BY rr)::text
+                  FROM (
+                    SELECT rr
+                      FROM unnest($3::text[]) AS rr
+                     WHERE rr <> pg_catalog.pg_get_userbyid(c.relowner)
+                       AND (
+                         pg_catalog.has_table_privilege(
+                           rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                         )
+                         OR pg_catalog.has_any_column_privilege(
+                           rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
+                         )
+                       )
+                    UNION
+                    SELECT pg_catalog.pg_get_userbyid(a.grantee) AS rr
+                      FROM pg_catalog.aclexplode(
+                        CASE WHEN pg_catalog.array_ndims(c.relacl) = 1 THEN c.relacl ELSE NULL::aclitem[] END
+                      ) a
+                     WHERE a.grantee <> 0
+                       AND a.grantee <> c.relowner
+                    UNION
+                    SELECT pg_catalog.pg_get_userbyid(ac.grantee) AS rr
+                      FROM pg_catalog.pg_attribute pa
+                      CROSS JOIN LATERAL pg_catalog.aclexplode(
+                        CASE WHEN pg_catalog.array_ndims(pa.attacl) = 1 THEN pa.attacl ELSE NULL::aclitem[] END
+                      ) ac
+                     WHERE pa.attrelid = c.oid
+                       AND pa.attnum > 0
+                       AND NOT pa.attisdropped
+                       AND pa.attacl IS NOT NULL
+                       AND ac.grantee <> 0
+                       AND ac.grantee <> c.relowner
+                  ) all_exposed
               ) AS exposed_roles
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2455,7 +2585,7 @@ export async function verifyKernelRuntimeContract(
               "KERNEL_SECRET_TABLE_EXPOSED",
               `table:${s}.${tbl}`,
               `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
-              `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.join(", ")}` : ""};`,
+              `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.map(sqlIdent).join(", ")}` : ""};`,
             );
           }
         }
@@ -2735,10 +2865,7 @@ export async function verifyKernelRuntimeContract(
               pg_catalog.pg_get_userbyid(p.proowner) AS owner,
               p.prosecdef::text AS prosecdef,
               p.proconfig::text AS proconfig,
-              EXISTS (
-                SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, '{}'::aclitem[])) a
-                 WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
-              )::text AS public_exec,
+              pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_exec,
               pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE')::text AS web_exec,
               pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE')::text AS worker_exec
          FROM pg_catalog.pg_proc p
@@ -2842,7 +2969,10 @@ export async function verifyKernelRuntimeContract(
                 c.relrowsecurity::text AS relrowsecurity,
                 c.relforcerowsecurity::text AS relforcerowsecurity,
                 EXISTS (
-                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, '{}'::aclitem[])) a
+                  SELECT 1
+                    FROM pg_catalog.aclexplode(
+                      CASE WHEN pg_catalog.array_ndims(c.relacl) = 1 THEN c.relacl ELSE NULL::aclitem[] END
+                    ) a
                    WHERE a.grantee = 0
                 )::text AS public_priv
            FROM pg_catalog.pg_class c
@@ -2883,6 +3013,9 @@ export async function verifyKernelRuntimeContract(
           readonly polpermissive: string;
           readonly polcmd: string;
           readonly roles: string | null;
+          readonly qual: string | null;
+          readonly with_check: string | null;
+          readonly referenced_functions: string | null;
         }>(
           `SELECT c.relname,
                 p.polname,
@@ -2895,7 +3028,18 @@ export async function verifyKernelRuntimeContract(
                   )::text
                     FROM unnest(p.polroles) AS r_oid
                     LEFT JOIN pg_catalog.pg_roles r ON r.oid = r_oid
-                ) AS roles
+                ) AS roles,
+                pg_catalog.pg_get_expr(p.polqual, p.polrelid) AS qual,
+                pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) AS with_check,
+                (
+                  SELECT pg_catalog.array_agg(DISTINCT pn.nspname || '.' || pr.proname ORDER BY pn.nspname || '.' || pr.proname)::text
+                    FROM pg_catalog.pg_depend d
+                    JOIN pg_catalog.pg_proc pr ON pr.oid = d.refobjid
+                    JOIN pg_catalog.pg_namespace pn ON pn.oid = pr.pronamespace
+                   WHERE d.classid = 'pg_catalog.pg_policy'::regclass
+                     AND d.objid = p.oid
+                     AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                ) AS referenced_functions
            FROM pg_catalog.pg_policy p
            JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2909,6 +3053,9 @@ export async function verifyKernelRuntimeContract(
             readonly permissive: boolean;
             readonly cmd: string;
             readonly roles: readonly string[];
+            readonly qual: string | null;
+            readonly withCheck: string | null;
+            readonly referencedFunctions: readonly string[];
           }[]
         >();
         for (const row of sysPolRes.rows) {
@@ -2917,9 +3064,13 @@ export async function verifyKernelRuntimeContract(
             permissive: parsePgBool(row.polpermissive),
             cmd: row.polcmd,
             roles: parsePgTextArray(row.roles),
+            qual: row.qual,
+            withCheck: row.with_check,
+            referencedFunctions: parsePgTextArray(row.referenced_functions),
           });
           polsBySysTbl.set(row.relname, list);
         }
+        const weakPinnedFns = new Set([`${s}.web_scope_pinned`, `${s}.system_scope_pinned`]);
         for (const tbl of ["system_access_log", "command_receipts"] as const) {
           if (!liveSys.has(tbl)) continue;
           const tblPols = polsBySysTbl.get(tbl) ?? [];
@@ -2934,8 +3085,13 @@ export async function verifyKernelRuntimeContract(
           const requiredCmds =
             tbl === "command_receipts" ? (["r", "a"] as const) : (["r", "a", "w", "d"] as const);
           for (const role of ["app_web", "app_worker"] as const) {
+            const expectedProofFn =
+              role === "app_web" ? `${s}.web_scope_proven` : `${s}.system_entry_proven`;
             const roleRestrictive = tblPols.filter(
-              (p) => !p.permissive && (p.roles.includes(role) || p.roles.includes("public")),
+              (p) =>
+                !p.permissive &&
+                (p.roles.includes(role) || p.roles.includes("public")) &&
+                isSoundSystemRestrictiveCeiling(p, expectedProofFn, weakPinnedFns),
             );
             const coversAll =
               roleRestrictive.some((p) => p.cmd === "*") ||
@@ -2944,7 +3100,7 @@ export async function verifyKernelRuntimeContract(
               push(
                 "KERNEL_SYSTEM_TABLE_RLS",
                 `policy:${ts}.${tbl}:${role}`,
-                `Kernel table ${ts}.${tbl} is missing an AS RESTRICTIVE scope ceiling policy covering role "${role}"`,
+                `Kernel table ${ts}.${tbl} is missing a proof-verified (or deny-all) AS RESTRICTIVE scope ceiling policy covering role "${role}"`,
                 `-- Re-run emitKernelBootstrapSql() to restore AS RESTRICTIVE scope ceiling policy for ${role} on ${qts}.${tbl}`,
               );
             }
