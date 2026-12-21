@@ -512,7 +512,7 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
       //    fails live with 54000 due to 4-byte typalign padding before compressed inline text!
       const pairCols = Array.from(
         { length: 290 },
-        (_, i) => `b${i} boolean NOT NULL, t${i} text NOT NULL`,
+        (_, i) => `b${i} boolean NOT NULL, t${i} text COMPRESSION pglz NOT NULL`,
       ).join(", ");
       const createAlign290Sql = `
         CREATE TABLE public.align290 (${pairCols});

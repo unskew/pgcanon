@@ -583,7 +583,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       SET ROLE migrator;
       CREATE TABLE IF NOT EXISTS app.managed_notes (
         tenant_id uuid NOT NULL,
-        id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+        id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
         body text NOT NULL,
         PRIMARY KEY (tenant_id, id)
       );
@@ -825,7 +825,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       await conn.query("BEGIN");
       await conn.query(`
         CREATE TABLE app.v_probe (
-          id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+          id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
           code text NOT NULL
         );
         CREATE UNIQUE INDEX v_probe_code_uq ON app.v_probe (code);
@@ -888,7 +888,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     try {
       await managedAdmin.query(`
         CREATE TABLE app.v_probe (
-          id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+          id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
           code text NOT NULL
         );
         INSERT INTO app.v_probe (code) VALUES ('DUP'), ('DUP');

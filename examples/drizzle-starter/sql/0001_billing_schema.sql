@@ -10,7 +10,7 @@ SET ROLE migrator;
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE public.tenants (
-  id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+  id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
   name text NOT NULL
     CONSTRAINT tenants_name_nonempty CHECK (pg_catalog.btrim(name) <> ''),
   owner_count integer NOT NULL DEFAULT 1
@@ -32,7 +32,7 @@ CREATE TABLE public.tenant_members (
 CREATE TABLE public.wallets (
   tenant_id uuid NOT NULL
     CONSTRAINT wallets_tenant_fk REFERENCES public.tenants (id) ON DELETE RESTRICT,
-  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
   code text NOT NULL
     CONSTRAINT wallets_code_nonempty CHECK (pg_catalog.btrim(code) <> ''),
   balance_minor bigint NOT NULL
@@ -48,7 +48,7 @@ CREATE TABLE public.wallets (
 CREATE TABLE public.wallet_events (
   tenant_id uuid NOT NULL
     CONSTRAINT wallet_events_tenant_fk REFERENCES public.tenants (id) ON DELETE RESTRICT,
-  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
   wallet_id uuid NOT NULL,
   delta_minor bigint NOT NULL,
   reason text NOT NULL
@@ -64,7 +64,7 @@ CREATE INDEX idx_wallet_events_wallet_created
 CREATE TABLE public.webhook_outbox (
   tenant_id uuid NOT NULL
     CONSTRAINT webhook_outbox_tenant_fk REFERENCES public.tenants (id) ON DELETE RESTRICT,
-  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
   topic text NOT NULL
     CONSTRAINT webhook_outbox_topic_nonempty CHECK (pg_catalog.btrim(topic) <> ''),
   payload_json jsonb NOT NULL,

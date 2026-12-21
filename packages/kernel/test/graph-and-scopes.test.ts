@@ -309,6 +309,7 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(fresh.batches[0]?.sql).toContain("CREATE POLICY items_web_select");
 
     const driftedSnap: CatalogSnapshot = {
+      serverVersionNum: 180_007,
       schemas: ["public", "app"],
       runtimeRoles: ["app_web", "app_worker"],
       tables: [

@@ -336,7 +336,8 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
     try {
       // 1. Verify runtime contract + stubs pass verifyOverlay with ZERO errors on real PG 18.7!
       const rtReport = await verifyRuntimeContract(admin);
-      expect(rtReport.diagnostics, JSON.stringify(rtReport.diagnostics, null, 2)).toEqual([]);
+      const rtErrors = rtReport.diagnostics.filter((d) => d.severity === "error");
+      expect(rtErrors, JSON.stringify(rtErrors, null, 2)).toEqual([]);
       expect(rtReport.ok).toBe(true);
       const liveSnap = await introspectCatalogRaw(admin);
       const ovReport = verifyOverlay(liveSnap, demoOverlay, {
@@ -628,7 +629,7 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
       });
       await admin.query(
         `INSERT INTO public.job_outbox (tenant_id, id, topic, available_at)
-         VALUES ($1::uuid, pg_catalog.uuidv7(), 'null.probe', pg_catalog.now() - interval '5 seconds')`,
+         VALUES ($1::uuid, pg_catalog.gen_random_uuid(), 'null.probe', pg_catalog.now() - interval '5 seconds')`,
         [TENANT_A],
       );
       let queueNullErr: unknown;

@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Shared PostgreSQL 18+ primitives for pgcanon: PgDriver port, fromPgPool, zero-cast asPgClient, WeakSet capability scopes, lossless codecs, canonical JSON, SQL identifier/lexer utilities, and shared types.",
+  "description": "Shared PostgreSQL 15+ primitives for pgcanon: PgDriver port, fromPgPool, zero-cast asPgClient, WeakSet capability scopes, lossless codecs, canonical JSON, SQL identifier/lexer utilities, and shared types.",
   "keywords": [
     "postgresql",
     "postgres",

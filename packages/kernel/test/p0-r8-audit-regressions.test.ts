@@ -80,6 +80,7 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019e0000-0000-7000-8000-0000000000a1";
 const USER_A = "019e0000-0000-7000-8000-0000000000b1";
@@ -295,6 +296,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
     // 4. Astra M6: fallback routine descriptor catches probin / volatility drift when definition is null
     const baseFnSnap: CatalogSnapshot = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [],
@@ -369,15 +371,17 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
   });
 
-  it("Astra H1 + H2 (live PG 18.7 differential write tests): compatible mode fails closed on extra-partition local constraints/indexes/triggers and write-time column/index expressions", async () => {
-    const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_h12_ref");
-    const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_h12_live");
-    const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
-    const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
+  itOnPg(18, "VIRTUAL generated columns")(
+    "Astra H1 + H2 (live PG 18.7 differential write tests): compatible mode fails closed on extra-partition local constraints/indexes/triggers and write-time column/index expressions",
+    async () => {
+      const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_h12_ref");
+      const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_h12_live");
+      const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
+      const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
 
-    try {
-      // H1a: Clean locked-down extra partition passes compatible mode (warning only) and accepts identical parent writes
-      await liveDriver.execScript?.(`
+      try {
+        // H1a: Clean locked-down extra partition passes compatible mode (warning only) and accepts identical parent writes
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.orders_r1 PARTITION OF public.orders FOR VALUES IN (1);
         ALTER TABLE public.orders_r1 ENABLE ROW LEVEL SECURITY;
@@ -385,55 +389,55 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         REVOKE ALL ON TABLE public.orders_r1 FROM PUBLIC;
         RESET ROLE;
       `);
-      const cleanPartReport = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(cleanPartReport.ok, JSON.stringify(cleanPartReport.errors)).toBe(true);
-      expect(cleanPartReport.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
+        const cleanPartReport = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(cleanPartReport.ok, JSON.stringify(cleanPartReport.errors)).toBe(true);
+        expect(cleanPartReport.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
 
-      // Differential write check: INSERT (region=1, quantity=0) succeeds on BOTH ref and live before local CHECK
-      for (const drv of [refDriver, liveDriver]) {
-        const c = await drv.connect();
-        try {
-          await c.query("BEGIN");
-          await c.query(
-            "INSERT INTO public.orders (region, id, quantity) VALUES (1, '019e0000-0000-7000-8000-000000001001', 0)",
-          );
-          await c.query("ROLLBACK");
-        } finally {
-          c.release();
+        // Differential write check: INSERT (region=1, quantity=0) succeeds on BOTH ref and live before local CHECK
+        for (const drv of [refDriver, liveDriver]) {
+          const c = await drv.connect();
+          try {
+            await c.query("BEGIN");
+            await c.query(
+              "INSERT INTO public.orders (region, id, quantity) VALUES (1, '019e0000-0000-7000-8000-000000001001', 0)",
+            );
+            await c.query("ROLLBACK");
+          } finally {
+            c.release();
+          }
         }
-      }
 
-      // H1b: Adding partition-local CHECK (quantity > 0) breaks parent INSERT on live -> compatible mode MUST FAIL
-      await liveDriver.execScript?.(`
+        // H1b: Adding partition-local CHECK (quantity > 0) breaks parent INSERT on live -> compatible mode MUST FAIL
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.orders_r1 ADD CONSTRAINT orders_r1_qty_pos CHECK (quantity > 0);
         RESET ROLE;
       `);
-      await expect(
-        liveDriver.query(
-          "INSERT INTO public.orders (region, id, quantity) VALUES (1, '019e0000-0000-7000-8000-000000001002', 0)",
-        ),
-      ).rejects.toThrow();
-      const localCheckReport = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(localCheckReport.ok).toBe(false);
-      expect(
-        localCheckReport.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-            e.object === "constraint:public.orders_r1.orders_r1_qty_pos",
-        ),
-      ).toBe(true);
+        await expect(
+          liveDriver.query(
+            "INSERT INTO public.orders (region, id, quantity) VALUES (1, '019e0000-0000-7000-8000-000000001002', 0)",
+          ),
+        ).rejects.toThrow();
+        const localCheckReport = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(localCheckReport.ok).toBe(false);
+        expect(
+          localCheckReport.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.orders_r1.orders_r1_qty_pos",
+          ),
+        ).toBe(true);
 
-      // H1c: Partition-local expression index + local NOT NULL tightening + local enabled trigger ALL fail compatible mode
-      await liveDriver.execScript?.(`
+        // H1c: Partition-local expression index + local NOT NULL tightening + local enabled trigger ALL fail compatible mode
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.orders_r1 DROP CONSTRAINT orders_r1_qty_pos;
         CREATE INDEX orders_r1_div_idx ON public.orders_r1 ((100 / quantity));
@@ -442,22 +446,22 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         CREATE TRIGGER orders_r1_local_trg BEFORE INSERT ON public.orders_r1 FOR EACH ROW EXECUTE FUNCTION public.r8_noop_trig();
         RESET ROLE;
       `);
-      const localPartExtras = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(localPartExtras.ok).toBe(false);
-      expect(localPartExtras.errors.map((e) => e.code)).toEqual(
-        expect.arrayContaining([
-          "INCOMPATIBLE_EXTRA_INDEX",
-          "INCOMPATIBLE_EXTRA_COLUMN",
-          "INCOMPATIBLE_EXTRA_TRIGGER",
-        ]),
-      );
+        const localPartExtras = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(localPartExtras.ok).toBe(false);
+        expect(localPartExtras.errors.map((e) => e.code)).toEqual(
+          expect.arrayContaining([
+            "INCOMPATIBLE_EXTRA_INDEX",
+            "INCOMPATIBLE_EXTRA_COLUMN",
+            "INCOMPATIBLE_EXTRA_TRIGGER",
+          ]),
+        );
 
-      // Clean up partition-local extras before H2
-      await liveDriver.execScript?.(`
+        // Clean up partition-local extras before H2
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         DROP TRIGGER orders_r1_local_trg ON public.orders_r1;
         DROP FUNCTION public.r8_noop_trig();
@@ -467,33 +471,33 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         RESET ROLE;
       `);
 
-      // H2a: Nullable stored generated column `100 / quantity` breaks INSERT with quantity = 0 -> fails compatible mode
-      await liveDriver.execScript?.(`
+        // H2a: Nullable stored generated column `100 / quantity` breaks INSERT with quantity = 0 -> fails compatible mode
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.orders ADD COLUMN ratio_stored int GENERATED ALWAYS AS (100 / quantity) STORED;
         RESET ROLE;
       `);
-      await expect(
-        liveDriver.query(
-          "INSERT INTO public.orders (region, id, quantity) VALUES (2, '019e0000-0000-7000-8000-000000001003', 0)",
-        ),
-      ).rejects.toThrow(/division by zero/i);
-      const storedGenReport = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(storedGenReport.ok).toBe(false);
-      expect(
-        storedGenReport.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-            e.object === "column:public.orders.ratio_stored",
-        ),
-      ).toBe(true);
+        await expect(
+          liveDriver.query(
+            "INSERT INTO public.orders (region, id, quantity) VALUES (2, '019e0000-0000-7000-8000-000000001003', 0)",
+          ),
+        ).rejects.toThrow(/division by zero/i);
+        const storedGenReport = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(storedGenReport.ok).toBe(false);
+        expect(
+          storedGenReport.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+              e.object === "column:public.orders.ratio_stored",
+          ),
+        ).toBe(true);
 
-      // H2b: PG 18 virtual generated column + unverified nullable default + non-unique expression & partial indexes
-      await liveDriver.execScript?.(`
+        // H2b: PG 18 virtual generated column + unverified nullable default + non-unique expression & partial indexes
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.orders DROP COLUMN ratio_stored;
         ALTER TABLE public.orders ADD COLUMN ratio_virtual int GENERATED ALWAYS AS (100 / quantity) VIRTUAL;
@@ -502,43 +506,43 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         CREATE INDEX idx_orders_partial ON public.orders (id) WHERE (100 / quantity) > 1;
         RESET ROLE;
       `);
-      const h2Report = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(h2Report.ok).toBe(false);
-      expect(
-        h2Report.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-            e.object === "column:public.orders.ratio_virtual",
-        ),
-      ).toBe(true);
-      expect(
-        h2Report.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-            e.object === "column:public.orders.bad_default",
-        ),
-      ).toBe(true);
-      expect(
-        h2Report.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
-            e.object === "index:public.orders.idx_orders_expr",
-        ),
-      ).toBe(true);
-      expect(
-        h2Report.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
-            e.object === "index:public.orders.idx_orders_partial",
-        ),
-      ).toBe(true);
+        const h2Report = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(h2Report.ok).toBe(false);
+        expect(
+          h2Report.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+              e.object === "column:public.orders.ratio_virtual",
+          ),
+        ).toBe(true);
+        expect(
+          h2Report.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+              e.object === "column:public.orders.bad_default",
+          ),
+        ).toBe(true);
+        expect(
+          h2Report.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
+              e.object === "index:public.orders.idx_orders_expr",
+          ),
+        ).toBe(true);
+        expect(
+          h2Report.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
+              e.object === "index:public.orders.idx_orders_partial",
+          ),
+        ).toBe(true);
 
-      // H2 negative control: plain nullable column, safe constant default, and plain non-unique column index pass compatible mode
-      await liveDriver.execScript?.(`
+        // H2 negative control: plain nullable column, safe constant default, and plain non-unique column index pass compatible mode
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         DROP INDEX public.idx_orders_expr;
         DROP INDEX public.idx_orders_partial;
@@ -549,34 +553,38 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         CREATE INDEX idx_orders_qty_plain ON public.orders (quantity);
         RESET ROLE;
       `);
-      const safeReport = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(safeReport.ok, JSON.stringify(safeReport.errors)).toBe(true);
-      expect(safeReport.warnings.map((w) => w.code)).toEqual(
-        expect.arrayContaining(["EXTRA_COLUMN", "EXTRA_INDEX"]),
-      );
-    } finally {
-      await Promise.allSettled([refDriver.close(), liveDriver.close()]);
-      await Promise.allSettled([refClone.drop(), liveClone.drop()]);
-    }
-  }, 60_000);
+        const safeReport = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(safeReport.ok, JSON.stringify(safeReport.errors)).toBe(true);
+        expect(safeReport.warnings.map((w) => w.code)).toEqual(
+          expect.arrayContaining(["EXTRA_COLUMN", "EXTRA_INDEX"]),
+        );
+      } finally {
+        await Promise.allSettled([refDriver.close(), liveDriver.close()]);
+        await Promise.allSettled([refClone.drop(), liveClone.drop()]);
+      }
+    },
+    60_000,
+  );
 
-  it("Opus M1 + L1 + Astra M6 + M8 (live PG 18.7): ADMIN-only role membership, pg_node_tree ceiling attack, internal routine drift, and custom-schema tenant entry", async () => {
-    const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_sec_ref");
-    const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_sec_live");
-    const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
-    const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
+  itOnPg(16, "GRANT ... WITH INHERIT")(
+    "Opus M1 + L1 + Astra M6 + M8 (live PG 18.7): ADMIN-only role membership, pg_node_tree ceiling attack, internal routine drift, and custom-schema tenant entry",
+    async () => {
+      const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_sec_ref");
+      const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_sec_live");
+      const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
+      const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
 
-    try {
-      // 1. Opus M1: ADMIN-only membership (INHERIT FALSE, SET FALSE, ADMIN TRUE) on allowlisted admin AND directly on secret owner.
-      //    Execute inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test workers.
-      const m1Conn = await liveDriver.connect();
       try {
-        await m1Conn.query("BEGIN");
-        await m1Conn.query(`
+        // 1. Opus M1: ADMIN-only membership (INHERIT FALSE, SET FALSE, ADMIN TRUE) on allowlisted admin AND directly on secret owner.
+        //    Execute inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test workers.
+        const m1Conn = await liveDriver.connect();
+        try {
+          await m1Conn.query("BEGIN");
+          await m1Conn.query(`
           CREATE ROLE r8_mgadmin LOGIN PASSWORD 'r8_pw';
           CREATE ROLE r8_ops LOGIN PASSWORD 'r8_pw';
           CREATE ROLE r8_direct LOGIN PASSWORD 'r8_pw';
@@ -585,144 +593,147 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           GRANT invariant_owner TO r8_direct WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
         `);
 
-        const contractM1 = await verifyRuntimeContract(m1Conn, {
-          allowedRoleMembers: ["r8_mgadmin"],
-          allowNonRepeatableSnapshot: true,
-        });
-        expect(contractM1.ok).toBe(false);
-        expect(
-          contractM1.diagnostics.some(
-            (d) =>
-              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-              d.object === "role_membership:r8_ops->invariant_owner",
-          ),
-        ).toBe(true);
-        expect(
-          contractM1.diagnostics.some(
-            (d) =>
-              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-              d.object === "role_membership:r8_ops->migrator",
-          ),
-        ).toBe(true);
-        expect(
-          contractM1.diagnostics.some(
-            (d) =>
-              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-              d.object === "role_membership:r8_direct->invariant_owner",
-          ),
-        ).toBe(true);
-        expect(
-          contractM1.diagnostics.some(
-            (d) =>
-              d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
-              d.object.startsWith("role_membership:r8_mgadmin->"),
-          ),
-        ).toBe(false);
+          const contractM1 = await verifyRuntimeContract(m1Conn, {
+            allowedRoleMembers: ["r8_mgadmin"],
+            allowNonRepeatableSnapshot: true,
+          });
+          expect(contractM1.ok).toBe(false);
+          expect(
+            contractM1.diagnostics.some(
+              (d) =>
+                d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+                d.object === "role_membership:r8_ops->invariant_owner",
+            ),
+          ).toBe(true);
+          expect(
+            contractM1.diagnostics.some(
+              (d) =>
+                d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+                d.object === "role_membership:r8_ops->migrator",
+            ),
+          ).toBe(true);
+          expect(
+            contractM1.diagnostics.some(
+              (d) =>
+                d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+                d.object === "role_membership:r8_direct->invariant_owner",
+            ),
+          ).toBe(true);
+          expect(
+            contractM1.diagnostics.some(
+              (d) =>
+                d.code === "KERNEL_SECRET_OWNER_MEMBERSHIP" &&
+                d.object.startsWith("role_membership:r8_mgadmin->"),
+            ),
+          ).toBe(false);
 
-        // Catalog diff MUST ALSO flag `r8_ops -> r8_mgadmin` and `r8_direct -> invariant_owner` when r8_mgadmin is allowlisted!
-        const liveSnapM1 = await introspectCatalogRaw(m1Conn, { allowNonRepeatableSnapshot: true });
-        const refSnapM1 = {
-          ...liveSnapM1,
-          trackedMemberships: (liveSnapM1.trackedMemberships ?? []).filter(
-            (m) => m.member !== "r8_mgadmin" && m.member !== "r8_ops" && m.member !== "r8_direct",
-          ),
-        };
-        const diffM1 = diffCatalogSnapshots(liveSnapM1, refSnapM1, {
-          allowedRoleMembers: ["r8_mgadmin"],
-        });
-        expect(diffM1.ok).toBe(false);
-        expect(
-          diffM1.errors.some(
-            (e) => e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_ops->r8_mgadmin",
-          ),
-        ).toBe(true);
-        expect(
-          diffM1.errors.some(
-            (e) =>
-              e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_direct->invariant_owner",
-          ),
-        ).toBe(true);
-        await m1Conn.query("ROLLBACK");
-      } finally {
-        m1Conn.release();
-      }
+          // Catalog diff MUST ALSO flag `r8_ops -> r8_mgadmin` and `r8_direct -> invariant_owner` when r8_mgadmin is allowlisted!
+          const liveSnapM1 = await introspectCatalogRaw(m1Conn, {
+            allowNonRepeatableSnapshot: true,
+          });
+          const refSnapM1 = {
+            ...liveSnapM1,
+            trackedMemberships: (liveSnapM1.trackedMemberships ?? []).filter(
+              (m) => m.member !== "r8_mgadmin" && m.member !== "r8_ops" && m.member !== "r8_direct",
+            ),
+          };
+          const diffM1 = diffCatalogSnapshots(liveSnapM1, refSnapM1, {
+            allowedRoleMembers: ["r8_mgadmin"],
+          });
+          expect(diffM1.ok).toBe(false);
+          expect(
+            diffM1.errors.some(
+              (e) => e.code === "EXTRA_ROLE_MEMBERSHIP" && e.object === "role:r8_ops->r8_mgadmin",
+            ),
+          ).toBe(true);
+          expect(
+            diffM1.errors.some(
+              (e) =>
+                e.code === "EXTRA_ROLE_MEMBERSHIP" &&
+                e.object === "role:r8_direct->invariant_owner",
+            ),
+          ).toBe(true);
+          await m1Conn.query("ROLLBACK");
+        } finally {
+          m1Conn.release();
+        }
 
-      // CLI --allow-member rejects tracked kernel roles immediately
-      let cliErr = "";
-      const badAllowExit = await runVerifyCli(
-        [
-          "diff",
-          "--url",
-          liveClone.urlFor("postgres"),
-          "--ref-url",
-          refClone.urlFor("postgres"),
-          "--allow-member",
-          "migrator",
-        ],
-        {
-          stderr: (s) => {
-            cliErr += s;
+        // CLI --allow-member rejects tracked kernel roles immediately
+        let cliErr = "";
+        const badAllowExit = await runVerifyCli(
+          [
+            "diff",
+            "--url",
+            liveClone.urlFor("postgres"),
+            "--ref-url",
+            refClone.urlFor("postgres"),
+            "--allow-member",
+            "migrator",
+          ],
+          {
+            stderr: (s) => {
+              cliErr += s;
+            },
           },
-        },
-      );
-      expect(badAllowExit).toBe(2);
-      expect(cliErr).toContain('Tracked or kernel role "migrator"');
+        );
+        expect(badAllowExit).toBe(2);
+        expect(cliErr).toContain('Tracked or kernel role "migrator"');
 
-      // 2. Opus L1: exact Round 8 string-literal CASE bypass rejected by pg_node_tree AST walker
-      await liveDriver.execScript?.(`
+        // 2. Opus L1: exact Round 8 string-literal CASE bypass rejected by pg_node_tree AST walker
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER POLICY command_receipts_web_scope_ceiling ON public.command_receipts
           USING (CASE WHEN ((SELECT app.web_scope_proven()) OR 'x THEN y AND app.web_scope_proven() AND z' IS NOT NULL) THEN true ELSE false END)
           WITH CHECK (CASE WHEN ((SELECT app.web_scope_proven()) OR 'x THEN y AND app.web_scope_proven() AND z' IS NOT NULL) THEN true ELSE false END);
         RESET ROLE;
       `);
-      const contractAttack = await verifyRuntimeContract(liveDriver);
-      expect(contractAttack.ok).toBe(false);
-      expect(
-        contractAttack.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_SYSTEM_TABLE_RLS" &&
-            d.object === "policy:public.command_receipts:app_web",
-        ),
-      ).toBe(true);
+        const contractAttack = await verifyRuntimeContract(liveDriver);
+        expect(contractAttack.ok).toBe(false);
+        expect(
+          contractAttack.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_SYSTEM_TABLE_RLS" &&
+              d.object === "policy:public.command_receipts:app_web",
+          ),
+        ).toBe(true);
 
-      // Restore canonical ceiling -> contract passes
-      await liveDriver.execScript?.(`
+        // Restore canonical ceiling -> contract passes
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER POLICY command_receipts_web_scope_ceiling ON public.command_receipts
           USING ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text))
           WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text));
         RESET ROLE;
       `);
-      const contractRestored = await verifyRuntimeContract(liveDriver);
-      expect(contractRestored.ok, JSON.stringify(contractRestored.diagnostics)).toBe(true);
+        const contractRestored = await verifyRuntimeContract(liveDriver);
+        expect(contractRestored.ok, JSON.stringify(contractRestored.diagnostics)).toBe(true);
 
-      // 3. Astra M6: compiled LANGUAGE internal routine drift caught via pg_get_functiondef
-      await refDriver.execScript?.(
-        "CREATE FUNCTION public.r8_int_fn(integer) RETURNS integer LANGUAGE internal IMMUTABLE STRICT AS 'int4um';",
-      );
-      await liveDriver.execScript?.(
-        "CREATE FUNCTION public.r8_int_fn(integer) RETURNS integer LANGUAGE internal VOLATILE STRICT AS 'int4um';",
-      );
-      const internalSnap = await introspectCatalogRaw(liveDriver);
-      const liveIntFn = internalSnap.functions.find((f) => f.name === "r8_int_fn");
-      expect(liveIntFn?.definition).toContain("LANGUAGE internal");
-      expect(liveIntFn?.volatility).toBe("v");
-      const internalDiff = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(internalDiff.ok).toBe(false);
-      expect(
-        internalDiff.errors.some(
-          (e) =>
-            e.code === "FUNCTION_BODY_DRIFT" && e.object === "function:public.r8_int_fn(integer)",
-        ),
-      ).toBe(true);
+        // 3. Astra M6: compiled LANGUAGE internal routine drift caught via pg_get_functiondef
+        await refDriver.execScript?.(
+          "CREATE FUNCTION public.r8_int_fn(integer) RETURNS integer LANGUAGE internal IMMUTABLE STRICT AS 'int4um';",
+        );
+        await liveDriver.execScript?.(
+          "CREATE FUNCTION public.r8_int_fn(integer) RETURNS integer LANGUAGE internal VOLATILE STRICT AS 'int4um';",
+        );
+        const internalSnap = await introspectCatalogRaw(liveDriver);
+        const liveIntFn = internalSnap.functions.find((f) => f.name === "r8_int_fn");
+        expect(liveIntFn?.definition).toContain("LANGUAGE internal");
+        expect(liveIntFn?.volatility).toBe("v");
+        const internalDiff = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(internalDiff.ok).toBe(false);
+        expect(
+          internalDiff.errors.some(
+            (e) =>
+              e.code === "FUNCTION_BODY_DRIFT" && e.object === "function:public.r8_int_fn(integer)",
+          ),
+        ).toBe(true);
 
-      // 4. Astra M8: custom-schema `directory.members` tenant entry grants schema USAGE and executes cleanly
-      await liveDriver.execScript?.(`
+        // 4. Astra M8: custom-schema `directory.members` tenant entry grants schema USAGE and executes cleanly
+        await liveDriver.execScript?.(`
         CREATE SCHEMA directory AUTHORIZATION migrator;
         SET ROLE migrator;
         REVOKE ALL ON SCHEMA directory FROM PUBLIC;
@@ -737,53 +748,55 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         INSERT INTO directory.members (tenant_id, user_id, role) VALUES ('${TENANT_A}', '${USER_A}', 'owner');
         RESET ROLE;
       `);
-      const entrySql = emitTenantEntrySql({
-        tenantsTable: "directory.tenants",
-        membersTable: "directory.members",
-      });
-      expect(entrySql).toContain(
-        'GRANT USAGE ON SCHEMA "directory" TO audit_writer, invariant_owner;',
-      );
-      await liveDriver.execScript?.(entrySql);
-
-      // Execute app.enter_tenant_user as app_web against private schema `directory`!
-      const webDriver = createPgDriver({
-        connectionString: liveClone.urlFor("app_web", "pgcanon_app_web"),
-        max: 1,
-      });
-      try {
-        const entered = await withScope(
-          webDriver,
-          asTenant(TENANT_A, USER_A),
-          { operation: "r8.custom_schema_entry", requiredRoles: ["owner"] },
-          async (tx) => ({ role: tx.actorRole }),
+        const entrySql = emitTenantEntrySql({
+          tenantsTable: "directory.tenants",
+          membersTable: "directory.members",
+        });
+        expect(entrySql).toContain(
+          'GRANT USAGE ON SCHEMA "directory" TO audit_writer, invariant_owner;',
         );
-        expect(entered.status).toBe("applied");
-        if (entered.status === "applied") {
-          expect(entered.value.role).toBe("owner");
-        }
-      } finally {
-        await webDriver.close();
-      }
+        await liveDriver.execScript?.(entrySql);
 
-      // Negative control: revoking schema USAGE is caught by verifyRuntimeContract
-      await liveDriver.execScript?.(
-        "SET ROLE migrator; REVOKE USAGE ON SCHEMA directory FROM invariant_owner; RESET ROLE;",
-      );
-      const missingUsageContract = await verifyRuntimeContract(liveDriver);
-      expect(missingUsageContract.ok).toBe(false);
-      expect(
-        missingUsageContract.diagnostics.some(
-          (d) =>
-            d.code === "KERNEL_MISSING_SCHEMA_USAGE" &&
-            d.object === "schema:directory:invariant_owner",
-        ),
-      ).toBe(true);
-    } finally {
-      await Promise.allSettled([refDriver.close(), liveDriver.close()]);
-      await Promise.allSettled([refClone.drop(), liveClone.drop()]);
-    }
-  }, 60_000);
+        // Execute app.enter_tenant_user as app_web against private schema `directory`!
+        const webDriver = createPgDriver({
+          connectionString: liveClone.urlFor("app_web", "pgcanon_app_web"),
+          max: 1,
+        });
+        try {
+          const entered = await withScope(
+            webDriver,
+            asTenant(TENANT_A, USER_A),
+            { operation: "r8.custom_schema_entry", requiredRoles: ["owner"] },
+            async (tx) => ({ role: tx.actorRole }),
+          );
+          expect(entered.status).toBe("applied");
+          if (entered.status === "applied") {
+            expect(entered.value.role).toBe("owner");
+          }
+        } finally {
+          await webDriver.close();
+        }
+
+        // Negative control: revoking schema USAGE is caught by verifyRuntimeContract
+        await liveDriver.execScript?.(
+          "SET ROLE migrator; REVOKE USAGE ON SCHEMA directory FROM invariant_owner; RESET ROLE;",
+        );
+        const missingUsageContract = await verifyRuntimeContract(liveDriver);
+        expect(missingUsageContract.ok).toBe(false);
+        expect(
+          missingUsageContract.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_MISSING_SCHEMA_USAGE" &&
+              d.object === "schema:directory:invariant_owner",
+          ),
+        ).toBe(true);
+      } finally {
+        await Promise.allSettled([refDriver.close(), liveDriver.close()]);
+        await Promise.allSettled([refClone.drop(), liveClone.drop()]);
+      }
+    },
+    60_000,
+  );
 
   it("Astra M2 + M3 + M4 (live PG 18.7): queue rolls back on 10^400 JSONB, bigint attempts round-trip through claim+complete, and merged locks skip unrequested 'infinity' codec evaluation", async () => {
     const clone = await cloneTemplateDatabase(baseTemplate, "pgc_r8_tx_live");

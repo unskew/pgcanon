@@ -1,12 +1,12 @@
 /**
- * Core invariant: Self-contained, zero-extension PostgreSQL 18+ bootstrap DDL
+ * Core invariant: Self-contained, zero-extension PostgreSQL 15+ bootstrap DDL
  * (`emitBootstrapSql`) for any `pgcanon` application — emitting the full
  * role topology, session/timeout pinning, schema & default-ACL lockdown,
  * owner-only secret tables with nested SHA-256 keyed digests, secret rotation,
  * unforgeable scope accessors & proof verifiers, guest/actor/worker entrypoints,
  * rollback-proof 2-step system audit custody, canonical instant / SHA-256 /
  * append-only helpers, `system_access_log`, and `command_receipts`. Also exports
- * `verifyRuntimeContract` to verify live PG 18 catalogs match the contract.
+ * `verifyRuntimeContract` to verify live catalogs match the contract.
  */
 
 import { PgCanonInvariantError } from "@pgcanon/core";
@@ -14,6 +14,7 @@ import {
   assertSqlIdentifier,
   CANONICAL_APP_SCHEMA,
   MAX_PG_IDENT_BYTES,
+  MIN_SUPPORTED_PG_MAJOR,
   sha256Hex,
   UTF8,
 } from "@pgcanon/core/internal";
@@ -403,6 +404,8 @@ export interface PinnedRoleSettingSpec {
   readonly canonical: string;
   readonly expected: string;
   readonly kind: "string" | "duration";
+  /** Only pinned on servers with this capability (older servers reject the parameter). */
+  readonly requires?: "transactionTimeout" | undefined;
 }
 
 export const KERNEL_PINNED_ROLE_SETTINGS: readonly PinnedRoleSettingSpec[] = [
@@ -477,6 +480,7 @@ export const KERNEL_PINNED_ROLE_SETTINGS: readonly PinnedRoleSettingSpec[] = [
     canonical: "transaction_timeout=30s",
     expected: "30s",
     kind: "duration",
+    requires: "transactionTimeout",
   },
   {
     role: "app_web",
@@ -557,6 +561,7 @@ export const KERNEL_PINNED_ROLE_SETTINGS: readonly PinnedRoleSettingSpec[] = [
     canonical: "transaction_timeout=60s",
     expected: "60s",
     kind: "duration",
+    requires: "transactionTimeout",
   },
   {
     role: "app_worker",
@@ -659,7 +664,7 @@ function emitRolesAndSettingsSql(
   const searchFlags = searchBypass ? "NOLOGIN BYPASSRLS" : "NOLOGIN NOBYPASSRLS";
   const parts = [
     "-- ---------------------------------------------------------------------------",
-    "-- 1. Role Topology & Session/Timeout Pinning (PG 18+)",
+    "-- 1. Role Topology & Session/Timeout Pinning",
     "-- ---------------------------------------------------------------------------",
   ];
   if (!createRoles && !pinRoleSettings) {
@@ -705,9 +710,13 @@ function emitRolesAndSettingsSql(
       "DECLARE",
       "  _attempt integer;",
       "BEGIN",
-      ...KERNEL_PINNED_ROLE_SETTINGS.map(({ role, param, valueSql, canonical }) =>
-        roleSettingEnsureSql(role, param, valueSql, canonical),
-      ),
+      ...KERNEL_PINNED_ROLE_SETTINGS.map(({ role, param, valueSql, canonical, requires }) => {
+        const ensureSql = roleSettingEnsureSql(role, param, valueSql, canonical);
+        // Decided by the server at run time, so emitted SQL is identical for every major.
+        return requires === undefined
+          ? ensureSql
+          : `  IF current_setting('${param}', true) IS NOT NULL THEN\n${ensureSql}\n  END IF;`;
+      }),
       "END",
       "$$;",
     );
@@ -1214,7 +1223,7 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "-- ---------------------------------------------------------------------------",
     `CREATE TABLE IF NOT EXISTS ${qts}.system_access_log (`,
     `  tenant_id uuid NOT NULL${tenantFk}`,
-    "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
+    "  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),",
     "  xid xid8 NOT NULL,",
     "  actor text NOT NULL",
     "    CONSTRAINT system_access_log_actor_nonempty CHECK (pg_catalog.btrim(actor) <> ''),",
@@ -1229,7 +1238,7 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "",
     `CREATE TABLE IF NOT EXISTS ${qts}.command_receipts (`,
     `  tenant_id uuid NOT NULL${receiptFk}`,
-    "  id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),",
+    "  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),",
     "  scope_kind text NOT NULL",
     "    CONSTRAINT command_receipts_scope_kind_check CHECK (scope_kind IN ('tenant', 'system')),",
     "  principal_key text",
@@ -1905,7 +1914,7 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
 }
 
 /**
- * Emits self-contained, zero-extension PostgreSQL 18+ bootstrap SQL for any
+ * Emits self-contained, zero-extension PostgreSQL 15+ bootstrap SQL for any
  * `pgcanon` application. Run as cluster admin on a fresh database before
  * applying domain migrations.
  */
@@ -1963,13 +1972,13 @@ export function emitBootstrapSql(options?: BootstrapOptions): string {
   };
 
   const parts = [
-    "-- pgcanon kernel bootstrap SQL (PostgreSQL 18+, zero extensions)",
+    "-- pgcanon kernel bootstrap SQL (PostgreSQL 15+, zero extensions)",
     "-- Execute as cluster admin before applying application migrations.",
     "",
     "DO $$",
     "BEGIN",
-    "  IF current_setting('server_version_num')::int < 180000 THEN",
-    "    RAISE EXCEPTION 'pgcanon requires PostgreSQL 18+, found %', current_setting('server_version');",
+    `  IF current_setting('server_version_num')::int < ${MIN_SUPPORTED_PG_MAJOR}0000 THEN`,
+    `    RAISE EXCEPTION 'pgcanon requires PostgreSQL ${MIN_SUPPORTED_PG_MAJOR}+, found %', current_setting('server_version');`,
     "  END IF;",
     "END",
     "$$;",
@@ -2057,7 +2066,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
   };
 
   const parts: string[] = [
-    "-- pgcanon tenant/user scope entrypoints (PostgreSQL 18+, zero extensions)",
+    "-- pgcanon tenant/user scope entrypoints (PostgreSQL 15+, zero extensions)",
     "-- Execute after domain users/tenants/members tables exist.",
     "",
     "SET ROLE migrator;",

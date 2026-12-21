@@ -28,6 +28,7 @@ import {
   introspectCatalogRaw,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "01960000-0000-7000-8000-00000000d001";
 const USER_A = "01960000-0000-7000-8000-00000000d002";
@@ -169,35 +170,37 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
     await template?.drop();
   });
 
-  it("Astra H1, M3, M4, M5, M6, L1 & Opus M1, L1: unified FK TRUNCATE-CASCADE closure, ignore-schema parity, replica identity, bounded indexes, identity capacity, and precision timestamps (live PG 18.7)", async () => {
-    const refClone = await cloneTemplateDatabase(template, "pgcanon_r13_ref_cat");
-    const liveClone = await cloneTemplateDatabase(template, "pgcanon_r13_live_cat");
-    const refAdmin = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
-    const liveAdmin = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
+  itOnPg(18, "NOT ENFORCED constraints")(
+    "Astra H1, M3, M4, M5, M6, L1 & Opus M1, L1: unified FK TRUNCATE-CASCADE closure, ignore-schema parity, replica identity, bounded indexes, identity capacity, and precision timestamps (live PG 18.7)",
+    async () => {
+      const refClone = await cloneTemplateDatabase(template, "pgcanon_r13_ref_cat");
+      const liveClone = await cloneTemplateDatabase(template, "pgcanon_r13_live_cat");
+      const refAdmin = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
+      const liveAdmin = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
 
-    try {
-      const refSnap = await introspectCatalogRaw(refAdmin);
+      try {
+        const refSnap = await introspectCatalogRaw(refAdmin);
 
-      // --- Astra M6 + Opus M1: Identical catalogs with --ignore-schema / --ignore-table MUST pass ---
-      const identicalLive = await introspectCatalogRaw(liveAdmin);
-      for (const mode of ["exact", "compatible"] as const) {
-        const ignSchema = diffCatalogSnapshots(identicalLive, refSnap, {
-          mode,
-          ignoreSchemas: ["audit"],
-        });
-        expect(ignSchema.errors).toEqual([]);
-        expect(ignSchema.ok).toBe(true);
+        // --- Astra M6 + Opus M1: Identical catalogs with --ignore-schema / --ignore-table MUST pass ---
+        const identicalLive = await introspectCatalogRaw(liveAdmin);
+        for (const mode of ["exact", "compatible"] as const) {
+          const ignSchema = diffCatalogSnapshots(identicalLive, refSnap, {
+            mode,
+            ignoreSchemas: ["audit"],
+          });
+          expect(ignSchema.errors).toEqual([]);
+          expect(ignSchema.ok).toBe(true);
 
-        const ignTable = diffCatalogSnapshots(identicalLive, refSnap, {
-          mode,
-          ignoreTables: ["audit.log"],
-        });
-        expect(ignTable.errors).toEqual([]);
-        expect(ignTable.ok).toBe(true);
-      }
+          const ignTable = diffCatalogSnapshots(identicalLive, refSnap, {
+            mode,
+            ignoreTables: ["audit.log"],
+          });
+          expect(ignTable.errors).toEqual([]);
+          expect(ignTable.ok).toBe(true);
+        }
 
-      // --- Astra H1: NOT ENFORCED FK between two matched tables expands TRUNCATE CASCADE ---
-      await liveAdmin.execScript?.(`
+        // --- Astra H1: NOT ENFORCED FK between two matched tables expands TRUNCATE CASCADE ---
+        await liveAdmin.execScript?.(`
         INSERT INTO public.tenants (id) VALUES ('${TENANT_A}');
         INSERT INTO public.accounts (tenant_id, id) VALUES ('${TENANT_A}', 1);
         INSERT INTO public.invoices (tenant_id, id, account_id) VALUES ('${TENANT_A}', 10, 1);
@@ -206,36 +209,36 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           FOREIGN KEY (tenant_id, account_id) REFERENCES public.accounts (tenant_id, id) NOT ENFORCED;
         RESET ROLE;
       `);
-      // Live PG 18 proof: TRUNCATE public.accounts CASCADE empties public.invoices too!
-      const truncConn = await liveAdmin.connect();
-      try {
-        await truncConn.query("BEGIN");
-        await truncConn.query("TRUNCATE public.accounts CASCADE");
-        const remaining = await truncConn.query<{ readonly c: string }>(
-          "SELECT count(*)::text AS c FROM public.invoices",
+        // Live PG 18 proof: TRUNCATE public.accounts CASCADE empties public.invoices too!
+        const truncConn = await liveAdmin.connect();
+        try {
+          await truncConn.query("BEGIN");
+          await truncConn.query("TRUNCATE public.accounts CASCADE");
+          const remaining = await truncConn.query<{ readonly c: string }>(
+            "SELECT count(*)::text AS c FROM public.invoices",
+          );
+          expect(remaining.rows[0]?.c).toBe("0");
+          await truncConn.query("ROLLBACK");
+        } finally {
+          truncConn.release(false);
+        }
+        const h1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(h1Diff.ok).toBe(false);
+        expect(
+          h1Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.invoices.inv_acc_not_enforced_fkey",
+          ),
+        ).toBe(true);
+        await liveAdmin.execScript?.(
+          "SET ROLE migrator; ALTER TABLE public.invoices DROP CONSTRAINT inv_acc_not_enforced_fkey; RESET ROLE;",
         );
-        expect(remaining.rows[0]?.c).toBe("0");
-        await truncConn.query("ROLLBACK");
-      } finally {
-        truncConn.release(false);
-      }
-      const h1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(h1Diff.ok).toBe(false);
-      expect(
-        h1Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-            e.object === "constraint:public.invoices.inv_acc_not_enforced_fkey",
-        ),
-      ).toBe(true);
-      await liveAdmin.execScript?.(
-        "SET ROLE migrator; ALTER TABLE public.invoices DROP CONSTRAINT inv_acc_not_enforced_fkey; RESET ROLE;",
-      );
 
-      // --- Opus L1: Local NOT ENFORCED FK on an extra partition targeting a matched table fails closed ---
-      await liveAdmin.execScript?.(`
+        // --- Opus L1: Local NOT ENFORCED FK on an extra partition targeting a matched table fails closed ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.orders_2027 PARTITION OF public.orders
           FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
@@ -246,51 +249,53 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           FOREIGN KEY (tenant_id, account_id) REFERENCES public.accounts (tenant_id, id) NOT ENFORCED;
         RESET ROLE;
       `);
-      const opusL1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(opusL1Diff.ok).toBe(false);
-      expect(
-        opusL1Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-            e.object === "constraint:public.orders_2027.orders_2027_acc_ne_fkey",
-        ),
-      ).toBe(true);
-      await liveAdmin.execScript?.("SET ROLE migrator; DROP TABLE public.orders_2027; RESET ROLE;");
+        const opusL1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(opusL1Diff.ok).toBe(false);
+        expect(
+          opusL1Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.orders_2027.orders_2027_acc_ne_fkey",
+          ),
+        ).toBe(true);
+        await liveAdmin.execScript?.(
+          "SET ROLE migrator; DROP TABLE public.orders_2027; RESET ROLE;",
+        );
 
-      // --- Astra M3: Replica identity drift on tables, partitions, and REPLICA IDENTITY USING INDEX ---
-      await liveAdmin.execScript?.(`
+        // --- Astra M3: Replica identity drift on tables, partitions, and REPLICA IDENTITY USING INDEX ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.accounts REPLICA IDENTITY NOTHING;
         ALTER TABLE public.orders_2026 REPLICA IDENTITY FULL;
         ALTER TABLE public.invoices REPLICA IDENTITY USING INDEX invoices_pkey;
         RESET ROLE;
       `);
-      const m3Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "exact",
-      });
-      expect(m3Diff.ok).toBe(false);
-      expect(
-        m3Diff.errors.some(
-          (e) => e.code === "REPLICA_IDENTITY_DRIFT" && e.object === "table:public.accounts",
-        ),
-      ).toBe(true);
-      expect(
-        m3Diff.errors.some(
-          (e) =>
-            e.code === "PARTITION_REPLICA_IDENTITY_DRIFT" &&
-            e.object === "partition:public.orders_2026",
-        ),
-      ).toBe(true);
-      expect(
-        m3Diff.errors.some(
-          (e) =>
-            e.code === "INDEX_REPLICA_IDENTITY_DRIFT" &&
-            e.object === "index:public.invoices.invoices_pkey",
-        ),
-      ).toBe(true);
-      await liveAdmin.execScript?.(`
+        const m3Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "exact",
+        });
+        expect(m3Diff.ok).toBe(false);
+        expect(
+          m3Diff.errors.some(
+            (e) => e.code === "REPLICA_IDENTITY_DRIFT" && e.object === "table:public.accounts",
+          ),
+        ).toBe(true);
+        expect(
+          m3Diff.errors.some(
+            (e) =>
+              e.code === "PARTITION_REPLICA_IDENTITY_DRIFT" &&
+              e.object === "partition:public.orders_2026",
+          ),
+        ).toBe(true);
+        expect(
+          m3Diff.errors.some(
+            (e) =>
+              e.code === "INDEX_REPLICA_IDENTITY_DRIFT" &&
+              e.object === "index:public.invoices.invoices_pkey",
+          ),
+        ).toBe(true);
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.accounts REPLICA IDENTITY DEFAULT;
         ALTER TABLE public.orders_2026 REPLICA IDENTITY DEFAULT;
@@ -298,47 +303,47 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         RESET ROLE;
       `);
 
-      // --- Astra M4: Unbounded extra btree index (bytea / INCLUDE bytea) fails compatible; bounded passes ---
-      await liveAdmin.execScript?.(`
+        // --- Astra M4: Unbounded extra btree index (bytea / INCLUDE bytea) fails compatible; bounded passes ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE INDEX idx_acc_blob ON public.accounts (blob);
         CREATE INDEX idx_acc_id_inc_blob ON public.accounts (id) INCLUDE (blob);
         CREATE INDEX idx_acc_code_bounded ON public.accounts (code);
         RESET ROLE;
       `);
-      const m4Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(m4Diff.ok).toBe(false);
-      expect(
-        m4Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
-            e.object === "index:public.accounts.idx_acc_blob",
-        ),
-      ).toBe(true);
-      expect(
-        m4Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
-            e.object === "index:public.accounts.idx_acc_id_inc_blob",
-        ),
-      ).toBe(true);
-      expect(
-        m4Diff.errors.some((e) => e.object === "index:public.accounts.idx_acc_code_bounded"),
-      ).toBe(false);
-      expect(
-        m4Diff.warnings.some(
-          (w) =>
-            w.code === "EXTRA_INDEX" && w.object === "index:public.accounts.idx_acc_code_bounded",
-        ),
-      ).toBe(true);
-      await liveAdmin.execScript?.(
-        "SET ROLE migrator; DROP INDEX public.idx_acc_blob, public.idx_acc_id_inc_blob, public.idx_acc_code_bounded; RESET ROLE;",
-      );
+        const m4Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(m4Diff.ok).toBe(false);
+        expect(
+          m4Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
+              e.object === "index:public.accounts.idx_acc_blob",
+          ),
+        ).toBe(true);
+        expect(
+          m4Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_INDEX" &&
+              e.object === "index:public.accounts.idx_acc_id_inc_blob",
+          ),
+        ).toBe(true);
+        expect(
+          m4Diff.errors.some((e) => e.object === "index:public.accounts.idx_acc_code_bounded"),
+        ).toBe(false);
+        expect(
+          m4Diff.warnings.some(
+            (w) =>
+              w.code === "EXTRA_INDEX" && w.object === "index:public.accounts.idx_acc_code_bounded",
+          ),
+        ).toBe(true);
+        await liveAdmin.execScript?.(
+          "SET ROLE migrator; DROP INDEX public.idx_acc_blob, public.idx_acc_id_inc_blob, public.idx_acc_code_bounded; RESET ROLE;",
+        );
 
-      // --- Astra M5 & L1: Bounded/exhaustible identity sequence fails; high-capacity identity & precision timestamps pass ---
-      await liveAdmin.execScript?.(`
+        // --- Astra M5 & L1: Bounded/exhaustible identity sequence fails; high-capacity identity & precision timestamps pass ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.invoices
           ADD COLUMN tiny_id integer GENERATED ALWAYS AS IDENTITY (START WITH 2 MINVALUE 1 MAXVALUE 2 NO CYCLE),
@@ -347,31 +352,34 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           ADD COLUMN t_ms time(3) without time zone NOT NULL DEFAULT LOCALTIME(3);
         RESET ROLE;
       `);
-      const m5L1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(m5L1Diff.ok).toBe(false);
-      expect(
-        m5L1Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === "column:public.invoices.tiny_id",
-        ),
-      ).toBe(true);
-      for (const safeCol of ["big_id", "ts_ms", "t_ms"]) {
-        expect(m5L1Diff.errors.some((e) => e.object === `column:public.invoices.${safeCol}`)).toBe(
-          false,
-        );
+        const m5L1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(m5L1Diff.ok).toBe(false);
         expect(
-          m5L1Diff.warnings.some(
-            (w) => w.code === "EXTRA_COLUMN" && w.object === `column:public.invoices.${safeCol}`,
+          m5L1Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+              e.object === "column:public.invoices.tiny_id",
           ),
         ).toBe(true);
+        for (const safeCol of ["big_id", "ts_ms", "t_ms"]) {
+          expect(
+            m5L1Diff.errors.some((e) => e.object === `column:public.invoices.${safeCol}`),
+          ).toBe(false);
+          expect(
+            m5L1Diff.warnings.some(
+              (w) => w.code === "EXTRA_COLUMN" && w.object === `column:public.invoices.${safeCol}`,
+            ),
+          ).toBe(true);
+        }
+      } finally {
+        await Promise.allSettled([refAdmin.close(), liveAdmin.close()]);
+        await Promise.allSettled([refClone.drop(), liveClone.drop()]);
       }
-    } finally {
-      await Promise.allSettled([refAdmin.close(), liveAdmin.close()]);
-      await Promise.allSettled([refClone.drop(), liveClone.drop()]);
-    }
-  }, 60_000);
+    },
+    60_000,
+  );
 
   it("Astra M1, M2, L2, L3: mutable options cannot skip receipt, JSONB key-order parity on initial vs replay, coalescing revision-aware attempt recovery after crash, and zero leaked timers in waitUntilBlockedBy (live PG 18.7)", async () => {
     const clone = await cloneTemplateDatabase(template, "pgcanon_r13_tx_clone");

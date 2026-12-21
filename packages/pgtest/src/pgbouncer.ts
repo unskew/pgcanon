@@ -1,7 +1,7 @@
 /**
  * Core invariant: Runs a real transaction-mode PgBouncer instance (`pool_mode = transaction`)
- * against an isolated cloned PG 18 test database on an ephemeral loopback port,
- * ensuring GUC non-leakage and PG 18 FATAL timeout surfacing are verified end-to-end.
+ * against an isolated cloned test database on an ephemeral loopback port,
+ * ensuring GUC non-leakage and FATAL timeout surfacing are verified end-to-end.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";

@@ -1,5 +1,5 @@
 /**
- * Core invariant: Graph-free PostgreSQL 18+ catalog introspector running
+ * Core invariant: Graph-free PostgreSQL catalog introspector running
  * strictly under `SET LOCAL search_path = pg_catalog` across every non-system
  * schema, combining structural schema objects with roles, memberships, functions
  * (incl. `prosrc`), `pg_default_acl`, `pg_parameter_acl`, and schema/table/column
@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_RUNTIME_ROLES,
   DEFAULT_TRACKED_ROLES,
+  readPgCapabilities,
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
@@ -95,38 +96,17 @@ export function parseRoleSettings(raw: string | null): Record<string, string> {
   return out;
 }
 
-const MIN_PG_VERSION_NUM = 180_000;
-
-/**
- * Verifies the active PostgreSQL connection targets PostgreSQL 18+ (`>= 180000`)
- * before running PG 18-specific catalog queries (`pg_get_acl`, `pg_constraint.conenforced`).
- */
-export async function assertPg18Connection(conn: PgConnection): Promise<number> {
-  const res = await conn.query<{
-    readonly server_version: string;
-    readonly server_version_num: string;
-  }>(
-    "SELECT pg_catalog.current_setting('server_version') AS server_version, pg_catalog.current_setting('server_version_num') AS server_version_num",
+/** Verifies a `PgDriver` or `PgConnection` targets a supported PostgreSQL major and returns its `server_version_num`. */
+export async function assertSupportedPgServer(
+  clientOrPool: PgDriver | PgConnection,
+): Promise<number> {
+  return withCatalogSession(
+    clientOrPool,
+    async (conn) => (await readPgCapabilities(conn)).versionNum,
+    {
+      allowNonRepeatableSnapshot: true,
+    },
   );
-  const row = res.rows[0];
-  const verNum = Number.parseInt(row?.server_version_num ?? "0", 10);
-  if (!Number.isFinite(verNum) || verNum < MIN_PG_VERSION_NUM) {
-    throw new PgCanonInvariantError(
-      "PGCANON_PG_VERSION",
-      `pgcanon requires PostgreSQL 18+ (>= ${MIN_PG_VERSION_NUM}), found ${row?.server_version ?? "unknown"} (${row?.server_version_num ?? "unknown"})`,
-      {
-        remediation: "Connect to a PostgreSQL 18+ cluster (ADR-006).",
-      },
-    );
-  }
-  return verNum;
-}
-
-/** Verifies a `PgDriver` or `PgConnection` targets PostgreSQL 18+ (`>= 180000`). */
-export async function assertPg18Server(clientOrPool: PgDriver | PgConnection): Promise<number> {
-  return withCatalogSession(clientOrPool, (conn) => assertPg18Connection(conn), {
-    allowNonRepeatableSnapshot: true,
-  });
 }
 
 export async function runIntrospectionOnConn(
@@ -134,7 +114,7 @@ export async function runIntrospectionOnConn(
   tracked: readonly string[],
   runtime: readonly string[],
 ): Promise<CatalogSnapshot> {
-  await assertPg18Connection(conn);
+  const caps = await readPgCapabilities(conn);
   const userNs = userSchemaPredicate("n");
 
   // 1. Roles (role-wide settings overridden by per-database settings), flags & memberships
@@ -172,7 +152,7 @@ export async function runIntrospectionOnConn(
   const existingRuntime = runtime.filter((r) => existingTracked.includes(r));
   const existingRuntimeSet = new Set(existingRuntime);
 
-  const objects = await introspectSchemaObjects(conn, existingRuntime);
+  const objects = await introspectSchemaObjects(conn, existingRuntime, caps);
 
   const dbSettingsRes = await conn.query<{ readonly db_settings: string | null }>(
     `SELECT s.setconfig::text AS db_settings
@@ -212,6 +192,10 @@ export async function runIntrospectionOnConn(
     byRole: tempByRole,
   };
 
+  // Before PG 16 a membership has no INHERIT / SET options of its own: inheritance follows the
+  // member's `rolinherit`, and every member may `SET ROLE`.
+  const inheritOption = caps.membershipGrantOptions ? "am.inherit_option" : "m.rolinherit";
+  const setOption = caps.membershipGrantOptions ? "am.set_option" : "true";
   const membershipsRes = await conn.query<{
     readonly member: string;
     readonly granted: string;
@@ -222,8 +206,8 @@ export async function runIntrospectionOnConn(
     `SELECT m.rolname AS member,
             r.rolname AS granted,
             pg_catalog.bool_or(am.admin_option)::text AS admin_option,
-            pg_catalog.bool_or(am.inherit_option)::text AS inherit_option,
-            pg_catalog.bool_or(am.set_option)::text AS set_option
+            pg_catalog.bool_or(${inheritOption})::text AS inherit_option,
+            pg_catalog.bool_or(${setOption})::text AS set_option
        FROM pg_catalog.pg_auth_members am
        JOIN pg_catalog.pg_roles m ON m.oid = am.member
        JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
@@ -413,7 +397,7 @@ export async function runIntrospectionOnConn(
             pg_catalog.has_table_privilege(rr, c.oid, 'TRUNCATE')::text AS can_truncate,
             pg_catalog.has_table_privilege(rr, c.oid, 'REFERENCES')::text AS can_references,
             pg_catalog.has_table_privilege(rr, c.oid, 'TRIGGER')::text AS can_trigger,
-            pg_catalog.has_table_privilege(rr, c.oid, 'MAINTAIN')::text AS can_maintain,
+            ${caps.maintainPrivilege ? "pg_catalog.has_table_privilege(rr, c.oid, 'MAINTAIN')::text" : "'false'"} AS can_maintain,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')::text AS any_col_select,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT')::text AS any_col_insert,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'UPDATE')::text AS any_col_update,
@@ -474,6 +458,7 @@ export async function runIntrospectionOnConn(
   }
 
   return {
+    serverVersionNum: caps.versionNum,
     ...(currentDatabase !== undefined ? { currentDatabase } : {}),
     ...(blockSize !== undefined ? { blockSize } : {}),
     ...objects,
@@ -640,7 +625,7 @@ export async function withCatalogSession<T>(
 }
 
 /**
- * Reads a full PG 18 catalog snapshot under `SET LOCAL search_path = pg_catalog`
+ * Reads a full catalog snapshot under `SET LOCAL search_path = pg_catalog`
  * without requiring a TypeScript `Graph` object. Defaults to the standard kernel
  * tracked/runtime role sets when omitted.
  */

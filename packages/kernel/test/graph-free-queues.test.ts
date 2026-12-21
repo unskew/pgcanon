@@ -57,7 +57,7 @@ const QUEUES_MIGRATION_SQL = [
   "SET ROLE migrator;",
   "",
   "CREATE TABLE public.email_outbox (",
-  "  id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),",
+  "  id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),",
   "  recipient text NOT NULL,",
   "  payload jsonb NOT NULL DEFAULT '{}'::jsonb,",
   "  status text NOT NULL DEFAULT 'pending'",

@@ -829,7 +829,7 @@ export function compileClaimQueueBatch(
     ...(qLeaseEpochCol !== undefined
       ? [
           contract.leaseEpochIsUuid
-            ? `${qLeaseEpochCol} = pg_catalog.uuidv7()`
+            ? `${qLeaseEpochCol} = pg_catalog.gen_random_uuid()`
             : `${qLeaseEpochCol} = ${qLeaseEpochCol} + 1`,
         ]
       : []),

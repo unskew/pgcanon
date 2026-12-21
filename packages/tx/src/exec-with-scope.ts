@@ -894,7 +894,7 @@ function createGuardedConnection(
 
 /**
  * Runs an arbitrary callback (raw SQL, Drizzle via `tx.pgClient`, Kysely, or
- * custom helpers) inside an operation-owned, scope-enforced PostgreSQL 18+
+ * custom helpers) inside an operation-owned, scope-enforced PostgreSQL 15+
  * transaction envelope with full retry, idempotency, preview, and breach guards.
  */
 export function withScope<

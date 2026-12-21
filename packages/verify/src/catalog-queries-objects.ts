@@ -1,13 +1,17 @@
 /**
- * Core invariant: Queries PostgreSQL 18+ structural catalog objects (tables via
- * `pg_get_acl()`, child partitions, views/matviews, columns, RLS policies,
- * PG 18 `conenforced`/`contype='n'` constraints, indexes, and triggers) across
+ * Core invariant: Queries PostgreSQL structural catalog objects (tables via
+ * `pg_class.relacl`, child partitions, views/matviews, columns, RLS policies,
+ * constraints (incl. PG 18 `NOT ENFORCED` / `NOT NULL` rows), indexes, and triggers) across
  * EVERY non-system schema under the caller's `SET LOCAL search_path = pg_catalog`,
  * excluding extension-owned objects and temp relations.
  */
 
 import type { PgConnection } from "@pgcanon/core";
-import { lexSqlSegments, quoteDoubleIdent } from "@pgcanon/core/internal";
+import {
+  lexSqlSegments,
+  type PgServerCapabilities,
+  quoteDoubleIdent,
+} from "@pgcanon/core/internal";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -140,11 +144,11 @@ function notExtensionMember(alias: string): string {
 function classHasPublicGrantsExpr(alias: string): string {
   return `(CASE
               WHEN pg_catalog.array_ndims(
-                pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)
+                ${alias}.relacl
               ) = 1 THEN EXISTS (
                 SELECT 1
                   FROM pg_catalog.aclexplode(
-                    pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)
+                    ${alias}.relacl
                   ) a
                  WHERE a.grantee = 0
               )
@@ -173,7 +177,7 @@ function classHasPublicColumnGrantsExpr(alias: string): string {
 }
 
 function classNonOwnerGranteesExpr(alias: string): string {
-  const relAcl = `pg_catalog.pg_get_acl('pg_catalog.pg_class'::regclass, ${alias}.oid, 0)`;
+  const relAcl = `${alias}.relacl`;
   return `(
               SELECT pg_catalog.array_agg(DISTINCT g ORDER BY g)::text
                 FROM (
@@ -241,6 +245,7 @@ function mapIdentityKind(raw: string): "" | "a" | "d" {
 export async function introspectSchemaObjects(
   conn: PgConnection,
   runtimeRoles: readonly string[],
+  caps: PgServerCapabilities,
 ): Promise<CatalogObjectsPart> {
   const userNs = userSchemaPredicate("n");
 
@@ -366,7 +371,7 @@ export async function introspectSchemaObjects(
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_table_privilege(
-                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER${caps.maintainPrivilege ? ",MAINTAIN" : ""}'
                      )
                   OR pg_catalog.has_any_column_privilege(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
@@ -781,7 +786,7 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, p.polname`,
   );
 
-  // 6. Constraints (PG 18 conenforced + contype = 'n' + conparentid lineage included)
+  // 6. Constraints (enforcement, PG 18 `contype = 'n'` rows, and conparentid lineage included)
   const constraintsRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -809,7 +814,7 @@ export async function introspectSchemaObjects(
             con.conname,
             con.contype::text AS contype,
             con.convalidated::text AS convalidated,
-            con.conenforced::text AS conenforced,
+            ${caps.constraintEnforcement ? "con.conenforced::text" : "'true'"} AS conenforced,
             con.condeferrable::text AS condeferrable,
             con.condeferred::text AS condeferred,
             con.confdeltype::text AS confdeltype,

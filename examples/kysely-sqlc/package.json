@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "Live PostgreSQL 18+ integration recipes & tests for Kysely and sqlc-gen-ts over @pgcanon/tx (withScope, createTxRunner, typed acquireLocks/queues) and @pgcanon/verify (emitOverlayPolicyStubs, pgcanon stubs).",
+  "description": "Live PostgreSQL 15+ integration recipes & tests for Kysely and sqlc-gen-ts over @pgcanon/tx (withScope, createTxRunner, typed acquireLocks/queues) and @pgcanon/verify (emitOverlayPolicyStubs, pgcanon stubs).",
   "exports": {
     ".": {
       "types": "./src/index.ts",

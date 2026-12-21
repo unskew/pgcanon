@@ -401,6 +401,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
 
       // --- Astra M1: 1,100 additive nullable bigint DEFAULT 1 columns exceed 8,160-byte heap page ---
       const baseRef: CatalogSnapshot = {
+        serverVersionNum: 180_007,
         schemas: ["public"],
         runtimeRoles: [],
         tables: [

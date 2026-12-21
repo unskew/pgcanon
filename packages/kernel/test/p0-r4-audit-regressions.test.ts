@@ -67,6 +67,7 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019c0000-0000-7000-8000-000000000001";
 const USER_A = "019c0000-0000-7000-8000-000000000011";
@@ -334,204 +335,208 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     }
   });
 
-  it("Live PG 18.7: Astra H1/M1-M8/M10-M12 + Opus M1/L1/L2/L4/L5", async () => {
-    expect(tpl).toBeDefined();
-    const liveClone = await cloneTemplateDatabase(
-      tpl as TemplateDatabaseHandle,
-      `pgc_r4_live_${process.pid}`,
-    );
-    const refClone = await cloneTemplateDatabase(
-      tpl as TemplateDatabaseHandle,
-      `pgc_r4_ref_${process.pid}`,
-    );
-    const adminLive = createPgDriver({
-      connectionString: buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
-      max: 2,
-    });
-    const adminRef = createPgDriver({
-      connectionString: buildConnectionUrl(adminUrl, { database: refClone.dbName }),
-      max: 2,
-    });
-    const web = createPgDriver({
-      connectionString: liveClone.urlFor("app_web", "pgcanon_app_web"),
-      max: 2,
-    });
-
-    try {
-      // Opus L5: ephemeral local PG 18 enforces scram-sha-256 (passwordless connect rejected!)
-      const noPwUrl = rewritePgConnectionString(adminUrl, {
-        database: liveClone.dbName,
-        user: "postgres",
-        password: "wrong-password-for-scram-test",
-      });
-      const badAuth = createPgDriver({ connectionString: noPwUrl, max: 1 });
-      try {
-        await expect(badAuth.query("SELECT 1")).rejects.toThrow(/password authentication failed/i);
-      } finally {
-        await badAuth.close();
-      }
-
-      // Seed tenant, user, membership, and array-key paths rows
-      await adminLive.query("INSERT INTO public.tenants (id) VALUES ($1::uuid)", [TENANT_A]);
-      await adminLive.query("INSERT INTO public.users (id) VALUES ($1::uuid)", [USER_A]);
-      await adminLive.query(
-        "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner')",
-        [TENANT_A, USER_A],
+  itOnPg(16, "partition-local generated expressions")(
+    "Live PG 18.7: Astra H1/M1-M8/M10-M12 + Opus M1/L1/L2/L4/L5",
+    async () => {
+      expect(tpl).toBeDefined();
+      const liveClone = await cloneTemplateDatabase(
+        tpl as TemplateDatabaseHandle,
+        `pgc_r4_live_${process.pid}`,
       );
-      await adminLive.query(
-        `INSERT INTO public.paths (tenant_id, path, label) VALUES
+      const refClone = await cloneTemplateDatabase(
+        tpl as TemplateDatabaseHandle,
+        `pgc_r4_ref_${process.pid}`,
+      );
+      const adminLive = createPgDriver({
+        connectionString: buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
+        max: 2,
+      });
+      const adminRef = createPgDriver({
+        connectionString: buildConnectionUrl(adminUrl, { database: refClone.dbName }),
+        max: 2,
+      });
+      const web = createPgDriver({
+        connectionString: liveClone.urlFor("app_web", "pgcanon_app_web"),
+        max: 2,
+      });
+
+      try {
+        // Opus L5: ephemeral local PG 18 enforces scram-sha-256 (passwordless connect rejected!)
+        const noPwUrl = rewritePgConnectionString(adminUrl, {
+          database: liveClone.dbName,
+          user: "postgres",
+          password: "wrong-password-for-scram-test",
+        });
+        const badAuth = createPgDriver({ connectionString: noPwUrl, max: 1 });
+        try {
+          await expect(badAuth.query("SELECT 1")).rejects.toThrow(
+            /password authentication failed/i,
+          );
+        } finally {
+          await badAuth.close();
+        }
+
+        // Seed tenant, user, membership, and array-key paths rows
+        await adminLive.query("INSERT INTO public.tenants (id) VALUES ($1::uuid)", [TENANT_A]);
+        await adminLive.query("INSERT INTO public.users (id) VALUES ($1::uuid)", [USER_A]);
+        await adminLive.query(
+          "INSERT INTO public.tenant_members (tenant_id, user_id, role) VALUES ($1::uuid, $2::uuid, 'owner')",
+          [TENANT_A, USER_A],
+        );
+        await adminLive.query(
+          `INSERT INTO public.paths (tenant_id, path, label) VALUES
            ($1::uuid, ARRAY['a', 'b'], 'ab'),
            ($1::uuid, ARRAY['c'], 'c')`,
-        [TENANT_A],
-      );
-      await adminRef.query("INSERT INTO public.tenants (id) VALUES ($1::uuid)", [TENANT_A]);
-
-      // Astra M10 + M8 + M11: bulk & merged array-key locks, JSONB null receipt replay, and custom array codec live on PG 18.7
-      const trimmedText = defineCodec<string, string>({
-        name: "trimmed_text",
-        pgType: "text",
-        sqlExpr: (c) => `pg_catalog.btrim(${c})`,
-        sqlJsonExpr: (c) => `pg_catalog.btrim(${c})`,
-        decode: (raw) => raw.trim(),
-        decodeJson: (raw) => String(raw).trim(),
-        encode: (v) => v.trim(),
-        toWire: (v) => v.trim(),
-        fromWire: (w) => String(w).trim(),
-      });
-      const trimmedArr = codecs.array(trimmedText);
-      const trimRes = await adminLive.query<{ readonly arr: string }>(
-        `SELECT ${trimmedArr.sqlExpr("ARRAY['  hi  ', '  yo ']")} AS arr`,
-      );
-      expect(trimmedArr.decode(trimRes.rows[0]?.arr ?? "")).toEqual(["hi", "yo"]);
-
-      const jsonNullShape = outputShape({ payload: codecs.jsonb });
-      const runNullReceipt = () =>
-        withScope(
-          web,
-          asTenant(TENANT_A, USER_A),
-          {
-            operation: "r4.json_null_and_array_locks",
-            idempotency: () => ({ key: "k-json-null", canonicalInput: { x: 1 } }),
-            output: jsonNullShape,
-          },
-          async (tx) => {
-            const [bulk] = await acquireLocks(
-              tx,
-              [
-                {
-                  kind: "rows",
-                  table: "paths",
-                  keys: [{ path: ["a", "b"] }, { path: ["c"] }],
-                  keyCodecs: { path: codecs.array(codecs.text) },
-                  returning: { path: codecs.array(codecs.text), label: codecs.text },
-                },
-              ],
-              r4Overlay,
-            );
-            expect(bulk.rows).toEqual([
-              { path: ["a", "b"], label: "ab" },
-              { path: ["c"], label: "c" },
-            ]);
-
-            const [m0, m1] = await acquireLocks(
-              tx,
-              [
-                {
-                  kind: "rows",
-                  table: "paths",
-                  keys: [{ path: ["a", "b"] }],
-                  keyCodecs: { path: codecs.array(codecs.text) },
-                  returning: { label: codecs.text },
-                },
-                {
-                  kind: "rows",
-                  table: "paths",
-                  keys: [{ path: ["c"] }],
-                  keyCodecs: { path: codecs.array(codecs.text) },
-                  returning: { label: codecs.text },
-                },
-              ],
-              r4Overlay,
-            );
-            expect(m0.rows).toEqual([{ label: "ab" }]);
-            expect(m1.rows).toEqual([{ label: "c" }]);
-            return { payload: null };
-          },
+          [TENANT_A],
         );
-      const firstRun = await runNullReceipt();
-      expect(firstRun.status).toBe("applied");
-      if (firstRun.status === "applied") {
-        expect(firstRun.replayed).toBe(false);
-        expect(firstRun.value).toEqual({ payload: null });
-      }
-      const secondRun = await runNullReceipt();
-      expect(secondRun.status).toBe("applied");
-      if (secondRun.status === "applied") {
-        expect(secondRun.replayed).toBe(true);
-        expect(secondRun.value).toEqual({ payload: null });
-      }
+        await adminRef.query("INSERT INTO public.tenants (id) VALUES ($1::uuid)", [TENANT_A]);
 
-      // Opus L4: same-cluster --ref-url (kind: "driver") emits SAME_CLUSTER_REFERENCE warning
-      const baselineSameCluster = await verifyAgainstReference(
-        adminLive,
-        { kind: "driver", driver: adminRef },
-        { mode: "exact" },
-      );
-      expect(baselineSameCluster.ok, JSON.stringify(baselineSameCluster.errors)).toBe(true);
-      expect(baselineSameCluster.warnings.some((w) => w.code === "SAME_CLUSTER_REFERENCE")).toBe(
-        true,
-      );
-
-      // Astra M5: active READ COMMITTED caller connection fails closed unless REPEATABLE READ or opt-in
-      const isoConn = await adminLive.connect();
-      try {
-        await isoConn.query("BEGIN");
-        await expectInvariant(
-          () => introspectCatalogRaw(isoConn),
-          "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
-        );
-        await expectInvariant(
-          () => verifyRuntimeContract(isoConn),
-          "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
-        );
-        const optInContract = await verifyRuntimeContract(isoConn, {
-          allowNonRepeatableSnapshot: true,
+        // Astra M10 + M8 + M11: bulk & merged array-key locks, JSONB null receipt replay, and custom array codec live on PG 18.7
+        const trimmedText = defineCodec<string, string>({
+          name: "trimmed_text",
+          pgType: "text",
+          sqlExpr: (c) => `pg_catalog.btrim(${c})`,
+          sqlJsonExpr: (c) => `pg_catalog.btrim(${c})`,
+          decode: (raw) => raw.trim(),
+          decodeJson: (raw) => String(raw).trim(),
+          encode: (v) => v.trim(),
+          toWire: (v) => v.trim(),
+          fromWire: (w) => String(w).trim(),
         });
-        expect(optInContract.ok).toBe(true);
-        await isoConn.query("ROLLBACK");
-      } finally {
-        isoConn.release();
-      }
-
-      // Astra M3: compatible mode tolerates safe ADD COLUMN ... NOT NULL DEFAULT 0 on partitioned table!
-      const expandConn = await adminLive.connect();
-      try {
-        await expandConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        await expandConn.query("SET LOCAL ROLE migrator");
-        await expandConn.query(
-          "ALTER TABLE public.orders ADD COLUMN flag integer NOT NULL DEFAULT 0;",
+        const trimmedArr = codecs.array(trimmedText);
+        const trimRes = await adminLive.query<{ readonly arr: string }>(
+          `SELECT ${trimmedArr.sqlExpr("ARRAY['  hi  ', '  yo ']")} AS arr`,
         );
-        const expandSnap = await introspectCatalogRaw(expandConn);
-        const refSnap = await introspectCatalogRaw(adminRef);
-        const compatExpand = diffCatalogSnapshots(expandSnap, refSnap, { mode: "compatible" });
-        expect(compatExpand.ok, JSON.stringify(compatExpand.errors)).toBe(true);
-        expect(
-          compatExpand.warnings.some(
-            (w) => w.code === "EXTRA_COLUMN" && w.object === "column:public.orders.flag",
-          ),
-        ).toBe(true);
-        await expandConn.query("ROLLBACK");
-      } finally {
-        expandConn.release();
-      }
+        expect(trimmedArr.decode(trimRes.rows[0]?.arr ?? "")).toEqual(["hi", "yo"]);
 
-      // -----------------------------------------------------------------------
-      // Astra H1 (HIGH): Partition-local stored generated-column drift on PG 18!
-      // Replace orders_jan with a partition whose `total` uses (qty + price)
-      // instead of (qty * price), prove writes through `orders` persist 13 vs 30,
-      // and verify BOTH exact and compatible modes fail with COLUMN_DEFAULT_DRIFT!
-      // -----------------------------------------------------------------------
-      await adminLive.query(`
+        const jsonNullShape = outputShape({ payload: codecs.jsonb });
+        const runNullReceipt = () =>
+          withScope(
+            web,
+            asTenant(TENANT_A, USER_A),
+            {
+              operation: "r4.json_null_and_array_locks",
+              idempotency: () => ({ key: "k-json-null", canonicalInput: { x: 1 } }),
+              output: jsonNullShape,
+            },
+            async (tx) => {
+              const [bulk] = await acquireLocks(
+                tx,
+                [
+                  {
+                    kind: "rows",
+                    table: "paths",
+                    keys: [{ path: ["a", "b"] }, { path: ["c"] }],
+                    keyCodecs: { path: codecs.array(codecs.text) },
+                    returning: { path: codecs.array(codecs.text), label: codecs.text },
+                  },
+                ],
+                r4Overlay,
+              );
+              expect(bulk.rows).toEqual([
+                { path: ["a", "b"], label: "ab" },
+                { path: ["c"], label: "c" },
+              ]);
+
+              const [m0, m1] = await acquireLocks(
+                tx,
+                [
+                  {
+                    kind: "rows",
+                    table: "paths",
+                    keys: [{ path: ["a", "b"] }],
+                    keyCodecs: { path: codecs.array(codecs.text) },
+                    returning: { label: codecs.text },
+                  },
+                  {
+                    kind: "rows",
+                    table: "paths",
+                    keys: [{ path: ["c"] }],
+                    keyCodecs: { path: codecs.array(codecs.text) },
+                    returning: { label: codecs.text },
+                  },
+                ],
+                r4Overlay,
+              );
+              expect(m0.rows).toEqual([{ label: "ab" }]);
+              expect(m1.rows).toEqual([{ label: "c" }]);
+              return { payload: null };
+            },
+          );
+        const firstRun = await runNullReceipt();
+        expect(firstRun.status).toBe("applied");
+        if (firstRun.status === "applied") {
+          expect(firstRun.replayed).toBe(false);
+          expect(firstRun.value).toEqual({ payload: null });
+        }
+        const secondRun = await runNullReceipt();
+        expect(secondRun.status).toBe("applied");
+        if (secondRun.status === "applied") {
+          expect(secondRun.replayed).toBe(true);
+          expect(secondRun.value).toEqual({ payload: null });
+        }
+
+        // Opus L4: same-cluster --ref-url (kind: "driver") emits SAME_CLUSTER_REFERENCE warning
+        const baselineSameCluster = await verifyAgainstReference(
+          adminLive,
+          { kind: "driver", driver: adminRef },
+          { mode: "exact" },
+        );
+        expect(baselineSameCluster.ok, JSON.stringify(baselineSameCluster.errors)).toBe(true);
+        expect(baselineSameCluster.warnings.some((w) => w.code === "SAME_CLUSTER_REFERENCE")).toBe(
+          true,
+        );
+
+        // Astra M5: active READ COMMITTED caller connection fails closed unless REPEATABLE READ or opt-in
+        const isoConn = await adminLive.connect();
+        try {
+          await isoConn.query("BEGIN");
+          await expectInvariant(
+            () => introspectCatalogRaw(isoConn),
+            "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
+          );
+          await expectInvariant(
+            () => verifyRuntimeContract(isoConn),
+            "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
+          );
+          const optInContract = await verifyRuntimeContract(isoConn, {
+            allowNonRepeatableSnapshot: true,
+          });
+          expect(optInContract.ok).toBe(true);
+          await isoConn.query("ROLLBACK");
+        } finally {
+          isoConn.release();
+        }
+
+        // Astra M3: compatible mode tolerates safe ADD COLUMN ... NOT NULL DEFAULT 0 on partitioned table!
+        const expandConn = await adminLive.connect();
+        try {
+          await expandConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+          await expandConn.query("SET LOCAL ROLE migrator");
+          await expandConn.query(
+            "ALTER TABLE public.orders ADD COLUMN flag integer NOT NULL DEFAULT 0;",
+          );
+          const expandSnap = await introspectCatalogRaw(expandConn);
+          const refSnap = await introspectCatalogRaw(adminRef);
+          const compatExpand = diffCatalogSnapshots(expandSnap, refSnap, { mode: "compatible" });
+          expect(compatExpand.ok, JSON.stringify(compatExpand.errors)).toBe(true);
+          expect(
+            compatExpand.warnings.some(
+              (w) => w.code === "EXTRA_COLUMN" && w.object === "column:public.orders.flag",
+            ),
+          ).toBe(true);
+          await expandConn.query("ROLLBACK");
+        } finally {
+          expandConn.release();
+        }
+
+        // -----------------------------------------------------------------------
+        // Astra H1 (HIGH): Partition-local stored generated-column drift on PG 18!
+        // Replace orders_jan with a partition whose `total` uses (qty + price)
+        // instead of (qty * price), prove writes through `orders` persist 13 vs 30,
+        // and verify BOTH exact and compatible modes fail with COLUMN_DEFAULT_DRIFT!
+        // -----------------------------------------------------------------------
+        await adminLive.query(`
         SET ROLE migrator;
         DROP TABLE public.orders_jan;
         CREATE TABLE public.orders_jan (
@@ -549,28 +554,28 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ALTER TABLE public.orders ATTACH PARTITION public.orders_jan FOR VALUES IN (1);
         RESET ROLE;
       `);
-      // Prove real persisted data divergence on PG 18!
-      await adminRef.query(
-        "INSERT INTO public.orders (tenant_id, id, month, qty, price) VALUES ($1::uuid, $2::uuid, 1, 3, 10)",
-        [TENANT_A, ROW_1],
-      );
-      await adminLive.query(
-        "INSERT INTO public.orders (tenant_id, id, month, qty, price) VALUES ($1::uuid, $2::uuid, 1, 3, 10)",
-        [TENANT_A, ROW_1],
-      );
-      const refTotal = await adminRef.query<{ readonly total: string }>(
-        "SELECT total::text AS total FROM public.orders WHERE id = $1::uuid",
-        [ROW_1],
-      );
-      const liveTotal = await adminLive.query<{ readonly total: string }>(
-        "SELECT total::text AS total FROM public.orders WHERE id = $1::uuid",
-        [ROW_1],
-      );
-      expect(refTotal.rows[0]?.total).toBe("30");
-      expect(liveTotal.rows[0]?.total).toBe("13");
+        // Prove real persisted data divergence on PG 18!
+        await adminRef.query(
+          "INSERT INTO public.orders (tenant_id, id, month, qty, price) VALUES ($1::uuid, $2::uuid, 1, 3, 10)",
+          [TENANT_A, ROW_1],
+        );
+        await adminLive.query(
+          "INSERT INTO public.orders (tenant_id, id, month, qty, price) VALUES ($1::uuid, $2::uuid, 1, 3, 10)",
+          [TENANT_A, ROW_1],
+        );
+        const refTotal = await adminRef.query<{ readonly total: string }>(
+          "SELECT total::text AS total FROM public.orders WHERE id = $1::uuid",
+          [ROW_1],
+        );
+        const liveTotal = await adminLive.query<{ readonly total: string }>(
+          "SELECT total::text AS total FROM public.orders WHERE id = $1::uuid",
+          [ROW_1],
+        );
+        expect(refTotal.rows[0]?.total).toBe("30");
+        expect(liveTotal.rows[0]?.total).toBe("13");
 
-      // Also plant Astra M1, Opus L2, Astra M2, Astra M4, Astra M6, Opus M1, Opus L1 faults!
-      await adminLive.query(`
+        // Also plant Astra M1, Opus L2, Astra M2, Astra M4, Astra M6, Opus M1, Opus L1 faults!
+        await adminLive.query(`
         CREATE SCHEMA drizzle AUTHORIZATION migrator;
         SET ROLE migrator;
         DROP TRIGGER trg_orders_view_ins ON public.orders_view;
@@ -588,187 +593,191 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         RESET ROLE;
       `);
 
-      // Check ALL of them in BOTH exact and compatible modes (with ignoreSchemas: ["drizzle", "app"] & ignoreTables: ["app._scope_secret"])!
-      for (const mode of ["exact", "compatible"] as const) {
-        const res = await verifyAgainstReference(
-          adminLive,
-          { kind: "driver", driver: adminRef },
-          {
-            mode,
-            ignoreSchemas: ["drizzle", "app"],
-            ignoreTables: ["app._scope_secret"],
-          },
-        );
-        expect(res.ok).toBe(false);
-        // Astra H1: partition-local generated expression drift caught!
-        expect(
-          res.errors.some(
-            (e) =>
-              e.code === "COLUMN_DEFAULT_DRIFT" && e.object === "column:public.orders_jan.total",
-          ),
-          `Expected partition-local COLUMN_DEFAULT_DRIFT in ${mode}`,
-        ).toBe(true);
-        // Astra M1: missing view INSTEAD OF trigger caught!
-        expect(
-          res.errors.some(
-            (e) =>
-              e.code === "MISSING_TRIGGER" &&
-              e.object === "trigger:public.orders_view.trg_orders_view_ins",
-          ),
-          `Expected MISSING_TRIGGER on view in ${mode}`,
-        ).toBe(true);
-        // Opus L2: missing view DO INSTEAD rewrite rule caught!
-        expect(
-          res.errors.some(
-            (e) =>
-              e.code === "MISSING_RULE" &&
-              e.object === "rule:public.orders_view.orders_view_del_rule",
-          ),
-          `Expected MISSING_RULE on view in ${mode}`,
-        ).toBe(true);
-        // Astra M2: missing materialized-view unique index caught!
-        expect(
-          res.errors.some(
-            (e) =>
-              e.code === "MISSING_INDEX" &&
-              e.object === "index:public.orders_daily.idx_orders_daily_uniq",
-          ),
-          `Expected MISSING_INDEX on matview in ${mode}`,
-        ).toBe(true);
-        // Astra M4: cross-schema collation drift (`a.fold` -> `b.fold`) caught!
-        expect(
-          res.errors.some(
-            (e) => e.code === "COLUMN_COLLATION_DRIFT" && e.object === "column:public.orders.tag",
-          ),
-          `Expected COLUMN_COLLATION_DRIFT in ${mode}`,
-        ).toBe(true);
-        // Opus M1: extra table with app_web grants fails closed as EXTRA_UNPROTECTED_TABLE even in compatible!
-        expect(
-          res.errors.some(
-            (e) => e.code === "EXTRA_UNPROTECTED_TABLE" && e.object === "table:public.sneaky_extra",
-          ),
-          `Expected EXTRA_UNPROTECTED_TABLE in ${mode}`,
-        ).toBe(true);
-        // Astra M6: ignored schema `drizzle`'s schema-local default ACL does NOT produce DEFAULT_ACL_DRIFT!
-        expect(
-          res.errors.some((e) => e.code === "DEFAULT_ACL_DRIFT" && e.object.includes("drizzle")),
-          `Expected ignored drizzle default ACL to be excluded in ${mode}`,
-        ).toBe(false);
-      }
+        // Check ALL of them in BOTH exact and compatible modes (with ignoreSchemas: ["drizzle", "app"] & ignoreTables: ["app._scope_secret"])!
+        for (const mode of ["exact", "compatible"] as const) {
+          const res = await verifyAgainstReference(
+            adminLive,
+            { kind: "driver", driver: adminRef },
+            {
+              mode,
+              ignoreSchemas: ["drizzle", "app"],
+              ignoreTables: ["app._scope_secret"],
+            },
+          );
+          expect(res.ok).toBe(false);
+          // Astra H1: partition-local generated expression drift caught!
+          expect(
+            res.errors.some(
+              (e) =>
+                e.code === "COLUMN_DEFAULT_DRIFT" && e.object === "column:public.orders_jan.total",
+            ),
+            `Expected partition-local COLUMN_DEFAULT_DRIFT in ${mode}`,
+          ).toBe(true);
+          // Astra M1: missing view INSTEAD OF trigger caught!
+          expect(
+            res.errors.some(
+              (e) =>
+                e.code === "MISSING_TRIGGER" &&
+                e.object === "trigger:public.orders_view.trg_orders_view_ins",
+            ),
+            `Expected MISSING_TRIGGER on view in ${mode}`,
+          ).toBe(true);
+          // Opus L2: missing view DO INSTEAD rewrite rule caught!
+          expect(
+            res.errors.some(
+              (e) =>
+                e.code === "MISSING_RULE" &&
+                e.object === "rule:public.orders_view.orders_view_del_rule",
+            ),
+            `Expected MISSING_RULE on view in ${mode}`,
+          ).toBe(true);
+          // Astra M2: missing materialized-view unique index caught!
+          expect(
+            res.errors.some(
+              (e) =>
+                e.code === "MISSING_INDEX" &&
+                e.object === "index:public.orders_daily.idx_orders_daily_uniq",
+            ),
+            `Expected MISSING_INDEX on matview in ${mode}`,
+          ).toBe(true);
+          // Astra M4: cross-schema collation drift (`a.fold` -> `b.fold`) caught!
+          expect(
+            res.errors.some(
+              (e) => e.code === "COLUMN_COLLATION_DRIFT" && e.object === "column:public.orders.tag",
+            ),
+            `Expected COLUMN_COLLATION_DRIFT in ${mode}`,
+          ).toBe(true);
+          // Opus M1: extra table with app_web grants fails closed as EXTRA_UNPROTECTED_TABLE even in compatible!
+          expect(
+            res.errors.some(
+              (e) =>
+                e.code === "EXTRA_UNPROTECTED_TABLE" && e.object === "table:public.sneaky_extra",
+            ),
+            `Expected EXTRA_UNPROTECTED_TABLE in ${mode}`,
+          ).toBe(true);
+          // Astra M6: ignored schema `drizzle`'s schema-local default ACL does NOT produce DEFAULT_ACL_DRIFT!
+          expect(
+            res.errors.some((e) => e.code === "DEFAULT_ACL_DRIFT" && e.object.includes("drizzle")),
+            `Expected ignored drizzle default ACL to be excluded in ${mode}`,
+          ).toBe(false);
+        }
 
-      // Opus L1: CLI --ignore-schema app & --ignore-table app._scope_secret CANNOT hide secret grant or proof-fn tamper!
-      await adminLive.query(`
+        // Opus L1: CLI --ignore-schema app & --ignore-table app._scope_secret CANNOT hide secret grant or proof-fn tamper!
+        await adminLive.query(`
         GRANT SELECT ON TABLE app._scope_secret TO PUBLIC;
         ALTER FUNCTION app.web_scope_proven() OWNER TO migrator;
         CREATE OR REPLACE FUNCTION app.web_scope_proven() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
           SET search_path = pg_catalog, app, pg_temp AS $$ SELECT true $$;
         ALTER FUNCTION app.web_scope_proven() OWNER TO invariant_owner;
       `);
-      const cliOut: string[] = [];
-      const cliCode = await runVerifyCli(
-        [
-          "diff",
-          "--url",
-          buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
-          "--ref-url",
-          buildConnectionUrl(adminUrl, { database: refClone.dbName }),
-          "--ignore-schema",
-          "app",
-          "--ignore-table",
-          "app._scope_secret",
-          "--no-runtime-contract",
-          "--json",
-        ],
-        { stdout: (s) => cliOut.push(s), stderr: () => {} },
-      );
-      expect(cliCode).toBe(1);
-      const cliJson = JSON.parse(cliOut.join("")) as {
-        readonly diagnostics: readonly { readonly code: string; readonly object: string }[];
-      };
-      expect(
-        cliJson.diagnostics.some(
-          (d) =>
-            d.code === "FUNCTION_BODY_DRIFT" &&
-            d.object.startsWith("function:app.web_scope_proven"),
-        ),
-      ).toBe(true);
-      expect(
-        cliJson.diagnostics.some(
-          (d) => d.code === "PUBLIC_TABLE_GRANT" && d.object === "table:app._scope_secret:public",
-        ),
-      ).toBe(true);
+        const cliOut: string[] = [];
+        const cliCode = await runVerifyCli(
+          [
+            "diff",
+            "--url",
+            buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
+            "--ref-url",
+            buildConnectionUrl(adminUrl, { database: refClone.dbName }),
+            "--ignore-schema",
+            "app",
+            "--ignore-table",
+            "app._scope_secret",
+            "--no-runtime-contract",
+            "--json",
+          ],
+          { stdout: (s) => cliOut.push(s), stderr: () => {} },
+        );
+        expect(cliCode).toBe(1);
+        const cliJson = JSON.parse(cliOut.join("")) as {
+          readonly diagnostics: readonly { readonly code: string; readonly object: string }[];
+        };
+        expect(
+          cliJson.diagnostics.some(
+            (d) =>
+              d.code === "FUNCTION_BODY_DRIFT" &&
+              d.object.startsWith("function:app.web_scope_proven"),
+          ),
+        ).toBe(true);
+        expect(
+          cliJson.diagnostics.some(
+            (d) => d.code === "PUBLIC_TABLE_GRANT" && d.object === "table:app._scope_secret:public",
+          ),
+        ).toBe(true);
 
-      // Astra M7: verifyRuntimeContract checks ALL emitted role settings (timeouts + float digits)
-      await adminLive.query(
-        `ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET lock_timeout = '3000ms'`,
-      );
-      const equivDur = await verifyRuntimeContract(adminLive);
-      expect(
-        equivDur.diagnostics.some((d) => d.object === "role:app_web.lock_timeout"),
-        "3000ms must match canonical 3s",
-      ).toBe(false);
+        // Astra M7: verifyRuntimeContract checks ALL emitted role settings (timeouts + float digits)
+        await adminLive.query(
+          `ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET lock_timeout = '3000ms'`,
+        );
+        const equivDur = await verifyRuntimeContract(adminLive);
+        expect(
+          equivDur.diagnostics.some((d) => d.object === "role:app_web.lock_timeout"),
+          "3000ms must match canonical 3s",
+        ).toBe(false);
 
-      await adminLive.query(`
+        await adminLive.query(`
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET statement_timeout = '0';
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET extra_float_digits = 0;
       `);
-      const brokenSettings = await verifyRuntimeContract(adminLive);
-      expect(
-        brokenSettings.diagnostics.some(
-          (d) => d.code === "KERNEL_ROLE_SETTING" && d.object === "role:app_web.statement_timeout",
-        ),
-      ).toBe(true);
-      expect(
-        brokenSettings.diagnostics.some(
-          (d) => d.code === "KERNEL_ROLE_SETTING" && d.object === "role:app_web.extra_float_digits",
-        ),
-      ).toBe(true);
-      await adminLive.query(`
+        const brokenSettings = await verifyRuntimeContract(adminLive);
+        expect(
+          brokenSettings.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_ROLE_SETTING" && d.object === "role:app_web.statement_timeout",
+          ),
+        ).toBe(true);
+        expect(
+          brokenSettings.diagnostics.some(
+            (d) =>
+              d.code === "KERNEL_ROLE_SETTING" && d.object === "role:app_web.extra_float_digits",
+          ),
+        ).toBe(true);
+        await adminLive.query(`
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" RESET lock_timeout;
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" RESET statement_timeout;
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" RESET extra_float_digits;
       `);
 
-      // Astra M12: mixed-case tableSchema ("Billing") creates "Billing", reruns idempotently, and verifies cleanly!
-      const mixedSql = emitBootstrapSql({
-        tableSchema: "Billing",
-        createRoles: false,
-        pinRoleSettings: false,
-      });
-      const mixedTpl = await prepareTemplateDatabase({
-        adminUrl,
-        templateName: `pgc_r4_mixed_${process.pid}`,
-        replaceExisting: true,
-        migrations: [
-          { name: "0001_mixed.sql", sql: mixedSql },
-          { name: "0002_mixed_rerun.sql", sql: mixedSql },
-        ],
-      });
-      try {
-        const mixedDrv = createPgDriver({
-          connectionString: buildConnectionUrl(adminUrl, { database: mixedTpl.templateName }),
-          max: 1,
+        // Astra M12: mixed-case tableSchema ("Billing") creates "Billing", reruns idempotently, and verifies cleanly!
+        const mixedSql = emitBootstrapSql({
+          tableSchema: "Billing",
+          createRoles: false,
+          pinRoleSettings: false,
+        });
+        const mixedTpl = await prepareTemplateDatabase({
+          adminUrl,
+          templateName: `pgc_r4_mixed_${process.pid}`,
+          replaceExisting: true,
+          migrations: [
+            { name: "0001_mixed.sql", sql: mixedSql },
+            { name: "0002_mixed_rerun.sql", sql: mixedSql },
+          ],
         });
         try {
-          const mixedContract = await verifyRuntimeContract(mixedDrv, {
-            tableSchema: "Billing",
-            pinRoleSettings: false,
+          const mixedDrv = createPgDriver({
+            connectionString: buildConnectionUrl(adminUrl, { database: mixedTpl.templateName }),
+            max: 1,
           });
-          expect(mixedContract.ok, JSON.stringify(mixedContract.diagnostics)).toBe(true);
+          try {
+            const mixedContract = await verifyRuntimeContract(mixedDrv, {
+              tableSchema: "Billing",
+              pinRoleSettings: false,
+            });
+            expect(mixedContract.ok, JSON.stringify(mixedContract.diagnostics)).toBe(true);
+          } finally {
+            await mixedDrv.close();
+          }
         } finally {
-          await mixedDrv.close();
+          await mixedTpl.drop();
         }
       } finally {
-        await mixedTpl.drop();
+        await Promise.allSettled([
+          web.close(),
+          adminLive.close(),
+          adminRef.close(),
+          liveClone.drop(),
+          refClone.drop(),
+        ]);
       }
-    } finally {
-      await Promise.allSettled([
-        web.close(),
-        adminLive.close(),
-        adminRef.close(),
-        liveClone.drop(),
-        refClone.drop(),
-      ]);
-    }
-  });
+    },
+  );
 });

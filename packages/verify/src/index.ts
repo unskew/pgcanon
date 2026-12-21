@@ -1,5 +1,5 @@
 /**
- * `@pgcanon/verify` — Standalone, Graph-free PostgreSQL 18+ Reference-DB
+ * `@pgcanon/verify` — Standalone, Graph-free PostgreSQL 15+ Reference-DB
  * Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL &
  * Runtime Contract Verifier, and `pgcanon` CLI (`diff`, `bootstrap`, `stubs`).
  */
@@ -59,7 +59,7 @@ export { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
 export { diffCatalogSnapshots } from "./catalog-diff.js";
 export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
-export { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw.js";
+export { assertSupportedPgServer, introspectCatalogRaw } from "./catalog-introspect-raw.js";
 export type {
   CatalogColumnInfo,
   CatalogConstraintInfo,

@@ -1,5 +1,5 @@
 /**
- * Core invariant: Pure, zero-I/O PostgreSQL 18+ partition topology, subpartition
+ * Core invariant: Pure, zero-I/O PostgreSQL 15+ partition topology, subpartition
  * bound/coverage, inheritance child, and extra-partition safety checks for
  * catalog diffing.
  */

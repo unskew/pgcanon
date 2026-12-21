@@ -1,5 +1,5 @@
 /**
- * Core invariant: Pure, zero-I/O PostgreSQL 18+ role flags, memberships,
+ * Core invariant: Pure, zero-I/O PostgreSQL 15+ role flags, memberships,
  * settings, default ACLs, parameter ACLs, and table/view/column privilege
  * matrix comparison for catalog diffing.
  */

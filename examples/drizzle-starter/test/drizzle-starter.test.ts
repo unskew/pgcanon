@@ -283,7 +283,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(cleanReport.warnings.some((w) => w.code === "SAME_CLUSTER_REFERENCE")).toBe(true);
 
     const runtimeReport = await verifyRuntimeContract(h.admin);
-    expect(runtimeReport.diagnostics).toEqual([]);
+    expect(runtimeReport.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     expect(runtimeReport.ok).toBe(true);
 
     // Live DB invariant probes: last owner cannot be demoted/deleted; ownerless tenant cannot commit; wallet_events is append-only.

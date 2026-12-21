@@ -8,14 +8,14 @@
  *   (`claimQueueBatch` / `completeQueueItem` / `completeCoalescingItem`), poisoning the
  *   connection and returning `CommitUnknown` / `PgCanonCommitUnknownError`, while
  *   preserving definitive rollbacks (`23503`, `40001`).
- * - Astra H2: Coalescing queue pruning + recreation with PG 18 `uuidv7()` `leaseEpochColumn`:
+ * - Astra H2: Coalescing queue pruning + recreation with non-repeating `uuid` `leaseEpochColumn`:
  *   - Live 7-step reclaim -> complete -> prune (`DELETE`) -> recreate -> reclaim -> delayed
  *     stale completion proves stale `expectedLeaseEpoch` matches 0 rows and NEVER clobbers
  *     newly enqueued work!
  *   - `verifyOverlay` emits `UNSAFE_COALESCING_QUEUE_PRUNING` when a coalescing queue uses
  *     integer `lease_epoch` together with `retentionDays`/`pruneFunction`, non-owner `DELETE`,
  *     or `ON DELETE CASCADE`, while accepting permanent integer-epoch coalescing queues AND
- *     prunable `uuid` (`uuidv7()`) coalescing queues.
+ *     prunable `uuid` coalescing queues.
  * - Astra M1 + Opus L1 (real PG 18.7 cluster with `max_prepared_transactions = 10`!):
  *   - `executeSqlMigrationStep` rejects `PREPARE TRANSACTION` / `COMMIT PREPARED` /
  *     `ROLLBACK PREPARED` upfront in `"auto"`, `"statement-by-statement"`, AND verbatim
@@ -165,7 +165,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         PRIMARY KEY (tenant_id, user_id)
       );
 
-      -- Prunable coalescing queue with PG 18 uuidv7() non-repeating lease_epoch!
+      -- Prunable coalescing queue with random uuid non-repeating lease_epoch!
       CREATE TABLE public.tile_uuid_q (
         tenant_id uuid NOT NULL REFERENCES public.tenants(id),
         entity_key text NOT NULL,
@@ -619,7 +619,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
     }
   }, 60_000);
 
-  it("Astra H2 (live PG 18.7): PG 18 uuidv7() coalescing lease_epoch defeats prune+recreate ABA stale completions AND verifyOverlay enforces UNSAFE_COALESCING_QUEUE_PRUNING", async () => {
+  it("Astra H2 (live PG 18.7): random uuid coalescing lease_epoch defeats prune+recreate ABA stale completions AND verifyOverlay enforces UNSAFE_COALESCING_QUEUE_PRUNING", async () => {
     const clone = await cloneTemplateDatabase(template, "pgcanon_r24_queue");
     const admin = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 2 });
     const worker = createPgDriver({
@@ -648,7 +648,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       });
       const scope = asSystem("r24-worker", TENANT_ID, "tile_render");
 
-      // Step 1: Enqueue entity K (rev=1), Worker A claims K -> receives PG 18 uuidv7() token u1!
+      // Step 1: Enqueue entity K (rev=1), Worker A claims K -> receives random uuid token u1!
       await admin.query(
         `INSERT INTO public.tile_uuid_q (tenant_id, entity_key, status, available_at, dirty_rev)
          VALUES ($1::uuid, 'tile:42', 'pending', pg_catalog.now() - interval '1 second', 1)`,
@@ -662,7 +662,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       expect(claimA.items).toHaveLength(1);
       const u1 = claimA.items[0]?.row.lease_epoch;
       expect(typeof u1).toBe("string");
-      expect(u1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(u1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
       // Step 2: Worker A's lease expires; Worker B reclaims K -> u2 !== u1, then completes K (done).
       await admin.query(

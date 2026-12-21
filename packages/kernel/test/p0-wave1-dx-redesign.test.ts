@@ -286,9 +286,9 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
   it("proves 3-RT folded scope entry, guards allowlist, bound tx.acquireLocks, {row,claim} minimal selectColumns, lastError redaction, auto runtime contract, and auto-named withClonedDatabase", async () => {
     const bootstrapSql = emitBootstrapSql({
       passwords: {
-        migrator: "wave1_mig_pw",
-        appWeb: "wave1_web_pw",
-        appWorker: "wave1_wrk_pw",
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
       },
     });
     const tenantEntrySql = emitTenantEntrySql({
@@ -468,11 +468,11 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
             );
 
             const web = createPgDriver({
-              connectionString: clone.urlFor("app_web", "wave1_web_pw"),
+              connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
               max: 2,
             });
             const worker = createPgDriver({
-              connectionString: clone.urlFor("app_worker", "wave1_wrk_pw"),
+              connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
               max: 2,
             });
             try {

@@ -29,7 +29,7 @@
  *   minimum for positive `leaseSeconds` / `retryDelaySeconds` so accepted leases
  *   can never round to zero in PostgreSQL.
  * - Astra L2: Ephemeral cluster startup failure captures a bounded, sanitized
- *   log tail BEFORE cleaning up `rootDir` and attaches it to `PGCANON_PG18_BOOT`.
+ *   log tail BEFORE cleaning up `rootDir` and attaches it to `PGCANON_PG_BOOT`.
  */
 
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -405,6 +405,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
 
     // --- Astra M1 synthetic cases ---
     const makeBase = (columns: readonly CatalogColumnInfo[]): CatalogSnapshot => ({
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: [],
       tables: [
@@ -610,7 +611,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
           return (
             err instanceof Error &&
             "code" in err &&
-            (err as { code: unknown }).code === "PGCANON_PG18_BOOT" &&
+            (err as { code: unknown }).code === "PGCANON_PG_BOOT" &&
             err.message.includes("r18-simulated-startup-failure") &&
             !err.message.includes("secret123") &&
             err.message.includes("password=[redacted]")

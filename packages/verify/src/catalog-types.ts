@@ -437,6 +437,8 @@ export interface CatalogPrivilegeMatrix {
 }
 
 export interface CatalogSnapshot {
+  /** Server `server_version_num`; snapshots are only comparable within one PostgreSQL major. */
+  readonly serverVersionNum: number;
   /** Database name returned by `pg_catalog.current_database()` during introspection. */
   readonly currentDatabase?: string | undefined;
   /** PostgreSQL `block_size` in bytes (default 8192) used for exact heap tuple width checks. */

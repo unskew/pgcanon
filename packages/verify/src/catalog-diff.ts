@@ -1,13 +1,13 @@
 /**
  * Core invariant: Pure, zero-I/O catalog snapshot diff engine comparing a live
- * PostgreSQL 18+ `CatalogSnapshot` against a reference `CatalogSnapshot` (built
+ * PostgreSQL 15+ `CatalogSnapshot` against a reference `CatalogSnapshot` (built
  * from ordered SQL migrations or a golden database). Zero `pg`, `catalog-introspect`,
  * or filesystem imports; every diagnostic is deterministic, sorted, and carries
  * properly quoted actionable remediation SQL.
  */
 
 import type { VerifyDiagnostic, VerifyMode, VerifySeverity } from "@pgcanon/core";
-import { sha256Hex } from "@pgcanon/core/internal";
+import { assertSamePgMajor, sha256Hex } from "@pgcanon/core/internal";
 import {
   formatReplicaIdentityLabel,
   formatReplicaIdentitySql,
@@ -2617,14 +2617,16 @@ const PROTECTED_CATALOG_SCHEMAS = new Set(["app"]);
 const PROTECTED_CATALOG_TABLES = new Set(["app._scope_secret", "app._system_audit_secret"]);
 
 /**
- * Pure structural & security diff between a live PG 18 catalog snapshot and a
- * reference catalog snapshot produced by running the canonical SQL migrations.
+ * Pure structural & security diff between a live catalog snapshot and a reference
+ * catalog snapshot produced by running the canonical SQL migrations on the same
+ * PostgreSQL major (`PGCANON_PG_MAJOR_MISMATCH` otherwise).
  */
 export function diffCatalogSnapshots(
   live: CatalogSnapshot,
   reference: CatalogSnapshot,
   options?: CatalogDiffOptions,
 ): CatalogDiffReport {
+  assertSamePgMajor(live.serverVersionNum, reference.serverVersionNum);
   const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const extraSeverity: VerifySeverity = mode === "exact" ? "error" : "warning";
   const defaultSchema = options?.defaultSchema ?? "public";

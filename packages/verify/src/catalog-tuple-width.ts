@@ -1,5 +1,5 @@
 /**
- * Core invariant: Pure, zero-I/O PostgreSQL 18+ additive column default,
+ * Core invariant: Pure, zero-I/O PostgreSQL 15+ additive column default,
  * storage/compression, heap tuple-width DP, identity-sequence safety, and
  * B-tree index tuple-width checks for compatible-mode catalog diffing.
  */

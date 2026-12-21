@@ -381,7 +381,7 @@ void [
     await access(kernelBin, fsConstants.X_OK);
 
     const verifyHelp = await execFile(verifyBin, ["--help"]);
-    expect(verifyHelp.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
+    expect(verifyHelp.stdout).toContain("pgcanon — PostgreSQL 15+ verification & bootstrap CLI");
     expect(verifyHelp.stdout).toContain("diff");
     expect(verifyHelp.stdout).toContain("bootstrap");
 
@@ -1047,7 +1047,7 @@ void runDrizzle;
       const unpackedBin = join(scopeDir, "verify/dist/bin.js");
       await access(unpackedBin, fsConstants.X_OK);
       const binOut = await execFile(unpackedBin, ["--help"]);
-      expect(binOut.stdout).toContain("pgcanon — PostgreSQL 18+ verification & bootstrap CLI");
+      expect(binOut.stdout).toContain("pgcanon — PostgreSQL 15+ verification & bootstrap CLI");
       expect(binOut.stdout).not.toContain("@pgcanon/kernel");
       const versionOut = await execFile(unpackedBin, ["--version"]);
       expect(versionOut.stdout.trim()).toBe(`@pgcanon/verify ${verifyPkgJson.version}`);

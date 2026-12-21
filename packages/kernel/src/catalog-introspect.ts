@@ -14,7 +14,12 @@
  * so `verifySchema` never trusts a self-snapshot of the database under test.
  */
 
-import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
+import {
+  PgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type PgLeasedConnection,
+} from "@pgcanon/core";
 import { safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   type CatalogColumnInfo,
@@ -177,6 +182,26 @@ async function withCatalogSession<T>(
 }
 
 /**
+ * The private full-Graph kernel stays PG 18+ (ADR-006): it compiles `RETURNING OLD/NEW`
+ * and verifies PG 18 `NOT NULL` constraint rows. The published packages support older majors.
+ */
+async function introspectKernelSnapshot(
+  conn: PgConnection,
+  tracked: readonly string[],
+  runtime: readonly string[],
+): Promise<CatalogSnapshot> {
+  const snapshot = await runIntrospectionOnConn(conn, tracked, runtime);
+  if (snapshot.serverVersionNum < 180_000) {
+    throw new PgCanonInvariantError(
+      "PGCANON_PG_VERSION",
+      `@pgcanon/kernel requires PostgreSQL 18+, found server_version_num=${snapshot.serverVersionNum}`,
+      { remediation: "Connect the full-Graph kernel to a PostgreSQL 18+ server (ADR-006)." },
+    );
+  }
+  return snapshot;
+}
+
+/**
  * Reads a full PG 18 catalog snapshot under `SET LOCAL search_path = pg_catalog`.
  * Works on both a `PgDriver` pool (opens a rolled-back `READ ONLY` tx and destroys
  * the lease on error) and an existing `PgConnection` (isolated under a rolled-back
@@ -188,7 +213,7 @@ export async function introspectCatalog(
 ): Promise<CatalogSnapshot> {
   const { tracked, runtime } = graphRoleSets(graph);
   return withCatalogSession(clientOrPool, false, (conn) =>
-    runIntrospectionOnConn(conn, tracked, runtime),
+    introspectKernelSnapshot(conn, tracked, runtime),
   );
 }
 
@@ -204,7 +229,7 @@ export async function introspectCatalogWithDeparse(
 ): Promise<{ readonly snapshot: CatalogSnapshot; readonly deparsed: DeparsedDeclaredDefinitions }> {
   const { tracked, runtime } = graphRoleSets(graph);
   return withCatalogSession(clientOrPool, true, async (conn) => {
-    const snapshot = await runIntrospectionOnConn(conn, tracked, runtime);
+    const snapshot = await introspectKernelSnapshot(conn, tracked, runtime);
     await conn.query(`SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
     try {
       const deparsed = await deparseOnConn(conn, graph, snapshot);

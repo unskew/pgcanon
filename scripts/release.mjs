@@ -89,7 +89,7 @@ if (values.help || (!values.check && positionals.length === 0)) {
 
 Manages lockstep versions across @pgcanon/{core,pgtest,tx,verify}.
 Never runs \`pnpm publish\` automatically; always verifies manifests, CHANGELOG,
-clean build, typecheck, lint, live PG 18 tests, and \`publish --dry-run\` first.`);
+clean build, typecheck, lint, live PostgreSQL tests, and \`publish --dry-run\` first.`);
   process.exit(values.help ? 0 : 2);
 }
 
@@ -291,7 +291,7 @@ if (targetVersion !== undefined && values.commit) {
 
 if (values["skip-tests"]) {
   console.log(
-    `\nRelease v${releaseVersion} partial checks finished (WARNING: live PG 18 tests were SKIPPED via --skip-tests).`,
+    `\nRelease v${releaseVersion} partial checks finished (WARNING: live PostgreSQL tests were SKIPPED via --skip-tests).`,
   );
 } else {
   console.log(`\nRelease v${releaseVersion} full verification passed!`);

@@ -269,6 +269,7 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
 
     // M2: Compatible mode rejects out-of-range numeric & oversized varchar defaults
     const makeColSnap = (extraCols: CatalogSnapshot["columns"]): CatalogSnapshot => ({
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [

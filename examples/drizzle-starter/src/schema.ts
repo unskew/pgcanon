@@ -18,7 +18,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 export const tenants = pgTable("tenants", {
-  id: uuid("id").primaryKey().default(sql`pg_catalog.uuidv7()`),
+  id: uuid("id").primaryKey().default(sql`pg_catalog.gen_random_uuid()`),
   name: text("name").notNull(),
   ownerCount: integer("owner_count").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
@@ -50,7 +50,7 @@ export const wallets = pgTable(
     tenantId: uuid("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "restrict" }),
-    id: uuid("id").notNull().default(sql`pg_catalog.uuidv7()`),
+    id: uuid("id").notNull().default(sql`pg_catalog.gen_random_uuid()`),
     code: text("code").notNull(),
     balanceMinor: bigint("balance_minor", { mode: "bigint" }).notNull(),
     version: integer("version").notNull().default(1),
@@ -73,7 +73,7 @@ export const walletEvents = pgTable(
     tenantId: uuid("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "restrict" }),
-    id: uuid("id").notNull().default(sql`pg_catalog.uuidv7()`),
+    id: uuid("id").notNull().default(sql`pg_catalog.gen_random_uuid()`),
     walletId: uuid("wallet_id").notNull(),
     deltaMinor: bigint("delta_minor", { mode: "bigint" }).notNull(),
     reason: text("reason").notNull(),
@@ -97,7 +97,7 @@ export const webhookOutbox = pgTable(
     tenantId: uuid("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "restrict" }),
-    id: uuid("id").notNull().default(sql`pg_catalog.uuidv7()`),
+    id: uuid("id").notNull().default(sql`pg_catalog.gen_random_uuid()`),
     topic: text("topic").notNull(),
     payloadJson: jsonb("payload_json").notNull(),
     status: text("status").notNull().default("pending"),

@@ -1,14 +1,22 @@
 /**
- * Core invariant: Live PostgreSQL 18+ runtime bootstrap contract verifier
+ * Core invariant: Live PostgreSQL 15+ runtime bootstrap contract verifier
  * (`verifyRuntimeContract` / `verifyRuntimeContractOnConn`), including
  * `pg_node_tree` AST verification for proof-pinned restrictive RLS ceilings.
  */
 
-import type { PgConnection, PgDriver, VerifyDiagnostic } from "@pgcanon/core";
+import {
+  isPgCanonInvariantError,
+  type PgConnection,
+  type PgDriver,
+  type VerifyDiagnostic,
+} from "@pgcanon/core";
 import {
   assertSqlIdentifier,
   CANONICAL_APP_SCHEMA,
   DEFAULT_TRACKED_ROLES,
+  MIN_SUPPORTED_PG_MAJOR,
+  type PgServerCapabilities,
+  readPgCapabilities,
   validateReceiptTableColumns,
 } from "@pgcanon/core/internal";
 import {
@@ -370,7 +378,7 @@ function isSoundSystemRestrictiveCeiling(
 }
 
 /**
- * Verifies a live PostgreSQL 18+ database carries the required `pgcanon`
+ * Verifies a live PostgreSQL 15+ database carries the required `pgcanon`
  * bootstrap roles, session defaults, default ACLs, owner-only secret tables,
  * scope/audit functions, and (when enabled) `system_access_log` & `command_receipts`.
  */
@@ -404,19 +412,30 @@ export async function verifyRuntimeContractOnConn(
     diagnostics.push({ severity: "error", category, code, object, message, remediationSql });
   };
 
-  const verRes = await conn.query<{ readonly version_num: string }>(
-    "SELECT pg_catalog.current_setting('server_version_num') AS version_num",
-  );
-  const verNum = Number.parseInt(verRes.rows[0]?.version_num ?? "0", 10);
-  if (!Number.isFinite(verNum) || verNum < 180_000) {
+  let caps: PgServerCapabilities;
+  try {
+    caps = await readPgCapabilities(conn);
+  } catch (err) {
+    if (!isPgCanonInvariantError(err) || err.code !== "PGCANON_PG_VERSION") throw err;
     push(
       "KERNEL_PG_VERSION",
       "server:version",
-      `pgcanon requires PostgreSQL 18+, found server_version_num=${verNum}`,
-      "-- Upgrade cluster to PostgreSQL 18+",
+      err.message,
+      `-- Upgrade cluster to PostgreSQL ${MIN_SUPPORTED_PG_MAJOR}+`,
       "integrity",
     );
     return { ok: false, diagnostics };
+  }
+  if (pinRoleSettings && !caps.transactionTimeout) {
+    diagnostics.push({
+      severity: "warning",
+      category: "integrity",
+      code: "KERNEL_TRANSACTION_TIMEOUT_UNAVAILABLE",
+      object: "server:transaction_timeout",
+      message: `PostgreSQL ${caps.major} has no transaction_timeout (added in 17): statement_timeout, lock_timeout, and idle_in_transaction_session_timeout still apply, but nothing bounds the total duration of a runtime transaction`,
+      remediationSql:
+        "-- Upgrade to PostgreSQL 17+ and re-run emitBootstrapSql() to bound total transaction duration",
+    });
   }
 
   const expectedRoles = [
@@ -506,6 +525,7 @@ export async function verifyRuntimeContractOnConn(
       const qDb = quoteIdent(have.current_db);
       for (const spec of KERNEL_PINNED_ROLE_SETTINGS) {
         if (spec.role !== want.name) continue;
+        if (spec.requires !== undefined && !caps[spec.requires]) continue;
         const k = spec.param.toLowerCase();
         if (!matchesPinnedRoleSetting(spec, cfg[k])) {
           const hasDbOverride = dbCfg[k] !== undefined;
@@ -700,7 +720,7 @@ export async function verifyRuntimeContractOnConn(
                    AND r.oid <> c.relowner
                    AND (
                      pg_catalog.has_table_privilege(
-                       r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                       r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER${caps.maintainPrivilege ? ",MAINTAIN" : ""}'
                      )
                      OR pg_catalog.has_any_column_privilege(
                        r.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
@@ -1329,7 +1349,7 @@ export async function verifyRuntimeContractOnConn(
                       ON a.attrelid = con.conrelid AND a.attnum = u.attnum
                 ) AS cols,
                 con.convalidated::text AS validated,
-                con.conenforced::text AS enforced
+                ${caps.constraintEnforcement ? "con.conenforced::text" : "'true'"} AS enforced
            FROM pg_catalog.pg_constraint con
            JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -1408,7 +1428,7 @@ export async function verifyRuntimeContractOnConn(
       );
     }
   }
-  const ok = diagnostics.length === 0;
+  const ok = diagnostics.every((d) => d.severity !== "error");
   return {
     ok,
     diagnostics,
@@ -1417,7 +1437,7 @@ export async function verifyRuntimeContractOnConn(
 }
 
 /**
- * Verifies a live PostgreSQL 18+ database carries the required `pgcanon`
+ * Verifies a live PostgreSQL 15+ database carries the required `pgcanon`
  * bootstrap roles, session defaults, default ACLs, owner-only secret tables,
  * scope/audit functions, and (when enabled) `system_access_log` & `command_receipts`.
  */

@@ -472,6 +472,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
       ];
       const baseBsSnap: CatalogSnapshot = {
         blockSize: 8192,
+        serverVersionNum: 180_007,
         schemas: ["public"],
         runtimeRoles: [],
         tables: [idxTable],

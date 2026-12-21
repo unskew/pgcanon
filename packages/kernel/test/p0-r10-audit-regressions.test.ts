@@ -367,6 +367,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       "PGCANON_UNKNOWN_TABLE",
     );
     const billingSnap = {
+      serverVersionNum: 180_007,
       schemas: ["billing"],
       runtimeRoles: ["app_web"],
       tables: [
@@ -478,6 +479,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
 
     // And verifyOverlay emits INVALID_QUEUE_MODE for a hand-crafted overlay
     const minimalSnap = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [

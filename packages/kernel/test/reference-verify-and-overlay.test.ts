@@ -153,6 +153,7 @@ const antiTodoOverlay = defineOverlay({
 
 function makeBaseSnapshot(): CatalogSnapshot {
   return {
+    serverVersionNum: 180_007,
     schemas: ["app", "public"],
     runtimeRoles: ["app_web", "app_worker"],
     tables: [

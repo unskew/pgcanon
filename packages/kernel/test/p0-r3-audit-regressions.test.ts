@@ -132,6 +132,7 @@ async function expectPgError(fn: () => unknown, sqlstate: string): Promise<void>
 
 function emptySnapshot(overrides: Partial<CatalogSnapshot> = {}): CatalogSnapshot {
   return {
+    serverVersionNum: 180_007,
     schemas: ["public", "app"],
     runtimeRoles: ["app_web", "app_worker"],
     tables: [],

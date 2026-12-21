@@ -1,5 +1,5 @@
 /**
- * `@pgcanon/tx` — Standalone, Graph-free PostgreSQL 18+ Custody & Transaction
+ * `@pgcanon/tx` — Standalone, Graph-free PostgreSQL 15+ Custody & Transaction
  * Execution Envelope (`withScope`, `createTxRunner`, `defineOverlay`, zero-cast
  * `asPgClient`, typed deterministic `acquireLocks`, lease-fenced queues,
  * scopes, codecs).

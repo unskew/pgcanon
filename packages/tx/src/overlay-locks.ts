@@ -293,7 +293,7 @@ const PARSED_LOCK_STRENGTHS: Readonly<Record<string, ParsedLockStrength>> = {
 };
 
 /**
- * Renders a PostgreSQL 18 locking clause placing any `OF <targetAlias>` strictly
+ * Renders a locking clause placing any `OF <targetAlias>` strictly
  * BEFORE `NOWAIT` / `SKIP LOCKED` (`FOR UPDATE OF t NOWAIT`, never `FOR UPDATE NOWAIT OF t`).
  */
 function formatLockClause(strength: string, qualified: string, targetAlias?: string): string {
@@ -1091,7 +1091,7 @@ function compilePreparedRowLock(prepared: PreparedRowLock, baseOp: string): Comp
 }
 
 /**
- * Compiles one overlay lock request into deterministic, parameterized PG 18 SQL.
+ * Compiles one overlay lock request into deterministic, parameterized SQL.
  * Pure and I/O-free: performs tenant verification/injection, codec validation,
  * deduplication, canonical key sorting, and `COLLATE "C"` solely on text/varchar keys.
  */

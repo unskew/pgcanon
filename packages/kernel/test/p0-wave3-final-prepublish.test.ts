@@ -52,6 +52,7 @@ function buildQueueSnapshot(options: {
   readonly tableUpdate?: boolean;
 }): CatalogSnapshot {
   return {
+    serverVersionNum: 180_007,
     schemas: ["public"],
     runtimeRoles: ["app_web", "app_worker"],
     tables: [
@@ -596,7 +597,7 @@ describe("Wave 3 final pre-0.1.0 polish & hardening regressions", () => {
         const domainSql = `
           SET ROLE migrator;
           CREATE TABLE public.outbox_jobs (
-            id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+            id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
             payload text NOT NULL,
             status text NOT NULL DEFAULT 'pending',
             available_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
@@ -607,7 +608,7 @@ describe("Wave 3 final pre-0.1.0 polish & hardening regressions", () => {
             last_error text
           );
           CREATE TABLE public.side_effects (
-            id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+            id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
             job_id uuid NOT NULL,
             worker text NOT NULL
           );

@@ -79,14 +79,14 @@ async function readCliVersion(): Promise<string> {
   return cachedCliVersion;
 }
 
-const TOP_HELP = `pgcanon — PostgreSQL 18+ verification & bootstrap CLI (@pgcanon/verify)
+const TOP_HELP = `pgcanon — PostgreSQL 15+ verification & bootstrap CLI (@pgcanon/verify)
 
 Usage:
   pgcanon <command> [options]
 
 Commands:
-  diff        Diff a live PG 18+ DB against a reference DB or SQL migrations
-  bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
+  diff        Diff a live PG 15+ DB against a reference DB or SQL migrations
+  bootstrap   Emit idempotent PG 15+ kernel bootstrap SQL
   stubs       Emit starter RLS, privilege, and trigger SQL stubs from a SemanticOverlay
 
 Global options:
@@ -129,7 +129,7 @@ Optional password env vars (only embedded with --emit-passwords or --rotate-pass
 Options:
   --url <DATABASE_URL>      Live database URL (or DATABASE_URL env var)
   --ref-url <REF_URL>       Already-migrated reference database URL (recommended for Prisma/Flyway/golang-migrate/dbmate)
-  --migrations <dir>        Directory of flat ordered .sql migrations to build an ephemeral PG 18 reference DB
+  --migrations <dir>        Directory of flat ordered .sql migrations to build an ephemeral reference DB
   --admin-url <ADMIN_URL>   Admin connection URL or libpq key=value string used with --migrations (or PGCANON_ADMIN_URL)
   --overlay <path>          Optional JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
@@ -648,7 +648,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       "Refusing to diff identical --url and --ref-url targets.",
       {
         remediation:
-          "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+          "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated cluster on the same PostgreSQL major).",
       },
     );
   }

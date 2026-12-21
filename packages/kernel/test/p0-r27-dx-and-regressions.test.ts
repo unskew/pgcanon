@@ -295,9 +295,9 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     const bootstrapSql = emitBootstrapSql({
       includeSystemTables: false,
       passwords: {
-        migrator: "mig_r27_pw",
-        appWeb: "web_r27_pw",
-        appWorker: "wrk_r27_pw",
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
       },
     });
 
@@ -605,7 +605,7 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
             ).toBe(true);
 
             const worker = createPgDriver({
-              connectionString: clone.urlFor("app_worker", "wrk_r27_pw"),
+              connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
               max: 4,
             });
             try {

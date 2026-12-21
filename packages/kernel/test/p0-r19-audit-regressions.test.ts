@@ -482,6 +482,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
         typeName: "int8",
       });
       const baseM1: CatalogSnapshot = {
+        serverVersionNum: 180_007,
         schemas: ["public"],
         runtimeRoles: [],
         tables: [

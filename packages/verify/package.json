@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Standalone PostgreSQL 18+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL, and pgcanon CLI (diff, bootstrap, stubs).",
+  "description": "Standalone PostgreSQL 15+ Reference-DB Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL, and pgcanon CLI (diff, bootstrap, stubs).",
   "keywords": [
     "postgresql",
     "postgres",

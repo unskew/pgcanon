@@ -44,6 +44,7 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { antiTodoGraph } from "../../../examples/anti-todo/src/graph/index.js";
 import { runCli } from "../../verify/src/cli.js";
 import { verifySchema } from "../src/verify-schema.js";
+import { itOnPg } from "./pg-major.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -72,6 +73,7 @@ async function reserveFreePort(): Promise<number> {
 
 function makeMinimalSnapshot(): CatalogSnapshot {
   return {
+    serverVersionNum: 180_007,
     schemas: ["public"],
     runtimeRoles: ["app_web"],
     tables: [
@@ -222,17 +224,19 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
     await template?.drop();
   });
 
-  it("H1, H2, Opus L2, Opus M2, Opus L1: compatible mode closes unlogged partitions, incoming FKs, partition FK clones, domains, and float underflow (live PG 18.7)", async () => {
-    const refClone = await cloneTemplateDatabase(template, "pgcanon_r12_ref_cat");
-    const liveClone = await cloneTemplateDatabase(template, "pgcanon_r12_live_cat");
-    const refAdmin = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
-    const liveAdmin = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
+  itOnPg(18, "NOT ENFORCED constraints")(
+    "H1, H2, Opus L2, Opus M2, Opus L1: compatible mode closes unlogged partitions, incoming FKs, partition FK clones, domains, and float underflow (live PG 18.7)",
+    async () => {
+      const refClone = await cloneTemplateDatabase(template, "pgcanon_r12_ref_cat");
+      const liveClone = await cloneTemplateDatabase(template, "pgcanon_r12_live_cat");
+      const refAdmin = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
+      const liveAdmin = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
 
-    try {
-      const refSnap = await introspectCatalogRaw(refAdmin);
+      try {
+        const refSnap = await introspectCatalogRaw(refAdmin);
 
-      // --- H1: Unlogged extra leaf partition & nested unlogged sub-partition under logged root ---
-      await liveAdmin.execScript?.(`
+        // --- H1: Unlogged extra leaf partition & nested unlogged sub-partition under logged root ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE UNLOGGED TABLE public.orders_unlogged PARTITION OF public.orders
           FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
@@ -260,41 +264,41 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         RESET ROLE;
       `);
 
-      const h1Snap = await introspectCatalogRaw(liveAdmin);
-      const h1Diff = diffCatalogSnapshots(h1Snap, refSnap, { mode: "compatible" });
-      expect(h1Diff.ok).toBe(false);
-      expect(
-        h1Diff.errors.some(
-          (e) =>
-            e.code === "PARTITION_PERSISTENCE_DRIFT" &&
-            e.object === "partition:public.orders_unlogged",
-        ),
-      ).toBe(true);
-      expect(
-        h1Diff.errors.some(
-          (e) =>
-            e.code === "PARTITION_PERSISTENCE_DRIFT" &&
-            e.object === "partition:public.orders_sub_unlogged",
-        ),
-      ).toBe(true);
-      expect(h1Diff.errors.some((e) => e.object === "partition:public.orders_logged_ok")).toBe(
-        false,
-      );
+        const h1Snap = await introspectCatalogRaw(liveAdmin);
+        const h1Diff = diffCatalogSnapshots(h1Snap, refSnap, { mode: "compatible" });
+        expect(h1Diff.ok).toBe(false);
+        expect(
+          h1Diff.errors.some(
+            (e) =>
+              e.code === "PARTITION_PERSISTENCE_DRIFT" &&
+              e.object === "partition:public.orders_unlogged",
+          ),
+        ).toBe(true);
+        expect(
+          h1Diff.errors.some(
+            (e) =>
+              e.code === "PARTITION_PERSISTENCE_DRIFT" &&
+              e.object === "partition:public.orders_sub_unlogged",
+          ),
+        ).toBe(true);
+        expect(h1Diff.errors.some((e) => e.object === "partition:public.orders_logged_ok")).toBe(
+          false,
+        );
 
-      // Clean up unlogged partitions; keep orders_logged_ok to confirm control passes cleanly
-      await liveAdmin.execScript?.(`
+        // Clean up unlogged partitions; keep orders_logged_ok to confirm control passes cleanly
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         DROP TABLE public.orders_unlogged, public.orders_sub;
         RESET ROLE;
       `);
-      const h1Clean = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(h1Clean.ok).toBe(true);
-      expect(h1Clean.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
+        const h1Clean = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(h1Clean.ok).toBe(true);
+        expect(h1Clean.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
 
-      // --- H2: Incoming enforced FK from RLS-locked extra table into matched table ---
-      await liveAdmin.execScript?.(`
+        // --- H2: Incoming enforced FK from RLS-locked extra table into matched table ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.staging (
           tenant_id uuid NOT NULL,
@@ -307,72 +311,76 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         REVOKE ALL ON TABLE public.staging FROM PUBLIC;
         RESET ROLE;
       `);
-      const h2Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(h2Diff.ok).toBe(false);
-      expect(
-        h2Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-            e.object === "constraint:public.staging.staging_job_fkey",
-        ),
-      ).toBe(true);
+        const h2Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(h2Diff.ok).toBe(false);
+        expect(
+          h2Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.staging.staging_job_fkey",
+          ),
+        ).toBe(true);
 
-      // NOT VALID incoming FK is still enforced on DELETE/UPDATE/TRUNCATE in PG 18
-      await liveAdmin.execScript?.(`
+        // NOT VALID incoming FK is still enforced on DELETE/UPDATE/TRUNCATE in PG 18
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.staging DROP CONSTRAINT staging_job_fkey;
         ALTER TABLE public.staging ADD CONSTRAINT staging_job_not_valid_fkey
           FOREIGN KEY (tenant_id, job_id) REFERENCES public.jobs (tenant_id, id) NOT VALID;
         RESET ROLE;
       `);
-      const h2NotValidDiff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(h2NotValidDiff.ok).toBe(false);
-      expect(
-        h2NotValidDiff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-            e.object === "constraint:public.staging.staging_job_not_valid_fkey",
-        ),
-      ).toBe(true);
+        const h2NotValidDiff = diffCatalogSnapshots(
+          await introspectCatalogRaw(liveAdmin),
+          refSnap,
+          {
+            mode: "compatible",
+          },
+        );
+        expect(h2NotValidDiff.ok).toBe(false);
+        expect(
+          h2NotValidDiff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.staging.staging_job_not_valid_fkey",
+          ),
+        ).toBe(true);
 
-      // NOT ENFORCED incoming FK: verify PG 18 TRUNCATE behavior too!
-      await liveAdmin.execScript?.(`
+        // NOT ENFORCED incoming FK: verify PG 18 TRUNCATE behavior too!
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.staging DROP CONSTRAINT staging_job_not_valid_fkey;
         ALTER TABLE public.staging ADD CONSTRAINT staging_job_not_enforced_fkey
           FOREIGN KEY (tenant_id, job_id) REFERENCES public.jobs (tenant_id, id) NOT ENFORCED;
         RESET ROLE;
       `);
-      let truncateBlockedByNotEnforced = false;
-      try {
-        await liveAdmin.execScript?.("BEGIN; TRUNCATE public.jobs; ROLLBACK;");
-      } catch {
-        truncateBlockedByNotEnforced = true;
-      }
-      if (truncateBlockedByNotEnforced) {
-        const h2NotEnforcedDiff = diffCatalogSnapshots(
-          await introspectCatalogRaw(liveAdmin),
-          refSnap,
-          { mode: "compatible" },
-        );
-        expect(h2NotEnforcedDiff.ok).toBe(false);
-        expect(
-          h2NotEnforcedDiff.errors.some(
-            (e) =>
-              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-              e.object === "constraint:public.staging.staging_job_not_enforced_fkey",
-          ),
-        ).toBe(true);
-      }
+        let truncateBlockedByNotEnforced = false;
+        try {
+          await liveAdmin.execScript?.("BEGIN; TRUNCATE public.jobs; ROLLBACK;");
+        } catch {
+          truncateBlockedByNotEnforced = true;
+        }
+        if (truncateBlockedByNotEnforced) {
+          const h2NotEnforcedDiff = diffCatalogSnapshots(
+            await introspectCatalogRaw(liveAdmin),
+            refSnap,
+            { mode: "compatible" },
+          );
+          expect(h2NotEnforcedDiff.ok).toBe(false);
+          expect(
+            h2NotEnforcedDiff.errors.some(
+              (e) =>
+                e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+                e.object === "constraint:public.staging.staging_job_not_enforced_fkey",
+            ),
+          ).toBe(true);
+        }
 
-      await liveAdmin.execScript?.("SET ROLE migrator; DROP TABLE public.staging; RESET ROLE;");
+        await liveAdmin.execScript?.("SET ROLE migrator; DROP TABLE public.staging; RESET ROLE;");
 
-      // --- Opus L2: Extra partition of FK-referenced partitioned table + detach/re-attach rename ---
-      await liveAdmin.execScript?.(`
+        // --- Opus L2: Extra partition of FK-referenced partitioned table + detach/re-attach rename ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.ev_2027 PARTITION OF public.ev
           FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
@@ -381,24 +389,24 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         REVOKE ALL ON TABLE public.ev_2027 FROM PUBLIC;
         RESET ROLE;
       `);
-      const l2Compat = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(l2Compat.errors).toEqual([]);
-      expect(l2Compat.ok).toBe(true);
+        const l2Compat = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(l2Compat.errors).toEqual([]);
+        expect(l2Compat.ok).toBe(true);
 
-      // Control: disabling internal RI trigger on ev_2027 MUST still fail closed!
-      await liveAdmin.execScript?.("ALTER TABLE public.ev_2027 DISABLE TRIGGER ALL;");
-      const l2Tampered = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(l2Tampered.ok).toBe(false);
-      expect(l2Tampered.errors.some((e) => e.code === "CONSTRAINT_TRIGGER_DRIFT")).toBe(true);
-      await liveAdmin.execScript?.("ALTER TABLE public.ev_2027 ENABLE TRIGGER ALL;");
+        // Control: disabling internal RI trigger on ev_2027 MUST still fail closed!
+        await liveAdmin.execScript?.("ALTER TABLE public.ev_2027 DISABLE TRIGGER ALL;");
+        const l2Tampered = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(l2Tampered.ok).toBe(false);
+        expect(l2Tampered.errors.some((e) => e.code === "CONSTRAINT_TRIGGER_DRIFT")).toBe(true);
+        await liveAdmin.execScript?.("ALTER TABLE public.ev_2027 ENABLE TRIGGER ALL;");
 
-      // Exact mode: detach & re-attach ev_2026 shifts PG's auto-generated cloned FK suffix (_1 -> _2)
-      // Detach & drop ev_2027 and drop orders_logged_ok so live and ref have identical logical structure
-      await liveAdmin.execScript?.(`
+        // Exact mode: detach & re-attach ev_2026 shifts PG's auto-generated cloned FK suffix (_1 -> _2)
+        // Detach & drop ev_2027 and drop orders_logged_ok so live and ref have identical logical structure
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         DROP TABLE public.orders_logged_ok;
         ALTER TABLE public.ev DETACH PARTITION public.ev_2027;
@@ -408,14 +416,14 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
         RESET ROLE;
       `);
-      const l2Exact = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "exact",
-      });
-      expect(l2Exact.errors).toEqual([]);
-      expect(l2Exact.ok).toBe(true);
+        const l2Exact = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "exact",
+        });
+        expect(l2Exact.errors).toEqual([]);
+        expect(l2Exact.ok).toBe(true);
 
-      // --- Opus M2: Domain types on extra columns in compatible mode ---
-      await liveAdmin.execScript?.(`
+        // --- Opus M2: Domain types on extra columns in compatible mode ---
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         CREATE SEQUENCE public.r12_dom_seq;
         CREATE DOMAIN public.dom_seq_def AS bigint DEFAULT nextval('public.r12_dom_seq');
@@ -434,26 +442,26 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         ALTER DOMAIN public.dom_div0_def SET DEFAULT (1 / (0 * (extract(epoch from clock_timestamp())::int)));
         RESET ROLE;
       `);
-      const m2Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(m2Diff.ok).toBe(false);
-      for (const col of ["d_seq", "d_div0", "d_chk", "d_nested"]) {
+        const m2Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(m2Diff.ok).toBe(false);
+        for (const col of ["d_seq", "d_div0", "d_chk", "d_nested"]) {
+          expect(
+            m2Diff.errors.some(
+              (e) =>
+                e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === `column:public.jobs.${col}`,
+            ),
+          ).toBe(true);
+        }
+        expect(m2Diff.errors.some((e) => e.object === "column:public.jobs.d_plain")).toBe(false);
         expect(
-          m2Diff.errors.some(
-            (e) =>
-              e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === `column:public.jobs.${col}`,
+          m2Diff.warnings.some(
+            (w) => w.code === "EXTRA_COLUMN" && w.object === "column:public.jobs.d_plain",
           ),
         ).toBe(true);
-      }
-      expect(m2Diff.errors.some((e) => e.object === "column:public.jobs.d_plain")).toBe(false);
-      expect(
-        m2Diff.warnings.some(
-          (w) => w.code === "EXTRA_COLUMN" && w.object === "column:public.jobs.d_plain",
-        ),
-      ).toBe(true);
 
-      await liveAdmin.execScript?.(`
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.jobs
           DROP COLUMN d_seq, DROP COLUMN d_div0, DROP COLUMN d_chk,
@@ -464,10 +472,10 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         RESET ROLE;
       `);
 
-      // --- Opus L1: Float literal underflow rejected in compatible mode ---
-      const underflowReal = `0.${"0".repeat(50)}1`;
-      const underflowDouble = `0.${"0".repeat(400)}1`;
-      await liveAdmin.execScript?.(`
+        // --- Opus L1: Float literal underflow rejected in compatible mode ---
+        const underflowReal = `0.${"0".repeat(50)}1`;
+        const underflowDouble = `0.${"0".repeat(400)}1`;
+        await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.jobs
           ADD COLUMN r_under real,
@@ -481,152 +489,159 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           ALTER COLUMN d_under SET NOT NULL;
         RESET ROLE;
       `);
-      const l1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
-        mode: "compatible",
-      });
-      expect(l1Diff.ok).toBe(false);
-      expect(
-        l1Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === "column:public.jobs.r_under",
-        ),
-      ).toBe(true);
-      expect(
-        l1Diff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === "column:public.jobs.d_under",
-        ),
-      ).toBe(true);
-      expect(l1Diff.errors.some((e) => e.object === "column:public.jobs.r_ok")).toBe(false);
-      expect(l1Diff.errors.some((e) => e.object === "column:public.jobs.d_ok")).toBe(false);
-    } finally {
-      await Promise.allSettled([refAdmin.close(), liveAdmin.close()]);
-      await Promise.allSettled([refClone.drop(), liveClone.drop()]);
-    }
-  }, 60_000);
+        const l1Diff = diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap, {
+          mode: "compatible",
+        });
+        expect(l1Diff.ok).toBe(false);
+        expect(
+          l1Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === "column:public.jobs.r_under",
+          ),
+        ).toBe(true);
+        expect(
+          l1Diff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_COLUMN" && e.object === "column:public.jobs.d_under",
+          ),
+        ).toBe(true);
+        expect(l1Diff.errors.some((e) => e.object === "column:public.jobs.r_ok")).toBe(false);
+        expect(l1Diff.errors.some((e) => e.object === "column:public.jobs.d_ok")).toBe(false);
+      } finally {
+        await Promise.allSettled([refAdmin.close(), liveAdmin.close()]);
+        await Promise.allSettled([refClone.drop(), liveClone.drop()]);
+      }
+    },
+    60_000,
+  );
 
-  it("Opus M1 & Astra M5: cross-cluster bootstrap superuser plpgsql ownership matches without --ignore-owners, and --system-tables enforces runtime contract unconditionally (live PG 18.7)", async () => {
-    const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-r12-rdsadmin-"));
-    const dataDir = join(rootDir, "pgdata");
-    const logFile = join(rootDir, "pg.log");
-    const port = await reserveFreePort();
-    const pgBinDir = process.env["PGCANON_PG18_BIN"];
-    const bin = (name: string) => (pgBinDir ? join(pgBinDir, name) : name);
+  // Needs a pristine cluster of its own, so it cannot share an external one.
+  it.skipIf(process.env["PGCANON_TEST_ADMIN_URL"] !== undefined)(
+    "Opus M1 & Astra M5: cross-cluster bootstrap superuser plpgsql ownership matches without --ignore-owners, and --system-tables enforces runtime contract unconditionally (live PG 18.7)",
+    async () => {
+      const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-r12-rdsadmin-"));
+      const dataDir = join(rootDir, "pgdata");
+      const logFile = join(rootDir, "pg.log");
+      const port = await reserveFreePort();
+      const pgBinDir = process.env["PGCANON_PG18_BIN"];
+      const bin = (name: string) => (pgBinDir ? join(pgBinDir, name) : name);
 
-    let rdsStarted = false;
-    const rdsUrl = `postgresql://rdsadmin_sim@127.0.0.1:${port}/postgres`;
-    const refCluster = await ensurePgCluster();
-    let rdsDriver: ReturnType<typeof createPgDriver> | undefined;
-    let refDriver: ReturnType<typeof createPgDriver> | undefined;
+      let rdsStarted = false;
+      const rdsUrl = `postgresql://rdsadmin_sim@127.0.0.1:${port}/postgres`;
+      const refCluster = await ensurePgCluster();
+      let rdsDriver: ReturnType<typeof createPgDriver> | undefined;
+      let refDriver: ReturnType<typeof createPgDriver> | undefined;
 
-    try {
-      await execFileAsync(bin("initdb"), [
-        "-D",
-        dataDir,
-        "-U",
-        "rdsadmin_sim",
-        "-A",
-        "trust",
-        "--encoding=UTF8",
-        "--no-locale",
-      ]);
-      await execFileAsync(bin("pg_ctl"), [
-        "-D",
-        dataDir,
-        "-l",
-        logFile,
-        "-o",
-        `-k ${rootDir} -p ${port} -h 127.0.0.1`,
-        "start",
-      ]);
-      rdsStarted = true;
+      try {
+        await execFileAsync(bin("initdb"), [
+          "-D",
+          dataDir,
+          "-U",
+          "rdsadmin_sim",
+          "-A",
+          "trust",
+          "--encoding=UTF8",
+          "--no-locale",
+        ]);
+        await execFileAsync(bin("pg_ctl"), [
+          "-D",
+          dataDir,
+          "-l",
+          logFile,
+          "-o",
+          `-k ${rootDir} -p ${port} -h 127.0.0.1`,
+          "start",
+        ]);
+        rdsStarted = true;
 
-      const sharedDdl = `
+        const sharedDdl = `
         CREATE TABLE public.widgets (id uuid PRIMARY KEY, label text NOT NULL);
         ALTER TABLE public.widgets ENABLE ROW LEVEL SECURITY;
         ALTER TABLE public.widgets FORCE ROW LEVEL SECURITY;
         REVOKE ALL ON TABLE public.widgets FROM PUBLIC;
       `;
-      rdsDriver = createPgDriver({ connectionString: rdsUrl, max: 2 });
-      refDriver = createPgDriver({ connectionString: refCluster.adminUrl, max: 2 });
-      await rdsDriver.execScript?.(sharedDdl);
-      await refDriver.execScript?.(sharedDdl);
+        rdsDriver = createPgDriver({ connectionString: rdsUrl, max: 2 });
+        refDriver = createPgDriver({ connectionString: refCluster.adminUrl, max: 2 });
+        await rdsDriver.execScript?.(sharedDdl);
+        await refDriver.execScript?.(sharedDdl);
 
-      // Re-point table ownership on rdsadmin_sim to match postgres? Better: create a shared
-      // role `migrator` on BOTH clusters so only built-in `plpgsql` differs in bootstrap superuser!
-      for (const drv of [rdsDriver, refDriver]) {
-        await drv.execScript?.(`
+        // Re-point table ownership on rdsadmin_sim to match postgres? Better: create a shared
+        // role `migrator` on BOTH clusters so only built-in `plpgsql` differs in bootstrap superuser!
+        for (const drv of [rdsDriver, refDriver]) {
+          await drv.execScript?.(`
           CREATE ROLE migrator LOGIN;
           ALTER SCHEMA public OWNER TO migrator;
           ALTER TABLE public.widgets OWNER TO migrator;
         `);
-      }
+        }
 
-      // 1. Opus M1: cross-cluster exact & compatible diff MUST pass WITHOUT --ignore-owners!
-      const exactReport = await verifyAgainstReference(
-        rdsDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "exact" },
-      );
-      expect(exactReport.errors.filter((e) => e.code === "EXTENSION_OWNER_DRIFT")).toEqual([]);
-      expect(exactReport.ok).toBe(true);
-
-      const compatReport = await verifyAgainstReference(
-        rdsDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible" },
-      );
-      expect(compatReport.ok).toBe(true);
-
-      // 2. Astra M5: `pgcanon diff --system-tables` on two matching NON-bootstrapped DBs MUST FAIL!
-      const outLines: string[] = [];
-      const errLines: string[] = [];
-      const sysTablesExit = await runCli(
-        ["diff", "--url", rdsUrl, "--ref-url", refCluster.adminUrl, "--system-tables", "--json"],
-        {
-          stdout: (s) => outLines.push(s),
-          stderr: (s) => errLines.push(s),
-          env: {},
-        },
-      );
-      expect(sysTablesExit).toBe(1);
-      const parsed = JSON.parse(outLines.join("")) as {
-        readonly ok: boolean;
-        readonly diagnostics: readonly { readonly code: string }[];
-      };
-      expect(parsed.ok).toBe(false);
-      expect(parsed.diagnostics.length).toBeGreaterThan(0);
-
-      // Contradictory flags `--system-tables --no-runtime-contract` must fail with usage error (exit 2)
-      const contraErr: string[] = [];
-      const contraExit = await runCli(
-        [
-          "diff",
-          "--url",
-          rdsUrl,
-          "--ref-url",
-          refCluster.adminUrl,
-          "--system-tables",
-          "--no-runtime-contract",
-        ],
-        {
-          stdout: () => {},
-          stderr: (s) => contraErr.push(s),
-          env: {},
-        },
-      );
-      expect(contraExit).toBe(2);
-      expect(contraErr.join("")).toContain("Contradictory flags");
-    } finally {
-      await Promise.allSettled([rdsDriver?.close(), refDriver?.close(), refCluster.stop()]);
-      if (rdsStarted) {
-        await execFileAsync(bin("pg_ctl"), ["-D", dataDir, "-m", "immediate", "stop"]).catch(
-          () => {},
+        // 1. Opus M1: cross-cluster exact & compatible diff MUST pass WITHOUT --ignore-owners!
+        const exactReport = await verifyAgainstReference(
+          rdsDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "exact" },
         );
+        expect(exactReport.errors.filter((e) => e.code === "EXTENSION_OWNER_DRIFT")).toEqual([]);
+        expect(exactReport.ok).toBe(true);
+
+        const compatReport = await verifyAgainstReference(
+          rdsDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible" },
+        );
+        expect(compatReport.ok).toBe(true);
+
+        // 2. Astra M5: `pgcanon diff --system-tables` on two matching NON-bootstrapped DBs MUST FAIL!
+        const outLines: string[] = [];
+        const errLines: string[] = [];
+        const sysTablesExit = await runCli(
+          ["diff", "--url", rdsUrl, "--ref-url", refCluster.adminUrl, "--system-tables", "--json"],
+          {
+            stdout: (s) => outLines.push(s),
+            stderr: (s) => errLines.push(s),
+            env: {},
+          },
+        );
+        expect(sysTablesExit).toBe(1);
+        const parsed = JSON.parse(outLines.join("")) as {
+          readonly ok: boolean;
+          readonly diagnostics: readonly { readonly code: string }[];
+        };
+        expect(parsed.ok).toBe(false);
+        expect(parsed.diagnostics.length).toBeGreaterThan(0);
+
+        // Contradictory flags `--system-tables --no-runtime-contract` must fail with usage error (exit 2)
+        const contraErr: string[] = [];
+        const contraExit = await runCli(
+          [
+            "diff",
+            "--url",
+            rdsUrl,
+            "--ref-url",
+            refCluster.adminUrl,
+            "--system-tables",
+            "--no-runtime-contract",
+          ],
+          {
+            stdout: () => {},
+            stderr: (s) => contraErr.push(s),
+            env: {},
+          },
+        );
+        expect(contraExit).toBe(2);
+        expect(contraErr.join("")).toContain("Contradictory flags");
+      } finally {
+        await Promise.allSettled([rdsDriver?.close(), refDriver?.close(), refCluster.stop()]);
+        if (rdsStarted) {
+          await execFileAsync(bin("pg_ctl"), ["-D", dataDir, "-m", "immediate", "stop"]).catch(
+            () => {},
+          );
+        }
+        await rm(rootDir, { recursive: true, force: true }).catch(() => {});
       }
-      await rm(rootDir, { recursive: true, force: true }).catch(() => {});
-    }
-  }, 60_000);
+    },
+    60_000,
+  );
 
   it("Astra M2, M6, M7, M8: single-pass receipt serialization, max:1 pool slot recovery on throwing release listener, template clone pg_db_role_setting parity, and queue completion validation (live PG 18.7)", async () => {
     // --- M7: Template clone replicates database-wide AND per-database role pg_db_role_setting ---

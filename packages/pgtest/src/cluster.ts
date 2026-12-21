@@ -1,7 +1,7 @@
 /**
- * Core invariant: Every database test runs against real PostgreSQL 18+
- * (`server_version_num >= 180000`). Uses `PGCANON_TEST_ADMIN_URL` when set,
- * otherwise starts an isolated ephemeral local PG 18 cluster cleanly stopped on teardown.
+ * Core invariant: Every database test runs against real PostgreSQL 15+
+ * on a supported major. Uses `PGCANON_TEST_ADMIN_URL` when set,
+ * otherwise starts an isolated ephemeral local cluster cleanly stopped on teardown.
  */
 
 import { execFile as execFileCallback, execFileSync } from "node:child_process";
@@ -20,11 +20,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
-import { rewritePgConnectionString } from "@pgcanon/core/internal";
+import {
+  MIN_SUPPORTED_PG_MAJOR,
+  readPgCapabilities,
+  rewritePgConnectionString,
+} from "@pgcanon/core/internal";
 
 const execFile = promisify(execFileCallback);
-
-const MIN_PG_VERSION_NUM = 180_000;
 
 export interface PgClusterHandle {
   readonly adminUrl: string;
@@ -54,7 +56,7 @@ function discoverInstalledPgBinDirs(): readonly string[] {
         if (!entry.startsWith(prefix)) continue;
         const verStr = entry.slice(prefix.length);
         const major = Number.parseInt(verStr, 10);
-        if (Number.isInteger(major) && major >= 18) {
+        if (Number.isInteger(major) && major >= MIN_SUPPORTED_PG_MAJOR) {
           dirs.push({ major, dir: join(parentDir, entry, suffix) });
         }
       }
@@ -89,7 +91,7 @@ function findPgBinDir(): string {
         `PGCANON_PG_BIN=${JSON.stringify(trimmed)} does not contain executable "initdb" and "pg_ctl" files`,
         {
           remediation:
-            "Point PGCANON_PG_BIN to a PostgreSQL 18+ bin directory (containing executable initdb and pg_ctl binaries), or unset it to auto-discover installed binaries.",
+            "Point PGCANON_PG_BIN to a PostgreSQL 15+ bin directory (containing executable initdb and pg_ctl binaries), or unset it to auto-discover installed binaries.",
         },
       );
     }
@@ -137,30 +139,13 @@ export async function verifyPgServer(
 ): Promise<{ readonly serverVersion: string; readonly serverVersionNum: number }> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
   try {
-    const result = await driver.query<{
-      readonly server_version: string;
-      readonly server_version_num: string;
-    }>(
-      "SELECT current_setting('server_version') AS server_version, current_setting('server_version_num') AS server_version_num",
+    const caps = await readPgCapabilities(driver);
+    const result = await driver.query<{ readonly server_version: string }>(
+      "SELECT pg_catalog.current_setting('server_version') AS server_version",
     );
-    const row = result.rows[0];
-    if (row === undefined) {
-      throw new PgCanonInvariantError("PGCANON_PG_PROBE", "Failed to query server_version");
-    }
-    const serverVersionNum = Number.parseInt(row.server_version_num, 10);
-    if (!Number.isFinite(serverVersionNum) || serverVersionNum < MIN_PG_VERSION_NUM) {
-      throw new PgCanonInvariantError(
-        "PGCANON_PG_VERSION",
-        `pgcanon requires PostgreSQL 18+ (>= ${MIN_PG_VERSION_NUM}), got ${row.server_version} (${row.server_version_num})`,
-        {
-          remediation:
-            "Install PostgreSQL 18+ or point PGCANON_TEST_ADMIN_URL at a PostgreSQL 18+ cluster.",
-        },
-      );
-    }
     return {
-      serverVersion: row.server_version,
-      serverVersionNum,
+      serverVersion: result.rows[0]?.server_version ?? String(caps.versionNum),
+      serverVersionNum: caps.versionNum,
     };
   } finally {
     await driver.close();
@@ -184,18 +169,18 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
 
   const binDir = findPgBinDir();
 
-  // Fail fast before initializing or starting a postmaster if initdb is older than PG 18.
+  // Fail fast before initializing or starting a postmaster if initdb is unsupported.
   try {
     const { stdout } = await execFile(pgBin(binDir, "initdb"), ["--version"]);
     const verMatch = /(\d+)(?:\.\d+)?/.exec(stdout);
     const major = verMatch?.[1] !== undefined ? Number.parseInt(verMatch[1], 10) : Number.NaN;
-    if (Number.isInteger(major) && major < 18) {
+    if (Number.isInteger(major) && major < MIN_SUPPORTED_PG_MAJOR) {
       throw new PgCanonInvariantError(
         "PGCANON_PG_VERSION",
-        `pgcanon requires PostgreSQL 18+, but initdb reports "${stdout.trim()}"`,
+        `pgcanon requires PostgreSQL ${MIN_SUPPORTED_PG_MAJOR}+, but initdb reports "${stdout.trim()}"`,
         {
           remediation:
-            "Install PostgreSQL 18+ or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL to a PostgreSQL 18+ cluster.",
+            "Install PostgreSQL 15+ or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL to a PostgreSQL 15+ cluster.",
         },
       );
     }
@@ -203,11 +188,11 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     if (error instanceof PgCanonInvariantError) {
       throw error;
     }
-    // Let initdb execution below produce the standard PGCANON_PG18_BOOT diagnostic if binary is missing.
+    // Let initdb execution below produce the standard PGCANON_PG_BOOT diagnostic if binary is missing.
   }
 
   const port = await reserveEphemeralPort();
-  const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-pg18-"));
+  const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-pg-"));
   const dataDir = join(rootDir, "data");
   const logFile = join(rootDir, "postgres.log");
   const pwFile = join(rootDir, ".initdb.pw");
@@ -252,7 +237,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
 
     const confOverrides = [
       "",
-      "# pgcanon ephemeral PG 18 test cluster",
+      "# pgcanon ephemeral test cluster",
       "listen_addresses = '127.0.0.1'",
       `port = ${port}`,
       `unix_socket_directories = '${rootDir.replaceAll("'", "''")}'`,
@@ -340,7 +325,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     };
 
     // Register lifecycle cleanup hooks AND mark startup dispatched BEFORE pg_ctl -w start
-    // so process termination or signals during pg_ctl start / verifyPg18Server cannot
+    // so process termination or signals during pg_ctl start / verifyPgServer cannot
     // strand a background postmaster or temporary PGDATA directory.
     process.once("exit", onExit);
     process.once("SIGINT", onSigInt);
@@ -425,17 +410,17 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
       const logSection =
         logTail.length > 0 ? `\n--- PostgreSQL startup log tail ---\n${logTail}` : "";
       throw new PgCanonInvariantError(
-        "PGCANON_PG18_BOOT",
-        `Failed to boot ephemeral PostgreSQL 18 cluster: ${bootError instanceof Error ? bootError.message : String(bootError)}${cleanupNote}${logSection}`,
+        "PGCANON_PG_BOOT",
+        `Failed to boot ephemeral PostgreSQL cluster: ${bootError instanceof Error ? bootError.message : String(bootError)}${cleanupNote}${logSection}`,
         {
           cause: bootError,
           remediation:
-            "Review the attached PostgreSQL startup log tail or set PGCANON_TEST_ADMIN_URL to an existing PostgreSQL 18+ cluster.",
+            "Review the attached PostgreSQL startup log tail or set PGCANON_TEST_ADMIN_URL to an existing PostgreSQL 15+ cluster.",
         },
       );
     }
   } catch (error) {
-    if (error instanceof PgCanonInvariantError && error.code === "PGCANON_PG18_BOOT") {
+    if (error instanceof PgCanonInvariantError && error.code === "PGCANON_PG_BOOT") {
       throw error;
     }
     const cleanupErrors: string[] = [];
@@ -462,19 +447,19 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     const cleanupNote =
       cleanupErrors.length > 0 ? ` (cleanup issues: ${cleanupErrors.join("; ")})` : "";
     throw new PgCanonInvariantError(
-      "PGCANON_PG18_BOOT",
-      `Failed to boot ephemeral PostgreSQL 18 cluster: ${error instanceof Error ? error.message : String(error)}${cleanupNote}`,
+      "PGCANON_PG_BOOT",
+      `Failed to boot ephemeral PostgreSQL cluster: ${error instanceof Error ? error.message : String(error)}${cleanupNote}`,
       {
         cause: error,
         remediation:
-          "Ensure PostgreSQL 18 initdb/pg_ctl are on PATH or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL.",
+          "Ensure PostgreSQL initdb/pg_ctl are on PATH or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL.",
       },
     );
   }
 }
 
 /**
- * Boots (or connects to) a PostgreSQL 18+ cluster, runs `fn`, and guarantees
+ * Boots (or connects to) a PostgreSQL 15+ cluster, runs `fn`, and guarantees
  * `cluster.stop()` runs in `finally` without masking a primary failure from `fn`.
  */
 export async function withPgCluster<T>(fn: (cluster: PgClusterHandle) => Promise<T>): Promise<T> {

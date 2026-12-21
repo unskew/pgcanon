@@ -62,6 +62,7 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019e0000-0000-7000-8000-0000000009a1";
 const USER_A = "019e0000-0000-7000-8000-0000000009b1";
@@ -306,6 +307,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       ],
     });
     const m34Snap: CatalogSnapshot = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [
@@ -545,19 +547,21 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
   });
 
-  it("Astra H2 + M1 + L1 (live PG 18.7): extra-partition generated expression drift, incomplete sub-partition routing, and array-valued bulk/merged lock execution", async () => {
-    const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r9_part_ref");
-    const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r9_part_live");
-    const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
-    const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
-    const workerDriver = createPgDriver({
-      connectionString: liveClone.urlFor("app_worker", "pgcanon_app_worker"),
-      max: 2,
-    });
+  itOnPg(16, "partition-local generated expressions")(
+    "Astra H2 + M1 + L1 (live PG 18.7): extra-partition generated expression drift, incomplete sub-partition routing, and array-valued bulk/merged lock execution",
+    async () => {
+      const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r9_part_ref");
+      const liveClone = await cloneTemplateDatabase(baseTemplate, "pgc_r9_part_live");
+      const refDriver = createPgDriver({ connectionString: refClone.urlFor("postgres"), max: 2 });
+      const liveDriver = createPgDriver({ connectionString: liveClone.urlFor("postgres"), max: 2 });
+      const workerDriver = createPgDriver({
+        connectionString: liveClone.urlFor("app_worker", "pgcanon_app_worker"),
+        max: 2,
+      });
 
-    try {
-      // H2: live extra partition overrides stored generated expression from `v * 2` to `v * 3`
-      await liveDriver.execScript?.(`
+      try {
+        // H2: live extra partition overrides stored generated expression from `v * 2` to `v * 3`
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.gen_orders_r1 (
           region int NOT NULL,
@@ -573,31 +577,32 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         RESET ROLE;
       `);
 
-      // Confirm live PG 18.7 actually writes 20 on ref vs 30 on live for identical INSERT!
-      const refVal = await refDriver.query<{ readonly doubled: string }>(
-        "INSERT INTO public.gen_orders (region, id, v) VALUES (1, '019e0000-0000-7000-8000-000000009001', 10) RETURNING doubled::text",
-      );
-      const liveVal = await liveDriver.query<{ readonly doubled: string }>(
-        "INSERT INTO public.gen_orders (region, id, v) VALUES (1, '019e0000-0000-7000-8000-000000009001', 10) RETURNING doubled::text",
-      );
-      expect(refVal.rows[0]?.doubled).toBe("20");
-      expect(liveVal.rows[0]?.doubled).toBe("30");
+        // Confirm live PG 18.7 actually writes 20 on ref vs 30 on live for identical INSERT!
+        const refVal = await refDriver.query<{ readonly doubled: string }>(
+          "INSERT INTO public.gen_orders (region, id, v) VALUES (1, '019e0000-0000-7000-8000-000000009001', 10) RETURNING doubled::text",
+        );
+        const liveVal = await liveDriver.query<{ readonly doubled: string }>(
+          "INSERT INTO public.gen_orders (region, id, v) VALUES (1, '019e0000-0000-7000-8000-000000009001', 10) RETURNING doubled::text",
+        );
+        expect(refVal.rows[0]?.doubled).toBe("20");
+        expect(liveVal.rows[0]?.doubled).toBe("30");
 
-      const h2Diff = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(h2Diff.ok).toBe(false);
-      expect(
-        h2Diff.errors.some(
-          (e) =>
-            e.code === "COLUMN_DEFAULT_DRIFT" && e.object === "column:public.gen_orders_r1.doubled",
-        ),
-      ).toBe(true);
+        const h2Diff = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(h2Diff.ok).toBe(false);
+        expect(
+          h2Diff.errors.some(
+            (e) =>
+              e.code === "COLUMN_DEFAULT_DRIFT" &&
+              e.object === "column:public.gen_orders_r1.doubled",
+          ),
+        ).toBe(true);
 
-      // M1: replace gen_orders_r1 with an empty sub-partitioned intermediate node -> compatible mode MUST FAIL
-      await liveDriver.execScript?.(`
+        // M1: replace gen_orders_r1 with an empty sub-partitioned intermediate node -> compatible mode MUST FAIL
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         DROP TABLE public.gen_orders_r1;
         CREATE TABLE public.gen_orders_r2 PARTITION OF public.gen_orders FOR VALUES IN (2) PARTITION BY RANGE (id);
@@ -606,22 +611,22 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         REVOKE ALL ON TABLE public.gen_orders_r2 FROM PUBLIC;
         RESET ROLE;
       `);
-      const m1EmptyDiff = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(m1EmptyDiff.ok).toBe(false);
-      expect(
-        m1EmptyDiff.errors.some(
-          (e) =>
-            e.code === "INCOMPATIBLE_EXTRA_SUBPARTITION" &&
-            e.object === "partition:public.gen_orders_r2",
-        ),
-      ).toBe(true);
+        const m1EmptyDiff = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(m1EmptyDiff.ok).toBe(false);
+        expect(
+          m1EmptyDiff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_SUBPARTITION" &&
+              e.object === "partition:public.gen_orders_r2",
+          ),
+        ).toBe(true);
 
-      // Adding a locked-down leaf DEFAULT child under gen_orders_r2 restores complete routing -> compatible passes!
-      await liveDriver.execScript?.(`
+        // Adding a locked-down leaf DEFAULT child under gen_orders_r2 restores complete routing -> compatible passes!
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         CREATE TABLE public.gen_orders_r2_def PARTITION OF public.gen_orders_r2 DEFAULT;
         ALTER TABLE public.gen_orders_r2_def ENABLE ROW LEVEL SECURITY;
@@ -629,15 +634,15 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         REVOKE ALL ON TABLE public.gen_orders_r2_def FROM PUBLIC;
         RESET ROLE;
       `);
-      const m1CompleteDiff = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
-      );
-      expect(m1CompleteDiff.ok, JSON.stringify(m1CompleteDiff.errors)).toBe(true);
+        const m1CompleteDiff = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
+        );
+        expect(m1CompleteDiff.ok, JSON.stringify(m1CompleteDiff.errors)).toBe(true);
 
-      // L1 live PG 18.7: execute bulk + merged acquireLocks with array-valued composite keys (`text[]`)
-      await liveDriver.execScript?.(`
+        // L1 live PG 18.7: execute bulk + merged acquireLocks with array-valued composite keys (`text[]`)
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         INSERT INTO public.tag_anchors (tenant_id, tags, label) VALUES
           ('${TENANT_A}', ARRAY['alpha', 'beta'], 'row-ab'),
@@ -645,48 +650,50 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           ('${TENANT_A}', ARRAY[]::text[], 'row-empty');
         RESET ROLE;
       `);
-      const sysScope = asSystem("r9-worker", TENANT_A, "array key lock test");
-      const locked = await withScope(
-        workerDriver,
-        sysScope,
-        { operation: "r9.array_key_locks" },
-        async (tx) => {
-          const [a, b] = await acquireLocks(
-            tx,
-            [
-              {
-                kind: "rows",
-                table: "public.tag_anchors",
-                keys: [
-                  { tenant_id: TENANT_A, tags: ["alpha", "beta"] },
-                  { tenant_id: TENANT_A, tags: [] },
-                ],
-                keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
-                returning: { label: codecs.text },
-              },
-              {
-                kind: "rows",
-                table: "public.tag_anchors",
-                keys: [{ tenant_id: TENANT_A, tags: ["gamma"] }],
-                keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
-                returning: { label: codecs.text },
-              },
-            ] as const,
-            null,
-          );
-          return { a: a.rows, b: b.rows };
-        },
-      );
-      expect(locked.status, JSON.stringify(locked)).toBe("applied");
-      if (locked.status === "applied") {
-        expect(locked.value.a.map((r) => r.label).sort()).toEqual(["row-ab", "row-empty"]);
-        expect(locked.value.b.map((r) => r.label)).toEqual(["row-g"]);
+        const sysScope = asSystem("r9-worker", TENANT_A, "array key lock test");
+        const locked = await withScope(
+          workerDriver,
+          sysScope,
+          { operation: "r9.array_key_locks" },
+          async (tx) => {
+            const [a, b] = await acquireLocks(
+              tx,
+              [
+                {
+                  kind: "rows",
+                  table: "public.tag_anchors",
+                  keys: [
+                    { tenant_id: TENANT_A, tags: ["alpha", "beta"] },
+                    { tenant_id: TENANT_A, tags: [] },
+                  ],
+                  keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
+                  returning: { label: codecs.text },
+                },
+                {
+                  kind: "rows",
+                  table: "public.tag_anchors",
+                  keys: [{ tenant_id: TENANT_A, tags: ["gamma"] }],
+                  keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
+                  returning: { label: codecs.text },
+                },
+              ] as const,
+              null,
+            );
+            return { a: a.rows, b: b.rows };
+          },
+        );
+        expect(locked.status, JSON.stringify(locked)).toBe("applied");
+        if (locked.status === "applied") {
+          expect(locked.value.a.map((r) => r.label).sort()).toEqual(["row-ab", "row-empty"]);
+          expect(locked.value.b.map((r) => r.label)).toEqual(["row-g"]);
+        }
+      } finally {
+        await Promise.allSettled([refDriver.close(), liveDriver.close(), workerDriver.close()]);
+        await Promise.allSettled([refClone.drop(), liveClone.drop()]);
       }
-    } finally {
-      await Promise.allSettled([refDriver.close(), liveDriver.close(), workerDriver.close()]);
-      await Promise.allSettled([refClone.drop(), liveClone.drop()]);
-    }
-  }, 60_000);
+    },
+    60_000,
+  );
 
   it("Astra H3 + M6 + Opus L1 (live PG 18.7): uncommitted BEGIN fails both runners, multi-action RULE+CONCURRENTLY replays cleanly, and --no-system-tables cannot hide tampered command_receipts", async () => {
     const refClone = await cloneTemplateDatabase(baseTemplate, "pgc_r9_mig_ref");

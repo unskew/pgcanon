@@ -1,5 +1,5 @@
 /**
- * `@pgcanon/pgtest` — Standalone PostgreSQL 18+ Template Cloning & Deterministic
+ * `@pgcanon/pgtest` — Standalone PostgreSQL 15+ Template Cloning & Deterministic
  * Concurrency Test Harness (ADR-005).
  */
 

@@ -7,7 +7,7 @@
  *   entire `.cause` chain for `40003` / `08xxx` / `57P01-03` BEFORE selecting any outer
  *   SQLSTATE (`40001` or `DBERR`) so wrapped `40003` never misclassifies as rollback.
  * - Astra H3: Standard AND coalescing prunable queues require non-repeating `uuid`
- *   (`pg_catalog.uuidv7()`) `leaseEpochColumn` across `queueFromOverlay` and `verifyOverlay`
+ *   (`pg_catalog.gen_random_uuid()`) `leaseEpochColumn` across `queueFromOverlay` and `verifyOverlay`
  *   (`UNSAFE_QUEUE_PRUNING` / `UNSAFE_COALESCING_QUEUE_PRUNING`), defeating live prune+recreate ABA.
  * - Astra H4: `prepareTemplateDatabase` and `cloneTemplateDatabase` snapshot caller-owned
  *   options synchronously before the first `await` so concurrent reuse/mutation cannot
@@ -203,12 +203,12 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
 
             -- Astra M5 & L1: mixed-case schema/tables + custom column names colliding with PL/pgSQL params
             CREATE TABLE "Business"."Tenants" (
-              id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+              id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
               p_tenant_id uuid,
               name text NOT NULL
             );
             CREATE TABLE "Business"."Users" (
-              p_user_id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+              p_user_id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
               email text NOT NULL
             );
             CREATE TABLE "Business"."Members" (
@@ -218,14 +218,14 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
               PRIMARY KEY (p_tenant_id, p_user_id)
             );
             CREATE TABLE "Business"."Actors" (
-              id uuid PRIMARY KEY DEFAULT pg_catalog.uuidv7(),
+              id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
               p_actor_id uuid,
               handle text NOT NULL
             );
 
             CREATE TABLE public.notes (
               tenant_id uuid NOT NULL REFERENCES "Business"."Tenants"(id) ON DELETE RESTRICT,
-              id uuid NOT NULL DEFAULT pg_catalog.uuidv7(),
+              id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
               body text NOT NULL,
               PRIMARY KEY (tenant_id, id)
             );

@@ -656,9 +656,9 @@ describe("Wave 2 DX refactors & security fixes — live PostgreSQL 18.7 proof", 
   it("proves shadow.command_receipts anti-spoofing (H1/A5), latched unknown guard (A1), atomic in-tx completeQueueItem + rollback (C1), cross-queue claim rejection (A4), MISSING_QUEUE_WORKER_UPDATE (A11), and CLI runtime-contract status + remediation", async () => {
     const bootstrapSql = emitBootstrapSql({
       passwords: {
-        migrator: "wave2_mig_pw",
-        appWeb: "wave2_web_pw",
-        appWorker: "wave2_wrk_pw",
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
       },
     });
     const tenantEntrySql = emitTenantEntrySql({
@@ -803,11 +803,11 @@ describe("Wave 2 DX refactors & security fixes — live PostgreSQL 18.7 proof", 
             );
 
             const web = createPgDriver({
-              connectionString: clone.urlFor("app_web", "wave2_web_pw"),
+              connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
               max: 2,
             });
             const worker = createPgDriver({
-              connectionString: clone.urlFor("app_worker", "wave2_wrk_pw"),
+              connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
               max: 2,
             });
             try {

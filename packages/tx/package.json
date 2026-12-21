@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Standalone PostgreSQL 18+ scoped transaction envelope (withScope, createTxRunner, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
+  "description": "Standalone PostgreSQL 15+ scoped transaction envelope (withScope, createTxRunner, zero-cast asPgClient, overlay lock planner, lease-fenced queues, receipts, scopes, codecs).",
   "keywords": [
     "postgresql",
     "postgres",

@@ -72,7 +72,7 @@ export interface QueueTableSpecBase<
   /** Optional attempt counter column name (auto-detected if `"attempts"` is declared). */
   readonly attemptsColumn?: (keyof TCols & string) | undefined;
   /**
-   * Optional monotonic bigint or PG 18 `uuid` (`uuidv7()`) lease-generation column
+   * Optional monotonic bigint or non-repeating `uuid` (`gen_random_uuid()`) lease-generation column
    * incremented/stamped on every claim and NEVER reset on completion. Auto-detected
    * if `"lease_epoch"` is declared in `columns`.
    */
@@ -1317,9 +1317,9 @@ export function queueFromOverlay<
     if (!hasUuidLease) {
       throw new PgCanonInvariantError(
         "PGCANON_UNSAFE_PRUNABLE_QUEUE_LEASE",
-        `Prunable queue "${qualifiedKey}" (retentionDays/pruneFunction declared) requires a non-repeating uuid (pg_catalog.uuidv7()) leaseEpochColumn; row-local attempts or integer lease_epoch counters reset if pruned keys are reused`,
+        `Prunable queue "${qualifiedKey}" (retentionDays/pruneFunction declared) requires a non-repeating uuid (pg_catalog.gen_random_uuid()) leaseEpochColumn; row-local attempts or integer lease_epoch counters reset if pruned keys are reused`,
         {
-          remediation: `Add a uuid lease_epoch column (nullableField(codecs.uuid)) to "${qualifiedKey}" so claimQueueBatch stamps pg_catalog.uuidv7() and completeQueueItem fences on expectedLeaseEpoch.`,
+          remediation: `Add a uuid lease_epoch column (nullableField(codecs.uuid)) to "${qualifiedKey}" so claimQueueBatch stamps pg_catalog.gen_random_uuid() and completeQueueItem fences on expectedLeaseEpoch.`,
         },
       );
     }

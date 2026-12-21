@@ -1,5 +1,5 @@
 /**
- * Core invariant: Thin I/O wrapper verifying a live PostgreSQL 18+ database
+ * Core invariant: Thin I/O wrapper verifying a live PostgreSQL 15+ database
  * against either an already-migrated reference connection/pool or an ephemeral
  * reference database freshly created from ordered SQL migrations and always
  * dropped with `WITH (FORCE)` in `finally`. Zero imports from `@pgcanon/pgtest`
@@ -27,6 +27,7 @@ import {
   type VerifyMode,
 } from "@pgcanon/core";
 import {
+  assertSamePgMajor,
   BOOTSTRAP_SECRET_TABLES,
   executeSqlMigrationStep,
   resolveReceiptStoreSpec,
@@ -38,7 +39,7 @@ import {
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
 import {
-  assertPg18Server,
+  assertSupportedPgServer,
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
   introspectCatalogRaw,
@@ -172,7 +173,7 @@ export async function loadSqlMigrationsFromDir(
           {
             cause,
             remediation:
-              "Fix or remove the broken symlink, or run your migration tool against a fresh PG 18 database and pass --ref-url.",
+              "Fix or remove the broken symlink, or run your migration tool against a fresh same-major PostgreSQL database and pass --ref-url.",
           },
         );
       }
@@ -202,7 +203,7 @@ export async function loadSqlMigrationsFromDir(
           {
             cause,
             remediation:
-              "Ensure directory permissions allow inspection, or run your migration tool against a fresh PG 18 database and pass --ref-url.",
+              "Ensure directory permissions allow inspection, or run your migration tool against a fresh same-major PostgreSQL database and pass --ref-url.",
           },
         );
       }
@@ -212,7 +213,7 @@ export async function loadSqlMigrationsFromDir(
           `Detected nested migration directory "${entry.name}/migration.sql" in ${dirPath}. Flat SQL loading does not replay nested tool layouts.`,
           {
             remediation:
-              "Run your migration tool (e.g. Prisma) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+              "Run your migration tool (e.g. Prisma) against a fresh same-major PostgreSQL reference database and pass --ref-url <REF_URL>.",
           },
         );
       }
@@ -237,7 +238,7 @@ export async function loadSqlMigrationsFromDir(
         `Detected rollback migration "${name}" in ${dirPath}. Flat SQL loading would execute .down.sql alongside .up.sql.`,
         {
           remediation:
-            "Run your migration tool (e.g. golang-migrate) against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+            "Run your migration tool (e.g. golang-migrate) against a fresh same-major PostgreSQL reference database and pass --ref-url <REF_URL>.",
         },
       );
     }
@@ -247,7 +248,7 @@ export async function loadSqlMigrationsFromDir(
         `Detected Flyway version-prefixed migration "${name}" in ${dirPath}. Lexicographic ordering sorts V10__ before V2__.`,
         {
           remediation:
-            "Run Flyway against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+            "Run Flyway against a fresh same-major PostgreSQL reference database and pass --ref-url <REF_URL>.",
         },
       );
     }
@@ -262,7 +263,7 @@ export async function loadSqlMigrationsFromDir(
           `Detected "-- migrate:down" section in "${name}". Flat SQL execution would run both up and down statements.`,
           {
             remediation:
-              "Run dbmate against a fresh PostgreSQL 18 reference database and pass --ref-url <REF_URL>.",
+              "Run dbmate against a fresh same-major PostgreSQL reference database and pass --ref-url <REF_URL>.",
           },
         );
       }
@@ -394,6 +395,7 @@ function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): Cluster
 async function withEphemeralReferenceDb<T>(
   source: Extract<ReferenceSource, { readonly kind: "migrations" }>,
   liveCluster: ClusterIdentity,
+  liveVersionNum: number,
   allowSameCluster: boolean,
   fn: (refDriver: PgDriver) => Promise<T>,
 ): Promise<{ readonly value: T; readonly clusterWarning?: "same" | "unknown" | undefined }> {
@@ -415,7 +417,7 @@ async function withEphemeralReferenceDb<T>(
   let result!: T;
   let primaryError: unknown;
   try {
-    await assertPg18Server(adminDriver);
+    assertSamePgMajor(liveVersionNum, await assertSupportedPgServer(adminDriver));
 
     const adminCluster = await readClusterIdentity(adminDriver);
     const relation = compareClusters(liveCluster, adminCluster);
@@ -423,7 +425,7 @@ async function withEphemeralReferenceDb<T>(
       if (!allowSameCluster) {
         throw new PgCanonInvariantError(
           "PGCANON_SAME_CLUSTER_REFERENCE",
-          "Refusing to replay migrations onto the same PostgreSQL cluster as the live database: cluster-wide roles, passwords, GUCs, and ACLs can be mutated and cluster-wide drift is masked. Run against a separate ephemeral PostgreSQL 18 cluster, or pass allowSameCluster: true / --allow-same-cluster only for disposable dev/CI clusters.",
+          "Refusing to replay migrations onto the same PostgreSQL cluster as the live database: cluster-wide roles, passwords, GUCs, and ACLs can be mutated and cluster-wide drift is masked. Run against a separate ephemeral cluster on the same PostgreSQL major, or pass allowSameCluster: true / --allow-same-cluster only for disposable dev/CI clusters.",
         );
       }
       clusterWarning = "same";
@@ -556,7 +558,7 @@ async function withEphemeralReferenceDb<T>(
 }
 
 /**
- * Verifies a live PG 18 database against a reference database (or ordered SQL
+ * Verifies a live database against a same-major reference database (or ordered SQL
  * migrations replayed in an ephemeral database) and optionally against a compact
  * `SemanticOverlay`.
  */
@@ -756,7 +758,7 @@ export async function verifyAgainstReference(
               "Refusing to diff a database driver/connection against itself; comparing a database to itself always reports zero drift.",
               {
                 remediation:
-                  "Point --ref-url / reference.driver at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+                  "Point --ref-url / reference.driver at a separate freshly migrated reference database (ideally on an isolated cluster on the same PostgreSQL major).",
               },
             );
           }
@@ -776,7 +778,7 @@ export async function verifyAgainstReference(
                 `Refusing to diff database "${liveCluster.dbName}" against itself on the same PostgreSQL cluster; comparing a database to itself always reports zero drift.`,
                 {
                   remediation:
-                    "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+                    "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated cluster on the same PostgreSQL major).",
                 },
               );
             }
@@ -794,15 +796,21 @@ export async function verifyAgainstReference(
             }
             clusterWarning = "unknown";
           }
+          const [liveVersionNum, refVersionNum] = await runConcurrentPair(
+            () => assertSupportedPgServer(liveDriverOrConn),
+            () => assertSupportedPgServer(refSnapshot.driver),
+          );
+          assertSamePgMajor(liveVersionNum, refVersionNum);
           return await collectAgainstRef(refSnapshot.driver);
         })()
       : await (async () => {
-          // Upfront PG 18+ preflight on live before creating any ephemeral reference DB.
-          await assertPg18Server(liveDriverOrConn);
+          // Upfront version preflight on live before creating any ephemeral reference DB.
+          const liveVersionNum = await assertSupportedPgServer(liveDriverOrConn);
           const liveCluster = await readClusterIdentity(liveDriverOrConn);
           const result = await withEphemeralReferenceDb(
             refSnapshot,
             liveCluster,
+            liveVersionNum,
             allowSameCluster,
             (refDriver) => collectAgainstRef(refDriver),
           );
@@ -905,7 +913,7 @@ export async function verifyAgainstReference(
           ? "Reference database resides on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift"
           : "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
       remediationSql:
-        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster in CI/production verification",
+        "-- Run pgcanon diff against a separate ephemeral cluster on the same PostgreSQL major in CI/production verification",
     });
   } else if (clusterWarning === "unknown") {
     extraDiagnostics.push({
@@ -918,7 +926,7 @@ export async function verifyAgainstReference(
           ? "Reference database cluster identity could not be verified against the live cluster (pg_control_system() unavailable); cluster-wide drift detection cannot be confirmed"
           : "Reference migrations ran with allowSameCluster=true while cluster identity probes were unavailable; isolation between live and reference clusters was not verified",
       remediationSql:
-        "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster or verify pg_control_system() access",
+        "-- Run pgcanon diff against a separate ephemeral cluster on the same PostgreSQL major or verify pg_control_system() access",
     });
   }
 

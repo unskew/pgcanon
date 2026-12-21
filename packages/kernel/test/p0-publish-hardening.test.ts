@@ -657,6 +657,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
   it("H3/H4/H5/H9/Opus-H5: compatible write-breaking column error, secret-table visibility, migration-layout fail-closed, and CLI bootstrap password safety", async () => {
     // H3: compatible mode fails on extra NOT NULL column with no DEFAULT.
     const baseSnap: CatalogSnapshot = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [

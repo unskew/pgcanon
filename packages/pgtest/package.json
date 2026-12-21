@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/unskew/pgcanon/issues"
   },
-  "description": "Standalone PostgreSQL 18+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
+  "description": "Standalone PostgreSQL 15+ STRATEGY FILE_COPY template cloning and deterministic 2-connection pg_blocking_pids() + pg_locks concurrency harness.",
   "keywords": [
     "postgresql",
     "postgres",

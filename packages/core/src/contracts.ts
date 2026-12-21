@@ -361,7 +361,7 @@ export function validateReceiptTableColumns(
     if (req.requiresDefaultOrIdentity === true && (!hasAutoValue || col.generated === true)) {
       issues.push({
         column: req.name,
-        reason: `receipt column "${req.name}" is omitted on INSERT and must declare a non-generated DEFAULT (e.g. pg_catalog.uuidv7()) or IDENTITY`,
+        reason: `receipt column "${req.name}" is omitted on INSERT and must declare a non-generated DEFAULT (e.g. pg_catalog.gen_random_uuid()) or IDENTITY`,
       });
     }
     if (RECEIPT_TABLE_INSERTED_COLUMNS.has(req.name)) {

@@ -70,6 +70,7 @@ import {
   verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019d0000-0000-7000-8000-000000000001";
 const USER_A = "019d0000-0000-7000-8000-000000000011";
@@ -250,6 +251,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       ignoreTables: new Set<string>(),
     };
     const emptySnap = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [],
@@ -273,336 +275,341 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(bypassRes.errors.some((e) => e.code === "INVALID_LOCK_ORDER")).toBe(true);
   });
 
-  it("Astra H1, M1–M6, L1 + Opus M1, L1–L4: full live PG 18.7 catalog oracle, privilege, timezone, and ignore-list protections", async () => {
-    expect(tpl).toBeDefined();
-    if (tpl === undefined) return;
+  itOnPg(18, "VIRTUAL generated columns")(
+    "Astra H1, M1–M6, L1 + Opus M1, L1–L4: full live PG 18.7 catalog oracle, privilege, timezone, and ignore-list protections",
+    async () => {
+      expect(tpl).toBeDefined();
+      if (tpl === undefined) return;
 
-    const liveClone = await cloneTemplateDatabase(tpl, `pgc_r5_live_${process.pid}`);
-    const refClone = await cloneTemplateDatabase(tpl, `pgc_r5_ref_${process.pid}`);
-    const adminLive = createPgDriver({
-      connectionString: buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
-      max: 4,
-    });
-    const adminRef = createPgDriver({
-      connectionString: buildConnectionUrl(adminUrl, { database: refClone.dbName }),
-      max: 4,
-    });
+      const liveClone = await cloneTemplateDatabase(tpl, `pgc_r5_live_${process.pid}`);
+      const refClone = await cloneTemplateDatabase(tpl, `pgc_r5_ref_${process.pid}`);
+      const adminLive = createPgDriver({
+        connectionString: buildConnectionUrl(adminUrl, { database: liveClone.dbName }),
+        max: 4,
+      });
+      const adminRef = createPgDriver({
+        connectionString: buildConnectionUrl(adminUrl, { database: refClone.dbName }),
+        max: 4,
+      });
 
-    try {
-      // Opus L3: diffing a database against ITSELF fails closed with PGCANON_SAME_DATABASE_REFERENCE
-      await expectInvariant(
-        () => verifyAgainstReference(adminLive, { kind: "driver", driver: adminLive }),
-        "PGCANON_SAME_DATABASE_REFERENCE",
-      );
-
-      // Opus L3: different database on same cluster succeeds with accurate driver warning wording
-      const baseline = await verifyAgainstReference(
-        adminLive,
-        { kind: "driver", driver: adminRef },
-        { mode: "exact" },
-      );
-      expect(baseline.ok, JSON.stringify(baseline.errors)).toBe(true);
-      const sameClusterWarn = baseline.warnings.find((w) => w.code === "SAME_CLUSTER_REFERENCE");
-      expect(sameClusterWarn?.message).toContain("Reference database resides on the same");
-
-      // Astra M6: mismatched caller session TimeZone produces ZERO false COLUMN_DEFAULT_DRIFT
-      const tzLiveConn = await adminLive.connect();
-      const tzRefConn = await adminRef.connect();
       try {
-        await tzLiveConn.query("SET TIME ZONE 'America/New_York'");
-        await tzRefConn.query("SET TIME ZONE 'Asia/Tokyo'");
-        await tzLiveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        await tzRefConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        const tzReport = await verifyAgainstReference(
-          tzLiveConn,
-          { kind: "driver", driver: tzRefConn },
+        // Opus L3: diffing a database against ITSELF fails closed with PGCANON_SAME_DATABASE_REFERENCE
+        await expectInvariant(
+          () => verifyAgainstReference(adminLive, { kind: "driver", driver: adminLive }),
+          "PGCANON_SAME_DATABASE_REFERENCE",
+        );
+
+        // Opus L3: different database on same cluster succeeds with accurate driver warning wording
+        const baseline = await verifyAgainstReference(
+          adminLive,
+          { kind: "driver", driver: adminRef },
           { mode: "exact" },
         );
-        expect(tzReport.ok, JSON.stringify(tzReport.errors)).toBe(true);
-        await tzLiveConn.query("ROLLBACK");
-        await tzRefConn.query("ROLLBACK");
-      } finally {
-        tzLiveConn.release(true);
-        tzRefConn.release(true);
-      }
+        expect(baseline.ok, JSON.stringify(baseline.errors)).toBe(true);
+        const sameClusterWarn = baseline.warnings.find((w) => w.code === "SAME_CLUSTER_REFERENCE");
+        expect(sameClusterWarn?.message).toContain("Reference database resides on the same");
 
-      // Astra L1: zero-column table still emits MISSING_OVERLAY_COLUMN in verifyOverlay
-      const zeroColSnap = await introspectCatalogRaw(adminLive);
-      const zeroColOverlay = defineOverlay({
-        tables: {
-          empty_holder: {
-            scope: { kind: "global", public: true },
-            lifecycle: { kind: "softArchivable", archivedAtColumn: "archived_at" },
-          },
-        },
-        unclassifiedTables: [
-          "tenants",
-          "users",
-          "tenant_members",
-          "lookup_items",
-          "base_records",
-          "child_records",
-          "metrics",
-          "enum_jobs",
-          "enum_coalesce_jobs",
-          "system_access_log",
-          "command_receipts",
-        ],
-      });
-      const zeroColRes = verifyOverlay(zeroColSnap, zeroColOverlay);
-      expect(
-        zeroColRes.errors.some(
-          (e) =>
-            e.code === "MISSING_OVERLAY_COLUMN" &&
-            e.object === "column:public.empty_holder.archived_at",
-        ),
-      ).toBe(true);
+        // Astra M6: mismatched caller session TimeZone produces ZERO false COLUMN_DEFAULT_DRIFT
+        const tzLiveConn = await adminLive.connect();
+        const tzRefConn = await adminRef.connect();
+        try {
+          await tzLiveConn.query("SET TIME ZONE 'America/New_York'");
+          await tzRefConn.query("SET TIME ZONE 'Asia/Tokyo'");
+          await tzLiveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+          await tzRefConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+          const tzReport = await verifyAgainstReference(
+            tzLiveConn,
+            { kind: "driver", driver: tzRefConn },
+            { mode: "exact" },
+          );
+          expect(tzReport.ok, JSON.stringify(tzReport.errors)).toBe(true);
+          await tzLiveConn.query("ROLLBACK");
+          await tzRefConn.query("ROLLBACK");
+        } finally {
+          tzLiveConn.release(true);
+          tzRefConn.release(true);
+        }
 
-      // Plant live catalog faults across Astra H1, M1–M5, Opus L1, L2, L4 inside a rolled-back TX
-      const conn = await adminLive.connect();
-      try {
-        await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        // Astra H1: enable RLS + FORCE RLS on table & partition where reference has false
-        await conn.query("ALTER TABLE public.lookup_items ENABLE ROW LEVEL SECURITY");
-        await conn.query("ALTER TABLE public.lookup_items FORCE ROW LEVEL SECURITY");
-        await conn.query("ALTER TABLE public.metrics_1 ENABLE ROW LEVEL SECURITY");
-        await conn.query("ALTER TABLE public.metrics_1 FORCE ROW LEVEL SECURITY");
-        // Astra M1: extra NOT NULL generated columns (STORED + VIRTUAL) + safe DEFAULT & IDENTITY
-        await conn.query(
-          "ALTER TABLE public.lookup_items ADD COLUMN bad_stored text GENERATED ALWAYS AS (note) STORED NOT NULL",
-        );
-        await conn.query(
-          "ALTER TABLE public.lookup_items ADD COLUMN bad_virtual text GENERATED ALWAYS AS (note) VIRTUAL NOT NULL",
-        );
-        await conn.query(
-          "ALTER TABLE public.lookup_items ADD COLUMN safe_default text NOT NULL DEFAULT 'ok'",
-        );
-        await conn.query(
-          "ALTER TABLE public.lookup_items ADD COLUMN safe_ident integer GENERATED ALWAYS AS IDENTITY NOT NULL",
-        );
-        // Astra M2: drop view-column default
-        await conn.query("ALTER VIEW public.lookup_view ALTER COLUMN note DROP DEFAULT");
-        // Astra M3: revoke UPDATE on view (leaving INSERT!) + escalate DELETE on view
-        await conn.query("REVOKE UPDATE ON public.lookup_view FROM app_web");
-        await conn.query("GRANT DELETE ON public.lookup_view TO app_web");
-        // Astra M4: alter ordinary table inheritance
-        await conn.query("ALTER TABLE public.child_records NO INHERIT public.base_records");
-        // Astra M5: change interior LF -> CRLF in function literal
-        await conn.query(
-          "CREATE OR REPLACE FUNCTION public.crlf_probe() RETURNS text LANGUAGE sql IMMUTABLE AS $fn$ SELECT E'hello\\r\\nworld'; $fn$;",
-        );
-        // Opus L1 + L2: escalate DELETE and MAINTAIN on partition where app_web already has SELECT,
-        // plus MAINTAIN on table & secret table
-        await conn.query("GRANT DELETE, MAINTAIN ON TABLE public.metrics_1 TO app_web");
-        await conn.query("GRANT MAINTAIN ON TABLE public.lookup_items TO app_web");
-        await conn.query("GRANT MAINTAIN ON TABLE app._scope_secret TO app_web");
-        // Opus L4: drop AS RESTRICTIVE ceiling policy on command_receipts
-        await conn.query(
-          "DROP POLICY command_receipts_web_scope_ceiling ON public.command_receipts",
-        );
-
-        const compatReport = await verifyAgainstReference(
-          conn,
-          { kind: "driver", driver: adminRef },
-          {
-            mode: "compatible",
-            ignoreTables: ["public.command_receipts"],
-            checkRuntimeContract: "always",
-          },
-        );
-        const codes = new Set(compatReport.errors.map((e) => e.code));
-
-        // Astra H1
-        expect(codes.has("UNEXPECTED_RLS_ENABLED")).toBe(true);
-        expect(codes.has("UNEXPECTED_FORCE_RLS")).toBe(true);
-        expect(codes.has("PARTITION_UNEXPECTED_RLS_ENABLED")).toBe(true);
-        expect(codes.has("PARTITION_UNEXPECTED_FORCE_RLS")).toBe(true);
-
-        // Astra M1
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-              e.object === "column:public.lookup_items.bad_stored",
-          ),
-        ).toBe(true);
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-              e.object === "column:public.lookup_items.bad_virtual",
-          ),
-        ).toBe(true);
-        expect(
-          compatReport.errors.some((e) => e.object === "column:public.lookup_items.safe_default"),
-        ).toBe(false);
-        expect(
-          compatReport.errors.some((e) => e.object === "column:public.lookup_items.safe_ident"),
-        ).toBe(false);
-
-        // Astra M2
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "VIEW_COLUMN_DEFAULT_DRIFT" && e.object === "view:public.lookup_view.note",
-          ),
-        ).toBe(true);
-
-        // Astra M3: BOTH missing UPDATE and escalated DELETE caught individually on view!
-        const viewWriteErrs = compatReport.errors.filter(
-          (e) =>
-            e.code === "VIEW_WRITE_PRIVILEGE_DRIFT" &&
-            e.object === "view:public.lookup_view:app_web",
-        );
-        expect(viewWriteErrs.some((e) => e.message.includes("missing reference UPDATE"))).toBe(
-          true,
-        );
-        expect(viewWriteErrs.some((e) => e.message.includes("escalated DELETE"))).toBe(true);
-
-        // Astra M4
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "TABLE_INHERITANCE_DRIFT" && e.object === "table:public.child_records",
-          ),
-        ).toBe(true);
-
-        // Astra M5
-        expect(
-          compatReport.errors.some(
-            (e) => e.code === "FUNCTION_BODY_DRIFT" && e.object === "function:public.crlf_probe()",
-          ),
-        ).toBe(true);
-
-        // Opus L1 + L2
-        const partEsc = compatReport.errors.filter(
-          (e) =>
-            e.code === "PARTITION_DIRECT_GRANT_ESCALATION" &&
-            e.object === "partition:public.metrics_1:app_web",
-        );
-        expect(partEsc.some((e) => e.message.includes("DELETE"))).toBe(true);
-        expect(partEsc.some((e) => e.message.includes("MAINTAIN"))).toBe(true);
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "TABLE_PRIVILEGE_ESCALATION" &&
-              e.object === "table:public.lookup_items:app_web" &&
-              e.message.includes("MAINTAIN"),
-          ),
-        ).toBe(true);
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "KERNEL_SECRET_TABLE_EXPOSED" && e.object === "table:app._scope_secret",
-          ),
-        ).toBe(true);
-
-        // Opus L4: dropped command_receipts policy caught BOTH by catalog diff (despite ignoreTables)
-        // AND by verifyRuntimeContract (even if public schema were ignored!)
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "MISSING_POLICY" &&
-              e.object === "policy:public.command_receipts.command_receipts_web_scope_ceiling",
-          ),
-        ).toBe(true);
-        expect(
-          compatReport.errors.some(
-            (e) =>
-              e.code === "KERNEL_SYSTEM_TABLE_RLS" &&
-              e.object === "policy:public.command_receipts:app_web",
-          ),
-        ).toBe(true);
-
-        // Also verify verifyOverlay flags MAINTAIN on both tables and partitions
-        const faultSnap = await introspectCatalogRaw(conn);
-        const maintOverlay = defineOverlay({
+        // Astra L1: zero-column table still emits MISSING_OVERLAY_COLUMN in verifyOverlay
+        const zeroColSnap = await introspectCatalogRaw(adminLive);
+        const zeroColOverlay = defineOverlay({
           tables: {
-            lookup_items: { scope: { kind: "global", public: true } },
-            metrics: { scope: { kind: "global", public: true } },
+            empty_holder: {
+              scope: { kind: "global", public: true },
+              lifecycle: { kind: "softArchivable", archivedAtColumn: "archived_at" },
+            },
           },
           unclassifiedTables: [
             "tenants",
             "users",
             "tenant_members",
+            "lookup_items",
             "base_records",
             "child_records",
-            "empty_holder",
+            "metrics",
             "enum_jobs",
             "enum_coalesce_jobs",
             "system_access_log",
             "command_receipts",
           ],
         });
-        const maintRes = verifyOverlay(faultSnap, maintOverlay);
+        const zeroColRes = verifyOverlay(zeroColSnap, zeroColOverlay);
         expect(
-          maintRes.errors.some(
+          zeroColRes.errors.some(
             (e) =>
-              e.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
-              e.object === "table:public.lookup_items:app_web" &&
-              e.message.includes("MAINTAIN"),
-          ),
-        ).toBe(true);
-        expect(
-          maintRes.errors.some(
-            (e) =>
-              e.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
-              e.object === "partition:public.metrics_1:app_web" &&
-              e.message.includes("MAINTAIN"),
+              e.code === "MISSING_OVERLAY_COLUMN" &&
+              e.object === "column:public.empty_holder.archived_at",
           ),
         ).toBe(true);
 
-        // Opus M1: inbound role membership granted to an untracked role captured & flagged!
-        const rogueRole = `rogue_r5_${process.pid}`;
-        await conn.query(`CREATE ROLE ${rogueRole} LOGIN NOBYPASSRLS`);
-        await conn.query(`GRANT invariant_owner TO ${rogueRole}`);
-        const rogueSnap = await introspectCatalogRaw(conn);
-        expect(
-          rogueSnap.trackedMemberships?.some(
-            (m) => m.member === rogueRole && m.granted === "invariant_owner",
-          ),
-        ).toBe(true);
-        const refSnapClean = await introspectCatalogRaw(adminRef);
-        const memberDiff = diffCatalogSnapshots(rogueSnap, refSnapClean, { mode: "exact" });
-        expect(
-          memberDiff.errors.some(
-            (e) =>
-              e.code === "EXTRA_ROLE_MEMBERSHIP" &&
-              e.object === `role:${rogueRole}->invariant_owner`,
-          ),
-        ).toBe(true);
+        // Plant live catalog faults across Astra H1, M1–M5, Opus L1, L2, L4 inside a rolled-back TX
+        const conn = await adminLive.connect();
+        try {
+          await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+          // Astra H1: enable RLS + FORCE RLS on table & partition where reference has false
+          await conn.query("ALTER TABLE public.lookup_items ENABLE ROW LEVEL SECURITY");
+          await conn.query("ALTER TABLE public.lookup_items FORCE ROW LEVEL SECURITY");
+          await conn.query("ALTER TABLE public.metrics_1 ENABLE ROW LEVEL SECURITY");
+          await conn.query("ALTER TABLE public.metrics_1 FORCE ROW LEVEL SECURITY");
+          // Astra M1: extra NOT NULL generated columns (STORED + VIRTUAL) + safe DEFAULT & IDENTITY
+          await conn.query(
+            "ALTER TABLE public.lookup_items ADD COLUMN bad_stored text GENERATED ALWAYS AS (note) STORED NOT NULL",
+          );
+          await conn.query(
+            "ALTER TABLE public.lookup_items ADD COLUMN bad_virtual text GENERATED ALWAYS AS (note) VIRTUAL NOT NULL",
+          );
+          await conn.query(
+            "ALTER TABLE public.lookup_items ADD COLUMN safe_default text NOT NULL DEFAULT 'ok'",
+          );
+          await conn.query(
+            "ALTER TABLE public.lookup_items ADD COLUMN safe_ident integer GENERATED ALWAYS AS IDENTITY NOT NULL",
+          );
+          // Astra M2: drop view-column default
+          await conn.query("ALTER VIEW public.lookup_view ALTER COLUMN note DROP DEFAULT");
+          // Astra M3: revoke UPDATE on view (leaving INSERT!) + escalate DELETE on view
+          await conn.query("REVOKE UPDATE ON public.lookup_view FROM app_web");
+          await conn.query("GRANT DELETE ON public.lookup_view TO app_web");
+          // Astra M4: alter ordinary table inheritance
+          await conn.query("ALTER TABLE public.child_records NO INHERIT public.base_records");
+          // Astra M5: change interior LF -> CRLF in function literal
+          await conn.query(
+            "CREATE OR REPLACE FUNCTION public.crlf_probe() RETURNS text LANGUAGE sql IMMUTABLE AS $fn$ SELECT E'hello\\r\\nworld'; $fn$;",
+          );
+          // Opus L1 + L2: escalate DELETE and MAINTAIN on partition where app_web already has SELECT,
+          // plus MAINTAIN on table & secret table
+          await conn.query("GRANT DELETE, MAINTAIN ON TABLE public.metrics_1 TO app_web");
+          await conn.query("GRANT MAINTAIN ON TABLE public.lookup_items TO app_web");
+          await conn.query("GRANT MAINTAIN ON TABLE app._scope_secret TO app_web");
+          // Opus L4: drop AS RESTRICTIVE ceiling policy on command_receipts
+          await conn.query(
+            "DROP POLICY command_receipts_web_scope_ceiling ON public.command_receipts",
+          );
 
-        await conn.query("ROLLBACK");
+          const compatReport = await verifyAgainstReference(
+            conn,
+            { kind: "driver", driver: adminRef },
+            {
+              mode: "compatible",
+              ignoreTables: ["public.command_receipts"],
+              checkRuntimeContract: "always",
+            },
+          );
+          const codes = new Set(compatReport.errors.map((e) => e.code));
+
+          // Astra H1
+          expect(codes.has("UNEXPECTED_RLS_ENABLED")).toBe(true);
+          expect(codes.has("UNEXPECTED_FORCE_RLS")).toBe(true);
+          expect(codes.has("PARTITION_UNEXPECTED_RLS_ENABLED")).toBe(true);
+          expect(codes.has("PARTITION_UNEXPECTED_FORCE_RLS")).toBe(true);
+
+          // Astra M1
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+                e.object === "column:public.lookup_items.bad_stored",
+            ),
+          ).toBe(true);
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+                e.object === "column:public.lookup_items.bad_virtual",
+            ),
+          ).toBe(true);
+          expect(
+            compatReport.errors.some((e) => e.object === "column:public.lookup_items.safe_default"),
+          ).toBe(false);
+          expect(
+            compatReport.errors.some((e) => e.object === "column:public.lookup_items.safe_ident"),
+          ).toBe(false);
+
+          // Astra M2
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "VIEW_COLUMN_DEFAULT_DRIFT" &&
+                e.object === "view:public.lookup_view.note",
+            ),
+          ).toBe(true);
+
+          // Astra M3: BOTH missing UPDATE and escalated DELETE caught individually on view!
+          const viewWriteErrs = compatReport.errors.filter(
+            (e) =>
+              e.code === "VIEW_WRITE_PRIVILEGE_DRIFT" &&
+              e.object === "view:public.lookup_view:app_web",
+          );
+          expect(viewWriteErrs.some((e) => e.message.includes("missing reference UPDATE"))).toBe(
+            true,
+          );
+          expect(viewWriteErrs.some((e) => e.message.includes("escalated DELETE"))).toBe(true);
+
+          // Astra M4
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "TABLE_INHERITANCE_DRIFT" && e.object === "table:public.child_records",
+            ),
+          ).toBe(true);
+
+          // Astra M5
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "FUNCTION_BODY_DRIFT" && e.object === "function:public.crlf_probe()",
+            ),
+          ).toBe(true);
+
+          // Opus L1 + L2
+          const partEsc = compatReport.errors.filter(
+            (e) =>
+              e.code === "PARTITION_DIRECT_GRANT_ESCALATION" &&
+              e.object === "partition:public.metrics_1:app_web",
+          );
+          expect(partEsc.some((e) => e.message.includes("DELETE"))).toBe(true);
+          expect(partEsc.some((e) => e.message.includes("MAINTAIN"))).toBe(true);
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "TABLE_PRIVILEGE_ESCALATION" &&
+                e.object === "table:public.lookup_items:app_web" &&
+                e.message.includes("MAINTAIN"),
+            ),
+          ).toBe(true);
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "KERNEL_SECRET_TABLE_EXPOSED" && e.object === "table:app._scope_secret",
+            ),
+          ).toBe(true);
+
+          // Opus L4: dropped command_receipts policy caught BOTH by catalog diff (despite ignoreTables)
+          // AND by verifyRuntimeContract (even if public schema were ignored!)
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "MISSING_POLICY" &&
+                e.object === "policy:public.command_receipts.command_receipts_web_scope_ceiling",
+            ),
+          ).toBe(true);
+          expect(
+            compatReport.errors.some(
+              (e) =>
+                e.code === "KERNEL_SYSTEM_TABLE_RLS" &&
+                e.object === "policy:public.command_receipts:app_web",
+            ),
+          ).toBe(true);
+
+          // Also verify verifyOverlay flags MAINTAIN on both tables and partitions
+          const faultSnap = await introspectCatalogRaw(conn);
+          const maintOverlay = defineOverlay({
+            tables: {
+              lookup_items: { scope: { kind: "global", public: true } },
+              metrics: { scope: { kind: "global", public: true } },
+            },
+            unclassifiedTables: [
+              "tenants",
+              "users",
+              "tenant_members",
+              "base_records",
+              "child_records",
+              "empty_holder",
+              "enum_jobs",
+              "enum_coalesce_jobs",
+              "system_access_log",
+              "command_receipts",
+            ],
+          });
+          const maintRes = verifyOverlay(faultSnap, maintOverlay);
+          expect(
+            maintRes.errors.some(
+              (e) =>
+                e.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
+                e.object === "table:public.lookup_items:app_web" &&
+                e.message.includes("MAINTAIN"),
+            ),
+          ).toBe(true);
+          expect(
+            maintRes.errors.some(
+              (e) =>
+                e.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
+                e.object === "partition:public.metrics_1:app_web" &&
+                e.message.includes("MAINTAIN"),
+            ),
+          ).toBe(true);
+
+          // Opus M1: inbound role membership granted to an untracked role captured & flagged!
+          const rogueRole = `rogue_r5_${process.pid}`;
+          await conn.query(`CREATE ROLE ${rogueRole} LOGIN NOBYPASSRLS`);
+          await conn.query(`GRANT invariant_owner TO ${rogueRole}`);
+          const rogueSnap = await introspectCatalogRaw(conn);
+          expect(
+            rogueSnap.trackedMemberships?.some(
+              (m) => m.member === rogueRole && m.granted === "invariant_owner",
+            ),
+          ).toBe(true);
+          const refSnapClean = await introspectCatalogRaw(adminRef);
+          const memberDiff = diffCatalogSnapshots(rogueSnap, refSnapClean, { mode: "exact" });
+          expect(
+            memberDiff.errors.some(
+              (e) =>
+                e.code === "EXTRA_ROLE_MEMBERSHIP" &&
+                e.object === `role:${rogueRole}->invariant_owner`,
+            ),
+          ).toBe(true);
+
+          await conn.query("ROLLBACK");
+        } finally {
+          conn.release(true);
+        }
+
+        // Astra M3 (per-column view privilege drift): GRANT SELECT (id) vs GRANT SELECT (id, label)
+        const colViewConn = await adminLive.connect();
+        try {
+          await colViewConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+          await colViewConn.query("REVOKE SELECT ON public.lookup_view FROM app_web");
+          await colViewConn.query("GRANT SELECT (id) ON public.lookup_view TO app_web");
+          const colViewReport = await verifyAgainstReference(
+            colViewConn,
+            { kind: "driver", driver: adminRef },
+            { mode: "exact" },
+          );
+          expect(
+            colViewReport.errors.some(
+              (e) =>
+                e.code === "VIEW_PRIVILEGE_DRIFT" && e.object === "view:public.lookup_view:app_web",
+            ),
+          ).toBe(true);
+          await colViewConn.query("ROLLBACK");
+        } finally {
+          colViewConn.release(true);
+        }
       } finally {
-        conn.release(true);
+        await Promise.all([adminLive.close(), adminRef.close()]);
+        await Promise.all([liveClone.drop(), refClone.drop()]);
       }
-
-      // Astra M3 (per-column view privilege drift): GRANT SELECT (id) vs GRANT SELECT (id, label)
-      const colViewConn = await adminLive.connect();
-      try {
-        await colViewConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
-        await colViewConn.query("REVOKE SELECT ON public.lookup_view FROM app_web");
-        await colViewConn.query("GRANT SELECT (id) ON public.lookup_view TO app_web");
-        const colViewReport = await verifyAgainstReference(
-          colViewConn,
-          { kind: "driver", driver: adminRef },
-          { mode: "exact" },
-        );
-        expect(
-          colViewReport.errors.some(
-            (e) =>
-              e.code === "VIEW_PRIVILEGE_DRIFT" && e.object === "view:public.lookup_view:app_web",
-          ),
-        ).toBe(true);
-        await colViewConn.query("ROLLBACK");
-      } finally {
-        colViewConn.release(true);
-      }
-    } finally {
-      await Promise.all([adminLive.close(), adminRef.close()]);
-      await Promise.all([liveClone.drop(), refClone.drop()]);
-    }
-  });
+    },
+  );
 
   it("Astra M7 + M8: unawaited tx.pgClient.query() produces zero unhandledRejection and enum queues work end-to-end", async () => {
     expect(tpl).toBeDefined();

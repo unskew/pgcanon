@@ -95,6 +95,7 @@ import {
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019d0000-0000-7000-8000-000000000001";
 const USER_A = "019d0000-0000-7000-8000-000000000011";
@@ -451,6 +452,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
     // Astra L1: verifyOverlay still checks column existence when snapshot.columns is empty
     const emptyColSnap: CatalogSnapshot = {
+      serverVersionNum: 180_007,
       schemas: ["public"],
       runtimeRoles: ["app_web"],
       tables: [
@@ -571,31 +573,33 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     ).toBe(true);
   });
 
-  it("Live PG 18.7: Opus M1/M2/L1/L4 + Astra H2/M10 — untracked grants, managed --allow-member, ceiling neutralization under --ignore-schema public, matview MAINTAIN, compatible NULLIF default, dotted inherits/collation", async () => {
-    if (tpl === undefined) throw new Error("template missing");
-    const liveClone = await cloneTemplateDatabase(tpl, "pgcanon_r6_verify_live");
-    const refClone = await cloneTemplateDatabase(tpl, "pgcanon_r6_verify_ref");
-    const liveDbUrl = buildConnectionUrl(adminUrl, { database: liveClone.dbName });
-    const refDbUrl = buildConnectionUrl(adminUrl, { database: refClone.dbName });
-    const liveDriver = createPgDriver({ connectionString: liveDbUrl, max: 1 });
-    const refDriver = createPgDriver({ connectionString: refDbUrl, max: 1 });
+  itOnPg(17, "MAINTAIN privilege")(
+    "Live PG 18.7: Opus M1/M2/L1/L4 + Astra H2/M10 — untracked grants, managed --allow-member, ceiling neutralization under --ignore-schema public, matview MAINTAIN, compatible NULLIF default, dotted inherits/collation",
+    async () => {
+      if (tpl === undefined) throw new Error("template missing");
+      const liveClone = await cloneTemplateDatabase(tpl, "pgcanon_r6_verify_live");
+      const refClone = await cloneTemplateDatabase(tpl, "pgcanon_r6_verify_ref");
+      const liveDbUrl = buildConnectionUrl(adminUrl, { database: liveClone.dbName });
+      const refDbUrl = buildConnectionUrl(adminUrl, { database: refClone.dbName });
+      const liveDriver = createPgDriver({ connectionString: liveDbUrl, max: 1 });
+      const refDriver = createPgDriver({ connectionString: refDbUrl, max: 1 });
 
-    try {
-      // 1. Opus M1: untracked role grants on secret table, domain table, function, and secret-owner membership.
-      //    Run inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test files.
-      const ovM1 = defineOverlay({
-        tables: {
-          "public.tenants": { scope: { kind: "global", public: true } },
-          "public.users": { scope: { kind: "global", public: true } },
-          "public.tenant_members": { scope: { kind: "global", public: true } },
-          "public.wallets": { scope: { kind: "tenant" } },
-        },
-        receipts: {},
-      });
-      const m1Conn = await liveDriver.connect();
       try {
-        await m1Conn.query("BEGIN");
-        await m1Conn.query(`
+        // 1. Opus M1: untracked role grants on secret table, domain table, function, and secret-owner membership.
+        //    Run inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test files.
+        const ovM1 = defineOverlay({
+          tables: {
+            "public.tenants": { scope: { kind: "global", public: true } },
+            "public.users": { scope: { kind: "global", public: true } },
+            "public.tenant_members": { scope: { kind: "global", public: true } },
+            "public.wallets": { scope: { kind: "tenant" } },
+          },
+          receipts: {},
+        });
+        const m1Conn = await liveDriver.connect();
+        try {
+          await m1Conn.query("BEGIN");
+          await m1Conn.query(`
           CREATE ROLE r6_reporting NOLOGIN NOBYPASSRLS;
           GRANT SELECT ON TABLE app._scope_secret TO r6_reporting;
           GRANT SELECT ON TABLE public.wallets TO r6_reporting;
@@ -603,203 +607,209 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           GRANT invariant_owner TO r6_reporting;
         `);
 
-        const contractM1 = await verifyRuntimeContract(m1Conn, {
-          allowNonRepeatableSnapshot: true,
-        });
-        expect(contractM1.ok).toBe(false);
-        expect(contractM1.diagnostics.map((d) => d.code)).toEqual(
-          expect.arrayContaining(["KERNEL_SECRET_TABLE_EXPOSED", "KERNEL_SECRET_OWNER_MEMBERSHIP"]),
-        );
+          const contractM1 = await verifyRuntimeContract(m1Conn, {
+            allowNonRepeatableSnapshot: true,
+          });
+          expect(contractM1.ok).toBe(false);
+          expect(contractM1.diagnostics.map((d) => d.code)).toEqual(
+            expect.arrayContaining([
+              "KERNEL_SECRET_TABLE_EXPOSED",
+              "KERNEL_SECRET_OWNER_MEMBERSHIP",
+            ]),
+          );
 
-        const diffM1 = await verifyAgainstReference(
-          m1Conn,
-          { kind: "driver", driver: refDriver },
-          { overlay: ovM1, checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
-        );
-        expect(diffM1.ok).toBe(false);
-        expect(diffM1.catalogDiagnostics.map((d) => d.code)).toEqual(
-          expect.arrayContaining([
-            "UNTRACKED_TABLE_GRANT",
-            "FUNCTION_EXECUTE_DRIFT",
-            "KERNEL_SECRET_TABLE_EXPOSED",
-            "KERNEL_SECRET_OWNER_MEMBERSHIP",
-          ]),
-        );
-        expect(diffM1.overlayDiagnostics.map((d) => d.code)).toContain(
-          "SECRET_TABLE_UNTRACKED_GRANT",
-        );
-        await m1Conn.query("ROLLBACK");
-      } finally {
-        m1Conn.release();
-      }
+          const diffM1 = await verifyAgainstReference(
+            m1Conn,
+            { kind: "driver", driver: refDriver },
+            { overlay: ovM1, checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
+          );
+          expect(diffM1.ok).toBe(false);
+          expect(diffM1.catalogDiagnostics.map((d) => d.code)).toEqual(
+            expect.arrayContaining([
+              "UNTRACKED_TABLE_GRANT",
+              "FUNCTION_EXECUTE_DRIFT",
+              "KERNEL_SECRET_TABLE_EXPOSED",
+              "KERNEL_SECRET_OWNER_MEMBERSHIP",
+            ]),
+          );
+          expect(diffM1.overlayDiagnostics.map((d) => d.code)).toContain(
+            "SECRET_TABLE_UNTRACKED_GRANT",
+          );
+          await m1Conn.query("ROLLBACK");
+        } finally {
+          m1Conn.release();
+        }
 
-      // 2. Opus M2: managed-host admin role membership fails without --allow-member and passes with it;
-      //    allowlisting runtime role `app_web` STILL fails closed!
-      //    Run transactional assertions on liveConn (rolled back) and CLI `--allow-member` on an isolated cluster.
-      const m2Conn = await liveDriver.connect();
-      try {
-        await m2Conn.query("BEGIN");
-        await m2Conn.query(`
+        // 2. Opus M2: managed-host admin role membership fails without --allow-member and passes with it;
+        //    allowlisting runtime role `app_web` STILL fails closed!
+        //    Run transactional assertions on liveConn (rolled back) and CLI `--allow-member` on an isolated cluster.
+        const m2Conn = await liveDriver.connect();
+        try {
+          await m2Conn.query("BEGIN");
+          await m2Conn.query(`
           CREATE ROLE r6_mgadmin NOLOGIN NOBYPASSRLS;
           GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r6_mgadmin;
         `);
-        const diffNoAllow = await verifyAgainstReference(
-          m2Conn,
-          { kind: "driver", driver: refDriver },
-          { checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
-        );
-        expect(diffNoAllow.ok).toBe(false);
-        expect(diffNoAllow.errors.map((d) => d.code)).toEqual(
-          expect.arrayContaining(["KERNEL_SECRET_OWNER_MEMBERSHIP"]),
-        );
+          const diffNoAllow = await verifyAgainstReference(
+            m2Conn,
+            { kind: "driver", driver: refDriver },
+            { checkRuntimeContract: "auto", allowNonRepeatableSnapshot: true },
+          );
+          expect(diffNoAllow.ok).toBe(false);
+          expect(diffNoAllow.errors.map((d) => d.code)).toEqual(
+            expect.arrayContaining(["KERNEL_SECRET_OWNER_MEMBERSHIP"]),
+          );
 
-        const liveSnapM2 = await introspectCatalogRaw(m2Conn, {
-          allowNonRepeatableSnapshot: true,
-        });
-        const refSnapM2 = {
-          ...liveSnapM2,
-          trackedMemberships: (liveSnapM2.trackedMemberships ?? []).filter(
-            (m) => m.member !== "r6_mgadmin",
-          ),
-        };
-        const diffWithoutAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2);
-        expect(diffWithoutAllowSnap.errors.map((d) => d.code)).toContain("EXTRA_ROLE_MEMBERSHIP");
-        const diffWithAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2, {
-          allowedRoleMembers: ["r6_mgadmin"],
-        });
-        expect(diffWithAllowSnap.ok, JSON.stringify(diffWithAllowSnap.errors)).toBe(true);
+          const liveSnapM2 = await introspectCatalogRaw(m2Conn, {
+            allowNonRepeatableSnapshot: true,
+          });
+          const refSnapM2 = {
+            ...liveSnapM2,
+            trackedMemberships: (liveSnapM2.trackedMemberships ?? []).filter(
+              (m) => m.member !== "r6_mgadmin",
+            ),
+          };
+          const diffWithoutAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2);
+          expect(diffWithoutAllowSnap.errors.map((d) => d.code)).toContain("EXTRA_ROLE_MEMBERSHIP");
+          const diffWithAllowSnap = diffCatalogSnapshots(liveSnapM2, refSnapM2, {
+            allowedRoleMembers: ["r6_mgadmin"],
+          });
+          expect(diffWithAllowSnap.ok, JSON.stringify(diffWithAllowSnap.errors)).toBe(true);
 
-        await m2Conn.query("GRANT invariant_owner TO app_web");
-        const contractRuntimeAllow = await verifyRuntimeContract(m2Conn, {
-          allowedRoleMembers: ["r6_mgadmin", "app_web"],
-          allowNonRepeatableSnapshot: true,
-        });
-        expect(contractRuntimeAllow.ok).toBe(false);
-        expect(contractRuntimeAllow.diagnostics.map((d) => d.code)).toEqual(
-          expect.arrayContaining([
-            "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
-            "KERNEL_SECRET_OWNER_MEMBERSHIP",
-          ]),
-        );
-        await m2Conn.query("ROLLBACK");
-      } finally {
-        m2Conn.release();
-      }
+          await m2Conn.query("GRANT invariant_owner TO app_web");
+          const contractRuntimeAllow = await verifyRuntimeContract(m2Conn, {
+            allowedRoleMembers: ["r6_mgadmin", "app_web"],
+            allowNonRepeatableSnapshot: true,
+          });
+          expect(contractRuntimeAllow.ok).toBe(false);
+          expect(contractRuntimeAllow.diagnostics.map((d) => d.code)).toEqual(
+            expect.arrayContaining([
+              "KERNEL_RUNTIME_ROLE_MEMBERSHIP",
+              "KERNEL_SECRET_OWNER_MEMBERSHIP",
+            ]),
+          );
+          await m2Conn.query("ROLLBACK");
+        } finally {
+          m2Conn.release();
+        }
 
-      // Run CLI `--allow-member` against an isolated ephemeral PG 18 cluster so committed role memberships
-      // can never collide with concurrent test files sharing the global cluster.
-      const prevExternalUrl = process.env["PGCANON_TEST_ADMIN_URL"];
-      delete process.env["PGCANON_TEST_ADMIN_URL"];
-      const isoCluster = await ensurePgCluster();
-      if (prevExternalUrl !== undefined) {
-        process.env["PGCANON_TEST_ADMIN_URL"] = prevExternalUrl;
-      }
-      try {
-        const isoBoot = emitBootstrapSql({
-          includeSystemTables: false,
-          passwords: {
-            migrator: "pgcanon_migrator",
-            appWeb: "pgcanon_app_web",
-            appWorker: "pgcanon_app_worker",
-          },
-        });
-        const isoTpl = await prepareTemplateDatabase({
-          adminUrl: isoCluster.adminUrl,
-          templateName: "pgcanon_r6_iso_tpl",
-          migrations: [{ name: "0001_boot.sql", sql: isoBoot }],
-          replaceExisting: true,
-        });
-        const isoLive = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_live");
-        const isoRef = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_ref");
-        const isoLiveDrv = createPgDriver({ connectionString: isoLive.urlFor("postgres"), max: 1 });
+        // Run CLI `--allow-member` against an isolated ephemeral PG 18 cluster so committed role memberships
+        // can never collide with concurrent test files sharing the global cluster.
+        const prevExternalUrl = process.env["PGCANON_TEST_ADMIN_URL"];
+        delete process.env["PGCANON_TEST_ADMIN_URL"];
+        const isoCluster = await ensurePgCluster();
+        if (prevExternalUrl !== undefined) {
+          process.env["PGCANON_TEST_ADMIN_URL"] = prevExternalUrl;
+        }
         try {
-          await isoLiveDrv.execScript?.(`
+          const isoBoot = emitBootstrapSql({
+            includeSystemTables: false,
+            passwords: {
+              migrator: "pgcanon_migrator",
+              appWeb: "pgcanon_app_web",
+              appWorker: "pgcanon_app_worker",
+            },
+          });
+          const isoTpl = await prepareTemplateDatabase({
+            adminUrl: isoCluster.adminUrl,
+            templateName: "pgcanon_r6_iso_tpl",
+            migrations: [{ name: "0001_boot.sql", sql: isoBoot }],
+            replaceExisting: true,
+          });
+          const isoLive = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_live");
+          const isoRef = await cloneTemplateDatabase(isoTpl, "pgcanon_r6_iso_ref");
+          const isoLiveDrv = createPgDriver({
+            connectionString: isoLive.urlFor("postgres"),
+            max: 1,
+          });
+          try {
+            await isoLiveDrv.execScript?.(`
             CREATE ROLE r6_mgadmin NOLOGIN NOBYPASSRLS;
             GRANT migrator, invariant_owner, audit_writer, retention_owner, purge_owner, search_owner TO r6_mgadmin;
           `);
-          let cliOut = "";
-          let cliErr = "";
-          const exitOk = await runVerifyCli(
-            [
-              "diff",
-              "--url",
-              isoLive.urlFor("postgres"),
-              "--ref-url",
-              isoRef.urlFor("postgres"),
-              "--allow-same-cluster",
-              "--allow-member",
-              "r6_mgadmin",
-            ],
-            {
-              stdout: (s) => {
-                cliOut += s;
+            let cliOut = "";
+            let cliErr = "";
+            const exitOk = await runVerifyCli(
+              [
+                "diff",
+                "--url",
+                isoLive.urlFor("postgres"),
+                "--ref-url",
+                isoRef.urlFor("postgres"),
+                "--allow-same-cluster",
+                "--allow-member",
+                "r6_mgadmin",
+              ],
+              {
+                stdout: (s) => {
+                  cliOut += s;
+                },
+                stderr: (s) => {
+                  cliErr += s;
+                },
               },
-              stderr: (s) => {
-                cliErr += s;
-              },
-            },
-          );
-          expect(exitOk, `${cliOut}\n${cliErr}`).toBe(0);
+            );
+            expect(exitOk, `${cliOut}\n${cliErr}`).toBe(0);
+          } finally {
+            await isoLiveDrv.close();
+            await isoLive.drop();
+            await isoRef.drop();
+            await isoTpl.drop();
+          }
         } finally {
-          await isoLiveDrv.close();
-          await isoLive.drop();
-          await isoRef.drop();
-          await isoTpl.drop();
+          await isoCluster.stop();
         }
-      } finally {
-        await isoCluster.stop();
-      }
 
-      // 3. Opus L1: neutralizing command_receipts_web_scope_ceiling to USING (true) WITH CHECK (true)
-      //    cannot be hidden by --ignore-schema public and fails verifyRuntimeContract!
-      await liveDriver.execScript?.(`
+        // 3. Opus L1: neutralizing command_receipts_web_scope_ceiling to USING (true) WITH CHECK (true)
+        //    cannot be hidden by --ignore-schema public and fails verifyRuntimeContract!
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER POLICY command_receipts_web_scope_ceiling ON public.command_receipts
           USING (true) WITH CHECK (true);
         RESET ROLE;
       `);
-      const contractNeutralized = await verifyRuntimeContract(liveDriver);
-      expect(contractNeutralized.ok).toBe(false);
-      expect(contractNeutralized.diagnostics.map((d) => d.code)).toContain(
-        "KERNEL_SYSTEM_TABLE_RLS",
-      );
+        const contractNeutralized = await verifyRuntimeContract(liveDriver);
+        expect(contractNeutralized.ok).toBe(false);
+        expect(contractNeutralized.diagnostics.map((d) => d.code)).toContain(
+          "KERNEL_SYSTEM_TABLE_RLS",
+        );
 
-      const diffIgnorePublic = await verifyAgainstReference(
-        liveDriver,
-        { kind: "driver", driver: refDriver },
-        { ignoreSchemas: ["public"], checkRuntimeContract: "never" },
-      );
-      expect(diffIgnorePublic.ok).toBe(false);
-      expect(diffIgnorePublic.errors.map((d) => d.code)).toContain("POLICY_DRIFT");
+        const diffIgnorePublic = await verifyAgainstReference(
+          liveDriver,
+          { kind: "driver", driver: refDriver },
+          { ignoreSchemas: ["public"], checkRuntimeContract: "never" },
+        );
+        expect(diffIgnorePublic.ok).toBe(false);
+        expect(diffIgnorePublic.errors.map((d) => d.code)).toContain("POLICY_DRIFT");
 
-      // 4. Opus L4: MAINTAIN on materialized view caught by diffCatalogSnapshots & verifyOverlay
-      await liveDriver.execScript?.(
-        "SET ROLE migrator; GRANT MAINTAIN ON public.wallet_summary_mv TO app_web; RESET ROLE;",
-      );
-      const mvSnapLive = await introspectCatalogRaw(liveDriver);
-      const mvSnapRef = await introspectCatalogRaw(refDriver);
-      const mvDiff = diffCatalogSnapshots(mvSnapLive, mvSnapRef);
-      expect(
-        mvDiff.errors.some(
-          (d) =>
-            d.code === "MATVIEW_PRIVILEGE_DRIFT" &&
-            d.object === "matview:public.wallet_summary_mv:app_web" &&
-            d.message.includes("MAINTAIN"),
-        ),
-        JSON.stringify(mvDiff.errors),
-      ).toBe(true);
-      const mvOv = verifyOverlay(mvSnapLive, ovM1);
-      expect(
-        mvOv.errors.some(
-          (d) =>
-            d.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
-            d.object === "matview:public.wallet_summary_mv:app_web",
-        ),
-        JSON.stringify(mvOv.errors),
-      ).toBe(true);
+        // 4. Opus L4: MAINTAIN on materialized view caught by diffCatalogSnapshots & verifyOverlay
+        await liveDriver.execScript?.(
+          "SET ROLE migrator; GRANT MAINTAIN ON public.wallet_summary_mv TO app_web; RESET ROLE;",
+        );
+        const mvSnapLive = await introspectCatalogRaw(liveDriver);
+        const mvSnapRef = await introspectCatalogRaw(refDriver);
+        const mvDiff = diffCatalogSnapshots(mvSnapLive, mvSnapRef);
+        expect(
+          mvDiff.errors.some(
+            (d) =>
+              d.code === "MATVIEW_PRIVILEGE_DRIFT" &&
+              d.object === "matview:public.wallet_summary_mv:app_web" &&
+              d.message.includes("MAINTAIN"),
+          ),
+          JSON.stringify(mvDiff.errors),
+        ).toBe(true);
+        const mvOv = verifyOverlay(mvSnapLive, ovM1);
+        expect(
+          mvOv.errors.some(
+            (d) =>
+              d.code === "FORBIDDEN_RUNTIME_PRIVILEGE" &&
+              d.object === "matview:public.wallet_summary_mv:app_web",
+          ),
+          JSON.stringify(mvOv.errors),
+        ).toBe(true);
 
-      // 5. Astra H2: compatible mode rejects NOT NULL DEFAULT NULLIF(1, 1) and accepts provably non-null defaults
-      await liveDriver.execScript?.(`
+        // 5. Astra H2: compatible mode rejects NOT NULL DEFAULT NULLIF(1, 1) and accepts provably non-null defaults
+        await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.wallets ADD COLUMN bad_default text NOT NULL DEFAULT NULLIF('a', 'a');
         ALTER TABLE public.wallets ADD COLUMN good_int integer NOT NULL DEFAULT 0;
@@ -809,25 +819,25 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ALTER TABLE public.wallets ADD COLUMN good_ident bigint GENERATED ALWAYS AS IDENTITY;
         RESET ROLE;
       `);
-      const compatSnapLive = await introspectCatalogRaw(liveDriver);
-      const compatDiff = diffCatalogSnapshots(compatSnapLive, mvSnapRef, { mode: "compatible" });
-      expect(
-        compatDiff.errors.some(
-          (d) =>
-            d.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
-            d.object === "column:public.wallets.bad_default",
-        ),
-        JSON.stringify(compatDiff.errors),
-      ).toBe(true);
-      for (const goodCol of ["good_int", "good_str", "good_ts", "good_uuid", "good_ident"]) {
+        const compatSnapLive = await introspectCatalogRaw(liveDriver);
+        const compatDiff = diffCatalogSnapshots(compatSnapLive, mvSnapRef, { mode: "compatible" });
         expect(
-          compatDiff.errors.some((d) => d.object === `column:public.wallets.${goodCol}`),
-          `Expected ${goodCol} to be compatible; errors: ${JSON.stringify(compatDiff.errors)}`,
-        ).toBe(false);
-      }
+          compatDiff.errors.some(
+            (d) =>
+              d.code === "INCOMPATIBLE_EXTRA_COLUMN" &&
+              d.object === "column:public.wallets.bad_default",
+          ),
+          JSON.stringify(compatDiff.errors),
+        ).toBe(true);
+        for (const goodCol of ["good_int", "good_str", "good_ts", "good_uuid", "good_ident"]) {
+          expect(
+            compatDiff.errors.some((d) => d.object === `column:public.wallets.${goodCol}`),
+            `Expected ${goodCol} to be compatible; errors: ${JSON.stringify(compatDiff.errors)}`,
+          ).toBe(false);
+        }
 
-      // 6. Astra M10: dotted schema/object names in inherits & collation never collide
-      await refDriver.execScript?.(`
+        // 6. Astra M10: dotted schema/object names in inherits & collation never collide
+        await refDriver.execScript?.(`
         CREATE SCHEMA "r6.a" AUTHORIZATION migrator;
         CREATE SCHEMA r6 AUTHORIZATION migrator;
         SET ROLE migrator;
@@ -836,7 +846,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         CREATE TABLE public.r6_child (label text COLLATE "r6.a".c_dot) INHERITS ("r6.a".b);
         RESET ROLE;
       `);
-      await liveDriver.execScript?.(`
+        await liveDriver.execScript?.(`
         CREATE SCHEMA "r6.a" AUTHORIZATION migrator;
         CREATE SCHEMA r6 AUTHORIZATION migrator;
         SET ROLE migrator;
@@ -845,19 +855,21 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         CREATE TABLE public.r6_child (label text COLLATE r6."a.c_dot") INHERITS (r6."a.b");
         RESET ROLE;
       `);
-      const dotLive = await introspectCatalogRaw(liveDriver);
-      const dotRef = await introspectCatalogRaw(refDriver);
-      const dotDiff = diffCatalogSnapshots(dotLive, dotRef);
-      expect(dotDiff.errors.map((d) => d.code)).toEqual(
-        expect.arrayContaining(["TABLE_INHERITANCE_DRIFT", "COLUMN_COLLATION_DRIFT"]),
-      );
-    } finally {
-      await liveDriver.close();
-      await refDriver.close();
-      await liveClone.drop();
-      await refClone.drop();
-    }
-  }, 60_000);
+        const dotLive = await introspectCatalogRaw(liveDriver);
+        const dotRef = await introspectCatalogRaw(refDriver);
+        const dotDiff = diffCatalogSnapshots(dotLive, dotRef);
+        expect(dotDiff.errors.map((d) => d.code)).toEqual(
+          expect.arrayContaining(["TABLE_INHERITANCE_DRIFT", "COLUMN_COLLATION_DRIFT"]),
+        );
+      } finally {
+        await liveDriver.close();
+        await refDriver.close();
+        await liveClone.drop();
+        await refClone.drop();
+      }
+    },
+    60_000,
+  );
 
   it("Live PG 18.7: Opus L2 + Astra M5/M6/M8/M9/M11/M1-M2 — ParameterStatus SCS tainting, SERIALIZABLE introspectCatalogRaw, 1D jsonb[] vs 2D, custom queue status codec, mixed-case tenant entry, Date lock key, concurrent prepareTemplateDatabase", async () => {
     if (tpl === undefined) throw new Error("template missing");
@@ -923,43 +935,46 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         RESET ROLE;
       `);
 
-      // 1. Opus L2: session-scoped set_config('standard_conforming_strings','off',false) inside
-      //    withScope destroys the pooled connection on release so next checkout has a new PID + 'on'!
-      const firstRun = await withScope(
-        webPool,
-        asTenant(TENANT_A, USER_A),
-        { operation: "r6.scs_poison" },
-        async (tx) => {
-          const pidRes = await tx.conn.query<{ readonly pid: number }>(
-            "SELECT pg_backend_pid()::int AS pid",
-          );
-          await tx.conn.query("SELECT set_config('standard_conforming_strings', 'off', false)");
-          const afterRes = await tx.conn.query<{ readonly scs: string }>(
-            "SELECT current_setting('standard_conforming_strings') AS scs",
-          );
-          return { pid: pidRes.rows[0]?.pid ?? 0, scsInside: afterRes.rows[0]?.scs };
-        },
-      );
-      expect(firstRun.status).toBe("applied");
-      if (firstRun.status === "applied") {
-        expect(firstRun.value.scsInside).toBe("off");
-      }
+      // PostgreSQL 19 refuses to turn the setting off, so the hazard only exists before it.
+      if (inject("pgTestConfig").serverVersionNum < 190_000) {
+        // 1. Opus L2: session-scoped set_config('standard_conforming_strings','off',false) inside
+        //    withScope destroys the pooled connection on release so next checkout has a new PID + 'on'!
+        const firstRun = await withScope(
+          webPool,
+          asTenant(TENANT_A, USER_A),
+          { operation: "r6.scs_poison" },
+          async (tx) => {
+            const pidRes = await tx.conn.query<{ readonly pid: number }>(
+              "SELECT pg_backend_pid()::int AS pid",
+            );
+            await tx.conn.query("SELECT set_config('standard_conforming_strings', 'off', false)");
+            const afterRes = await tx.conn.query<{ readonly scs: string }>(
+              "SELECT current_setting('standard_conforming_strings') AS scs",
+            );
+            return { pid: pidRes.rows[0]?.pid ?? 0, scsInside: afterRes.rows[0]?.scs };
+          },
+        );
+        expect(firstRun.status).toBe("applied");
+        if (firstRun.status === "applied") {
+          expect(firstRun.value.scsInside).toBe("off");
+        }
 
-      const secondRun = await withScope(
-        webPool,
-        asTenant(TENANT_A, USER_A),
-        { operation: "r6.scs_fresh" },
-        async (tx) => {
-          const r = await tx.conn.query<{ readonly pid: number; readonly scs: string }>(
-            "SELECT pg_backend_pid()::int AS pid, current_setting('standard_conforming_strings') AS scs",
-          );
-          return { pid: r.rows[0]?.pid ?? 0, scs: r.rows[0]?.scs };
-        },
-      );
-      expect(secondRun.status).toBe("applied");
-      if (firstRun.status === "applied" && secondRun.status === "applied") {
-        expect(secondRun.value.scs).toBe("on");
-        expect(secondRun.value.pid).not.toBe(firstRun.value.pid);
+        const secondRun = await withScope(
+          webPool,
+          asTenant(TENANT_A, USER_A),
+          { operation: "r6.scs_fresh" },
+          async (tx) => {
+            const r = await tx.conn.query<{ readonly pid: number; readonly scs: string }>(
+              "SELECT pg_backend_pid()::int AS pid, current_setting('standard_conforming_strings') AS scs",
+            );
+            return { pid: r.rows[0]?.pid ?? 0, scs: r.rows[0]?.scs };
+          },
+        );
+        expect(secondRun.status).toBe("applied");
+        if (firstRun.status === "applied" && secondRun.status === "applied") {
+          expect(secondRun.value.scs).toBe("on");
+          expect(secondRun.value.pid).not.toBe(firstRun.value.pid);
+        }
       }
 
       // 2. Astra M6: introspectCatalogRaw(tx.conn) succeeds inside SERIALIZABLE withScope!

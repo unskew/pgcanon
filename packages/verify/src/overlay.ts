@@ -446,7 +446,7 @@ export interface VerifyOverlayOptions {
   readonly verifiedSystemTableSchema?: string | undefined;
 }
 
-/** Verifies a live PG 18 catalog snapshot against a compact `SemanticOverlay`. */
+/** Verifies a live catalog snapshot against a compact `SemanticOverlay`. */
 export function verifyOverlay(
   snapshot: CatalogSnapshot,
   overlay: SemanticOverlay,
@@ -1614,9 +1614,9 @@ export function verifyOverlay(
               code,
               object: `table:${key}`,
               message: isCoalescing
-                ? `Coalescing queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
-                : `Queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (uuidv7()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
-              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) and set lifecycle.leaseEpochColumn: "lease_epoch" in the overlay, OR keep queue rows and PKs immutable (remove retentionDays/pruneFunction, REVOKE DELETE and PK UPDATE, and use ON DELETE/ON UPDATE RESTRICT)`,
+                ? `Coalescing queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (gen_random_uuid()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
+                : `Queue ${key} ${reasons.join("; ")} without an explicitly declared uuid (gen_random_uuid()) leaseEpochColumn: pruning, cascading, or updating queue identity rows resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
+              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.gen_random_uuid() on claim) and set lifecycle.leaseEpochColumn: "lease_epoch" in the overlay, OR keep queue rows and PKs immutable (remove retentionDays/pruneFunction, REVOKE DELETE and PK UPDATE, and use ON DELETE/ON UPDATE RESTRICT)`,
             });
           }
         } else if (
