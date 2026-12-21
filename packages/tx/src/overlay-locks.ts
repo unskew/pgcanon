@@ -27,7 +27,7 @@ import {
   type SemanticOverlay,
   validateOverlayLockOrder,
 } from "@pgcanon/core";
-import type { ScopedTxContext } from "./exec-with-scope.js";
+import type { ScopedTxQueryContext } from "./exec-with-scope.js";
 
 export type OverlayLockStrength =
   | LockStrength
@@ -90,8 +90,8 @@ export interface CompiledOverlayLock {
 
 export interface CompileOverlayLockOptions {
   readonly overlay?: SemanticOverlay | undefined;
-  readonly scope?: ScopedTxContext["scope"] | undefined;
-  readonly runtime?: ScopedTxContext["runtime"] | undefined;
+  readonly scope?: ScopedTxQueryContext["scope"] | undefined;
+  readonly runtime?: ScopedTxQueryContext["runtime"] | undefined;
   readonly operation?: string | undefined;
 }
 
@@ -746,7 +746,7 @@ function chooseUniqueAlias(existing: ReadonlySet<string>, base: string): string 
  * decoded results aligned 1:1 with the caller's declared `locks` array order.
  */
 export async function acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-  tx: ScopedTxContext,
+  tx: ScopedTxQueryContext,
   locks: TLocks,
   overlay?: SemanticOverlay,
 ): Promise<AcquiredLockResults<TLocks>> {

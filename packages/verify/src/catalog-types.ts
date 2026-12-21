@@ -38,6 +38,8 @@ export interface CatalogTableInfo {
   readonly inherits?: readonly string[] | undefined;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
   readonly nonOwnerGrantees?: readonly string[] | undefined;
+  /** Table storage/autovacuum relation options from `pg_class.reloptions`. */
+  readonly reloptions?: readonly string[] | undefined;
 }
 
 export interface CatalogPartitionInfo {
@@ -69,6 +71,8 @@ export interface CatalogPartitionInfo {
   readonly persistence?: "p" | "u" | undefined;
   /** Replica identity mode from `pg_class.relreplident` (`"d"` default, `"n"` nothing, `"f"` full, `"i"` index). */
   readonly replicaIdentity?: "d" | "n" | "f" | "i" | undefined;
+  /** Partition storage/autovacuum relation options from `pg_class.reloptions`. */
+  readonly reloptions?: readonly string[] | undefined;
 }
 
 export interface CatalogForeignChildInfo {
@@ -90,6 +94,10 @@ export interface CatalogExtensionInfo {
 }
 
 export interface CatalogIdentitySequenceInfo {
+  /** Schema of the owned identity sequence (`pg_namespace.nspname`). */
+  readonly schema?: string | undefined;
+  /** Relation name of the owned identity sequence (`pg_class.relname`). */
+  readonly name?: string | undefined;
   readonly dataType: string;
   readonly start: string;
   readonly increment: string;

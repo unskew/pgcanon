@@ -108,6 +108,9 @@ const INT32_MIN = -2147483648;
 const INT32_MAX = 2147483647;
 const INT16_MIN = -32768;
 const INT16_MAX = 32767;
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+const UINT64_MAX = 18446744073709551615n;
 
 function assertIntInRange(
   raw: unknown,
@@ -159,11 +162,46 @@ function assertSafeCountNumber(raw: unknown, code: string, label: string): numbe
   return Object.is(raw, -0) ? 0 : raw;
 }
 
-function assertBigIntValue(raw: unknown, code: string, label: string): bigint {
+function assertBigIntInInt64Range(raw: unknown, code: string, label: string): bigint {
   if (typeof raw !== "bigint") {
     throw new PgCanonInvariantError(code, `Expected bigint for ${label}, got ${typeof raw}`);
   }
+  if (raw < INT64_MIN || raw > INT64_MAX) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected signed 64-bit PostgreSQL bigint in [${INT64_MIN}, ${INT64_MAX}] for ${label}, got ${raw.toString()}`,
+    );
+  }
   return raw;
+}
+
+function parsePgInt64(raw: string, code: string, label: string): bigint {
+  const bi = parsePgBigInt(raw, label);
+  if (bi < INT64_MIN || bi > INT64_MAX) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected signed 64-bit PostgreSQL bigint in [${INT64_MIN}, ${INT64_MAX}] for ${label}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return bi;
+}
+
+function assertPgXid8(raw: unknown, code: string, label: string): string {
+  const s = expectString(raw, code, label);
+  if (!/^\d+$/.test(s)) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected unsigned 64-bit xid8 decimal string for ${label}, got ${JSON.stringify(s)}`,
+    );
+  }
+  const bi = BigInt(s);
+  if (bi < 0n || bi > UINT64_MAX) {
+    throw new PgCanonInvariantError(
+      code,
+      `Expected unsigned 64-bit xid8 in [0, ${UINT64_MAX}] for ${label}, got ${JSON.stringify(s)}`,
+    );
+  }
+  return bi.toString();
 }
 
 function assertBooleanValue(raw: unknown, code: string, label: string): boolean {
@@ -196,11 +234,17 @@ const uuidCodec = registerCodec<string, string>({
   pgType: "uuid",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => expectString(raw, "PGCANON_INVALID_UUID", "uuid"),
-  decodeJson: (raw) => expectString(raw, "PGCANON_JSON_UUID", "uuid"),
-  encode: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
-  toWire: (v) => expectString(v, "PGCANON_INVALID_UUID", "uuid"),
-  fromWire: (w) => expectString(w, "PGCANON_WIRE_UUID", "wire.uuid"),
+  decode: (raw) => assertUuidString(raw, "PGCANON_INVALID_UUID", "uuid"),
+  decodeJson: (raw) =>
+    assertUuidString(expectString(raw, "PGCANON_JSON_UUID", "uuid"), "PGCANON_JSON_UUID", "uuid"),
+  encode: (v) => assertUuidString(v, "PGCANON_INVALID_UUID", "uuid"),
+  toWire: (v) => assertUuidString(v, "PGCANON_INVALID_UUID", "uuid"),
+  fromWire: (w) =>
+    assertUuidString(
+      expectString(w, "PGCANON_WIRE_UUID", "wire.uuid"),
+      "PGCANON_WIRE_UUID",
+      "wire.uuid",
+    ),
 });
 
 const textCodec = registerCodec<string, string>({
@@ -266,12 +310,21 @@ const bigintCodec = registerCodec<bigint, string>({
   pgType: "bigint",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => parsePgBigInt(raw, "bigint"),
-  decodeJson: (raw) => parsePgBigInt(expectString(raw, "PGCANON_JSON_BIGINT", "bigint"), "bigint"),
-  encode: (v) => assertBigIntValue(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
-  toWire: (v) => assertBigIntValue(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
+  decode: (raw) => parsePgInt64(raw, "PGCANON_INVALID_BIGINT", "bigint"),
+  decodeJson: (raw) =>
+    parsePgInt64(
+      expectString(raw, "PGCANON_JSON_BIGINT", "bigint"),
+      "PGCANON_JSON_BIGINT",
+      "bigint",
+    ),
+  encode: (v) => assertBigIntInInt64Range(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
+  toWire: (v) => assertBigIntInInt64Range(v, "PGCANON_INVALID_BIGINT", "bigint").toString(),
   fromWire: (w) =>
-    parsePgBigInt(expectString(w, "PGCANON_WIRE_BIGINT", "wire.bigint"), "wire.bigint"),
+    parsePgInt64(
+      expectString(w, "PGCANON_WIRE_BIGINT", "wire.bigint"),
+      "PGCANON_WIRE_BIGINT",
+      "wire.bigint",
+    ),
 });
 
 const FINITE_DOUBLE_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -519,11 +572,11 @@ const xid8Codec = registerCodec<string, string>({
   pgType: "xid8",
   sqlExpr: (c) => `${c}::text`,
   sqlJsonExpr: (c) => `${c}::text`,
-  decode: (raw) => expectString(raw, "PGCANON_INVALID_XID8", "xid8"),
-  decodeJson: (raw) => expectString(raw, "PGCANON_JSON_XID8", "xid8"),
-  encode: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
-  toWire: (v) => expectString(v, "PGCANON_INVALID_XID8", "xid8"),
-  fromWire: (w) => expectString(w, "PGCANON_WIRE_XID8", "wire.xid8"),
+  decode: (raw) => assertPgXid8(raw, "PGCANON_INVALID_XID8", "xid8"),
+  decodeJson: (raw) => assertPgXid8(raw, "PGCANON_JSON_XID8", "xid8"),
+  encode: (v) => assertPgXid8(v, "PGCANON_INVALID_XID8", "xid8"),
+  toWire: (v) => assertPgXid8(v, "PGCANON_INVALID_XID8", "xid8"),
+  fromWire: (w) => assertPgXid8(w, "PGCANON_WIRE_XID8", "wire.xid8"),
 });
 
 const tsvectorCodec = registerCodec<string, string>({
@@ -657,7 +710,7 @@ function assertUuidString(raw: string, code: string, label: string): string {
       `Expected UUID string for ${label}, got ${JSON.stringify(raw)}`,
     );
   }
-  return raw;
+  return raw.toLowerCase();
 }
 
 function assertTstzRange(raw: string, code: string, label: string): string {

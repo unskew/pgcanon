@@ -42,6 +42,7 @@ export {
   DEFAULT_RECEIPT_UNIQUE_CONSTRAINT,
   formatPgGucSetValue,
   getPgIntegerBitWidth,
+  isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   PG_GUC_LIST_QUOTE_PARAMS,
   QUEUE_INTEGER_PG_TYPES,
@@ -54,6 +55,7 @@ export {
   validateCoalescingAttemptedRevCompatibility,
   validateOverlayLockOrder,
   validateQueueColumnRoleDisjointness,
+  validateQueueLeaseTimestampColumn,
   validateQueueLifecycleFieldCompatibility,
   validateReceiptTableColumns,
 } from "./contracts.js";
@@ -150,7 +152,7 @@ export {
 } from "./sql-ident.js";
 export type { LexSqlOptions, SqlSegment, SqlSegmentKind } from "./sql-lex.js";
 export {
-  extractPlainReindexTargets,
+  hasExplicitTransactionControl,
   lexSqlSegments,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,

@@ -54,13 +54,18 @@ try {
       try {
         await driver.query("INSERT INTO items (id) VALUES (1)");
         const c1 = await driver.connect();
+        let c1Destroy = false;
+        let c1InTx = false;
         try {
           const c2 = await driver.connect();
+          let c2Destroy = false;
+          let racer: Promise<unknown> | undefined;
           try {
             const [pid1, pid2] = [await getBackendPid(c1), await getBackendPid(c2)];
             await c1.query("BEGIN");
+            c1InTx = true;
             await c1.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
-            const racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
+            racer = c2.query("SELECT 1 FROM items WHERE id = 1 FOR NO KEY UPDATE");
             await waitUntilBlockedBy({
               observer: driver,
               blockedPid: pid2,
@@ -69,13 +74,24 @@ try {
             });
             const locks = await inspectActiveLocks(driver, [pid1, pid2]);
             await c1.query("COMMIT");
+            c1InTx = false;
             await racer;
+            racer = undefined;
             void locks;
           } finally {
-            c2.release();
+            if (c1InTx) {
+              c1Destroy = true;
+              await c1.query("ROLLBACK").catch(() => {});
+              c1InTx = false;
+            }
+            if (racer !== undefined) {
+              c2Destroy = true;
+              await racer.catch(() => {});
+            }
+            c2.release(c2Destroy);
           }
         } finally {
-          c1.release();
+          c1.release(c1Destroy);
         }
       } finally {
         await driver.close();

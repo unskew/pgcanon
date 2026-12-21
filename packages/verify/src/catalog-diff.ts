@@ -524,6 +524,34 @@ function compareTables(
             : `COMMENT ON TABLE ${qt} IS ${sqlStringLiteral(ref.comment)};`,
       });
     }
+    if (
+      live.reloptions !== undefined &&
+      ref.reloptions !== undefined &&
+      !sameStringSet(live.reloptions, ref.reloptions)
+    ) {
+      const refOptKeys = new Set(ref.reloptions.map((o) => o.split("=")[0] ?? o).filter(Boolean));
+      const extraLiveKeys = live.reloptions
+        .map((o) => o.split("=")[0] ?? o)
+        .filter((k) => k.length > 0 && !refOptKeys.has(k));
+      const remParts: string[] = [];
+      if (ref.reloptions.length > 0) {
+        remParts.push(`ALTER TABLE ${qt} SET (${ref.reloptions.join(", ")});`);
+      }
+      if (extraLiveKeys.length > 0) {
+        remParts.push(`ALTER TABLE ${qt} RESET (${extraLiveKeys.join(", ")});`);
+      }
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "TABLE_OPTIONS_DRIFT",
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} reloptions drifted (live=[${live.reloptions.join(", ")}], reference=[${ref.reloptions.join(", ")}])`,
+        remediationSql:
+          remParts.length > 0
+            ? remParts.join(" ")
+            : `-- Align table ${qt} storage options with reference migrations`,
+      });
+    }
   }
 
   for (const [tKey, tbl] of liveTables) {
@@ -777,6 +805,34 @@ function comparePartitions(
         object: `partition:${displayKey}:public`,
         message: `Partition ${displayKey} grants direct column-level privileges to PUBLIC (reference has none)`,
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
+      });
+    }
+    if (
+      live.reloptions !== undefined &&
+      ref.reloptions !== undefined &&
+      !sameStringSet(live.reloptions, ref.reloptions)
+    ) {
+      const refOptKeys = new Set(ref.reloptions.map((o) => o.split("=")[0] ?? o).filter(Boolean));
+      const extraLiveKeys = live.reloptions
+        .map((o) => o.split("=")[0] ?? o)
+        .filter((k) => k.length > 0 && !refOptKeys.has(k));
+      const remParts: string[] = [];
+      if (ref.reloptions.length > 0) {
+        remParts.push(`ALTER TABLE ${qt} SET (${ref.reloptions.join(", ")});`);
+      }
+      if (extraLiveKeys.length > 0) {
+        remParts.push(`ALTER TABLE ${qt} RESET (${extraLiveKeys.join(", ")});`);
+      }
+      out.push({
+        severity: extraSeverity,
+        category: "integrity",
+        code: "PARTITION_OPTIONS_DRIFT",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} reloptions drifted (live=[${live.reloptions.join(", ")}], reference=[${ref.reloptions.join(", ")}])`,
+        remediationSql:
+          remParts.length > 0
+            ? remParts.join(" ")
+            : `-- Align partition ${qt} storage options with reference migrations`,
       });
     }
     const hasPrivMatrix =
@@ -1124,6 +1180,8 @@ function sameIdentitySequence(
 ): boolean {
   if (a === undefined || b === undefined) return true;
   if (a === null || b === null) return a === b;
+  if (a.schema !== undefined && b.schema !== undefined && a.schema !== b.schema) return false;
+  if (a.name !== undefined && b.name !== undefined && a.name !== b.name) return false;
   return (
     a.dataType === b.dataType &&
     a.start === b.start &&
@@ -1140,6 +1198,12 @@ function formatIdentitySequenceSummary(
   seq: CatalogIdentitySequenceInfo | null | undefined,
 ): string {
   if (seq === null || seq === undefined) return "null";
+  const namePrefix =
+    seq.schema !== undefined && seq.name !== undefined
+      ? `name=${qualifiedName(seq.schema, seq.name)} `
+      : seq.name !== undefined
+        ? `name=${seq.name} `
+        : "";
   const runtimeParts: string[] = [];
   if (seq.readable === false) {
     runtimeParts.push("readable=false");
@@ -1150,7 +1214,7 @@ function formatIdentitySequenceSummary(
     }
   }
   const suffix = runtimeParts.length > 0 ? ` ${runtimeParts.join(" ")}` : "";
-  return `${seq.dataType} start=${seq.start} inc=${seq.increment} min=${seq.minValue} max=${seq.maxValue} cache=${seq.cache} cycle=${seq.cycle} persistence=${seq.persistence}${suffix}`;
+  return `${namePrefix}${seq.dataType} start=${seq.start} inc=${seq.increment} min=${seq.minValue} max=${seq.maxValue} cache=${seq.cache} cycle=${seq.cycle} persistence=${seq.persistence}${suffix}`;
 }
 
 const PROVABLY_NULL_DEFAULT_RE = new RegExp(`^NULL(?:\\s*::\\s*${PG_SINGLE_CAST_TYPE})?$`, "i");
@@ -1216,6 +1280,49 @@ function measureQuotedDefaultBytes(defaultExpr: string | null | undefined): numb
 
 const MAX_INLINE_PLAIN_DEFAULT_BYTES = 64;
 const MAX_UNKNOWN_STORAGE_DEFAULT_BYTES = 512;
+const MAX_PG_HEAP_TUPLE_BYTES = 8160;
+const MAX_PG_TUPLE_COLUMNS = 1600;
+
+function extractFixedCharPaddingBytes(col: CatalogColumnInfo): number | undefined {
+  if (col.typeName === "bpchar" && col.typeMod !== undefined && col.typeMod > 4) {
+    return col.typeMod - 4;
+  }
+  const norm = normalizePgTypeForDefaultCheck(col.pgType);
+  const m = /^character\((\d+)\)$/.exec(norm);
+  if (m !== null) {
+    return Number.parseInt(m[1] ?? "0", 10);
+  }
+  return undefined;
+}
+
+function resolveFixedColumnByteWidth(col: CatalogColumnInfo): number | undefined {
+  if (col.typeLen !== undefined && col.typeLen > 0) {
+    return col.typeLen;
+  }
+  if (col.typeKind === "e") {
+    return 4;
+  }
+  if (col.typeLen === undefined) {
+    const norm = normalizePgTypeForDefaultCheck(col.pgType);
+    if (norm === "timestamp with time zone" || /^timestamp\(\d+\) with time zone$/.test(norm)) {
+      return 8;
+    }
+    if (
+      norm === "timestamp without time zone" ||
+      /^timestamp\(\d+\) without time zone$/.test(norm)
+    ) {
+      return 8;
+    }
+    if (norm === "time without time zone" || /^time\(\d+\) without time zone$/.test(norm)) {
+      return 8;
+    }
+    if (norm === "time with time zone" || /^time\(\d+\) with time zone$/.test(norm)) {
+      return 12;
+    }
+    return FIXED_INDEX_COLUMN_BYTES[norm];
+  }
+  return undefined;
+}
 
 /**
  * Verifies physical TOAST/inline storage feasibility for an additive column's
@@ -1226,27 +1333,90 @@ const MAX_UNKNOWN_STORAGE_DEFAULT_BYTES = 512;
 function hasSafeExtraColumnStorage(col: CatalogColumnInfo): boolean {
   if (!col.hasDefault || isProvablyNullDefaultExpr(col.defaultExpr)) return true;
   const litBytes = measureQuotedDefaultBytes(col.defaultExpr);
-  const isFixedWidth =
-    (col.typeLen !== undefined && col.typeLen > 0) ||
-    (col.typeLen === undefined &&
-      FIXED_INDEX_COLUMN_BYTES[normalizePgTypeForDefaultCheck(col.pgType)] !== undefined);
+  const bpcharPadBytes = extractFixedCharPaddingBytes(col);
+  const fixedWidth = resolveFixedColumnByteWidth(col);
+  const effectiveLitBytes =
+    litBytes !== undefined ? Math.max(litBytes, bpcharPadBytes ?? 0) : bpcharPadBytes;
   if (col.storage === "p") {
-    if (!isFixedWidth) {
-      return false;
+    if (fixedWidth !== undefined) {
+      return litBytes === undefined || litBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES;
     }
-    if (litBytes !== undefined && litBytes > MAX_INLINE_PLAIN_DEFAULT_BYTES) {
-      return false;
-    }
-    return true;
+    // Variable-length `STORAGE PLAIN` disables both compression and TOAST: accept only
+    // provably tiny literal defaults (e.g. `''` or short constants <= 64 bytes).
+    return effectiveLitBytes !== undefined && effectiveLitBytes <= MAX_INLINE_PLAIN_DEFAULT_BYTES;
   }
   if (col.storage === undefined) {
-    if (litBytes !== undefined && litBytes > MAX_UNKNOWN_STORAGE_DEFAULT_BYTES) {
+    if (effectiveLitBytes !== undefined && effectiveLitBytes > MAX_UNKNOWN_STORAGE_DEFAULT_BYTES) {
       return false;
     }
     return true;
   }
   // EXTENDED ('x'), MAIN ('m'), and EXTERNAL ('e') all permit out-of-line TOAST storage.
   return true;
+}
+
+function alignUpBytes(offset: number, align: number): number {
+  if (align <= 1) return offset;
+  const rem = offset % align;
+  return rem === 0 ? offset : offset + (align - rem);
+}
+
+/**
+ * Computes a conservative lower bound on the unavoidable inline heap tuple size
+ * (header + null bitmap + alignment + non-TOASTable fixed-width / inline default
+ * payloads) produced by an existing named-column INSERT that supplies values for
+ * matched `NOT NULL` columns and omits extra columns. Rejects provably impossible
+ * heap rows (e.g. 1,100 additive `bigint DEFAULT 1` columns > 8,160 bytes) that
+ * would make every existing INSERT fail with PostgreSQL `54000`.
+ */
+function estimateMinInlineHeapTupleBytes(
+  liveCols: readonly CatalogColumnInfo[],
+  refColNames: ReadonlySet<string>,
+): number {
+  const physicalCols = liveCols.filter((c) => c.generatedKind !== "v");
+  const hasNullable = physicalCols.some((c) => !c.notNull);
+  let offset = alignUpBytes(23 + (hasNullable ? Math.ceil(physicalCols.length / 8) : 0), 8);
+  if (offset < 24) offset = 24;
+
+  for (const col of physicalCols) {
+    const isMatched = refColNames.has(col.name);
+    const isIdentity = col.identity === "a" || col.identity === "d";
+    const hasNonNullExtraDefault =
+      !isMatched && (isIdentity || (col.hasDefault && !isProvablyNullDefaultExpr(col.defaultExpr)));
+    const alwaysPopulated = isMatched ? col.notNull : hasNonNullExtraDefault;
+    if (!alwaysPopulated) continue;
+
+    const fixedWidth = resolveFixedColumnByteWidth(col);
+    if (fixedWidth !== undefined) {
+      const align = fixedWidth >= 8 ? 8 : fixedWidth >= 4 ? 4 : fixedWidth >= 2 ? 2 : 1;
+      offset = alignUpBytes(offset, align) + fixedWidth;
+      continue;
+    }
+
+    // Variable-length column:
+    if (isMatched) {
+      // Existing INSERT supplies some value; minimum possible varlena is 1-byte short header.
+      offset += 1;
+      continue;
+    }
+    const litBytes = measureQuotedDefaultBytes(col.defaultExpr);
+    const bpcharPad = extractFixedCharPaddingBytes(col);
+    const effectiveBytes = litBytes !== undefined ? Math.max(litBytes, bpcharPad ?? 0) : bpcharPad;
+    if (col.storage === "p" && effectiveBytes !== undefined) {
+      if (effectiveBytes <= 126) {
+        offset += effectiveBytes + 1;
+      } else {
+        offset = alignUpBytes(offset, 4) + effectiveBytes + 4;
+      }
+    } else if (effectiveBytes !== undefined) {
+      // Short varlena (< 18 bytes) stays inline without TOAST/compression; larger
+      // defaults still occupy at least 8 bytes even under compression/TOAST pointers.
+      offset += effectiveBytes < 18 ? effectiveBytes + 1 : 8;
+    } else {
+      offset += 1;
+    }
+  }
+  return alignUpBytes(offset, 8);
 }
 
 const MIN_SAFE_IDENTITY_REMAINING = 1_000_000n;
@@ -1742,13 +1912,58 @@ function compareColumns(
                     : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or high-capacity IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
-          ? isGenerated ||
-            hasUnsafeDomain ||
-            hasUnsafeNullableDefault ||
-            (isIdentity && !hasSafeIdentity)
-            ? `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)}; -- or deploy in exact mode after updating reference migrations`
-            : `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a constant DEFAULT / drop column`
+          ? hasUnsafeExtraStorage
+            ? col.storage === "p"
+              ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} SET STORAGE EXTENDED; -- or drop/reduce DEFAULT`
+              : `-- Reduce DEFAULT size or drop column ${colDisplay} to stay within PostgreSQL heap page limits`
+            : isGenerated ||
+                hasUnsafeDomain ||
+                hasUnsafeNullableDefault ||
+                (isIdentity && !hasSafeIdentity)
+              ? `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)}; -- or deploy in exact mode after updating reference migrations`
+              : `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a constant DEFAULT / drop column`
           : `ALTER TABLE ${qTable(col.schema, col.table)} DROP COLUMN ${quoteIdent(col.name)};`,
+      });
+    }
+  }
+
+  // Table-level aggregate inline heap tuple width check for matched tables carrying
+  // additive extra columns: even when each individual extra column looks safe on its
+  // own (e.g. 1,100 nullable `bigint DEFAULT 1` columns), their combined unavoidable
+  // inline bytes exceed PostgreSQL's 8 KiB heap page limit (`MaxHeapTupleSize = 8160`)
+  // and make every existing INSERT fail with SQLSTATE `54000`.
+  const liveColsByTable = new Map<string, CatalogColumnInfo[]>();
+  for (const c of liveMap.values()) {
+    const tk = tupleKey(c.schema, c.table);
+    const list = liveColsByTable.get(tk) ?? [];
+    list.push(c);
+    liveColsByTable.set(tk, list);
+  }
+  for (const tk of [...matchedTables].sort()) {
+    const tCols = liveColsByTable.get(tk);
+    if (tCols === undefined || tCols.length === 0) continue;
+    const refEntry = refOrderByTable.get(tk);
+    const refColSet = new Set(refEntry?.cols ?? []);
+    const hasExtraCols = tCols.some((c) => !refColSet.has(c.name));
+    if (!hasExtraCols) continue;
+    const firstCol = tCols[0];
+    if (firstCol === undefined) continue;
+    const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
+    const qt = qTable(firstCol.schema, firstCol.table);
+    const minInlineBytes = estimateMinInlineHeapTupleBytes(tCols, refColSet);
+    if (tCols.length > MAX_PG_TUPLE_COLUMNS || minInlineBytes > MAX_PG_HEAP_TUPLE_BYTES) {
+      for (const c of tCols) {
+        if (!refColSet.has(c.name)) {
+          safeExtraColumns.delete(tupleKey(c.schema, c.table, c.name));
+        }
+      }
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "INCOMPATIBLE_TABLE_TUPLE_WIDTH",
+        object: `table:${tkDisplay}`,
+        message: `Table ${tkDisplay} additive columns produce at least ${minInlineBytes} unavoidable inline heap bytes across ${tCols.length} columns (exceeding PostgreSQL's ${MAX_PG_HEAP_TUPLE_BYTES}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and will break existing INSERTs`,
+        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so minimum inline tuple width stays within PostgreSQL's 8 KiB heap page limit`,
       });
     }
   }

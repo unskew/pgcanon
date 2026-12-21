@@ -153,7 +153,12 @@ export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   readonly onReleaseError?: ((error: unknown) => void) | undefined;
 }
 
-export interface ScopedTxContext<TGuard extends string = string> {
+/**
+ * Query-and-lock subset of `ScopedTxContext` without guard-rejection variance,
+ * safe for helpers (`acquireLocks`, hooks, shared query utilities) that operate
+ * inside any narrowly typed `withScope<TValue, TGuard>` transaction.
+ */
+export interface ScopedTxQueryContext {
   /** Guarded `PgConnection` bound to the active scoped transaction (raw PostgreSQL text decoding). */
   readonly conn: PgConnection;
   /**
@@ -182,8 +187,11 @@ export interface ScopedTxContext<TGuard extends string = string> {
   readonly auditId?: string | undefined;
   /** True when running in rollback-only preview mode. */
   readonly preview: boolean;
+}
+
+export interface ScopedTxContext<TGuard extends string = string> extends ScopedTxQueryContext {
   /** Signal a clean domain guard rejection (triggers immediate `ROLLBACK`, never inserts receipt). */
-  reject(guard: TGuard, detail?: string): never;
+  readonly reject: (guard: TGuard, detail?: string) => never;
 }
 
 export type WithScopeResult<

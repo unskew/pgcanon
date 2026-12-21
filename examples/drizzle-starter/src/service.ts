@@ -13,7 +13,7 @@ import {
   outputShape,
   type PgDriver,
   type PgInstant,
-  type ScopedTxContext,
+  type ScopedTxQueryContext,
   type SystemTenantScope,
   type TenantScope,
   type WithScopeResult,
@@ -48,7 +48,7 @@ export interface TransferOptions {
   readonly maxRetries?: number;
   readonly preview?: boolean;
   /** Optional synchronization hook invoked after canonical row locks are held. */
-  readonly afterLocks?: (tx: ScopedTxContext) => Promise<void>;
+  readonly afterLocks?: (tx: ScopedTxQueryContext) => Promise<void>;
 }
 
 export type TransferGuard = "InvalidAmount" | "SameWallet" | "WalletNotFound";

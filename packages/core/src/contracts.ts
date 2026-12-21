@@ -771,3 +771,47 @@ export function validateQueueLifecycleFieldCompatibility(
   }
   return normalizedMode;
 }
+
+const PG_LEASE_TIMESTAMPTZ_PREC_RE = /^(?:timestamp\((\d+)\) with time zone|timestamptz\((\d+)\))$/;
+
+/**
+ * Returns `true` when `pgType` is a timezone-aware PostgreSQL timestamp type with
+ * millisecond-or-finer precision (`timestamptz`, `timestamp with time zone`, or
+ * `timestamp(3..6) with time zone`) capable of preserving queue lease durations
+ * computed from `clock_timestamp() + make_interval(secs => ...)`.
+ * Rejects `date` (truncates to midnight), `timestamp without time zone` (session
+ * `TimeZone`-dependent), and coarse `timestamptz(0..2)` precisions.
+ */
+export function isValidQueueLeaseTimestampPgType(pgType: string): boolean {
+  const norm = pgType
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^pg_catalog\./, "")
+    .replace(/\s*\(\s*/g, "(")
+    .replace(/\s*\)/g, ")");
+  if (norm === "timestamptz" || norm === "timestamp with time zone") {
+    return true;
+  }
+  const m = PG_LEASE_TIMESTAMPTZ_PREC_RE.exec(norm);
+  if (m === null) return false;
+  const prec = Number.parseInt(m[1] ?? m[2] ?? "-1", 10);
+  return Number.isInteger(prec) && prec >= 3 && prec <= 6;
+}
+
+/**
+ * Validates that a queue's lease-deadline column (`available_at` / `availableAtColumn`)
+ * uses a timezone-aware timestamp type that preserves sub-second lease durations.
+ */
+export function validateQueueLeaseTimestampColumn(
+  tableLabel: string,
+  columnName: string,
+  pgType: string | null | undefined,
+): void {
+  if (typeof pgType !== "string" || !isValidQueueLeaseTimestampPgType(pgType)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_COLUMN_TYPE",
+      `Queue "${tableLabel}" lease column "${columnName}" has incompatible PostgreSQL type ${JSON.stringify(pgType ?? null)} (expected timestamptz / timestamp with time zone with >= 3 fractional digits so leases are never truncated)`,
+    );
+  }
+}

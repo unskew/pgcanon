@@ -162,6 +162,7 @@ export {
 } from "./exec-scope.js";
 export type {
   ScopedTxContext,
+  ScopedTxQueryContext,
   ScopeOutputCodec,
   WithScopeFailure,
   WithScopeOptions,

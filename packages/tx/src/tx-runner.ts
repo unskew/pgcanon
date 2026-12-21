@@ -30,6 +30,7 @@ import {
 import type { ReadTraceEvent } from "./exec-scope.js";
 import {
   type ScopedTxContext,
+  type ScopedTxQueryContext,
   type WithScopeOptions,
   type WithScopeResult,
   withScope,
@@ -68,7 +69,7 @@ export interface TxRunner {
     body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
   acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-    tx: ScopedTxContext,
+    tx: ScopedTxQueryContext,
     locks: TLocks,
     overlay?: SemanticOverlay,
   ): Promise<AcquiredLockResults<TLocks>>;
@@ -112,6 +113,12 @@ function omitUndefinedProps<T extends object>(source: T): Partial<T> {
 export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
   const defaultOverlay = defaults?.overlay;
   const defaultReceipts = defaults?.receipts ?? defaultOverlay?.spec.receipts;
+  const defaultIsolation = defaults?.isolation;
+  const defaultMaxRetries = defaults?.maxRetries;
+  const defaultLockTimeoutMs = defaults?.lockTimeoutMs;
+  const defaultApplicationName = defaults?.applicationName;
+  const defaultOnTrace = defaults?.onTrace;
+  const defaultOnReleaseError = defaults?.onReleaseError;
 
   return Object.freeze({
     driver,
@@ -124,24 +131,22 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
     ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
       const definedOptions = omitUndefinedProps(options);
       const merged = {
-        ...(defaults?.isolation !== undefined ? { isolation: defaults.isolation } : {}),
-        ...(defaults?.maxRetries !== undefined ? { maxRetries: defaults.maxRetries } : {}),
-        ...(defaults?.lockTimeoutMs !== undefined ? { lockTimeoutMs: defaults.lockTimeoutMs } : {}),
-        ...(defaults?.applicationName !== undefined
-          ? { applicationName: defaults.applicationName }
+        ...(defaultIsolation !== undefined ? { isolation: defaultIsolation } : {}),
+        ...(defaultMaxRetries !== undefined ? { maxRetries: defaultMaxRetries } : {}),
+        ...(defaultLockTimeoutMs !== undefined ? { lockTimeoutMs: defaultLockTimeoutMs } : {}),
+        ...(defaultApplicationName !== undefined
+          ? { applicationName: defaultApplicationName }
           : {}),
         ...(defaultReceipts !== undefined ? { receipts: defaultReceipts } : {}),
-        ...(defaults?.onTrace !== undefined ? { onTrace: defaults.onTrace } : {}),
-        ...(defaults?.onReleaseError !== undefined
-          ? { onReleaseError: defaults.onReleaseError }
-          : {}),
+        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
+        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...definedOptions,
       } as WithScopeOptions<TValue, TConstraint>;
       return withScope<TValue, TGuard, TConstraint>(driver, scope, merged, body);
     },
 
     acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-      tx: ScopedTxContext,
+      tx: ScopedTxQueryContext,
       locks: TLocks,
       overlay?: SemanticOverlay,
     ): Promise<AcquiredLockResults<TLocks>> {

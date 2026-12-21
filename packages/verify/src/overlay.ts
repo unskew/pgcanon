@@ -7,6 +7,7 @@
 
 import {
   BOOTSTRAP_SECRET_TABLES,
+  isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   type OverlayTableLifecycle,
   type OverlayTableSpec,
@@ -71,7 +72,11 @@ function isNeuteredTrigger(trig: CatalogTriggerInfo): boolean {
       if (!balanced || depth !== 0) break;
       expr = inner;
     }
-    return expr.toLowerCase() === "false";
+    const lowered = expr
+      .toLowerCase()
+      .replace(/::(?:pg_catalog\.)?(?:boolean|bool)$/, "")
+      .trim();
+    return lowered === "false" || lowered === "null";
   }
   return trig.definition !== undefined && WHEN_FALSE_RE.test(trig.definition);
 }
@@ -1566,6 +1571,7 @@ export function verifyOverlay(
       opts?: {
         readonly requireNotNull?: boolean;
         readonly requireInteger?: boolean;
+        readonly requireLeaseTimestamp?: boolean;
         readonly requireWritable?: boolean;
       },
     ): void => {
@@ -1602,6 +1608,19 @@ export function verifyOverlay(
           object: `column:${key}.${colName}`,
           message: `Queue ${roleLabel} column ${key}.${colName} must have an integer/bigint type (found "${colInfo.pgType}")`,
           remediationSql: `-- Change ${qt}.${quoteIdent(colName)} to bigint (or integer) matching queue lease/CAS semantics`,
+        });
+      }
+      if (
+        opts?.requireLeaseTimestamp === true &&
+        !isValidQueueLeaseTimestampPgType(colInfo.pgType)
+      ) {
+        diagnostics.push({
+          severity: "error",
+          category: "integrity",
+          code: "INVALID_QUEUE_COLUMN",
+          object: `column:${key}.${colName}`,
+          message: `Queue ${roleLabel} column ${key}.${colName} has incompatible lease-deadline type "${colInfo.pgType}" (expected timestamptz / timestamp with time zone with >= 3 fractional digits so lease durations are never truncated)`,
+          remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${quoteIdent(colName)} TYPE timestamptz;`,
         });
       }
       if (opts?.requireWritable === true) {
@@ -1730,6 +1749,7 @@ export function verifyOverlay(
       }
       if (resolvedQueueRoles.availableAtColumn !== undefined) {
         checkOverlayColumnExists(resolvedQueueRoles.availableAtColumn, "queue.availableAtColumn", {
+          requireLeaseTimestamp: true,
           requireWritable: true,
         });
       }

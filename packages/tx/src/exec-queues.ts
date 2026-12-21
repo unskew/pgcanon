@@ -40,6 +40,7 @@ import {
   type TableLifecycle,
   validateCoalescingAttemptedRevCompatibility,
   validateQueueColumnRoleDisjointness,
+  validateQueueLeaseTimestampColumn,
   validateQueueLifecycleFieldCompatibility,
 } from "@pgcanon/core";
 import {
@@ -243,6 +244,12 @@ function validateResolvedQueueRoles(
   const dot = tableLabel.indexOf(".");
   const schema = dot === -1 ? "public" : tableLabel.slice(0, dot);
   const name = dot === -1 ? tableLabel : tableLabel.slice(dot + 1);
+  if (roles.availableAtColumn !== undefined && Object.hasOwn(columns, roles.availableAtColumn)) {
+    const availDef = columns[roles.availableAtColumn];
+    if (availDef !== undefined) {
+      validateQueueLeaseTimestampColumn(tableLabel, roles.availableAtColumn, availDef.codec.pgType);
+    }
+  }
   if (roles.attemptsColumn !== undefined) {
     assertNonNullIntegerQueueColumn(
       columns,
@@ -1068,12 +1075,23 @@ export async function claimQueueBatch(
   const qPkCols = pkCols.map((c) => quoteDoubleIdent(c));
   const qOrderCols = orderCols.map((c) => quoteDoubleIdent(c));
 
-  const returningParts = resolvedSelectCols.map(
-    (col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`,
-  );
+  const selectedNameSet = new Set(resolvedSelectCols.map((c) => c.name));
+  let availTypeAlias = "__pgcanon_avail_pg_type";
+  while (selectedNameSet.has(availTypeAlias)) {
+    availTypeAlias += "_";
+  }
+  const qAvailTypeAlias = quoteDoubleIdent(availTypeAlias);
+
+  const returningParts = [
+    `(SELECT pg_type FROM _pgcanon_avail_col) AS ${qAvailTypeAlias}`,
+    ...resolvedSelectCols.map((col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`),
+  ];
 
   const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
+  const pSchemaName = params.add(tbl.schema, "text", false);
+  const pTableName = params.add(tbl.name, "text", false);
+  const pAvailColName = params.add(availCol, "text", false);
   const pPending = params.add(statusBinding.encode(pendingStatus), statusBinding.pgType, false);
   const pProcessing = params.add(
     statusBinding.encode(processingStatus),
@@ -1117,7 +1135,18 @@ export async function claimQueueBatch(
   const op = `queue.claim.${tbl.name}`;
   const sql = [
     opComment(op),
-    `WITH claimed AS (`,
+    `WITH _pgcanon_avail_col AS (`,
+    `  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type`,
+    `    FROM pg_catalog.pg_namespace n`,
+    `    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid`,
+    `    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid`,
+    `   WHERE n.nspname = ${pSchemaName}`,
+    `     AND c.relname = ${pTableName}`,
+    `     AND a.attname = ${pAvailColName}`,
+    `     AND a.attnum > 0`,
+    `     AND NOT a.attisdropped`,
+    `),`,
+    `claimed AS (`,
     `  SELECT ${qPkCols.join(", ")}`,
     `    FROM ${qSchema}.${qTable}`,
     `   WHERE ${qStatusCol} IN (${pPending}, ${pProcessing})`,
@@ -1155,6 +1184,13 @@ export async function claimQueueBatch(
     onTrace,
     (res) =>
       res.rows.map((raw) => {
+        if (Object.hasOwn(raw, availTypeAlias)) {
+          validateQueueLeaseTimestampColumn(
+            `${tbl.schema}.${tbl.name}`,
+            availCol,
+            raw[availTypeAlias],
+          );
+        }
         const decoded: Record<string, unknown> = {};
         for (const col of resolvedSelectCols) {
           const v = raw[col.name];
@@ -1868,6 +1904,11 @@ export async function completeQueueItem(
     );
   }
 
+  const checkAvailTypeOnRetry =
+    options.retryDelaySeconds !== undefined && availCol !== undefined && qAvailCol !== undefined;
+  const pRetrySchema = checkAvailTypeOnRetry ? params.add(tbl.schema, "text", false) : undefined;
+  const pRetryTable = checkAvailTypeOnRetry ? params.add(tbl.name, "text", false) : undefined;
+  const pRetryAvailCol = checkAvailTypeOnRetry ? params.add(availCol, "text", false) : undefined;
   const returningParts = [
     `${statusBinding.sqlExpr(qStatusCol)} AS status_after`,
     ...(qDeliveredAtCol !== undefined
@@ -1875,6 +1916,14 @@ export async function completeQueueItem(
       : []),
     ...(qUpdatedAtCol !== undefined
       ? [`app.canonical_instant(${qUpdatedAtCol}) AS updated_at`]
+      : []),
+    ...(checkAvailTypeOnRetry &&
+    pRetrySchema !== undefined &&
+    pRetryTable !== undefined &&
+    pRetryAvailCol !== undefined
+      ? [
+          `(SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE n.nspname = ${pRetrySchema} AND c.relname = ${pRetryTable} AND a.attname = ${pRetryAvailCol} AND a.attnum > 0 AND NOT a.attisdropped) AS "__pgcanon_avail_pg_type"`,
+        ]
       : []),
   ];
 
@@ -1900,6 +1949,7 @@ export async function completeQueueItem(
       readonly status_after: string | null;
       readonly delivered_at?: string | null;
       readonly updated_at?: string | null;
+      readonly __pgcanon_avail_pg_type?: string | null;
     },
     DecodedComplete
   >(
@@ -1914,6 +1964,17 @@ export async function completeQueueItem(
       const row = raw.rows[0];
       if (row === undefined) {
         return { updated: false };
+      }
+      if (
+        checkAvailTypeOnRetry &&
+        availCol !== undefined &&
+        Object.hasOwn(row, "__pgcanon_avail_pg_type")
+      ) {
+        validateQueueLeaseTimestampColumn(
+          `${tbl.schema}.${tbl.name}`,
+          availCol,
+          row.__pgcanon_avail_pg_type,
+        );
       }
       if (typeof row.status_after !== "string") {
         throw new PgCanonInvariantError(

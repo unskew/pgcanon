@@ -6,7 +6,7 @@
  * excluding extension-owned objects and temp relations.
  */
 
-import { type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
+import { lexSqlSegments, type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -28,6 +28,78 @@ import {
   parsePgBool,
   parsePgTextArray,
 } from "./catalog-types.js";
+
+/**
+ * Extracts the balanced `WHEN (<expr>)` predicate from PostgreSQL's own deparsed
+ * `pg_get_triggerdef(t.oid)` output when `pg_trigger.tgqual IS NOT NULL`, avoiding
+ * `pg_get_expr(t.tgqual, t.tgrelid)` (which fails with `bogus varno: 2` whenever a
+ * trigger predicate references `NEW`). Ignores string literals, comments, and quoted
+ * identifiers via `lexSqlSegments` and stops at top-level `EXECUTE` so trigger
+ * arguments such as `'WHEN (false)'` are structurally excluded.
+ */
+function extractTriggerWhenClause(tgdef: string, hasWhenClause: boolean): string | null {
+  if (!hasWhenClause) return null;
+  let depth = 0;
+  let offset = 0;
+  let whenOpenIdx = -1;
+  let whenCloseIdx = -1;
+  let pendingWhen = false;
+  let inWhen = false;
+
+  for (const seg of lexSqlSegments(tgdef)) {
+    if (seg.kind !== "code") {
+      offset += seg.text.length;
+      continue;
+    }
+    const text = seg.text;
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "(") {
+        if (depth === 0 && pendingWhen) {
+          whenOpenIdx = offset + i;
+          whenCloseIdx = -1;
+          pendingWhen = false;
+          inWhen = true;
+        }
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && inWhen) {
+          whenCloseIdx = offset + i;
+          inWhen = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (depth === 0 && /[A-Za-z_]/.test(ch ?? "")) {
+        const start = i;
+        while (i < text.length && /[A-Za-z0-9_$]/.test(text[i] ?? "")) {
+          i += 1;
+        }
+        const word = text.slice(start, i).toUpperCase();
+        if (word === "EXECUTE" && whenCloseIdx !== -1) {
+          return tgdef.slice(whenOpenIdx + 1, whenCloseIdx).trim();
+        }
+        pendingWhen = word === "WHEN";
+        continue;
+      }
+      if (depth === 0 && !/\s/.test(ch ?? "")) {
+        pendingWhen = false;
+      }
+      i += 1;
+    }
+    offset += text.length;
+  }
+
+  if (whenOpenIdx !== -1 && whenCloseIdx > whenOpenIdx) {
+    return tgdef.slice(whenOpenIdx + 1, whenCloseIdx).trim();
+  }
+  return null;
+}
 
 export interface CatalogObjectsPart {
   readonly schemas: readonly string[];
@@ -216,6 +288,7 @@ export async function introspectSchemaObjects(
     readonly replica_identity: string;
     readonly inherits: string | null;
     readonly non_owner_grantees: string | null;
+    readonly reloptions: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -239,7 +312,8 @@ export async function introspectSchemaObjects(
                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
                WHERE i.inhrelid = c.oid
             ) AS inherits,
-            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees
+            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees,
+            c.reloptions::text AS reloptions
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -275,6 +349,7 @@ export async function introspectSchemaObjects(
     readonly detach_pending: string;
     readonly persistence: string;
     readonly replica_identity: string;
+    readonly reloptions: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -302,7 +377,8 @@ export async function introspectSchemaObjects(
             (pt.partexprs IS NOT NULL)::text AS has_partition_expressions,
             i.inhdetachpending::text AS detach_pending,
             c.relpersistence::text AS persistence,
-            c.relreplident::text AS replica_identity
+            c.relreplident::text AS replica_identity,
+            c.reloptions::text AS reloptions
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -840,7 +916,7 @@ export async function introspectSchemaObjects(
     readonly tgoldtable: string | null;
     readonly func_name: string;
     readonly tgdef: string;
-    readonly when_clause: string | null;
+    readonly has_when_clause: string;
     readonly is_partition_inherited: string;
     readonly parent_trigger_name: string | null;
   }>(
@@ -856,7 +932,7 @@ export async function introspectSchemaObjects(
             t.tgoldtable::text AS tgoldtable,
             fn.nspname || '.' || p.proname AS func_name,
             pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
-            pg_catalog.pg_get_expr(t.tgqual, t.tgrelid) AS when_clause,
+            (t.tgqual IS NOT NULL)::text AS has_when_clause,
             (t.tgparentid <> 0)::text AS is_partition_inherited,
             pt.tgname AS parent_trigger_name
        FROM pg_catalog.pg_trigger t
@@ -1085,6 +1161,8 @@ export async function introspectSchemaObjects(
         c.seq_cache !== null &&
         c.seq_cycle !== null
           ? {
+              ...(c.seq_schema !== null ? { schema: c.seq_schema } : {}),
+              ...(c.seq_name !== null ? { name: c.seq_name } : {}),
               dataType: c.seq_type,
               start: c.seq_start,
               increment: c.seq_increment,
@@ -1135,6 +1213,7 @@ export async function introspectSchemaObjects(
       replicaIdentity: mapReplicaIdentity(t.replica_identity),
       inherits: parsePgTextArray(t.inherits),
       nonOwnerGrantees: parsePgTextArray(t.non_owner_grantees),
+      reloptions: parsePgTextArray(t.reloptions),
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,
@@ -1156,6 +1235,7 @@ export async function introspectSchemaObjects(
       detachPending: parsePgBool(p.detach_pending),
       persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
       replicaIdentity: mapReplicaIdentity(p.replica_identity),
+      reloptions: parsePgTextArray(p.reloptions),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1251,7 +1331,7 @@ export async function introspectSchemaObjects(
         oldTable: t.tgoldtable,
         functionName: t.func_name,
         definition: t.tgdef,
-        whenClause: t.when_clause,
+        whenClause: extractTriggerWhenClause(t.tgdef, parsePgBool(t.has_when_clause)),
         isPartitionInherited: parsePgBool(t.is_partition_inherited),
         parentTriggerName: t.parent_trigger_name,
       };

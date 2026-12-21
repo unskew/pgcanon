@@ -12,7 +12,7 @@ import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
 import {
-  extractPlainReindexTargets,
+  hasExplicitTransactionControl,
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";
@@ -871,50 +871,59 @@ export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
-  let splitStatements =
+  const splitStatements =
     step.executionMode === "statement-by-statement" ||
     (step.executionMode !== "transactional" && requiresNonTransactionalExecution(step.sql));
   const conn = await driver.connect();
   let destroy = false;
   try {
-    // PostgreSQL prohibits `REINDEX TABLE|INDEX` on partitioned tables/indexes
-    // (`relkind IN ('p', 'I')`) inside an implicit multi-statement transaction block.
-    // In `"auto"` mode, inspect PostgreSQL's own catalog (`pg_class`) for any plain
-    // `REINDEX TABLE|INDEX` targets in a multi-statement batch and split automatically
-    // when any target is partitioned (or created with `PARTITION BY` in the same file),
-    // preserving ordinary transactional atomicity for non-partitioned relations.
-    if (!splitStatements && step.executionMode !== "transactional") {
-      const reindexInfo = extractPlainReindexTargets(step.sql);
-      if (reindexInfo.targets.length > 0 && splitTopLevelSqlStatements(step.sql).length > 1) {
-        if (reindexInfo.hasPartitionByInScript) {
-          splitStatements = true;
-        } else {
-          const checkRes = await conn.query<{ readonly is_part: string }>(
-            `SELECT (
-               EXISTS (
-                 SELECT 1
-                   FROM unnest($1::text[]) AS t(name)
-                   LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.name)
-                  WHERE c.relkind IN ('p', 'I')
-                     OR (c.oid IS NULL AND EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relkind = 'p'))
-               )
-               OR ($2::boolean AND EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relkind IN ('p', 'I')))
-             )::text AS is_part`,
-            [reindexInfo.targets, reindexInfo.hasSearchPathChangeInScript],
-          );
-          const flag = checkRes.rows[0]?.is_part;
-          if (flag === "t" || flag === "true") {
-            splitStatements = true;
-          }
-        }
-      }
-    }
     if (splitStatements) {
       for (const stmt of splitTopLevelSqlStatements(step.sql)) {
         await conn.query(stmt);
       }
     } else {
-      await conn.query(step.sql);
+      try {
+        await conn.query(step.sql);
+      } catch (err) {
+        // PostgreSQL-authoritative fallback for catalog-dependent non-transactional
+        // commands (e.g. `REINDEX TABLE|INDEX` or `CLUSTER` on a partitioned relation):
+        // in `"auto"` mode, execute as one implicit transaction first so ordinary
+        // migrations ALWAYS retain full transactional atomicity. Only if PostgreSQL
+        // itself rejects the batch with `25001` (`active_sql_transaction`), there is
+        // no explicit transaction control in the script, and `SAVEPOINT` -> `25P01`
+        // confirms PostgreSQL completely rolled back the implicit transaction back to
+        // idle ('I'), retry statement-by-statement.
+        const stmts =
+          step.executionMode !== "transactional" &&
+          isPgDatabaseError(err) &&
+          err.code === "25001" &&
+          !hasExplicitTransactionControl(step.sql)
+            ? splitTopLevelSqlStatements(step.sql)
+            : [];
+        if (stmts.length > 1) {
+          let isIdle = false;
+          try {
+            await conn.query("SAVEPOINT _pgcanon_migration_retry_idle_check");
+            isIdle = false;
+          } catch (probeErr) {
+            if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
+              isIdle = true;
+            } else {
+              destroy = true;
+              throw err;
+            }
+          }
+          if (!isIdle) {
+            destroy = true;
+            throw err;
+          }
+          for (const stmt of stmts) {
+            await conn.query(stmt);
+          }
+        } else {
+          throw err;
+        }
+      }
     }
 
     // Verify PostgreSQL is NOT inside an open or aborted explicit transaction block:
