@@ -370,8 +370,8 @@ export async function withTwoConnections<T>(
   const teardownTimeoutMs = options?.teardownTimeoutMs ?? 3_000;
   const c1 = await connectBounded(driver, acquireTimeoutMs);
   let c2: PgLeasedConnection | undefined;
-  let c1Destroy = false;
-  let c2Destroy = false;
+  let c1Destroy = true;
+  let c2Destroy = true;
   const trackedPending = new Set<Promise<unknown>>();
   let hadError = false;
   let teardownTimedOut = false;
@@ -385,6 +385,14 @@ export async function withTwoConnections<T>(
     };
     promise.then(cleanup, cleanup);
     return promise;
+  };
+
+  const safeTxStatus = (conn: PgLeasedConnection): string | undefined => {
+    try {
+      return conn.txStatus?.();
+    } catch {
+      return undefined;
+    }
   };
 
   try {
@@ -409,11 +417,11 @@ export async function withTwoConnections<T>(
         c1Destroy = true;
         c2Destroy = true;
         const rollbacks: Promise<unknown>[] = [];
-        const s1 = c1.txStatus?.();
+        const s1 = safeTxStatus(c1);
         if (!ownershipEnded && (s1 === "T" || s1 === "E")) {
           rollbacks.push(c1.query("ROLLBACK").catch(() => {}));
         }
-        const s2 = c2?.txStatus?.();
+        const s2 = c2 !== undefined ? safeTxStatus(c2) : undefined;
         if (!ownershipEnded && c2 !== undefined && (s2 === "T" || s2 === "E")) {
           rollbacks.push(c2.query("ROLLBACK").catch(() => {}));
         }
@@ -425,49 +433,46 @@ export async function withTwoConnections<T>(
       }
 
       const cleanupConn = async (conn: PgLeasedConnection): Promise<boolean> => {
-        if (ownershipEnded) return true;
-        const status = conn.txStatus?.();
-        if (status === "I" && !hadError) {
-          return false;
-        }
-        if (status === "T" || status === "E") {
-          try {
+        try {
+          if (ownershipEnded) return true;
+          const status = safeTxStatus(conn);
+          if (status === "I" && !hadError) {
+            return false;
+          }
+          if (status === "T" || status === "E") {
             if (ownershipEnded) return true;
             await conn.query("ROLLBACK");
-            return conn.txStatus?.() !== "I";
-          } catch {
-            return true;
+            return safeTxStatus(conn) !== "I";
           }
-        }
-        if (hadError && status === undefined) {
-          try {
+          if (hadError && status === undefined) {
             if (ownershipEnded) return true;
             await conn.query("ROLLBACK");
             return true;
-          } catch {
-            return true;
           }
+          return status !== "I";
+        } catch {
+          return true;
         }
-        return status !== "I";
       };
 
-      // Clean up both connections concurrently so a hung connection never starves the other.
-      const cleanups = [
+      // Clean up both connections concurrently so a hung or throwing adapter never starves the other.
+      const [r1, r2] = await Promise.allSettled([
         cleanupConn(c1),
         c2 !== undefined ? cleanupConn(c2) : Promise.resolve(false),
-      ] as const;
-      const [d1, d2] = await Promise.all(cleanups);
+      ]);
       if (!ownershipEnded) {
-        c1Destroy = d1;
-        c2Destroy = d2;
+        c1Destroy = r1.status === "fulfilled" ? r1.value : true;
+        c2Destroy = r2.status === "fulfilled" ? r2.value : true;
       }
     };
 
     const CLEANUP_TIMEOUT = Symbol("pgcanon.cleanupTimeout");
     let teardownTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const cleanupWork = runBoundedCleanup();
-      cleanupWork.catch(() => {});
+      const cleanupWork = runBoundedCleanup().catch(() => {
+        c1Destroy = true;
+        c2Destroy = true;
+      });
       const outcome = await Promise.race([
         cleanupWork,
         new Promise<typeof CLEANUP_TIMEOUT>((resolve) => {
@@ -487,12 +492,11 @@ export async function withTwoConnections<T>(
         clearTimeout(teardownTimer);
       }
       ownershipEnded = true;
+      if (c2 !== undefined) {
+        safeReleaseConnection(c2, c2Destroy);
+      }
+      safeReleaseConnection(c1, c1Destroy);
     }
-
-    if (c2 !== undefined) {
-      safeReleaseConnection(c2, c2Destroy);
-    }
-    safeReleaseConnection(c1, c1Destroy);
   }
   if (teardownTimedOut && !hadError) {
     throw new PgCanonInvariantError(

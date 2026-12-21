@@ -76,7 +76,7 @@ export async function lockAndLookupReceipt<TValue>(
      WHERE tenant_id = $1::uuid
        AND scope_kind = $2::text
        AND principal_key IS NOT DISTINCT FROM $3::text
-       AND transition_name = $4::text
+       AND operation = $4::text
        AND idempotency_key = $5::text
      LIMIT 1`,
     [desc.tenantId, desc.scopeKind, desc.principalKey, desc.transitionName, desc.idempotencyKey],
@@ -114,7 +114,7 @@ export async function insertCommandReceipt(
        tenant_id,
        scope_kind,
        principal_key,
-       transition_name,
+       operation,
        idempotency_key,
        command_fingerprint,
        fingerprint_version,

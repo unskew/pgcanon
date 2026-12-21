@@ -99,8 +99,8 @@ CREATE TABLE public.command_receipts (
     CONSTRAINT command_receipts_scope_kind_check CHECK (scope_kind IN ('tenant', 'system')),
   principal_key text
     CONSTRAINT command_receipts_principal_nonempty CHECK (principal_key IS NULL OR pg_catalog.btrim(principal_key) <> ''),
-  transition_name text NOT NULL
-    CONSTRAINT command_receipts_transition_nonempty CHECK (pg_catalog.btrim(transition_name) <> ''),
+  operation text NOT NULL
+    CONSTRAINT command_receipts_operation_nonempty CHECK (pg_catalog.btrim(operation) <> ''),
   idempotency_key text NOT NULL
     CONSTRAINT command_receipts_key_nonempty CHECK (pg_catalog.btrim(idempotency_key) <> ''),
   command_fingerprint text NOT NULL
@@ -116,7 +116,7 @@ CREATE TABLE public.command_receipts (
     tenant_id,
     scope_kind,
     principal_key,
-    transition_name,
+    operation,
     idempotency_key
   )
 );

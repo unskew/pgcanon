@@ -19,6 +19,7 @@ export { formatPgArrayLiteral, resolveCodecArrayDelimiter } from "./codecs.js";
 export type { PgConnectionStringOverrides } from "./conn-url.js";
 export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
 export type {
+  OverlayQueueGrantPlan,
   QueueColumnRoles,
   ReceiptColumnContract,
   ReceiptColumnInfoLike,
@@ -37,6 +38,7 @@ export {
   getPgIntegerBitWidth,
   isNonOrderablePgType,
   isPgTextCollateType,
+  isReversibleQueuePkPgType,
   isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   PG_GUC_LIST_QUOTE_PARAMS,
@@ -44,6 +46,7 @@ export {
   quotePgGucName,
   RECEIPT_TABLE_INSERTED_COLUMNS,
   RECEIPT_TABLE_REQUIRED_COLUMNS,
+  resolveOverlayQueueGrantPlan,
   resolveOverlayTableKey,
   resolveOverlayTenantColumn,
   resolveReceiptStoreSpec,
@@ -68,11 +71,7 @@ export {
 export { functionBodySha256, sha256Hex } from "./hash.js";
 export type { SqlMigrationExecutionStep } from "./migration-exec.js";
 export { executeSqlMigrationStep } from "./migration-exec.js";
-export {
-  getCachedOverlayLockOrderRank,
-  isBrandedOverlay,
-  validateOverlayInvariant,
-} from "./overlay.js";
+export { getCachedOverlayLockOrderRank, validateOverlayInvariant } from "./overlay.js";
 export { canonicalizeIdentityArg } from "./scopes.js";
 export type {
   AggregateFootprintInvariant,
@@ -108,8 +107,6 @@ export type {
 export {
   analyzeMigrationRetrySafety,
   containsPreparedTxControl,
-  extractCatalogDependentNonTxTargets,
-  hasExplicitTransactionControl,
   lexSqlSegments,
   lexSqlStatementTokens,
   parseCanonicalRelationIdentity,
@@ -117,19 +114,3 @@ export {
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";
-export type {
-  InferStandardInput,
-  InferStandardOutput,
-  StandardSchemaIssue,
-  StandardSchemaResult,
-  StandardSchemaV1,
-} from "./standard-schema.js";
-export { validateStandardSchema } from "./standard-schema.js";
-export type {
-  PreviewResult,
-  ReadFailure,
-  ReadResult,
-  TransitionFailure,
-  TransitionResult,
-  ValidationIssue,
-} from "./types.js";

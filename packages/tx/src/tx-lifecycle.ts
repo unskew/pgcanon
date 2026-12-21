@@ -9,30 +9,12 @@
 
 import { isCommitOutcomeUnknownError, isPgDatabaseError } from "@pgcanon/core";
 import { isKnownPgSqlStateClass, isVerifiedPgServerError } from "@pgcanon/core/internal";
+import { findInCauseChain } from "./tx-attempt.js";
 
 export type TxConnPhase =
   "clean" | "begin_dispatched" | "open" | "commit_dispatched" | "ended" | "poisoned";
 
 export type CommitErrorClassification = "commit_unknown" | "aborted_fatal" | "aborted_clean";
-
-function findInErrorCauseChain<T>(
-  error: unknown,
-  match: (err: unknown) => T | undefined,
-): T | undefined {
-  const seen = new Set<unknown>();
-  let cur: unknown = error;
-  while (cur !== undefined && cur !== null && !seen.has(cur)) {
-    seen.add(cur);
-    const hit = match(cur);
-    if (hit !== undefined) return hit;
-    if (typeof cur === "object" && "cause" in cur) {
-      cur = (cur as { readonly cause?: unknown }).cause;
-    } else {
-      break;
-    }
-  }
-  return undefined;
-}
 
 /**
  * Classifies an error thrown AFTER `COMMIT` was dispatched over the wire,
@@ -52,7 +34,7 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
   if (isCommitOutcomeUnknownError(error)) {
     return "commit_unknown";
   }
-  const pgErr = findInErrorCauseChain(error, (e) =>
+  const pgErr = findInCauseChain(error, (e) =>
     isVerifiedPgServerError(e) || (isPgDatabaseError(e) && isKnownPgSqlStateClass(e.code))
       ? e
       : undefined,

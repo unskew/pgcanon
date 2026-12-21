@@ -15,13 +15,14 @@ import {
   PgCanonInvariantError,
   type PgDriver,
 } from "@pgcanon/core";
-import { safeReleaseConnection, validateStandardSchema } from "@pgcanon/core/internal";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   enterScopeOnConn,
   prepareScopedTransaction,
   securityBreachToThrow,
 } from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
+import { validateStandardSchema } from "./standard-schema.js";
 import type {
   CompiledSqlQuery,
   Projection,

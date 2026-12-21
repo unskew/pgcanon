@@ -38,14 +38,6 @@ export type OutputShapeSpec = Readonly<Record<string, OutputShapeField>> & {
   readonly [key: symbol]: never;
 };
 
-/**
- * Compile-time guard forbidding symbol-keyed properties on declarative output
- * shapes while remaining transparent to generic `Record<string, ...>` wrappers.
- */
-export type StringKeyedOutputShapeSpec<TSpec extends OutputShapeSpec> = {
-  readonly [K in Extract<keyof TSpec, symbol>]: never;
-};
-
 type FieldValue<TField> = [TField] extends [undefined]
   ? undefined
   : TField extends OutputFieldSpec<infer V, infer _W, infer N>

@@ -825,10 +825,81 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       const _badAfter: string = completed.statusAfter;
       void _badAfter;
     }
-    // Opus C1 (Wave 2): atomic in-tx queue completion compiles cleanly!
-    await runner.withScope(workerScope, { operation: "unpacked.atomic_complete" }, async (tx) => {
-      return completeQueueItem(tx, q2, { claim, outcome: "delivered" });
+    // Opus C1 (Wave 2) + Opus A2 (Wave 3): atomic in-tx queue completion compiles cleanly and narrows updated: true by default!
+    const atomicRes = await runner.withScope(workerScope, { operation: "unpacked.atomic_complete" }, async (tx) => {
+      const done = await completeQueueItem(tx, q2, { claim, outcome: "delivered" });
+      const _guaranteedTrue: true = done.updated;
+      const _guaranteedStatus: string = done.statusAfter;
+      const optReturn = await completeQueueItem(tx, q2, { claim, outcome: "delivered", onStale: "return" });
+      const _mayBeFalse: boolean = optReturn.updated;
+      if (false) {
+        // @ts-expect-error — in-tx completeQueueItem forbids standalone envelope options like scope
+        await completeQueueItem(tx, q2, { scope: workerScope, claim, outcome: "delivered" });
+      }
+      return [_guaranteedTrue, _guaranteedStatus, _mayBeFalse] as const;
     });
+    if (atomicRes.status === "rejected" && atomicRes.reason.kind === "LeaseLost") {
+      const _lostQueue: string = atomicRes.reason.queue;
+      void _lostQueue;
+    }
+    // Opus B5 + Astra B1 (Wave 3): unbound withScope requires 2nd arg for tx.acquireLocks; overlay-bound disallows schema override!
+    if (false) {
+      await withScope(driver, workerScope, { operation: "unpacked.unbound" }, async (tx) => {
+        // @ts-expect-error — unbound withScope has no 1-arg tx.acquireLocks
+        await tx.acquireLocks([{ kind: "rows", table: "wallets", keys: [{ id: tenantId }], keyCodecs: { id: codecs.uuid } }]);
+      });
+      await runner.withScope(workerScope, { operation: "unpacked.bound_schema" }, async (tx) => {
+        await tx.acquireLocks([
+          {
+            kind: "rows",
+            table: "wallets",
+            // @ts-expect-error — overlay-bound 1-arg tx.acquireLocks forbids ad-hoc schema override
+            schema: "other_schema",
+            keys: [{ id: tenantId }],
+            keyCodecs: { id: codecs.uuid },
+          },
+        ]);
+      });
+      // @ts-expect-error — queueFromOverlay rejects non-queue or misspelled table names at compile time
+      queueFromOverlay(overlay, "not_a_queue", { columns: { id: codecs.uuid } });
+      // @ts-expect-error — checkRuntimeContract rejects legacy booleans; use "auto" | "always" | "never"
+      await verifyAgainstReference(driver, { kind: "driver", driver }, { checkRuntimeContract: true });
+    }
+    // Astra A9 (Wave 3): union-valued queue lifecycle distributes cleanly instead of collapsing to "standard"!
+    const dynamicMode: "standard" | "coalescing" = Math.random() > 0.5 ? "standard" : "coalescing";
+    const dynamicOverlay = defineOverlay({
+      tables: {
+        dyn_q: {
+          scope: { kind: "sink" },
+          primaryKey: ["id"],
+          lifecycle:
+            dynamicMode === "coalescing"
+              ? { kind: "queue", mode: "coalescing", revColumn: "rev" }
+              : { kind: "queue", mode: "standard" },
+        },
+      },
+    });
+    const dynQ = queueFromOverlay(dynamicOverlay, "dyn_q", {
+      columns: { id: codecs.uuid, status: codecs.text, available_at: codecs.timestamptz, attempts: codecs.integer, lease_epoch: nullableField(codecs.uuid), rev: codecs.bigint },
+    });
+    const _dynModeCheck: "standard" | "coalescing" = dynQ.lifecycle.mode;
+    void _dynModeCheck;
+    // Astra B2 (Wave 3): coalescing QueueClaim requires rev: bigint (never undefined)!
+    const coalQ = defineQueue({
+      table: "public.coal_jobs",
+      mode: "coalescing",
+      revColumn: "rev",
+      primaryKey: ["id"],
+      columns: { id: codecs.uuid, status: codecs.text, available_at: codecs.timestamptz, lease_epoch: nullableField(codecs.uuid), rev: codecs.bigint },
+    });
+    if (Math.random() < -1) {
+      const coalBatch = await claimQueueBatch(driver, coalQ, { scope: workerScope, limit: 1, leaseSeconds: 30 });
+      const firstCoal = coalBatch.items[0];
+      if (firstCoal !== undefined) {
+        const _requiredRev: bigint = firstCoal.claim.rev;
+        void _requiredRev;
+      }
+    }
     if (false) {
       // @ts-expect-error — retry outcome requires retryDelaySeconds!
       await runner.completeQueueItem(q2, {
@@ -1042,6 +1113,7 @@ void runDrizzle;
               `assert.equal(tx.isValidScope(s), true);`,
               `assert.equal(typeof verify.emitOverlayPolicyStubs, "function");`,
               `assert.equal(typeof verifyCli.runCli, "function");`,
+              `assert.deepEqual(Object.keys(verifyCli).sort(), ["runCli"]);`,
               `assert.equal(typeof pgtest.prepareTemplateDatabase, "function");`,
               `console.log("PNPM_TARBALL_INSTALL_OK");`,
             ].join("\n"),

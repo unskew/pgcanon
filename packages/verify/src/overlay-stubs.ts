@@ -15,6 +15,7 @@ import {
   BOOTSTRAP_SECRET_TABLES,
   CANONICAL_APP_SCHEMA,
   MAX_PG_IDENT_BYTES,
+  resolveOverlayQueueGrantPlan,
   sha256Hex,
   UTF8,
 } from "@pgcanon/core/internal";
@@ -290,17 +291,22 @@ function emitQueueWorkerGrants(lines: string[], qt: string, spec: OverlayTableSp
     lines.push(`GRANT SELECT ON TABLE ${qt} TO app_worker;`);
     return;
   }
-  const mutableCols =
-    "mutableDeliveryColumns" in lifecycle &&
-    lifecycle.mutableDeliveryColumns !== undefined &&
-    lifecycle.mutableDeliveryColumns.length > 0
-      ? lifecycle.mutableDeliveryColumns.map((c) => quoteIdent(assertSqlIdentifier(c, "queueCol")))
-      : undefined;
-  if (mutableCols !== undefined) {
-    lines.push(`GRANT SELECT, UPDATE (${mutableCols.join(", ")}) ON TABLE ${qt} TO app_worker;`);
+  const grantPlan = resolveOverlayQueueGrantPlan({
+    mode: lifecycle.mode,
+    leaseEpochColumn: lifecycle.leaseEpochColumn,
+    attemptedRevColumn: lifecycle.mode === "coalescing" ? lifecycle.attemptedRevColumn : undefined,
+    mutableDeliveryColumns: lifecycle.mutableDeliveryColumns,
+  });
+  const hasExplicitMutable =
+    lifecycle.mutableDeliveryColumns !== undefined && lifecycle.mutableDeliveryColumns.length > 0;
+  if (hasExplicitMutable) {
+    const quotedCols = grantPlan.requiredWorkerUpdateColumns.map((c) =>
+      quoteIdent(assertSqlIdentifier(c, "queueCol")),
+    );
+    lines.push(`GRANT SELECT, UPDATE (${quotedCols.join(", ")}) ON TABLE ${qt} TO app_worker;`);
   } else {
     lines.push(
-      "-- TODO: narrow app_worker UPDATE grant to delivery columns only (status, attempts, available_at, delivered_at, updated_at, lease_epoch).",
+      `-- TODO: narrow app_worker UPDATE grant to delivery columns present on your table (${grantPlan.requiredWorkerUpdateColumns.join(", ")}).`,
     );
     lines.push(`GRANT SELECT ON TABLE ${qt} TO app_worker;`);
   }

@@ -350,7 +350,6 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
       ["core", "scopes.ts"],
       ["core", "sql-ident.ts"],
       ["core", "sql-lex.ts"],
-      ["core", "standard-schema.ts"],
       ["tx", "overlay-locks.ts"],
       ["tx", "queue-descriptor.ts"],
       ["tx", "queue-compile.ts"],
@@ -371,6 +370,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
       ["kernel", "expr.ts"],
       ["kernel", "format-sql.ts"],
       ["kernel", "sql-fragment-check.ts"],
+      ["kernel", "standard-schema.ts"],
       ["kernel", "ast.ts"],
     ];
 

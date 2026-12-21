@@ -12,7 +12,6 @@ export type {
   OutputShapeSpec,
   OutputValueOf,
   OutputWireOf,
-  StringKeyedOutputShapeSpec,
 } from "./codec-shape.js";
 export { nullableField, outputShape, shape } from "./codec-shape.js";
 export type { AnyPgCodec, PgCodec, PgCodecName, PgNumeric } from "./codecs.js";
@@ -87,7 +86,7 @@ export type {
   SqlMigrationStep,
   StateMachineInvariant,
   TableScope,
-  TransitionIsolation,
+  TxIsolation,
   VerifyCategory,
   VerifyDiagnostic,
   VerifyMode,

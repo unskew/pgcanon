@@ -8,7 +8,12 @@
  * in every privilege matrix so multi-schema catalogs never collide.
  */
 
-import { PgCanonInvariantError, type PolicyCommand, type VerifyMode } from "@pgcanon/core";
+import {
+  PgCanonInvariantError,
+  type PolicyCommand,
+  type VerifyDiagnostic,
+  type VerifyMode,
+} from "@pgcanon/core";
 
 export interface CatalogSchemaInfo {
   readonly name: string;
@@ -562,4 +567,18 @@ export function assertVerifyMode(mode: unknown, defaultMode?: VerifyMode): Verif
     "PGCANON_INVALID_VERIFY_MODE",
     `Invalid verification mode ${JSON.stringify(mode)}; expected "exact" or "compatible"`,
   );
+}
+
+/**
+ * Deterministic total ordering for verification diagnostics shared by
+ * `diffCatalogSnapshots`, `verifyOverlay`, and `verifyAgainstReference`.
+ */
+export function sortVerifyDiagnostics(diags: readonly VerifyDiagnostic[]): VerifyDiagnostic[] {
+  return [...diags].sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
+    if (a.category !== b.category) return a.category < b.category ? -1 : 1;
+    if (a.code !== b.code) return a.code < b.code ? -1 : 1;
+    if (a.object !== b.object) return a.object < b.object ? -1 : 1;
+    return a.message < b.message ? -1 : a.message > b.message ? 1 : 0;
+  });
 }

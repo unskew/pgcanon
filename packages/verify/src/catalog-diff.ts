@@ -67,6 +67,7 @@ import {
   type CatalogViewInfo,
   qualifiedName,
   quoteIdent,
+  sortVerifyDiagnostics,
 } from "./catalog-types.js";
 
 export interface CatalogDiffOptions {
@@ -115,18 +116,8 @@ function fnWord(fn: CatalogFunctionInfo): "FUNCTION" | "PROCEDURE" {
   return fn.kind === "p" ? "PROCEDURE" : "FUNCTION";
 }
 
-function sortDiagnostics(diags: VerifyDiagnostic[]): VerifyDiagnostic[] {
-  return [...diags].sort((a, b) => {
-    if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
-    if (a.category !== b.category) return a.category < b.category ? -1 : 1;
-    if (a.code !== b.code) return a.code < b.code ? -1 : 1;
-    if (a.object !== b.object) return a.object < b.object ? -1 : 1;
-    return a.message < b.message ? -1 : a.message > b.message ? 1 : 0;
-  });
-}
-
 function buildDiffReport(mode: VerifyMode, diagnostics: VerifyDiagnostic[]): CatalogDiffReport {
-  const sorted = sortDiagnostics(diagnostics);
+  const sorted = sortVerifyDiagnostics(diagnostics);
   const errors = sorted.filter((d) => d.severity === "error");
   const warnings = sorted.filter((d) => d.severity === "warning");
   return {

@@ -25,14 +25,7 @@ import {
   type PgDatabaseError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import {
-  type PgReplicaRoutingDriver,
-  type ReadFailure,
-  type ReadResult,
-  safeReleaseConnection,
-  type ValidationIssue,
-  validateStandardSchema,
-} from "@pgcanon/core/internal";
+import { type PgReplicaRoutingDriver, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
@@ -47,6 +40,8 @@ import {
   securityBreachToThrow,
 } from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
+import { validateStandardSchema } from "./standard-schema.js";
+import type { ReadFailure, ReadResult, ValidationIssue } from "./types/kernel-result-types.js";
 import type {
   AnyProjection,
   CompiledProjectionPlan,

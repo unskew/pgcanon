@@ -665,8 +665,8 @@ function extractBoundedPlainMaxPayloadBytes(
   if (varcharMax !== undefined) {
     return Math.min(maxHeapTupleBytes, varcharMax * 4);
   }
-  // Built-in varlena types with fixed or modifier-bounded maximum binary payloads
-  // (Opus R24 L2): `inet`/`cidr` (max 20B), `numeric(p,s)` (2B per base-10000 digit + 8B),
+  // Built-in varlena types with fixed or modifier-bounded maximum binary payloads:
+  // `inet`/`cidr` (max 20B), `numeric(p,s)` (2B per base-10000 digit + 8B),
   // and `varbit(n)` (4B bit_len header + ceil(n/8) bytes).
   const norm = normalizePgTypeForDefaultCheck(col.pgType);
   if (col.typeName === "inet" || col.typeName === "cidr" || norm === "inet" || norm === "cidr") {

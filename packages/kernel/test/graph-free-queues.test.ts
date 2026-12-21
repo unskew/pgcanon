@@ -333,6 +333,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
 
     // Bare name resolves strictly against defaultSchema ("public"), never fuzzy-matching "jobs".
     expect(() =>
+      // @ts-expect-error — "tile_dirty_outbox" is not a declared queue table key in queueOverlay
       queueFromOverlay(queueOverlay, "tile_dirty_outbox", {
         primaryKey: ["rx", "ry"],
         columns: tileQueueColumns,
@@ -340,6 +341,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     ).toThrowError(expect.objectContaining({ code: "PGCANON_UNKNOWN_TABLE" }));
 
     expect(() =>
+      // @ts-expect-error — "non_queue_table" is not a queue-lifecycle table in queueOverlay
       queueFromOverlay(queueOverlay, "non_queue_table", {
         primaryKey: ["id"],
         columns: { id: codecs.uuid },

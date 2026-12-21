@@ -46,7 +46,7 @@ import {
   withCatalogSession,
 } from "./catalog-introspect-raw.js";
 import { collectDescendantRelations } from "./catalog-relations.js";
-import { assertVerifyMode, type CatalogSnapshot } from "./catalog-types.js";
+import { assertVerifyMode, type CatalogSnapshot, sortVerifyDiagnostics } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 import {
   type VerifyRuntimeContractOptions,
@@ -68,10 +68,11 @@ export type ReferenceSource =
       readonly connectRoles?: readonly string[] | undefined;
     };
 
+export type RuntimeContractMode = "auto" | "always" | "never";
+
 export type VerifyRuntimeContractOption =
-  | boolean
-  | "auto"
-  | (VerifyRuntimeContractOptions & {
+  | RuntimeContractMode
+  | (Omit<VerifyRuntimeContractOptions, "allowNonRepeatableSnapshot"> & {
       /** `"always"` (default for options objects) or `"auto"` (run only when `app._scope_secret` exists). */
       readonly when?: "always" | "auto" | undefined;
     });
@@ -85,8 +86,8 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   /**
    * Controls live runtime bootstrap contract verification (`verifyRuntimeContract`).
    * Defaults to `"auto"` (runs whenever `app._scope_secret` exists in the live snapshot,
-   * matching `pgcanon diff`). Pass `true` to require bootstrap, `false` to skip, or an
-   * options object.
+   * matching `pgcanon diff`). Pass `"always"` to require bootstrap, `"never"` to skip, or
+   * a `VerifyRuntimeContractOptions` object (with optional `when: "always" | "auto"`).
    */
   readonly checkRuntimeContract?: VerifyRuntimeContractOption | undefined;
   /**
@@ -390,16 +391,6 @@ function compareClusters(live: ClusterIdentity, admin: ClusterIdentity): Cluster
   return "unknown";
 }
 
-function sortDiagnostics(diags: VerifyDiagnostic[]): VerifyDiagnostic[] {
-  return [...diags].sort((a, b) => {
-    if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
-    if (a.category !== b.category) return a.category < b.category ? -1 : 1;
-    if (a.code !== b.code) return a.code < b.code ? -1 : 1;
-    if (a.object !== b.object) return a.object < b.object ? -1 : 1;
-    return a.message < b.message ? -1 : a.message > b.message ? 1 : 0;
-  });
-}
-
 async function withEphemeralReferenceDb<T>(
   source: Extract<ReferenceSource, { readonly kind: "migrations" }>,
   liveCluster: ClusterIdentity,
@@ -622,26 +613,55 @@ export async function verifyAgainstReference(
     options?.protectedTables !== undefined ? [...options.protectedTables] : [];
   const optAllowedRoleMembers =
     options?.allowedRoleMembers !== undefined ? [...options.allowedRoleMembers] : [];
-  const rawContractOpt = options?.checkRuntimeContract ?? "auto";
-  const contractOpt: VerifyRuntimeContractOption =
-    typeof rawContractOpt === "object" && rawContractOpt !== null
-      ? {
-          ...rawContractOpt,
-          ...(rawContractOpt.allowedRoleMembers !== undefined
-            ? { allowedRoleMembers: [...rawContractOpt.allowedRoleMembers] }
-            : {}),
-        }
-      : rawContractOpt;
-  const explicitContractObj =
-    typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined;
-  const contractWhen =
-    explicitContractObj !== undefined
-      ? (explicitContractObj.when ?? "always")
-      : contractOpt === "auto"
-        ? "auto"
-        : contractOpt === true
-          ? "always"
-          : "never";
+  const rawContractOpt: unknown = options?.checkRuntimeContract ?? "auto";
+  let contractWhen: RuntimeContractMode;
+  let explicitContractObj:
+    | (Omit<VerifyRuntimeContractOptions, "allowNonRepeatableSnapshot"> & {
+        readonly when?: "always" | "auto" | undefined;
+      })
+    | undefined;
+  if (rawContractOpt === "auto" || rawContractOpt === "always" || rawContractOpt === "never") {
+    contractWhen = rawContractOpt;
+  } else if (
+    typeof rawContractOpt === "object" &&
+    rawContractOpt !== null &&
+    !Array.isArray(rawContractOpt)
+  ) {
+    const obj = rawContractOpt as Omit<
+      VerifyRuntimeContractOptions,
+      "allowNonRepeatableSnapshot"
+    > & {
+      readonly when?: unknown;
+    };
+    const when = obj.when ?? "always";
+    if (when !== "auto" && when !== "always") {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_RUNTIME_CONTRACT_MODE",
+        `Invalid checkRuntimeContract.when ${JSON.stringify(when)}; expected "auto" or "always"`,
+        {
+          remediation:
+            'Pass checkRuntimeContract: "auto" | "always" | "never", or an options object with when: "auto" | "always".',
+        },
+      );
+    }
+    contractWhen = when;
+    explicitContractObj = {
+      ...obj,
+      when,
+      ...(obj.allowedRoleMembers !== undefined
+        ? { allowedRoleMembers: [...obj.allowedRoleMembers] }
+        : {}),
+    };
+  } else {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RUNTIME_CONTRACT_MODE",
+      `Invalid checkRuntimeContract option ${JSON.stringify(rawContractOpt)}; expected "auto", "always", "never", or a contract options object`,
+      {
+        remediation:
+          'Pass checkRuntimeContract: "auto" (default), "always", "never", or a VerifyRuntimeContractOptions object.',
+      },
+    );
+  }
   const diffBaseOptions: CatalogDiffOptions = {
     mode,
     ...(options?.ignoreOwners !== undefined ? { ignoreOwners: options.ignoreOwners } : {}),
@@ -855,13 +875,12 @@ export async function verifyAgainstReference(
   });
 
   // ONLY exempt the exact bootstrap system-table schema when `verifyRuntimeContract`
-  // actually verified `command_receipts` and `system_access_log` on that schema.
+  // SUCCEEDED with zero errors and verified `command_receipts` and `system_access_log`.
   const verifiedSystemTableSchema =
     shouldRunContract &&
-    sysTables.derivedIncludeSystemTables &&
     sysTables.ambiguousDiagnostic === undefined &&
     sysTables.conflictDiagnostic === undefined
-      ? sysTables.derivedTableSchema
+      ? contractReport?.verifiedSystemTableSchema
       : undefined;
 
   const overlayReport =
@@ -928,9 +947,12 @@ export async function verifyAgainstReference(
     }
   }
 
-  const catalogDiagnostics = sortDiagnostics([...catalogReport.diagnostics, ...extraDiagnostics]);
+  const catalogDiagnostics = sortVerifyDiagnostics([
+    ...catalogReport.diagnostics,
+    ...extraDiagnostics,
+  ]);
   const overlayDiagnostics = overlayReport?.diagnostics ?? [];
-  const diagnostics = sortDiagnostics([...catalogDiagnostics, ...overlayDiagnostics]);
+  const diagnostics = sortVerifyDiagnostics([...catalogDiagnostics, ...overlayDiagnostics]);
   const errors = diagnostics.filter((d) => d.severity === "error");
   const warnings = diagnostics.filter((d) => d.severity === "warning");
 

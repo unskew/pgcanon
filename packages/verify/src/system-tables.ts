@@ -3,7 +3,7 @@
  * system tables (`command_receipts`, `system_access_log`) shared by
  * `verifyAgainstReference` and `verifyOverlay`. Ensures `verifyOverlay` NEVER
  * auto-exempts arbitrary tables named `command_receipts` / `system_access_log`
- * in unverified schemas (Opus H1 / Astra A5).
+ * in unverified schemas.
  */
 
 import type { VerifyDiagnostic } from "@pgcanon/core";

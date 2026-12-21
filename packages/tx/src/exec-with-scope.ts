@@ -37,7 +37,7 @@ import {
   type ScopeRuntimeContext,
   type ScopeRuntimeContextFor,
   type SemanticOverlay,
-  type TransitionIsolation,
+  type TxIsolation,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
 import {
@@ -66,6 +66,7 @@ import {
 import {
   type AcquiredLockResults,
   acquireLocks,
+  type OverlayBoundLockRequest,
   type OverlayLockRequest,
   type OverlayTableNameOf,
   type ValidatedOverlayLockRequests,
@@ -78,6 +79,7 @@ import {
   inconclusiveCommitUnknownError,
   isErrorFromTrackedConn,
   openScopedTransaction,
+  registerInternalTxLatch,
   rollbackQuietly,
   sleepRetryBackoff,
   unexpectedRollbackCommitTagError,
@@ -126,6 +128,15 @@ export type WithScopeFailure<TGuard extends string = string, TConstraint extends
   | { readonly kind: "NotFound"; readonly cause?: unknown }
   | { readonly kind: "Forbidden"; readonly cause?: unknown }
   | { readonly kind: "GuardFailed"; readonly guard: TGuard; readonly detail?: string | undefined }
+  | {
+      /**
+       * An in-transaction `completeQueueItem(tx, ...)` matched 0 rows because the
+       * queue lease expired or was already completed by another worker; all domain
+       * writes inside this `withScope` callback were rolled back atomically.
+       */
+      readonly kind: "LeaseLost";
+      readonly queue: string;
+    }
   | {
       readonly kind: "ConstraintViolation";
       readonly code: TConstraint;
@@ -189,7 +200,7 @@ export interface WithScopeUnkeyedOptions<
   TOverlay extends SemanticOverlay | undefined = SemanticOverlay | undefined,
 > extends WithScopeBaseOptions<TGuard, TConstraint, TOverlay> {
   /** Transaction isolation level (default: `"READ COMMITTED"`). */
-  readonly isolation?: TransitionIsolation | undefined;
+  readonly isolation?: TxIsolation | undefined;
   /** Access mode (default: `"READ WRITE"`). */
   readonly accessMode?: TxAccessMode | undefined;
   readonly idempotency?: undefined;
@@ -231,6 +242,21 @@ export type WithScopeOptions<
       | WithScopeUnkeyedOptions<TValue, TGuard, TConstraint, TOverlay>
       | WithScopeKeyedOptions<TValue, TGuard, TConstraint, TScope, TOverlay>;
 
+type BoundTxAcquireLocksFn<TOverlay extends SemanticOverlay> = {
+  <const TLocks extends readonly OverlayBoundLockRequest<OverlayTableNameOf<TOverlay>>[]>(
+    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+  ): Promise<AcquiredLockResults<TLocks>>;
+  <const TLocks extends readonly OverlayLockRequest[]>(
+    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+    overlay: SemanticOverlay | null,
+  ): Promise<AcquiredLockResults<TLocks>>;
+};
+
+type UnboundTxAcquireLocksFn = <const TLocks extends readonly OverlayLockRequest[]>(
+  locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+  overlay: SemanticOverlay | null,
+) => Promise<AcquiredLockResults<TLocks>>;
+
 /**
  * Query-and-lock subset of `ScopedTxContext` without guard-rejection variance,
  * safe for helpers (`acquireLocks`, `completeQueueItem`, hooks, shared query utilities)
@@ -257,18 +283,15 @@ export interface ScopedTxQueryContext<
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
   /**
-   * Acquires advisory and row locks in deterministic overlay order using the
-   * runner/operation's bound `SemanticOverlay` (validating table names against
-   * the overlay at compile time when typed), or an explicit per-call `overlay`
-   * / `null` for overlay-less locking.
+   * Acquires advisory and row locks in deterministic overlay order.
+   * - When bound to a `SemanticOverlay` (via `createTxRunner(driver, { overlay })` or
+   *   `withScope(..., { overlay })`), 1-arg `tx.acquireLocks(locks)` validates table names
+   *   against that overlay at compile time (and disallows ad-hoc `schema` overrides).
+   * - When unbound, pass an explicit `overlay` or `null` as the second argument.
    */
-  acquireLocks<const TLocks extends readonly OverlayLockRequest<OverlayTableNameOf<TOverlay>>[]>(
-    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
-  ): Promise<AcquiredLockResults<TLocks>>;
-  acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
-    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
-    overlay: SemanticOverlay | null,
-  ): Promise<AcquiredLockResults<TLocks>>;
+  readonly acquireLocks: [TOverlay] extends [SemanticOverlay]
+    ? BoundTxAcquireLocksFn<TOverlay>
+    : UnboundTxAcquireLocksFn;
   /** The validated effective scope for this transaction (reflecting operation role intersection). */
   readonly scope: EffectiveScope<TScope>;
   /** Canonical DB `PgInstant` returned by scope entry. */
@@ -677,14 +700,28 @@ function createGuardedConnection(
     if (seen.has(value)) return value;
     seen.add(value);
     try {
-      return value.map((item) => snapshotPipelineValue(item, seen));
+      const len = value.length;
+      const out = new Array<unknown>(len);
+      for (let i = 0; i < len; i += 1) {
+        if (Object.hasOwn(value, i)) {
+          out[i] = snapshotPipelineValue(value[i], seen);
+        }
+      }
+      return out;
     } finally {
       seen.delete(value);
     }
   };
   const snapshotPipelineParams = (params: readonly unknown[]): readonly unknown[] => {
     const seen = new Set<object>();
-    return params.map((item) => snapshotPipelineValue(item, seen));
+    const len = params.length;
+    const out = new Array<unknown>(len);
+    for (let i = 0; i < len; i += 1) {
+      if (Object.hasOwn(params, i)) {
+        out[i] = snapshotPipelineValue(params[i], seen);
+      }
+    }
+    return out;
   };
 
   const guarded: PgConnection = {
@@ -922,7 +959,7 @@ export async function withScope<
     };
   }
 
-  const isolation: TransitionIsolation = options.isolation ?? "READ COMMITTED";
+  const isolation: TxIsolation = options.isolation ?? "READ COMMITTED";
   if (isolation !== "READ COMMITTED" && isolation !== "SERIALIZABLE") {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_ISOLATION",
@@ -1005,8 +1042,6 @@ export async function withScope<
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
   let commitUnknownError: PgCanonCommitUnknownError | undefined;
-  let lastContendedCode: "40001" | "40P01" | "55P03" | "23505" = "40001";
-  let lastContendedCause: unknown;
   // Lock resolved idempotency identity, canonical fingerprint, AND output codec on first
   // evaluation so retries or caller options mutation can never skip receipt insertion.
   let lockedIdempotency:
@@ -1064,6 +1099,9 @@ export async function withScope<
             isolation,
             accessMode,
             ticket: systemTicket,
+            onTicketIssued(issued) {
+              systemTicket = issued;
+            },
             localSettings: { lockTimeoutMs, applicationName },
             lease,
             onEnvelope,
@@ -1215,7 +1253,9 @@ export async function withScope<
           let latchedReject:
             | { readonly guard: string; readonly detail?: string | undefined }
             | undefined;
-          let latchedFatalError: PgCanonInvariantError | undefined;
+          let latchedLeaseLost: { readonly queue: string } | undefined;
+          let hasLatchedFatalError = false;
+          let latchedFatalError: unknown;
           const tx: ScopedTxContext<TGuard, TScope, TOverlay> = {
             conn: guard.guarded,
             pgClient: asPgClient(guard.guarded, {
@@ -1258,7 +1298,8 @@ export async function withScope<
                   "PGCANON_UNKNOWN_GUARD",
                   `withScope("${operation}") rejected with undeclared guard ${JSON.stringify(guardCode)} (declared: ${[...allowedGuards].join(", ")})`,
                 );
-                if (latchedFatalError === undefined) {
+                if (!hasLatchedFatalError) {
+                  hasLatchedFatalError = true;
                   latchedFatalError = unknownErr;
                 }
                 throw unknownErr;
@@ -1269,6 +1310,19 @@ export async function withScope<
               throw new WithScopeRejectSignal(guardCode, detail);
             },
           };
+          registerInternalTxLatch(tx, {
+            latchFatal(error: unknown) {
+              if (!hasLatchedFatalError) {
+                hasLatchedFatalError = true;
+                latchedFatalError = error;
+              }
+            },
+            latchLeaseLost(queue: string) {
+              if (latchedLeaseLost === undefined) {
+                latchedLeaseLost = { queue };
+              }
+            },
+          });
 
           const checkDrainedAndBreach = async (cause?: unknown): Promise<void> => {
             guard.markFinished();
@@ -1316,19 +1370,45 @@ export async function withScope<
             await checkDrainedAndBreach();
           } catch (bodyError) {
             await checkDrainedAndBreach(bodyError);
-            if (latchedFatalError !== undefined) {
+            if (hasLatchedFatalError) {
               throw latchedFatalError;
             }
             if (isRejectSignal(bodyError)) {
               rejectedSignal = bodyError;
+              value = undefined as TValue;
+            } else if (
+              latchedLeaseLost !== undefined &&
+              isPgCanonInvariantError(bodyError) &&
+              bodyError.code === "PGCANON_QUEUE_LEASE_LOST"
+            ) {
               value = undefined as TValue;
             } else {
               throw bodyError;
             }
           }
 
-          if (latchedFatalError !== undefined) {
+          if (hasLatchedFatalError) {
             throw latchedFatalError;
+          }
+
+          if (latchedLeaseLost !== undefined) {
+            const activeConn = trackedConn;
+            await lease.rollbackSafe(() =>
+              rollbackQuietly(
+                activeConn,
+                operation,
+                `${operation}.lease_lost_rollback`,
+                onEnvelope,
+                onTrace,
+              ),
+            );
+            return commitUnknownError !== undefined
+              ? commitUnknownResult()
+              : {
+                  status: "rejected",
+                  reason: { kind: "LeaseLost", queue: latchedLeaseLost.queue },
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
           }
 
           if (rejectedSignal === undefined && latchedReject !== undefined) {
@@ -1611,8 +1691,6 @@ export async function withScope<
               (pgError.table === undefined || pgError.table === receiptTableName) &&
               (pgError.schema === undefined || pgError.schema === receiptSchemaName);
             if (isReceiptCollision) {
-              lastContendedCode = "23505";
-              lastContendedCause = pgError;
               if (attempt < maxRetries) {
                 return RETRY_ATTEMPT;
               }
@@ -1634,8 +1712,6 @@ export async function withScope<
               };
             }
             if (pgError.code === "40001" || pgError.code === "40P01" || pgError.code === "55P03") {
-              lastContendedCode = pgError.code;
-              lastContendedCause = pgError;
               if (attempt < maxRetries) {
                 return RETRY_ATTEMPT;
               }
@@ -1683,15 +1759,9 @@ export async function withScope<
     await sleepRetryBackoff(attempt);
   }
 
-  return commitUnknownError !== undefined
-    ? commitUnknownResult()
-    : {
-        status: "rejected",
-        reason: {
-          kind: "Contended",
-          code: lastContendedCode,
-          ...(lastContendedCause !== undefined ? { cause: lastContendedCause } : {}),
-        },
-        metrics: { envelopeRoundTrips, bodyRoundTrips },
-      };
+  /* c8 ignore next -- loop always returns or throws on final attempt (attempt === maxRetries) */
+  throw new PgCanonInvariantError(
+    "PGCANON_WITH_SCOPE_RETRY_EXHAUSTED",
+    `withScope("${operation}") exhausted retries`,
+  );
 }

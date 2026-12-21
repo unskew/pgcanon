@@ -714,6 +714,63 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
       [terminalBatch[0]?.id],
     );
     expect(failedRow.rows[0]?.status).toBe("failed");
+
+    // Wave 3 Astra A7: a rejecting deliverFn on item 1 must NOT abandon item 2 in the same batch,
+    // AND an expired final-attempt (attempt=3) lease must be reclaimed & terminalized to "failed"
+    // without re-invoking deliverFn!
+    for (const reason of ["batch-reject-item-1", "batch-ok-item-2"]) {
+      const r = await transferBetweenWallets(h.web, asTenant(TENANT_A, USER_OWNER_A), {
+        fromWalletId: WALLET_A1,
+        toWalletId: WALLET_A2,
+        amountMinor: 1n,
+        reason,
+      });
+      expect(r.status).toBe("applied");
+    }
+    let callIdx = 0;
+    const mixedBatch = await processOutboxBatch(h.worker, "webhook-dispatcher", 10, async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        throw new Error("Simulated transient webhook timeout");
+      }
+      return "delivered";
+    });
+    expect(mixedBatch).toHaveLength(2);
+    expect(mixedBatch[0]?.outcome).toBe("retry");
+    expect(mixedBatch[0]?.updated).toBe(true);
+    expect(mixedBatch[1]?.outcome).toBe("delivered");
+    expect(mixedBatch[1]?.updated).toBe(true);
+
+    // Simulate a worker crash during attempt 3: row stuck in processing with attempts=3 & expired lease.
+    const crashItemId = mixedBatch[0]?.id;
+    await h.migrator.query(
+      `UPDATE public.webhook_outbox
+          SET status = 'processing',
+              attempts = 3,
+              available_at = pg_catalog.now() - interval '1 second'
+        WHERE id = $1::uuid`,
+      [crashItemId],
+    );
+    let redelivered = 0;
+    const recoveredBatch = await processOutboxBatch(
+      h.worker,
+      "webhook-dispatcher",
+      10,
+      async () => {
+        redelivered += 1;
+        return "delivered";
+      },
+    );
+    expect(redelivered).toBe(0);
+    expect(recoveredBatch).toHaveLength(1);
+    expect(recoveredBatch[0]?.id).toBe(crashItemId);
+    expect(recoveredBatch[0]?.outcome).toBe("failed");
+    expect(recoveredBatch[0]?.updated).toBe(true);
+    const recoveredRow = await h.migrator.query<{ readonly status: string }>(
+      "SELECT status FROM public.webhook_outbox WHERE id = $1::uuid",
+      [crashItemId],
+    );
+    expect(recoveredRow.rows[0]?.status).toBe("failed");
   });
 
   it("parses Drizzle boolean, serial, integer, bigint, jsonb, timestamptz, and db.execute natively on both borrowed and owned pools", async () => {

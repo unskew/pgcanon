@@ -1000,14 +1000,14 @@ describe("Wave 2 DX refactors & security fixes — live PostgreSQL 18.7 proof", 
                 expect(skippedCode).toBe(0);
                 expect(skippedOut).toContain("[runtime contract: skipped]");
 
-                // With checkRuntimeContract: false, public.system_access_log (and unconfigured command_receipts) are NOT auto-exempted!
+                // With checkRuntimeContract: "never", public.system_access_log (and unconfigured command_receipts) are NOT auto-exempted!
                 const noContractReport = await verifyAgainstReference(
                   admin,
                   { kind: "driver", driver: refAdmin },
                   {
                     mode: "exact",
                     overlay: appOverlay,
-                    checkRuntimeContract: false,
+                    checkRuntimeContract: "never",
                     allowSameCluster: true,
                   },
                 );
@@ -1031,7 +1031,7 @@ describe("Wave 2 DX refactors & security fixes — live PostgreSQL 18.7 proof", 
                   {
                     mode: "exact",
                     overlay: noReceiptsOverlay,
-                    checkRuntimeContract: false,
+                    checkRuntimeContract: "never",
                     allowSameCluster: true,
                   },
                 );

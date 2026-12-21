@@ -14,7 +14,7 @@ import type {
   ReceiptStoreSpec,
   RoundTripMetrics,
   SemanticOverlay,
-  TransitionIsolation,
+  TxIsolation,
 } from "@pgcanon/core";
 import { resolveReceiptStoreSpec } from "@pgcanon/core/internal";
 import type { TraceEvent } from "./exec-scope.js";
@@ -61,7 +61,7 @@ export interface TxRunnerDefaults<
   /** Default bounded retry count on 40001/40P01/55P03/receipt-23505. */
   readonly maxRetries?: number | undefined;
   /** Default transaction isolation level. */
-  readonly isolation?: TransitionIsolation | undefined;
+  readonly isolation?: TxIsolation | undefined;
   /** Default `SET LOCAL lock_timeout` in milliseconds. */
   readonly lockTimeoutMs?: number | undefined;
   /** Default SQL trace observer (sensitive tokens redacted; async rejections are safely observed). */
@@ -217,6 +217,7 @@ const COMPLETE_QUEUE_KEY_MAP: Record<AllCompleteQueueKeys, true> = {
   expectedLeaseEpoch: true,
   expectedAttempts: true,
   unsafeAllowUnfenced: true,
+  onStale: true,
   maxRetries: true,
   lockTimeoutMs: true,
   applicationName: true,

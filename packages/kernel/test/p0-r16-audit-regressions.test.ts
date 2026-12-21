@@ -181,7 +181,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
       { name: "tenant_id", pgType: "uuid", notNull: true, hasDefault: false },
       { name: "scope_kind", pgType: "text", notNull: true, hasDefault: false },
       { name: "principal_key", pgType: "text", notNull: false, hasDefault: false },
-      { name: "transition_name", pgType: "text", notNull: true, hasDefault: false },
+      { name: "operation", pgType: "text", notNull: true, hasDefault: false },
       { name: "idempotency_key", pgType: "text", notNull: true, hasDefault: false },
       { name: "command_fingerprint", pgType: "text", notNull: true, hasDefault: false },
       { name: "fingerprint_version", pgType: "integer", notNull: true, hasDefault: true },

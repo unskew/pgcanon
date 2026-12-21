@@ -11,6 +11,7 @@ import {
   outputShape,
   type PgDriver,
   type PgInstant,
+  type QueueCompletionOutcome,
   type ScopedTxQueryContext,
   type SystemTenantScope,
   type TenantScope,
@@ -274,7 +275,17 @@ export interface ProcessedOutboxItem {
 }
 
 const MAX_OUTBOX_ATTEMPTS = 3;
+const MAX_OUTBOX_BATCH_SIZE = 20;
 
+/**
+ * Claims and delivers up to `Math.min(limit, MAX_OUTBOX_BATCH_SIZE)` webhook outbox items.
+ *
+ * Delivery semantics: at-least-once — external webhook receivers must deduplicate on
+ * `(tenantId, id)` (e.g. via an `Idempotency-Key` header). Per-item `deliverFn` rejections
+ * are isolated so remaining claimed items still complete, and the attempt budget is enforced
+ * after reclamation so an expired final-attempt lease is fenced-terminalized to `"failed"`
+ * rather than stranded in `processing`.
+ */
 export async function processOutboxBatch(
   workerDriver: PgDriver,
   actor: string,
@@ -283,47 +294,49 @@ export async function processOutboxBatch(
 ): Promise<readonly ProcessedOutboxItem[]> {
   const workerScope = asWorker(actor);
   const runner = createTxRunner(workerDriver, { overlay: billingOverlay });
+  const boundedLimit = Math.max(1, Math.min(limit, MAX_OUTBOX_BATCH_SIZE));
   const { items } = await runner.claimQueueBatch(webhookOutboxQueue, {
     scope: workerScope,
-    limit,
+    limit: boundedLimit,
     leaseSeconds: 30,
-    maxAttempts: MAX_OUTBOX_ATTEMPTS,
   });
 
   const processed: ProcessedOutboxItem[] = [];
   for (const { row, claim } of items) {
-    const requestedOutcome = await deliverFn({
-      tenantId: row.tenant_id,
-      id: row.id,
-      topic: row.topic,
-      payloadJson: row.payload_json,
-      attempts: row.attempts,
-    });
-    // Transition terminal retries (attempts >= maxAttempts) to "failed" rather than
-    // leaving an unclaimable "pending" row in the outbox.
-    const effectiveOutcome: "delivered" | "retry" | "failed" =
-      requestedOutcome === "retry" && row.attempts >= MAX_OUTBOX_ATTEMPTS
-        ? "failed"
-        : requestedOutcome;
-    const completed =
+    let effectiveOutcome: "delivered" | "retry" | "failed";
+    if (row.attempts > MAX_OUTBOX_ATTEMPTS) {
+      // Previous worker crashed or timed out on its final attempt; terminalize without redelivery.
+      effectiveOutcome = "failed";
+    } else {
+      let requestedOutcome: "delivered" | "retry" | "failed";
+      try {
+        requestedOutcome = await deliverFn({
+          tenantId: row.tenant_id,
+          id: row.id,
+          topic: row.topic,
+          payloadJson: row.payload_json,
+          attempts: row.attempts,
+        });
+      } catch {
+        requestedOutcome = "retry";
+      }
+      // Transition terminal retries (attempts >= MAX_OUTBOX_ATTEMPTS) to "failed" rather than
+      // leaving an unclaimable "pending" row in the outbox.
+      effectiveOutcome =
+        requestedOutcome === "retry" && row.attempts >= MAX_OUTBOX_ATTEMPTS
+          ? "failed"
+          : requestedOutcome;
+    }
+
+    const completion: QueueCompletionOutcome =
       effectiveOutcome === "retry"
-        ? await runner.completeQueueItem(webhookOutboxQueue, {
-            scope: workerScope,
-            claim,
-            outcome: "retry",
-            retryDelaySeconds: 5,
-          })
-        : effectiveOutcome === "failed"
-          ? await runner.completeQueueItem(webhookOutboxQueue, {
-              scope: workerScope,
-              claim,
-              outcome: "failed",
-            })
-          : await runner.completeQueueItem(webhookOutboxQueue, {
-              scope: workerScope,
-              claim,
-              outcome: "delivered",
-            });
+        ? { outcome: "retry", retryDelaySeconds: 5 }
+        : { outcome: effectiveOutcome };
+    const completed = await runner.completeQueueItem(webhookOutboxQueue, {
+      scope: workerScope,
+      claim,
+      ...completion,
+    });
     processed.push({
       tenantId: row.tenant_id,
       id: row.id,

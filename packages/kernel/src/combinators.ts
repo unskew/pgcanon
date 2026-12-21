@@ -6,13 +6,13 @@
 
 import type { AnyScope, PgInstant } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
-import type { ValidationIssue } from "@pgcanon/core/internal";
 import { mintUuidV7 } from "@pgcanon/tx/internal";
 import type { AnyExprNode, ColumnExprNode, ExprNode } from "./ast.js";
 import { expr } from "./expr.js";
 import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";
 import { WORLD_READ_SCOPE_KINDS } from "./projection-scope.js";
 import type { PolicyCommand, PolicyDef, RoleName } from "./types/graph-types.js";
+import type { ValidationIssue } from "./types/kernel-result-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { DecideOutcome, InsertManyEffectNode, Transition } from "./types/transition-types.js";
 

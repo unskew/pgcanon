@@ -195,9 +195,10 @@ function snapshotValidatedArray(
   }
   seen.add(arr);
   try {
-    const out: unknown[] = new Array(arr.length);
-    for (let idx = 0; idx < arr.length; idx += 1) {
-      if (!Object.hasOwn(arr, idx) || arr[idx] === undefined) {
+    const len = arr.length;
+    const out: unknown[] = new Array(len);
+    for (let idx = 0; idx < len; idx += 1) {
+      if (!Object.hasOwn(arr, idx)) {
         throw new PgCanonInvariantError(
           "PGCANON_UNDEFINED_PARAM",
           `Bind parameter ${path}[${idx}] is undefined or sparse in SQL: ${sql.slice(0, 160)}`,
@@ -208,6 +209,16 @@ function snapshotValidatedArray(
         );
       }
       const el = arr[idx];
+      if (el === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNDEFINED_PARAM",
+          `Bind parameter ${path}[${idx}] is undefined or sparse in SQL: ${sql.slice(0, 160)}`,
+          {
+            remediation:
+              "Replace undefined/sparse array elements with explicit SQL null or omit them before binding.",
+          },
+        );
+      }
       out[idx] = Array.isArray(el)
         ? snapshotValidatedArray(el as readonly unknown[], `${path}[${idx}]`, sql, seen)
         : el;
@@ -226,9 +237,10 @@ function validateAndSnapshotParams(
     return undefined;
   }
   const seen = new WeakSet<object>();
-  const out: unknown[] = new Array(params.length);
-  for (let i = 0; i < params.length; i += 1) {
-    if (!Object.hasOwn(params, i) || params[i] === undefined) {
+  const len = params.length;
+  const out: unknown[] = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    if (!Object.hasOwn(params, i)) {
       throw new PgCanonInvariantError(
         "PGCANON_UNDEFINED_PARAM",
         `Bind parameter $${i + 1} is undefined in SQL: ${sql.slice(0, 160)}`,
@@ -239,6 +251,16 @@ function validateAndSnapshotParams(
       );
     }
     const val = params[i];
+    if (val === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNDEFINED_PARAM",
+        `Bind parameter $${i + 1} is undefined in SQL: ${sql.slice(0, 160)}`,
+        {
+          remediation:
+            "Omit optional properties before compilation or pass SQL null explicitly; never bind JS undefined.",
+        },
+      );
+    }
     out[i] = Array.isArray(val)
       ? snapshotValidatedArray(val as readonly unknown[], `$${i + 1}`, sql, seen)
       : val;

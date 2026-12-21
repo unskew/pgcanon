@@ -7,13 +7,13 @@
 
 import type { PgConnection, PgQueryResult } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
-import type { TransitionFailure } from "@pgcanon/core/internal";
 import { mintUuidV7 } from "@pgcanon/tx/internal";
 import { assertReadOnlySql, compileCteStatementWithAnalysis } from "./compile-cte.js";
 import { compileEffect, compileLockStatement, createEffectBuilders } from "./compile-write.js";
 import { assertCounterAnchorsLocked } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
 import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
+import type { TransitionFailure } from "./types/kernel-result-types.js";
 import type {
   AnyTransition,
   CanReadExecutor,

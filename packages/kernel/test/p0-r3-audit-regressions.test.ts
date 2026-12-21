@@ -434,7 +434,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             revColumn: "rev",
             leaseEpochColumn: "missing_epoch",
             ageColumn: "missing_age",
-            mutableDeliveryColumns: ["status", "missing_mut"],
+            mutableDeliveryColumns: ["status", "missing_epoch", "missing_mut"],
           },
         },
         soft_bad: {

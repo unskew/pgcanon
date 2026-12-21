@@ -273,7 +273,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       db,
       `ALTER TABLE public.command_receipts DROP CONSTRAINT command_receipts_idempotency_unique;
        ALTER TABLE public.command_receipts ADD CONSTRAINT command_receipts_idempotency_unique
-         UNIQUE (tenant_id, scope_kind, principal_key, transition_name, idempotency_key);`,
+         UNIQUE (tenant_id, scope_kind, principal_key, operation, idempotency_key);`,
       "CONSTRAINT_DEFINITION_DRIFT",
       "security",
     );

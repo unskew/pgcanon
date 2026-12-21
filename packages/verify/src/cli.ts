@@ -18,18 +18,21 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   createPgDriver,
-  defineOverlay,
   isPgCanonInvariantError,
   PgCanonInvariantError,
-  type SemanticOverlay,
   type VerifyMode,
 } from "@pgcanon/core";
 import { DEFAULT_TRACKED_ROLES } from "@pgcanon/core/internal";
 import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
+import {
+  assertNoContradictoryRepeatedFlags,
+  extractAllFlagValues,
+  loadOverlayFromModule,
+  redactDatabaseUrls,
+} from "./cli-helpers.js";
 import { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 import {
   loadSqlMigrationsFromDir,
@@ -55,9 +58,6 @@ const EXIT_OK = 0;
 const EXIT_VERIFY_FAILED = 1;
 const EXIT_USAGE_ERROR = 2;
 
-const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
-const URL_QUERY_PASSWORD_RE = /([?&]password=)[^&#\s]*/gi;
-const LIBPQ_PASSWORD_RE = /(\bpassword\s*=\s*)('(?:\\'|''|[^'])*'|\S+)/gi;
 const BOOTSTRAP_PASSWORD_ENV_VARS = [
   "PGCANON_MIGRATOR_PASSWORD",
   "PGCANON_APP_WEB_PASSWORD",
@@ -168,60 +168,6 @@ Options:
   -h, --help                Show this help
 `,
 };
-
-function redactInlineCredentials(text: string): string {
-  return text
-    .replace(URL_USERINFO_RE, "$1***@")
-    .replace(URL_QUERY_PASSWORD_RE, "$1***")
-    .replace(LIBPQ_PASSWORD_RE, "$1***");
-}
-
-function unquoteLibpqValue(raw: string): string {
-  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
-    return raw.slice(1, -1).replaceAll("\\'", "'").replaceAll("''", "'");
-  }
-  return raw;
-}
-
-/** Redacts userinfo (`://user:pass@`), `?password=`, libpq `password=`, and raw passwords. */
-export function redactDatabaseUrls(text: string, rawUrl?: string): string {
-  let out = text;
-  if (rawUrl !== undefined && rawUrl.length > 0) {
-    const redactedUrl = redactInlineCredentials(rawUrl);
-    if (redactedUrl !== rawUrl) {
-      out = out.replaceAll(rawUrl, redactedUrl);
-    }
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.password.length >= 4) {
-        out = out.replaceAll(parsed.password, "***");
-      }
-      if (parsed.password.length > 0) {
-        const decoded = decodeURIComponent(parsed.password);
-        if (decoded.length >= 4) {
-          out = out.replaceAll(decoded, "***");
-        }
-      }
-      for (const paramPw of parsed.searchParams.getAll("password")) {
-        if (paramPw.length >= 4) {
-          out = out.replaceAll(paramPw, "***");
-          out = out.replaceAll(encodeURIComponent(paramPw), "***");
-        }
-      }
-    } catch {
-      // Keyword-value or unparseable connection string; extract password=... values below.
-    }
-    for (const match of rawUrl.matchAll(LIBPQ_PASSWORD_RE)) {
-      const rawPw = match[2];
-      if (rawPw !== undefined) {
-        const unquoted = unquoteLibpqValue(rawPw);
-        if (rawPw.length >= 4) out = out.replaceAll(rawPw, "***");
-        if (unquoted.length >= 4) out = out.replaceAll(unquoted, "***");
-      }
-    }
-  }
-  return redactInlineCredentials(out);
-}
 
 function readBootstrapPasswords(env: Readonly<Record<string, string | undefined>>): {
   readonly migrator?: string;
@@ -438,92 +384,6 @@ function requireDatabaseUrl(
   return url;
 }
 
-function isOverlayObject(value: unknown): value is SemanticOverlay {
-  if (typeof value !== "object" || value === null) return false;
-  const v = value as Record<string, unknown>;
-  const spec = v["spec"];
-  if (typeof spec !== "object" || spec === null || Array.isArray(spec)) return false;
-  const s = spec as Record<string, unknown>;
-  const tables = v["tables"] as { readonly get?: unknown; readonly entries?: unknown } | null;
-  const ignoreTables = v["ignoreTables"] as { readonly has?: unknown } | null;
-  return (
-    typeof tables === "object" &&
-    tables !== null &&
-    typeof tables.get === "function" &&
-    typeof tables.entries === "function" &&
-    typeof ignoreTables === "object" &&
-    ignoreTables !== null &&
-    typeof ignoreTables.has === "function" &&
-    typeof s["tables"] === "object" &&
-    s["tables"] !== null &&
-    !Array.isArray(s["tables"])
-  );
-}
-
-/** Dynamically imports and re-validates a `SemanticOverlay` export from a JS/TS module. */
-export async function loadOverlayFromModule(
-  cwd: string,
-  overlayPath: string,
-  exportName: string | undefined,
-): Promise<SemanticOverlay> {
-  const absPath = resolve(cwd, overlayPath);
-  let mod: Record<string, unknown>;
-  try {
-    mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
-  } catch (err) {
-    const code =
-      typeof err === "object" && err !== null && "code" in err
-        ? (err as { readonly code?: unknown }).code
-        : undefined;
-    if (code === "ERR_UNKNOWN_FILE_EXTENSION" && /\.(?:m|c)?ts$/i.test(overlayPath)) {
-      throw new Error(
-        `Cannot load TypeScript overlay "${overlayPath}" on ${process.version}: native TypeScript type-stripping is enabled by default on Node >=22.18.0. On Node 22.12–22.17, run with NODE_OPTIONS=--experimental-strip-types or pass a compiled .js/.mjs overlay module.`,
-        { cause: err },
-      );
-    }
-    throw err;
-  }
-
-  let candidate: unknown;
-  if (exportName !== undefined) {
-    if (!Object.hasOwn(mod, exportName)) {
-      const available = Object.keys(mod).sort().join(", ");
-      throw new Error(
-        `Export "${exportName}" not found in ${overlayPath}. Available exports: [${available}].`,
-      );
-    }
-    candidate = mod[exportName];
-    if (!isOverlayObject(candidate)) {
-      throw new Error(
-        `Export "${exportName}" in ${overlayPath} is not a pgcanon SemanticOverlay object.`,
-      );
-    }
-  } else {
-    const byIdentity = new Map<object, string[]>();
-    for (const [key, value] of Object.entries(mod)) {
-      if (!isOverlayObject(value)) continue;
-      const names = byIdentity.get(value) ?? [];
-      names.push(key);
-      byIdentity.set(value, names);
-    }
-    if (byIdentity.size === 0) {
-      throw new Error(
-        `No exported SemanticOverlay found in ${overlayPath}. Export a defineOverlay(...) value or pass --overlay-export <name>.`,
-      );
-    }
-    if (byIdentity.size > 1) {
-      const names = [...byIdentity.values()].flat().sort().join(", ");
-      throw new Error(
-        `Multiple SemanticOverlay exports found in ${overlayPath}: [${names}]. Pass --overlay-export <name> to select one.`,
-      );
-    }
-    candidate = byIdentity.keys().next().value;
-  }
-
-  const overlay = candidate as SemanticOverlay;
-  return defineOverlay(overlay.spec);
-}
-
 function rejectPositionals(command: string, positionals: readonly string[]): void {
   if (positionals.length > 0) {
     throw new Error(
@@ -542,11 +402,12 @@ function parseCsvList(raw: string | undefined): readonly string[] | undefined {
 }
 
 async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: [...args],
     strict: true,
     allowNegative: true,
     allowPositionals: true,
+    tokens: true,
     options: {
       "table-schema": { type: "string" },
       "tenants-table": { type: "string" },
@@ -569,6 +430,7 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     io.stdout(COMMAND_HELP["bootstrap"] ?? TOP_HELP);
     return EXIT_OK;
   }
+  assertNoContradictoryRepeatedFlags(tokens);
   rejectPositionals("bootstrap", positionals);
 
   if (!values["create-roles"] && (values["rotate-passwords"] || values["emit-passwords"])) {
@@ -627,11 +489,12 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
 }
 
 async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: [...args],
     strict: true,
     allowNegative: false,
     allowPositionals: true,
+    tokens: true,
     options: {
       overlay: { type: "string" },
       "overlay-export": { type: "string" },
@@ -646,6 +509,7 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
     io.stdout(COMMAND_HELP["stubs"] ?? TOP_HELP);
     return EXIT_OK;
   }
+  assertNoContradictoryRepeatedFlags(tokens);
   rejectPositionals("stubs", positionals);
 
   if (values["no-set-role"] && values["set-role"] !== undefined) {
@@ -672,11 +536,12 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
 async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const hasNoRuntimeContractArg = args.includes("--no-runtime-contract");
   const normalizedArgs = args.filter((a) => a !== "--no-runtime-contract");
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: normalizedArgs,
     strict: true,
     allowNegative: true,
     allowPositionals: true,
+    tokens: true,
     options: {
       url: { type: "string" },
       "ref-url": { type: "string" },
@@ -707,6 +572,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
     io.stdout(COMMAND_HELP["diff"] ?? TOP_HELP);
     return EXIT_OK;
   }
+  assertNoContradictoryRepeatedFlags(tokens);
   rejectPositionals("diff", positionals);
 
   if (values.mode !== "exact" && values.mode !== "compatible") {
@@ -881,8 +747,8 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ignoreOwners: values["ignore-owners"],
       checkRuntimeContract:
         runtimeContractMode === "never"
-          ? false
-          : hasCustomContractFlags || contractWhen === "always"
+          ? "never"
+          : hasCustomContractFlags
             ? {
                 when: contractWhen,
                 ...(values["table-schema"] !== undefined
@@ -892,12 +758,12 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
                   ? { includeSystemTables: explicitSystemTables }
                   : {}),
                 pinRoleSettings: values["pin-role-settings"],
-                allowSearchOwnerBypassRls: values["search-bypass-rls"],
-                allowMigratorBypassRls: values["migrator-bypass-rls"],
+                expectSearchOwnerBypassRls: values["search-bypass-rls"],
+                expectMigratorBypassRls: values["migrator-bypass-rls"],
                 allowRuntimeTempTables: values["allow-runtime-temp"],
                 ...(allowedRoleMembers !== undefined ? { allowedRoleMembers } : {}),
               }
-            : "auto",
+            : contractWhen,
       ...(overlay !== undefined ? { overlay } : {}),
       ...(ignoreSchemas !== undefined ? { ignoreSchemas } : {}),
       ...(ignoreTables !== undefined ? { ignoreTables } : {}),
@@ -917,8 +783,6 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
             errorCount: report.errors.length,
             warningCount: report.warnings.length,
             diagnostics: report.diagnostics,
-            catalogDiagnostics: report.catalogDiagnostics,
-            overlayDiagnostics: report.overlayDiagnostics,
           },
           null,
           2,
@@ -999,30 +863,11 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
       ...extractAllFlagValues(rest, "--admin-url"),
       resolved.env["PGCANON_ADMIN_URL"],
     ];
-    const migratorPasswords = extractAllFlagValues(rest, "--migrator-password");
     const allUrls = [...rawUrls, ...refUrls, ...adminUrls];
     return emitCliError(resolved, first, err, {
       json: first === "diff" && rest.includes("--json"),
       rawUrl: rawUrls[0],
       extraUrls: allUrls,
-      extraSecrets: migratorPasswords,
     });
   }
-}
-
-/** Extracts every value supplied for `flag` (both `--flag val` and `--flag=val`). */
-export function extractAllFlagValues(args: readonly string[], flag: string): string[] {
-  const prefix = `${flag}=`;
-  const values: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === flag) {
-      const next = args[i + 1];
-      if (next !== undefined) values.push(next);
-      i += 1;
-    } else if (arg?.startsWith(prefix)) {
-      values.push(arg.slice(prefix.length));
-    }
-  }
-  return values;
 }

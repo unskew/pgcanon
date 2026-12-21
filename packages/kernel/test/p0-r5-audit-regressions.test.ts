@@ -407,7 +407,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           {
             mode: "compatible",
             ignoreTables: ["public.command_receipts"],
-            checkRuntimeContract: true,
+            checkRuntimeContract: "always",
           },
         );
         const codes = new Set(compatReport.errors.map((e) => e.code));

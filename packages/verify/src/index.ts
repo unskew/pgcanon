@@ -99,6 +99,7 @@ export type {
 export { verifyRuntimeContract } from "./runtime-contract.js";
 export type {
   ReferenceSource,
+  RuntimeContractMode,
   VerifyAgainstReferenceOptions,
   VerifyAgainstReferenceReport,
   VerifyRuntimeContractOption,

@@ -259,7 +259,7 @@ export interface VerifyDiagnostic {
 export type LockStrength =
   "FOR NO KEY UPDATE" | "FOR UPDATE" | "FOR SHARE" | "FOR NO KEY UPDATE SKIP LOCKED";
 
-export type TransitionIsolation = "READ COMMITTED" | "SERIALIZABLE";
+export type TxIsolation = "READ COMMITTED" | "SERIALIZABLE";
 
 export interface IdempotencyDescriptor {
   readonly key: string;

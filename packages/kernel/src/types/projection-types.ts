@@ -6,7 +6,6 @@
  */
 
 import type { AnyScope, ScopeRuntimeContext } from "@pgcanon/core";
-import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import type {
   AggregateExprNode,
   AnyArrayExprNode,
@@ -31,6 +30,7 @@ import type {
   TupleCmpExprNode,
   UnaryExprNode,
 } from "../ast.js";
+import type { StandardSchemaV1 } from "../standard-schema.js";
 import type { AnyTableDef, ColumnDef, Graph, ScopeKind } from "./graph-types.js";
 
 export type { ScopeRuntimeContext };

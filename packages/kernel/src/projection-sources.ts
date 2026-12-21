@@ -14,7 +14,6 @@ import {
   PgCanonInvariantError,
   type PgCodec,
 } from "@pgcanon/core";
-import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import {
   assertPgTypeName,
   assertQualifiedFunctionName,
@@ -24,6 +23,7 @@ import {
   quoteDoubleIdent,
 } from "./format-sql.js";
 import { assertNoRawPlaceholders, assertSafeSqlFragment } from "./sql-fragment-check.js";
+import type { StandardSchemaV1 } from "./standard-schema.js";
 import type { Graph, ScopeKind } from "./types/graph-types.js";
 import type {
   CompiledLateralPlan,

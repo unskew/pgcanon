@@ -14,18 +14,18 @@ import type {
   OutputValueOf,
   PgInstant,
   RoundTripMetrics,
-  TransitionIsolation,
+  TxIsolation,
 } from "@pgcanon/core";
+import type { AnyExprNode } from "../ast.js";
+import type { EffectBuilders } from "../compile-write.js";
+import type { StandardSchemaV1 } from "../standard-schema.js";
+import type { Graph, ScopeKind } from "./graph-types.js";
 import type {
   PreviewResult,
-  StandardSchemaV1,
   TransitionFailure,
   TransitionResult,
   ValidationIssue,
-} from "@pgcanon/core/internal";
-import type { AnyExprNode } from "../ast.js";
-import type { EffectBuilders } from "../compile-write.js";
-import type { Graph, ScopeKind } from "./graph-types.js";
+} from "./kernel-result-types.js";
 import type {
   Projection,
   ProjectionCardinality,
@@ -33,7 +33,8 @@ import type {
   ScopeRuntimeContext,
 } from "./projection-types.js";
 
-export type { IdempotencyDescriptor, LockStrength, TransitionIsolation };
+export type TransitionIsolation = TxIsolation;
+export type { IdempotencyDescriptor, LockStrength };
 
 export interface ScopeLockSpec {
   readonly kind: "scopeLock";

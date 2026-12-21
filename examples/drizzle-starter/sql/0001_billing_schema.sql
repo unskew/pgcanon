@@ -1,7 +1,7 @@
 -- PostgreSQL 18+ billing starter schema (plain SQL migrations; zero Graph required).
--- Executed after emitKernelBootstrapSql({ includeSystemTables: false }) and before
--- emitKernelBootstrapSql({ tenantsTable: "public.tenants", includeSystemTables: true,
---                          createRoles: false, pinRoleSettings: false }).
+-- Executed after emitBootstrapSql({ includeSystemTables: false }) and before
+-- emitBootstrapSql({ tenantsTable: "public.tenants", includeSystemTables: true,
+--                    createRoles: false, pinRoleSettings: false }).
 
 SET ROLE migrator;
 

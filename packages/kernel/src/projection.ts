@@ -9,7 +9,6 @@
  */
 
 import { type AnyScope, assertValidScope, PgCanonInvariantError } from "@pgcanon/core";
-import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { compileBatchedProjection } from "./compile-projection-batched.js";
 import {
@@ -21,6 +20,7 @@ import { AliasRegistry, assertOperationLabel } from "./format-sql.js";
 import { decodeShapeFromWire, encodeShapeToWire } from "./projection-decode.js";
 import { planJoins, resolveOneJoins, resolveRelation } from "./projection-joins.js";
 import { resolveRuntimeContext } from "./projection-scope.js";
+import type { StandardSchemaV1 } from "./standard-schema.js";
 import type { AnyTableDef, Graph, GraphTables, ScopeKind } from "./types/graph-types.js";
 import type {
   CompiledProjectionPlan,

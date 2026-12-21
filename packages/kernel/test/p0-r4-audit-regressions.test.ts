@@ -37,7 +37,7 @@ import {
   defineCodec,
   isPgCanonInvariantError,
   outputShape,
-  type TransitionIsolation,
+  type TxIsolation,
 } from "@pgcanon/core";
 import { rewritePgConnectionString } from "@pgcanon/core/internal";
 import {
@@ -266,7 +266,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           asTenant(TENANT_A, USER_A),
           {
             operation: "r4.bad_iso",
-            isolation: "READ COMMITTED; DROP TABLE x; --" as TransitionIsolation,
+            isolation: "READ COMMITTED; DROP TABLE x; --" as TxIsolation,
           },
           async () => "ok",
         ),

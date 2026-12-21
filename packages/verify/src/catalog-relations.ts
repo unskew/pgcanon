@@ -2,7 +2,7 @@
  * Core invariant: Pure, zero-I/O O(V + E) BFS relation descendant closure
  * shared by `diffCatalogSnapshots` and `verifyAgainstReference` so nested
  * partitions and PostgreSQL `INHERITS` children can never escape protection
- * or incur quadratic fixpoint loops (Astra C3).
+ * or incur quadratic fixpoint loops.
  */
 
 import type { CatalogPartitionInfo } from "./catalog-types.js";

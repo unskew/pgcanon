@@ -103,7 +103,7 @@ async function lockAndLookupReceipt<TValue>(
       WHERE tenant_id = $1::uuid
         AND scope_kind = $2::text
         AND principal_key IS NOT DISTINCT FROM $3::text
-        AND transition_name = $4::text
+        AND operation = $4::text
         AND idempotency_key = $5::text
       LIMIT 1`,
     [args.tenantId, args.scopeKind, args.principalKey, args.transitionName, args.key],
@@ -132,7 +132,7 @@ async function insertReceipt(
 ): Promise<string> {
   const res = await ctx.bodyQuery<{ readonly id: string }>(
     `INSERT INTO public.command_receipts (
-       tenant_id, scope_kind, principal_key, transition_name, idempotency_key,
+       tenant_id, scope_kind, principal_key, operation, idempotency_key,
        fingerprint_version, outcome_schema_version, command_fingerprint, outcome_json
      ) VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::text, $6::int, 1, $7::text, $8::jsonb)
      RETURNING id::text`,

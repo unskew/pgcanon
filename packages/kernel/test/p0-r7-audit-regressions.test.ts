@@ -788,7 +788,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const h2IgnoreSchema = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { overlay: itemsOverlay, ignoreSchemas: ["public"], checkRuntimeContract: false },
+        { overlay: itemsOverlay, ignoreSchemas: ["public"], checkRuntimeContract: "never" },
       );
       expect(h2IgnoreSchema.ok).toBe(false);
       expect(h2IgnoreSchema.catalogDiagnostics.map((d) => d.code)).toEqual(
@@ -797,7 +797,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const h2IgnoreTable = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { overlay: itemsOverlay, ignoreTables: ["public.items"], checkRuntimeContract: false },
+        { overlay: itemsOverlay, ignoreTables: ["public.items"], checkRuntimeContract: "never" },
       );
       expect(h2IgnoreTable.catalogDiagnostics.map((d) => d.code)).toContain("COLUMN_TYPE_DRIFT");
 

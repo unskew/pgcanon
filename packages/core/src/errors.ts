@@ -157,10 +157,19 @@ export function toSecurityBreachError(error: PgDatabaseError): PgCanonInvariantE
     return error;
   }
   const code = error.code ?? "PGC00";
+  const remediation =
+    code === "PGC02"
+      ? "Connect application pools as least-privilege role app_web or app_worker (never a SUPERUSER or BYPASSRLS role)."
+      : code === "PGC01"
+        ? "Each transaction can enter a verified scope only once; do not call app.enter_* again inside an already-scoped transaction."
+        : undefined;
   return new PgCanonInvariantError(
     code,
     `Security/kernel invariant breach (${code}): ${error.message}`,
-    { cause: error },
+    {
+      cause: error,
+      ...(remediation !== undefined ? { remediation } : {}),
+    },
   );
 }
 

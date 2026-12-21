@@ -207,7 +207,7 @@ export const commandReceipts = pgTable(
     id: uuid("id").notNull(),
     scopeKind: text("scope_kind").notNull(),
     principalKey: text("principal_key"),
-    transitionName: text("transition_name").notNull(),
+    operation: text("operation").notNull(),
     idempotencyKey: text("idempotency_key").notNull(),
     fingerprintVersion: integer("fingerprint_version").notNull(),
     outcomeSchemaVersion: integer("outcome_schema_version").notNull(),

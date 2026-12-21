@@ -586,7 +586,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const h2Diff = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(h2Diff.ok).toBe(false);
       expect(
@@ -609,7 +609,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const m1EmptyDiff = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(m1EmptyDiff.ok).toBe(false);
       expect(
@@ -632,7 +632,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const m1CompleteDiff = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(m1CompleteDiff.ok, JSON.stringify(m1CompleteDiff.errors)).toBe(true);
 
@@ -721,7 +721,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
               adminUrl,
               migrations: uncommittedMigrations,
             },
-            { allowSameCluster: true, checkRuntimeContract: false },
+            { allowSameCluster: true, checkRuntimeContract: "never" },
           ),
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
       );

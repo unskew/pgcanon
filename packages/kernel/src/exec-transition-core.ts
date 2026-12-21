@@ -13,9 +13,9 @@ import {
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import type { TransitionFailure } from "@pgcanon/core/internal";
 import type { KernelReceiptDescriptor } from "@pgcanon/tx/internal";
 import type { Graph } from "./types/graph-types.js";
+import type { TransitionFailure } from "./types/kernel-result-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { AnyTransition, IdempotencyDescriptor } from "./types/transition-types.js";
 

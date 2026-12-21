@@ -15,12 +15,7 @@ import {
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import {
-  type ReadFailure,
-  safeReleaseConnection,
-  type TransitionFailure,
-  validateStandardSchema,
-} from "@pgcanon/core/internal";
+import { safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
@@ -56,6 +51,8 @@ import {
   opComment,
   ParamCollector,
 } from "./format-sql.js";
+import { validateStandardSchema } from "./standard-schema.js";
+import type { ReadFailure, TransitionFailure } from "./types/kernel-result-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type {
   AnyTransition,

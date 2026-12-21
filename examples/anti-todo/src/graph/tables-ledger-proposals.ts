@@ -261,7 +261,7 @@ export const ledgerAndProposalTables = {
       id: col.uuid().default(),
       scope_kind: col.text(),
       principal_key: col.text().nullable(),
-      transition_name: col.text(),
+      operation: col.text(),
       idempotency_key: col.text(),
       command_fingerprint: col.text(),
       fingerprint_version: col.integer().default(),
@@ -288,14 +288,14 @@ export const ledgerAndProposalTables = {
     uniques: [
       {
         name: "command_receipts_idempotency_unique",
-        columns: ["tenant_id", "scope_kind", "principal_key", "transition_name", "idempotency_key"],
+        columns: ["tenant_id", "scope_kind", "principal_key", "operation", "idempotency_key"],
         nullsNotDistinct: true,
       },
     ],
     checks: [
       { name: "command_receipts_scope_kind_check" },
       { name: "command_receipts_principal_nonempty" },
-      { name: "command_receipts_transition_nonempty" },
+      { name: "command_receipts_operation_nonempty" },
       { name: "command_receipts_key_nonempty" },
       { name: "command_receipts_fingerprint_hex" },
       { name: "command_receipts_fp_version_pos" },

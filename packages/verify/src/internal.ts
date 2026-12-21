@@ -22,4 +22,10 @@ export {
   parsePgTextArray,
   qualifiedName,
   quoteIdent,
+  sortVerifyDiagnostics,
 } from "./catalog-types.js";
+export {
+  extractAllFlagValues,
+  loadOverlayFromModule,
+  redactDatabaseUrls,
+} from "./cli-helpers.js";

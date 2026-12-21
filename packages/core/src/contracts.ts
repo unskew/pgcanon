@@ -244,7 +244,7 @@ export const RECEIPT_TABLE_REQUIRED_COLUMNS: readonly ReceiptColumnContract[] = 
     mustAllowNull: true,
   },
   {
-    name: "transition_name",
+    name: "operation",
     allowedPgTypes: PG_TEXT_COMPAT_TYPES,
     expectedTypeLabel: "text",
     mustBeNotNull: true,
@@ -286,7 +286,7 @@ export const RECEIPT_TABLE_INSERTED_COLUMNS: ReadonlySet<string> = new Set([
   "tenant_id",
   "scope_kind",
   "principal_key",
-  "transition_name",
+  "operation",
   "idempotency_key",
   "command_fingerprint",
   "fingerprint_version",
@@ -905,4 +905,128 @@ export function isPgTextCollateType(pgType: string | undefined): boolean {
     lower.startsWith("varchar(") ||
     lower.startsWith("character varying(")
   );
+}
+
+/**
+ * Single shared pure resolver for queue worker `UPDATE` column contracts across
+ * `defineOverlay`, `emitOverlayPolicyStubs`, and `verifyOverlay`.
+ *
+ * - When `mutableDeliveryColumns` is explicitly declared, it defines the EXACT
+ *   allowed worker `UPDATE` surface (no physical columns outside it are inferred
+ *   as mandatory, eliminating contradictory grant diagnostics on trigger-maintained
+ *   timestamps), and all declared columns present on the table (plus declared
+ *   `leaseEpochColumn`/`attemptedRevColumn`) are required.
+ * - When `mutableDeliveryColumns` is omitted, defaults to standard scheduling +
+ *   delivery columns (including `last_error`, and omitting `delivered_at` for
+ *   coalescing queues which never stamp `delivered_at`).
+ */
+export interface OverlayQueueGrantPlan {
+  readonly requiredWorkerUpdateColumns: readonly string[];
+  readonly allowedWorkerUpdateColumns: ReadonlySet<string>;
+}
+
+export function resolveOverlayQueueGrantPlan(
+  lifecycle: {
+    readonly mode?: "standard" | "coalescing" | undefined;
+    readonly leaseEpochColumn?: string | undefined;
+    readonly attemptedRevColumn?: string | undefined;
+    readonly mutableDeliveryColumns?: readonly string[] | undefined;
+  },
+  tableColumns?: ReadonlySet<string>,
+): OverlayQueueGrantPlan {
+  const mode = lifecycle.mode ?? "standard";
+  const leaseCol = lifecycle.leaseEpochColumn ?? "lease_epoch";
+  const attemptedRevCol =
+    mode === "coalescing" ? (lifecycle.attemptedRevColumn ?? "attempted_rev") : undefined;
+
+  if (lifecycle.mutableDeliveryColumns !== undefined) {
+    const allowed = new Set<string>(lifecycle.mutableDeliveryColumns);
+    const requiredSet = new Set<string>();
+    for (const col of lifecycle.mutableDeliveryColumns) {
+      if (tableColumns === undefined || tableColumns.has(col)) {
+        requiredSet.add(col);
+      }
+    }
+    if (
+      lifecycle.leaseEpochColumn !== undefined &&
+      (tableColumns === undefined || tableColumns.has(lifecycle.leaseEpochColumn))
+    ) {
+      requiredSet.add(lifecycle.leaseEpochColumn);
+    }
+    if (
+      mode === "coalescing" &&
+      lifecycle.attemptedRevColumn !== undefined &&
+      (tableColumns === undefined || tableColumns.has(lifecycle.attemptedRevColumn))
+    ) {
+      requiredSet.add(lifecycle.attemptedRevColumn);
+    }
+    return {
+      requiredWorkerUpdateColumns: [...requiredSet],
+      allowedWorkerUpdateColumns: allowed,
+    };
+  }
+
+  const defaultCandidates: readonly string[] =
+    mode === "coalescing"
+      ? [
+          "status",
+          "available_at",
+          "attempts",
+          leaseCol,
+          ...(attemptedRevCol ? [attemptedRevCol] : []),
+          "updated_at",
+          "last_error",
+        ]
+      : [
+          "status",
+          "available_at",
+          "attempts",
+          leaseCol,
+          "delivered_at",
+          "updated_at",
+          "last_error",
+        ];
+
+  const allowed = new Set<string>();
+  const required: string[] = [];
+  for (const col of defaultCandidates) {
+    if (tableColumns === undefined || tableColumns.has(col)) {
+      if (!allowed.has(col)) {
+        allowed.add(col);
+        required.push(col);
+      }
+    }
+  }
+  return {
+    requiredWorkerUpdateColumns: required,
+    allowedWorkerUpdateColumns: allowed,
+  };
+}
+
+/**
+ * Returns `false` for composite, container, or lossy PostgreSQL types (`json`,
+ * `jsonb`, arrays `...[]`, `xml`, geometric types) that cannot safely serve as
+ * reversible scalar queue primary-key identity columns.
+ */
+export function isReversibleQueuePkPgType(pgType: string): boolean {
+  const norm = pgType
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^pg_catalog\./, "");
+  if (norm.length === 0 || norm.endsWith("[]") || norm.startsWith("_")) {
+    return false;
+  }
+  const base = norm.replace(/\(.*$/, "").trim();
+  if (
+    base === "json" ||
+    base === "jsonb" ||
+    base === "xml" ||
+    base === "record" ||
+    base === "anyelement" ||
+    NON_ORDERABLE_PG_TYPES.has(base)
+  ) {
+    return false;
+  }
+  return true;
 }

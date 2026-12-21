@@ -69,10 +69,10 @@ await withPgCluster(async (cluster) => {
 Diff a live PostgreSQL 18 database's catalog (schemas, extensions, tables & partitions, enums, columns, constraints & constraint triggers, indexes, triggers & rewrite rules, views & materialized views, RLS policies + `pg_depend` proof functions, privileges, roles, DB/role settings, default ACLs, and `pg_get_functiondef` SHA-256 digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
 
 ```ts
+// src/overlay.ts — pure, side-effect-free (imported safely by both app code and `pgcanon` CLI)
 import { defineOverlay } from "@pgcanon/tx"; // runtime-safe; @pgcanon/verify stays a devDependency
-import { createPgDriver, verifyAgainstReference } from "@pgcanon/verify";
 
-export const overlay = defineOverlay({
+export const billingOverlay = defineOverlay({
   tables: {
     tenants: { scope: { kind: "tenant", tenantKey: "id" }, primaryKey: ["id"] },
     wallets: { scope: { kind: "tenant" }, primaryKey: ["tenant_id", "id"] },
@@ -98,6 +98,12 @@ export const overlay = defineOverlay({
   lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
   receipts: { table: "public.command_receipts" },
 });
+```
+
+```ts
+// scripts/verify.ts — programmatic Reference-DB verification in CI
+import { createPgDriver, verifyAgainstReference } from "@pgcanon/verify";
+import { billingOverlay } from "../src/overlay.js";
 
 const liveDriver = createPgDriver({ connectionString: process.env["LIVE_MIGRATOR_URL"], max: 2 });
 const referenceDriver = createPgDriver({ connectionString: process.env["REF_MIGRATOR_URL"], max: 2 });
@@ -106,7 +112,7 @@ try {
   const report = await verifyAgainstReference(
     liveDriver,
     { kind: "driver", driver: referenceDriver },
-    { overlay, mode: "exact" },
+    { overlay: billingOverlay, mode: "exact" },
   );
   if (!report.ok) throw new Error(JSON.stringify(report.errors, null, 2));
 } finally {
@@ -133,14 +139,14 @@ pnpm exec pgcanon diff \
 `withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`, folded into 3 envelope round trips even with `lockTimeoutMs` and `applicationName`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and top-level `status: "commit_unknown"` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call ORM `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
 
 ```ts
-import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { asTenant, codecs, createTxRunner, fromPgPool } from "@pgcanon/tx";
+import { asTenant, codecs, createPgDriver, createTxRunner } from "@pgcanon/tx";
 import { billingOverlay } from "./overlay.js";
 import * as schema from "./schema.js";
 
-// Pool must connect as least-privilege runtime role (`app_web` / `app_worker`, never SUPERUSER/BYPASSRLS).
-const driver = fromPgPool(new pg.Pool({ connectionString: process.env["APP_WEB_URL"] }));
+// Connect as least-privilege runtime role (`app_web` / `app_worker`, never SUPERUSER/BYPASSRLS).
+// Use `fromPgPool(existingPool)` when sharing an existing `pg.Pool` (close the pool yourself on shutdown).
+const driver = createPgDriver({ connectionString: process.env["APP_WEB_URL"] });
 const txRunner = createTxRunner(driver, { overlay: billingOverlay, applicationName: true });
 
 const result = await txRunner.withScope(

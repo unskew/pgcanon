@@ -6,7 +6,14 @@
 
 import { execFile as execFileCallback, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import {
+  accessSync,
+  existsSync,
+  constants as fsConstants,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -62,17 +69,27 @@ function discoverInstalledPgBinDirs(): readonly string[] {
   return dirs.map((d) => d.dir);
 }
 
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findPgBinDir(): string {
   const explicitBin = process.env["PGCANON_PG_BIN"];
   if (explicitBin !== undefined && explicitBin.trim() !== "") {
     const trimmed = explicitBin.trim();
-    if (!existsSync(join(trimmed, "initdb")) || !existsSync(join(trimmed, "pg_ctl"))) {
+    if (!isExecutableFile(join(trimmed, "initdb")) || !isExecutableFile(join(trimmed, "pg_ctl"))) {
       throw new PgCanonInvariantError(
         "PGCANON_PG_BIN_INVALID",
-        `PGCANON_PG_BIN=${JSON.stringify(trimmed)} does not contain both "initdb" and "pg_ctl" executables`,
+        `PGCANON_PG_BIN=${JSON.stringify(trimmed)} does not contain executable "initdb" and "pg_ctl" files`,
         {
           remediation:
-            "Point PGCANON_PG_BIN to a PostgreSQL 18+ bin directory (containing initdb and pg_ctl), or unset it to auto-discover installed binaries.",
+            "Point PGCANON_PG_BIN to a PostgreSQL 18+ bin directory (containing executable initdb and pg_ctl binaries), or unset it to auto-discover installed binaries.",
         },
       );
     }
@@ -80,7 +97,7 @@ function findPgBinDir(): string {
   }
 
   for (const dir of discoverInstalledPgBinDirs()) {
-    if (existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl"))) {
+    if (isExecutableFile(join(dir, "initdb")) && isExecutableFile(join(dir, "pg_ctl"))) {
       return dir;
     }
   }
@@ -450,7 +467,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
       {
         cause: error,
         remediation:
-          "Ensure PostgreSQL 18 initdb/pg_ctl are on PATH or set PGCANON_PG18_BIN / PGCANON_TEST_ADMIN_URL.",
+          "Ensure PostgreSQL 18 initdb/pg_ctl are on PATH or set PGCANON_PG_BIN / PGCANON_TEST_ADMIN_URL.",
       },
     );
   }

@@ -210,7 +210,7 @@ export const CommandReceiptEntity = new EntitySchema({
     id: { type: "uuid", primary: true },
     scope_kind: { type: "text" },
     principal_key: { type: "text", nullable: true },
-    transition_name: { type: "text" },
+    operation: { type: "text" },
     idempotency_key: { type: "text" },
     fingerprint_version: { type: "int" },
     outcome_schema_version: { type: "int" },

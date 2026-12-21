@@ -1338,7 +1338,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
         mode: "exact",
         overlay: antiTodoOverlay,
         allowSameCluster: true,
-        checkRuntimeContract: false,
+        checkRuntimeContract: "never",
       },
     );
     expect(report.ok).toBe(true);

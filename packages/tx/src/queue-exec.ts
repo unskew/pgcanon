@@ -34,6 +34,7 @@ import {
   type CompleteCoalescingQueueOptions,
   type CompleteCoalescingResult,
   type CompleteQueueItemInTxOptions,
+  type CompleteQueueItemInTxResult,
   type CompleteQueueItemOptions,
   type CompleteQueueItemResult,
   type CompleteQueueResult,
@@ -42,6 +43,7 @@ import {
   compileClaimQueueBatch,
   compileCompleteCoalescing,
   compileCompleteStandard,
+  type InTxStaleLeasePolicy,
   type QueueEnvelopeOptions,
 } from "./queue-compile.js";
 import {
@@ -56,6 +58,7 @@ import {
   commitScopedTransaction,
   createCommitUnknownError,
   findInCauseChain,
+  getInternalTxLatch,
   inconclusiveCommitUnknownError,
   isErrorFromTrackedConn,
   openScopedTransaction,
@@ -177,12 +180,14 @@ async function runQueueStatement<TRow, TOut>(
           isolation: "READ COMMITTED",
           accessMode: "READ WRITE",
           ticket: systemTicket,
+          onTicketIssued(issued) {
+            systemTicket = issued;
+          },
           localSettings: { lockTimeoutMs, applicationName },
           lease,
           onEnvelope,
           onTrace,
         });
-        systemTicket = opened.ticket;
         if (opened.entry === null) {
           throw new PgCanonInvariantError(
             "PGCANON_SCOPE_ENTRY_FAILED",
@@ -278,22 +283,24 @@ async function runQueueStatement<TRow, TOut>(
           return RETRY_ATTEMPT;
         }
         if (
-          op.startsWith("queue.claim.") &&
           pgError !== undefined &&
           pgError.code === "42501" &&
           classifyInsufficientPrivilege(pgError) === "misconfig"
         ) {
+          const isClaim = op.startsWith("queue.claim.");
           const isTablePerm = /\bpermission denied for (?:table|relation)\b/i.test(pgError.message);
+          const actionLabel = isClaim ? "claim" : "completion";
           throw new PgCanonInvariantError(
             "PGCANON_PRIVILEGE_MISCONFIG",
-            isTablePerm
+            isClaim && isTablePerm
               ? `Queue claim "${op}" failed with PostgreSQL 42501 (${pgError.message}); claimQueueBatch binds system columns (tableoid, ctid) and requires table-level SELECT plus UPDATE on mutable delivery columns`
-              : `Queue claim "${op}" failed with PostgreSQL 42501 privilege misconfiguration: ${pgError.message}`,
+              : `Queue ${actionLabel} "${op}" failed with PostgreSQL 42501 privilege misconfiguration: ${pgError.message}`,
             {
               cause: pgError,
-              remediation: isTablePerm
-                ? "Grant table-level SELECT (not column-only SELECT) plus UPDATE on mutable delivery columns to the queue worker role."
-                : "Verify table, column, and function EXECUTE grants for the queue worker role.",
+              remediation:
+                isClaim && isTablePerm
+                  ? "Grant table-level SELECT (not column-only SELECT) plus UPDATE on mutable delivery columns to the queue worker role."
+                  : "Grant table-level SELECT plus UPDATE on all mutable delivery columns (status, available_at, attempts, lease_epoch, delivered_at, updated_at, last_error as applicable) to the queue worker role.",
             },
           );
         }
@@ -308,7 +315,7 @@ async function runQueueStatement<TRow, TOut>(
     }
     await sleepRetryBackoff(attempt);
   }
-
+  /* c8 ignore next -- loop returns or throws on final attempt (attempt === maxRetries) */
   throw new PgCanonInvariantError(
     "PGCANON_QUEUE_RETRY_EXHAUSTED",
     `Queue operation "${op}" exhausted retries`,
@@ -413,28 +420,31 @@ export async function completeQueueItem<
 export async function completeQueueItem<
   TCols extends OutputShapeSpec,
   TPk extends readonly string[],
+  TOnStale extends InTxStaleLeasePolicy = "abort",
 >(
   tx: ScopedTxQueryContext,
   queue: QueueTableDescriptor<TCols, TPk, "coalescing">,
-  options: CompleteCoalescingQueueInTxOptions<TCols, TPk>,
-): Promise<CompleteCoalescingResult>;
+  options: CompleteCoalescingQueueInTxOptions<TCols, TPk, TOnStale>,
+): Promise<CompleteQueueItemInTxResult<"coalescing", TOnStale>>;
 export async function completeQueueItem<
   TCols extends OutputShapeSpec,
   TPk extends readonly string[],
+  TOnStale extends InTxStaleLeasePolicy = "abort",
 >(
   tx: ScopedTxQueryContext,
   queue: QueueTableDescriptor<TCols, TPk, "standard">,
-  options: CompleteStandardQueueInTxOptions<TCols, TPk>,
-): Promise<CompleteQueueResult>;
+  options: CompleteStandardQueueInTxOptions<TCols, TPk, TOnStale>,
+): Promise<CompleteQueueItemInTxResult<"standard", TOnStale>>;
 export async function completeQueueItem<
   TCols extends OutputShapeSpec,
   TPk extends readonly string[],
   TMode extends QueueMode = QueueMode,
+  TOnStale extends InTxStaleLeasePolicy = "abort",
 >(
   tx: ScopedTxQueryContext,
   queue: QueueTableDescriptor<TCols, TPk, TMode>,
-  options: CompleteQueueItemInTxOptions<TCols, TPk, TMode>,
-): Promise<CompleteQueueItemResult<TMode>>;
+  options: CompleteQueueItemInTxOptions<TCols, TPk, TMode, TOnStale>,
+): Promise<CompleteQueueItemInTxResult<TMode, TOnStale>>;
 export async function completeQueueItem<
   TCols extends OutputShapeSpec,
   TPk extends readonly string[],
@@ -444,66 +454,76 @@ export async function completeQueueItem<
   options:
     | CompleteStandardQueueOptions<TCols, TPk>
     | CompleteCoalescingQueueOptions<TCols, TPk>
-    | CompleteStandardQueueInTxOptions<TCols, TPk>
-    | CompleteCoalescingQueueInTxOptions<TCols, TPk>,
+    | CompleteStandardQueueInTxOptions<TCols, TPk, InTxStaleLeasePolicy>
+    | CompleteCoalescingQueueInTxOptions<TCols, TPk, InTxStaleLeasePolicy>,
 ): Promise<CompleteQueueResult | CompleteCoalescingResult> {
   assertQueueDescriptorTarget(queue);
   assertNoMismatchedTableOption(queue, options);
   const inTx = isScopedTxQueryContext(driverOrTx);
+  const compiled =
+    queue.lifecycle.mode === "coalescing"
+      ? compileCompleteCoalescing(
+          queue,
+          options as CompleteCoalescingQueueInTxOptions<TCols, TPk, InTxStaleLeasePolicy>,
+        )
+      : compileCompleteStandard(
+          queue,
+          options as CompleteStandardQueueInTxOptions<TCols, TPk, InTxStaleLeasePolicy>,
+        );
 
-  if (queue.lifecycle.mode === "coalescing") {
-    const compiled = compileCompleteCoalescing(
-      queue,
-      options as CompleteCoalescingQueueInTxOptions<TCols, TPk>,
-    );
-    if (inTx) {
-      assertValidScope(driverOrTx.scope);
-      assertNoEnvelopeOptionsInTx(options, compiled.op);
-      const raw = await driverOrTx.conn.query<{
-        readonly status_after: string | null;
-        readonly rev_after: string | null;
-        readonly was_requeued?: string | null;
-        readonly __pgcanon_has_inh_children?: string | null;
-      }>(compiled.sql, compiled.params);
-      const decoded = compiled.decode(raw);
-      return { ...decoded, metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 1 } };
-    }
-    const driverOpts = options as CompleteCoalescingQueueOptions<TCols, TPk>;
-    const validScope = assertValidScope(driverOpts.scope);
-    const onTrace =
-      driverOpts.onTrace !== undefined ? driverOpts.onTrace.bind(driverOpts) : undefined;
-    const onReleaseError =
-      driverOpts.onReleaseError !== undefined
-        ? driverOpts.onReleaseError.bind(driverOpts)
-        : undefined;
-    const { res, metrics } = await runQueueStatement(driverOrTx, validScope, compiled, {
-      maxRetries: driverOpts.maxRetries,
-      lockTimeoutMs: driverOpts.lockTimeoutMs,
-      applicationName: driverOpts.applicationName,
-      onTrace,
-      onReleaseError,
-    });
-    return { ...res, metrics };
-  }
-
-  const compiled = compileCompleteStandard(
-    queue,
-    options as CompleteStandardQueueInTxOptions<TCols, TPk>,
-  );
   if (inTx) {
     assertValidScope(driverOrTx.scope);
     assertNoEnvelopeOptionsInTx(options, compiled.op);
-    const raw = await driverOrTx.conn.query<{
-      readonly status_after: string | null;
-      readonly delivered_at?: string | null;
-      readonly updated_at?: string | null;
-      readonly __pgcanon_avail_pg_type?: string | null;
-      readonly __pgcanon_has_inh_children?: string | null;
-    }>(compiled.sql, compiled.params);
-    const decoded = compiled.decode(raw);
-    return { ...decoded, metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 1 } };
+    const onStale = (options as { readonly onStale?: unknown }).onStale ?? "abort";
+    if (onStale !== "abort" && onStale !== "return") {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_OPTIONS",
+        `completeQueueItem("${queue.schema}.${queue.name}") onStale must be "abort" or "return", got ${JSON.stringify(onStale)}`,
+      );
+    }
+    const raw = await driverOrTx.conn.query(compiled.sql, compiled.params);
+    const latch = getInternalTxLatch(driverOrTx);
+    let decoded: { readonly updated: boolean } & Record<string, unknown>;
+    try {
+      decoded = compiled.decode(raw as never) as { readonly updated: boolean } & Record<
+        string,
+        unknown
+      >;
+    } catch (decodeErr) {
+      // Latch post-dispatch validation/cardinality/inheritance errors onto the enclosing
+      // transaction so a caller try/catch can never commit an anomalous completion.
+      latch?.latchFatal(decodeErr);
+      throw decodeErr;
+    }
+    if (!decoded.updated && onStale === "abort") {
+      const qualified = `${queue.schema}.${queue.name}`;
+      if (latch !== undefined) {
+        latch.latchLeaseLost(qualified);
+      }
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_LEASE_LOST",
+        `In-transaction completeQueueItem("${qualified}") affected 0 rows because the queue lease was lost or already completed`,
+        {
+          remediation:
+            'Run inside withScope(...) so lost leases automatically roll back domain writes as { status: "rejected", reason: { kind: "LeaseLost" } }, or pass onStale: "return" explicitly.',
+        },
+      );
+    }
+    return {
+      ...decoded,
+      metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 1 },
+    } as unknown as CompleteQueueResult | CompleteCoalescingResult;
   }
-  const driverOpts = options as CompleteStandardQueueOptions<TCols, TPk>;
+
+  const driverOpts = options as
+    | CompleteStandardQueueOptions<TCols, TPk>
+    | CompleteCoalescingQueueOptions<TCols, TPk>;
+  if ((options as { readonly onStale?: unknown }).onStale !== undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `Standalone completeQueueItem(driver, ...) for "${compiled.op}" does not accept "onStale"; "onStale" only applies to in-transaction completeQueueItem(tx, ...)`,
+    );
+  }
   const validScope = assertValidScope(driverOpts.scope);
   const onTrace =
     driverOpts.onTrace !== undefined ? driverOpts.onTrace.bind(driverOpts) : undefined;
@@ -511,14 +531,19 @@ export async function completeQueueItem<
     driverOpts.onReleaseError !== undefined
       ? driverOpts.onReleaseError.bind(driverOpts)
       : undefined;
-  const { res, metrics } = await runQueueStatement(driverOrTx, validScope, compiled, {
-    maxRetries: driverOpts.maxRetries,
-    lockTimeoutMs: driverOpts.lockTimeoutMs,
-    applicationName: driverOpts.applicationName,
-    onTrace,
-    onReleaseError,
-  });
-  return { ...res, metrics };
+  const { res, metrics } = await runQueueStatement(
+    driverOrTx,
+    validScope,
+    compiled as CompiledQueueStatement<unknown, Record<string, unknown>>,
+    {
+      maxRetries: driverOpts.maxRetries,
+      lockTimeoutMs: driverOpts.lockTimeoutMs,
+      applicationName: driverOpts.applicationName,
+      onTrace,
+      onReleaseError,
+    },
+  );
+  return { ...res, metrics } as unknown as CompleteQueueResult | CompleteCoalescingResult;
 }
 
 /** @internal Exposed solely for private `@pgcanon/kernel` Graph queue adapters. */

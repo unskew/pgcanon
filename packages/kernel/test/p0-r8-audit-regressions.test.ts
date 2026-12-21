@@ -388,7 +388,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const cleanPartReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(cleanPartReport.ok, JSON.stringify(cleanPartReport.errors)).toBe(true);
       expect(cleanPartReport.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
@@ -421,7 +421,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const localCheckReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(localCheckReport.ok).toBe(false);
       expect(
@@ -445,7 +445,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const localPartExtras = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(localPartExtras.ok).toBe(false);
       expect(localPartExtras.errors.map((e) => e.code)).toEqual(
@@ -481,7 +481,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const storedGenReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(storedGenReport.ok).toBe(false);
       expect(
@@ -505,7 +505,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const h2Report = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(h2Report.ok).toBe(false);
       expect(
@@ -552,7 +552,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const safeReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(safeReport.ok, JSON.stringify(safeReport.errors)).toBe(true);
       expect(safeReport.warnings.map((w) => w.code)).toEqual(
@@ -711,7 +711,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const internalDiff = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { allowSameCluster: true, checkRuntimeContract: false },
+        { allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(internalDiff.ok).toBe(false);
       expect(

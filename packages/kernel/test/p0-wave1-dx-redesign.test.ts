@@ -543,13 +543,14 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
                   isPgCanonInvariantError(err) && err.code === "PGCANON_UNKNOWN_GUARD",
               );
 
-              // Unbound withScope tx.acquireLocks fails closed with PGCANON_MISSING_LOCK_OVERLAY unless explicit null!
+              // Unbound withScope tx.acquireLocks fails at compile time AND fails closed at runtime with PGCANON_MISSING_LOCK_OVERLAY unless explicit null!
               await expect(
                 withScope(
                   web,
                   asTenant(TENANT_A, USER_A),
                   { operation: "wallet.unbound_lock" },
                   async (tx) =>
+                    // @ts-expect-error — unbound withScope requires explicit 2nd argument (overlay | null)
                     tx.acquireLocks([
                       {
                         kind: "rows",

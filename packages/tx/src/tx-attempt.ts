@@ -15,7 +15,7 @@ import {
   type PgRawQueryConfig,
   type PgRawQueryResult,
   type PgStatement,
-  type TransitionIsolation,
+  type TxIsolation,
 } from "@pgcanon/core";
 import { opComment } from "@pgcanon/core/internal";
 import {
@@ -230,14 +230,35 @@ export async function rollbackQuietly(
   await conn.query("ROLLBACK");
 }
 
+/**
+ * Module-private rollback-only latch channel connecting `withScope` to in-transaction
+ * helpers such as `completeQueueItem(tx, ...)` without exposing internal fields on `tx`.
+ */
+export interface InternalTxLatch {
+  latchFatal(error: unknown): void;
+  latchLeaseLost(queue: string): void;
+}
+
+const INTERNAL_TX_LATCHES = new WeakMap<object, InternalTxLatch>();
+
+export function registerInternalTxLatch(tx: object, latch: InternalTxLatch): void {
+  INTERNAL_TX_LATCHES.set(tx, latch);
+}
+
+export function getInternalTxLatch(tx: object): InternalTxLatch | undefined {
+  return INTERNAL_TX_LATCHES.get(tx);
+}
+
 export interface OpenScopedTxOptions {
   readonly conn: PgConnection;
   readonly scope: AnyScope;
   readonly operation: string;
   readonly beginLabel: string;
-  readonly isolation: TransitionIsolation;
+  readonly isolation: TxIsolation;
   readonly accessMode: TxAccessMode;
   readonly ticket?: SystemAuditTicket | undefined;
+  /** Invoked immediately after a system audit ticket is acknowledged, BEFORE `BEGIN`. */
+  readonly onTicketIssued?: ((ticket: SystemAuditTicket) => void) | undefined;
   readonly localSettings?: LocalTxSettings | undefined;
   readonly lease: TxLeaseController;
   readonly onEnvelope: () => void;
@@ -254,6 +275,9 @@ export async function openScopedTransaction(opts: OpenScopedTxOptions): Promise<
     onEnvelopeQuery: opts.onEnvelope,
     onTrace: opts.onTrace,
   });
+  if (plan.ticket !== undefined) {
+    opts.onTicketIssued?.(plan.ticket);
+  }
 
   const beginSql = `${opComment(opts.beginLabel)} BEGIN ISOLATION LEVEL ${opts.isolation} ${opts.accessMode}`;
   emitEnvelopeTrace(opts.onTrace, opts.operation, `${opts.beginLabel}.begin`, beginSql, []);

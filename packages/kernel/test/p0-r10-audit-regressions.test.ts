@@ -734,7 +734,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const okHashReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(okHashReport.ok, JSON.stringify(okHashReport.errors)).toBe(true);
       expect(okHashReport.warnings.some((w) => w.code === "EXTRA_PARTITION")).toBe(true);
@@ -748,7 +748,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const disabledDirect = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(disabledDirect.ok).toBe(false);
       expect(
@@ -769,7 +769,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const disabledNested = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(disabledNested.ok).toBe(false);
       expect(
@@ -789,7 +789,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const incompleteHash = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(incompleteHash.ok).toBe(false);
       const hashErr = incompleteHash.errors.find(
@@ -818,7 +818,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const exprSubpart = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(exprSubpart.ok).toBe(false);
       expect(
@@ -868,7 +868,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const identityReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(identityReport.ok, JSON.stringify(identityReport.errors)).toBe(true);
 
@@ -880,7 +880,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const nextvalReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "compatible", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(nextvalReport.ok).toBe(false);
       expect(
@@ -904,7 +904,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const unpopReport = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "exact", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "exact", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(unpopReport.ok).toBe(false);
       expect(
@@ -927,7 +927,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       const popOverUnpopRef = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { mode: "exact", allowSameCluster: true, checkRuntimeContract: false },
+        { mode: "exact", allowSameCluster: true, checkRuntimeContract: "never" },
       );
       expect(popOverUnpopRef.ok, JSON.stringify(popOverUnpopRef.errors)).toBe(true);
       await refDriver.execScript?.(`
@@ -953,7 +953,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
           mode: "compatible",
           ignoreSchemas: ["staging"],
           allowSameCluster: true,
-          checkRuntimeContract: false,
+          checkRuntimeContract: "never",
         },
       );
       expect(localInheritReport.ok).toBe(false);
@@ -976,7 +976,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         const foreignInheritReport = await verifyAgainstReference(
           liveDriver,
           { kind: "driver", driver: refDriver },
-          { mode, allowSameCluster: true, checkRuntimeContract: false },
+          { mode, allowSameCluster: true, checkRuntimeContract: "never" },
         );
         expect(foreignInheritReport.ok).toBe(false);
         expect(

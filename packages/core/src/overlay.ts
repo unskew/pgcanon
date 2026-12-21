@@ -246,6 +246,47 @@ function validateOverlayLifecycle(
       for (const col of lifecycle.mutableDeliveryColumns ?? []) {
         assertOverlayIdent(col, `tables[${key}].lifecycle.mutableDeliveryColumns`);
       }
+      if (lifecycle.mutableDeliveryColumns !== undefined) {
+        const mutableSet = new Set(lifecycle.mutableDeliveryColumns);
+        if (
+          lifecycle.leaseEpochColumn !== undefined &&
+          !mutableSet.has(lifecycle.leaseEpochColumn)
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Queue "${key}" declares leaseEpochColumn "${lifecycle.leaseEpochColumn}" but omits it from mutableDeliveryColumns`,
+            {
+              remediation: `Include "${lifecycle.leaseEpochColumn}" in tables["${key}"].lifecycle.mutableDeliveryColumns so app_worker can stamp leases on claim.`,
+            },
+          );
+        }
+        if (
+          normalizedMode === "coalescing" &&
+          typeof rawAttemptedRev === "string" &&
+          !mutableSet.has(rawAttemptedRev)
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Queue "${key}" declares attemptedRevColumn "${rawAttemptedRev}" but omits it from mutableDeliveryColumns`,
+            {
+              remediation: `Include "${rawAttemptedRev}" in tables["${key}"].lifecycle.mutableDeliveryColumns so app_worker can track attempted revisions on claim.`,
+            },
+          );
+        }
+        if (
+          normalizedMode === "coalescing" &&
+          typeof rawRevCol === "string" &&
+          mutableSet.has(rawRevCol)
+        ) {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Queue "${key}" includes producer revision column revColumn "${rawRevCol}" inside worker mutableDeliveryColumns`,
+            {
+              remediation: `Remove "${rawRevCol}" from mutableDeliveryColumns; workers compare revColumn on completion and must not mutate it directly.`,
+            },
+          );
+        }
+      }
       validateQueueColumnRoleDisjointness(key, {
         primaryKey,
         revColumn: normalizedMode === "coalescing" ? lifecycle.revColumn : undefined,
@@ -422,11 +463,6 @@ export function validateOverlayInvariant(
 }
 
 const OVERLAY_LOCK_ORDER_RANKS = new WeakMap<object, ReadonlyMap<string, number>>();
-
-/** @internal Returns true if `overlay` was minted and frozen by `defineOverlay`. */
-export function isBrandedOverlay(overlay: unknown): boolean {
-  return typeof overlay === "object" && overlay !== null && OVERLAY_LOCK_ORDER_RANKS.has(overlay);
-}
 
 /** @internal Returns the precomputed topological lock-order rank for a branded overlay. */
 export function getCachedOverlayLockOrderRank(

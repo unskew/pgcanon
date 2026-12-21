@@ -23,9 +23,10 @@ import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
 export interface VerifyRuntimeContractOptions {
   readonly tableSchema?: string;
   readonly includeSystemTables?: boolean;
-  readonly allowSearchOwnerBypassRls?: boolean;
-  /** Require `migrator` to have `BYPASSRLS` (default `true`; set `false` on managed hosts forbidding `BYPASSRLS`). */
-  readonly allowMigratorBypassRls?: boolean;
+  /** Expect `search_owner` to have `BYPASSRLS` (default `true`; set `false` when provisioned with `--no-search-bypass-rls`). */
+  readonly expectSearchOwnerBypassRls?: boolean;
+  /** Expect `migrator` to have `BYPASSRLS` (default `true`; set `false` on managed hosts forbidding `BYPASSRLS`). */
+  readonly expectMigratorBypassRls?: boolean;
   /** Require role-level `ALTER ROLE ... SET` pinning on login roles (default `true`). */
   readonly pinRoleSettings?: boolean;
   /** Allow `PUBLIC`, `app_web`, or `app_worker` to hold database-level `TEMPORARY` privilege (default `false`). */
@@ -46,6 +47,8 @@ export interface VerifyRuntimeContractOptions {
 export interface VerifyRuntimeContractReport {
   readonly ok: boolean;
   readonly diagnostics: readonly VerifyDiagnostic[];
+  /** Present and equal to `tableSchema` only when `includeSystemTables` was enabled and verification succeeded with zero errors. */
+  readonly verifiedSystemTableSchema?: string | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,8 +386,8 @@ export async function verifyRuntimeContractOnConn(
   const s = CANONICAL_APP_SCHEMA;
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
-  const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
-  const allowMigratorBypassRls = options?.allowMigratorBypassRls ?? true;
+  const expectSearchOwnerBypassRls = options?.expectSearchOwnerBypassRls ?? true;
+  const expectMigratorBypassRls = options?.expectMigratorBypassRls ?? true;
   const pinRoleSettings = options?.pinRoleSettings ?? true;
   const allowRuntimeTempTables = options?.allowRuntimeTempTables ?? false;
   const allowedRoleMembers = new Set(options?.allowedRoleMembers ?? []);
@@ -420,7 +423,7 @@ export async function verifyRuntimeContractOnConn(
     {
       name: "migrator",
       login: true,
-      bypassRls: allowMigratorBypassRls,
+      bypassRls: expectMigratorBypassRls,
       pinned: pinRoleSettings,
     },
     { name: "app_web", login: true, bypassRls: false, pinned: pinRoleSettings },
@@ -429,7 +432,7 @@ export async function verifyRuntimeContractOnConn(
     { name: "audit_writer", login: false, bypassRls: false, pinned: false },
     { name: "retention_owner", login: false, bypassRls: false, pinned: false },
     { name: "purge_owner", login: false, bypassRls: false, pinned: false },
-    { name: "search_owner", login: false, bypassRls: allowSearchOwnerBypassRls, pinned: false },
+    { name: "search_owner", login: false, bypassRls: expectSearchOwnerBypassRls, pinned: false },
   ] as const;
 
   const rolesRes = await conn.query<{
@@ -1027,8 +1030,12 @@ export async function verifyRuntimeContractOnConn(
               p.prosecdef::text AS prosecdef,
               p.proconfig::text AS proconfig,
               pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text AS public_exec,
-              pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE')::text AS web_exec,
-              pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE')::text AS worker_exec
+              CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_web')
+                THEN pg_catalog.has_function_privilege('app_web', p.oid, 'EXECUTE')::text
+                ELSE 'false' END AS web_exec,
+              CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_worker')
+                THEN pg_catalog.has_function_privilege('app_worker', p.oid, 'EXECUTE')::text
+                ELSE 'false' END AS worker_exec
          FROM pg_catalog.pg_proc p
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = $1::text`,
@@ -1339,7 +1346,7 @@ export async function verifyRuntimeContractOnConn(
       "tenant_id",
       "scope_kind",
       "principal_key",
-      "transition_name",
+      "operation",
       "idempotency_key",
     ];
     const colsOk =
@@ -1401,7 +1408,12 @@ export async function verifyRuntimeContractOnConn(
       );
     }
   }
-  return { ok: diagnostics.length === 0, diagnostics };
+  const ok = diagnostics.length === 0;
+  return {
+    ok,
+    diagnostics,
+    ...(ok && includeSystemTables ? { verifiedSystemTableSchema: ts } : {}),
+  };
 }
 
 /**

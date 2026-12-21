@@ -767,7 +767,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const diffIgnorePublic = await verifyAgainstReference(
         liveDriver,
         { kind: "driver", driver: refDriver },
-        { ignoreSchemas: ["public"], checkRuntimeContract: false },
+        { ignoreSchemas: ["public"], checkRuntimeContract: "never" },
       );
       expect(diffIgnorePublic.ok).toBe(false);
       expect(diffIgnorePublic.errors.map((d) => d.code)).toContain("POLICY_DRIFT");

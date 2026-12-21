@@ -21,6 +21,7 @@ import {
   assertSqlIdentifier,
   defineOwnDataProp,
   extractStrictPlainEntries,
+  isReversibleQueuePkPgType,
   normalizeQueueMode,
   QUEUE_INTEGER_PG_TYPES,
   resolveOverlayTableKey,
@@ -208,6 +209,11 @@ export interface QueueClaimIdentity<TMode extends QueueMode = QueueMode> {
   readonly table: string;
   readonly mode: TMode;
   readonly fence: QueueFenceKind;
+  readonly primaryKey: readonly string[];
+  readonly statusColumn: string;
+  readonly processingStatus: string;
+  readonly fenceColumn?: string | undefined;
+  readonly revColumn?: string | undefined;
 }
 
 /**
@@ -215,16 +221,24 @@ export interface QueueClaimIdentity<TMode extends QueueMode = QueueMode> {
  * Always carries queue identity, primary key, lease fence (`leaseEpoch` / `attempts`),
  * and coalescing `rev` even when `selectColumns` only selects payload columns.
  */
-export interface QueueClaim<
+export type QueueClaim<
   TKey extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
   TMode extends QueueMode = QueueMode,
-> {
-  readonly queue: QueueClaimIdentity<TMode>;
-  readonly key: TKey;
-  readonly leaseEpoch?: bigint | number | string | undefined;
-  readonly attempts?: bigint | number | undefined;
-  readonly rev?: TMode extends "coalescing" ? bigint : undefined;
-}
+> = TMode extends "coalescing"
+  ? {
+      readonly queue: QueueClaimIdentity<"coalescing">;
+      readonly key: TKey;
+      readonly leaseEpoch?: bigint | number | string | undefined;
+      readonly attempts?: bigint | number | undefined;
+      readonly rev: bigint;
+    }
+  : {
+      readonly queue: QueueClaimIdentity<"standard">;
+      readonly key: TKey;
+      readonly leaseEpoch?: bigint | number | string | undefined;
+      readonly attempts?: bigint | number | undefined;
+      readonly rev?: undefined;
+    };
 
 /** Completion-ready batch entry returned by `claimQueueBatch`. */
 export interface ClaimedQueueItem<
@@ -652,6 +666,24 @@ export function resolveQueueContract(
       "PGCANON_INVALID_QUEUE_PK",
       `Queue "${qualified}" must declare at least one primary key column`,
     );
+  }
+  for (const pkCol of primaryKey) {
+    const pkDef = Object.hasOwn(tbl.columns, pkCol) ? tbl.columns[pkCol] : undefined;
+    if (pkDef === undefined) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNKNOWN_COLUMN",
+        `Primary key column "${qualified}.${pkCol}" is not declared in columns`,
+      );
+    }
+    if (!isReversibleQueuePkPgType(pkDef.codec.pgType)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_PK",
+        `Queue "${qualified}" primary key column "${pkCol}" uses unsupported PostgreSQL type "${pkDef.codec.pgType}"; queue primary keys must use reversible scalar equality types (uuid, integer/bigint/smallint, text/varchar, bytea, numeric, date/timestamp, etc.)`,
+        {
+          remediation: `Use a scalar primary key column (such as uuid, bigint, integer, or text) for queue "${qualified}" instead of "${pkDef.codec.pgType}".`,
+        },
+      );
+    }
   }
 
   validateResolvedQueueRoles(qualified, tbl.columns, {
@@ -1095,13 +1127,25 @@ type OverlayTableEntryFor<
       ? TTables[`${TDefaultSchema}.${TName}`]
       : never;
 
-type OverlayQueueModeOfEntry<TEntry> = TEntry extends {
-  readonly lifecycle: { readonly kind: "queue"; readonly mode: "coalescing" };
-}
+type QueueModeOfModeField<TMode> = TMode extends "coalescing"
   ? "coalescing"
-  : TEntry extends { readonly lifecycle: { readonly kind: "queue" } }
+  : TMode extends "standard" | undefined
     ? "standard"
     : QueueMode;
+
+type QueueModeOfLifecycle<TLifecycle> = TLifecycle extends { readonly kind: "queue" }
+  ? "mode" extends keyof TLifecycle
+    ? QueueModeOfModeField<TLifecycle["mode"]>
+    : "standard"
+  : QueueMode;
+
+type OverlayQueueModeOfEntry<TEntry> = TEntry extends {
+  readonly lifecycle?: infer TLifecycle;
+}
+  ? [NonNullable<TLifecycle>] extends [never]
+    ? QueueMode
+    : QueueModeOfLifecycle<NonNullable<TLifecycle>>
+  : QueueMode;
 
 type OverlayQueueModeFor<
   TTables extends Readonly<Record<string, OverlayTableSpec>>,
@@ -1152,7 +1196,7 @@ export interface QueueFromOverlaySpec<
 export function queueFromOverlay<
   TTables extends Readonly<Record<string, OverlayTableSpec>>,
   TDefaultSchema extends string,
-  const TName extends OverlayQueueTableNames<TTables, TDefaultSchema> | (string & {}),
+  const TName extends OverlayQueueTableNames<TTables, TDefaultSchema>,
   const TCols extends OutputShapeSpec,
   const TPk extends readonly (keyof TCols & string)[] | undefined = undefined,
 >(

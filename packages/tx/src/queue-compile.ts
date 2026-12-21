@@ -30,6 +30,7 @@ import {
   canonicalQueueStatusKey,
   isColumnSensitive,
   type QueueClaim,
+  type QueueClaimIdentity,
   type QueueColumnDef,
   type QueueKeyOf,
   type QueueMode,
@@ -103,18 +104,46 @@ type StandardClaimOrKey<TCols extends OutputShapeSpec, TPk extends readonly stri
       readonly unsafeAllowUnfenced?: boolean | undefined;
     };
 
-export type CompleteStandardQueueInTxOptions<
+/**
+ * Behavior when an in-transaction `completeQueueItem(tx, ...)` matches 0 rows
+ * (lease expired or already completed by another worker).
+ * - `"abort"` (default): latches `LeaseLost` on the enclosing `withScope` transaction
+ *   so domain writes roll back atomically and `withScope` returns
+ *   `{ status: "rejected", reason: { kind: "LeaseLost", queue } }`.
+ * - `"return"`: returns `{ updated: false, metrics }` without rolling back the transaction.
+ */
+export type InTxStaleLeasePolicy = "abort" | "return";
+
+type ForbiddenInTxEnvelopeOptions = {
+  readonly scope?: never;
+  readonly maxRetries?: never;
+  readonly lockTimeoutMs?: never;
+  readonly applicationName?: never;
+  readonly onTrace?: never;
+  readonly onReleaseError?: never;
+};
+
+type CompleteStandardQueueCoreOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
 > = QueueCompletionOutcome & StandardClaimOrKey<TCols, TPk>;
 
+export type CompleteStandardQueueInTxOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+  TOnStale extends InTxStaleLeasePolicy = "abort",
+> = CompleteStandardQueueCoreOptions<TCols, TPk> &
+  ForbiddenInTxEnvelopeOptions & {
+    readonly onStale?: TOnStale | undefined;
+  };
+
 export type CompleteStandardQueueOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
-> = { readonly scope: AnyScope } & QueueEnvelopeOptions &
-  CompleteStandardQueueInTxOptions<TCols, TPk>;
+> = { readonly scope: AnyScope; readonly onStale?: never } & QueueEnvelopeOptions &
+  CompleteStandardQueueCoreOptions<TCols, TPk>;
 
-export type CompleteCoalescingQueueInTxOptions<
+type CompleteCoalescingQueueCoreOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
 > =
@@ -135,11 +164,20 @@ export type CompleteCoalescingQueueInTxOptions<
       readonly unsafeAllowUnfenced?: boolean | undefined;
     };
 
+export type CompleteCoalescingQueueInTxOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+  TOnStale extends InTxStaleLeasePolicy = "abort",
+> = CompleteCoalescingQueueCoreOptions<TCols, TPk> &
+  ForbiddenInTxEnvelopeOptions & {
+    readonly onStale?: TOnStale | undefined;
+  };
+
 export type CompleteCoalescingQueueOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
-> = { readonly scope: AnyScope } & QueueEnvelopeOptions &
-  CompleteCoalescingQueueInTxOptions<TCols, TPk>;
+> = { readonly scope: AnyScope; readonly onStale?: never } & QueueEnvelopeOptions &
+  CompleteCoalescingQueueCoreOptions<TCols, TPk>;
 
 export type CompleteQueueItemOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
@@ -153,9 +191,10 @@ export type CompleteQueueItemInTxOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
   TMode extends QueueMode = QueueMode,
+  TOnStale extends InTxStaleLeasePolicy = "abort",
 > = TMode extends "coalescing"
-  ? CompleteCoalescingQueueInTxOptions<TCols, TPk>
-  : CompleteStandardQueueInTxOptions<TCols, TPk>;
+  ? CompleteCoalescingQueueInTxOptions<TCols, TPk, TOnStale>
+  : CompleteStandardQueueInTxOptions<TCols, TPk, TOnStale>;
 
 /** Discriminated completion result for coalescing queues (`updated: true` guarantees `statusAfter` & `revAfter`). */
 export type CompleteCoalescingResult =
@@ -188,6 +227,13 @@ export type CompleteQueueResult =
 
 export type CompleteQueueItemResult<TMode extends QueueMode = QueueMode> =
   TMode extends "coalescing" ? CompleteCoalescingResult : CompleteQueueResult;
+
+export type CompleteQueueItemInTxResult<
+  TMode extends QueueMode = QueueMode,
+  TOnStale extends InTxStaleLeasePolicy = "abort",
+> = TOnStale extends "return"
+  ? CompleteQueueItemResult<TMode>
+  : Extract<CompleteQueueItemResult<TMode>, { readonly updated: true }>;
 
 export interface CompiledQueueStatement<TRow, TDecoded> {
   readonly op: string;
@@ -409,6 +455,53 @@ function addAttemptsParam(
   return params.add(Number(value), "integer", sensitive);
 }
 
+function buildClaimQueueIdentity(contract: ResolvedQueueContract): QueueClaimIdentity {
+  const fenceColumn =
+    contract.fence === "lease_epoch"
+      ? contract.leaseEpochColumn
+      : contract.fence === "attempts"
+        ? contract.attemptsColumn
+        : undefined;
+  return Object.freeze({
+    schema: contract.schema,
+    table: contract.name,
+    mode: contract.mode,
+    fence: contract.fence,
+    primaryKey: Object.freeze([...contract.primaryKey]),
+    statusColumn: contract.statusColumn,
+    processingStatus: contract.processingStatus,
+    ...(fenceColumn !== undefined ? { fenceColumn } : {}),
+    ...(contract.revColumn !== undefined ? { revColumn: contract.revColumn } : {}),
+  });
+}
+
+function claimQueueIdentityMatches(expected: QueueClaimIdentity, got: unknown): boolean {
+  if (typeof got !== "object" || got === null) return false;
+  const g = got as Record<string, unknown>;
+  if (
+    g["schema"] !== expected.schema ||
+    g["table"] !== expected.table ||
+    g["mode"] !== expected.mode ||
+    g["fence"] !== expected.fence ||
+    g["statusColumn"] !== expected.statusColumn ||
+    g["processingStatus"] !== expected.processingStatus ||
+    g["fenceColumn"] !== expected.fenceColumn ||
+    g["revColumn"] !== expected.revColumn
+  ) {
+    return false;
+  }
+  const gotPk = g["primaryKey"];
+  if (!Array.isArray(gotPk) || gotPk.length !== expected.primaryKey.length) {
+    return false;
+  }
+  for (let i = 0; i < expected.primaryKey.length; i += 1) {
+    if (gotPk[i] !== expected.primaryKey[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function unpackClaimHandle(
   contract: ResolvedQueueContract,
   options: {
@@ -464,25 +557,19 @@ function unpackClaimHandle(
       "completeQueueItem received an invalid `claim` object",
     );
   }
+  const expectedIdentity = buildClaimQueueIdentity(contract);
   const claimQueue = (claim as { readonly queue?: unknown }).queue;
-  if (
-    typeof claimQueue !== "object" ||
-    claimQueue === null ||
-    (claimQueue as { readonly schema?: unknown }).schema !== contract.schema ||
-    (claimQueue as { readonly table?: unknown }).table !== contract.name ||
-    (claimQueue as { readonly mode?: unknown }).mode !== contract.mode ||
-    (claimQueue as { readonly fence?: unknown }).fence !== contract.fence
-  ) {
+  if (!claimQueueIdentityMatches(expectedIdentity, claimQueue)) {
     const gotDesc =
       typeof claimQueue === "object" && claimQueue !== null
         ? `${String((claimQueue as { schema?: unknown }).schema)}.${String((claimQueue as { table?: unknown }).table)} (${String((claimQueue as { mode?: unknown }).mode)}/${String((claimQueue as { fence?: unknown }).fence)})`
         : "missing queue identity";
     throw new PgCanonInvariantError(
       "PGCANON_QUEUE_CLAIM_MISMATCH",
-      `completeQueueItem on "${contract.qualified}" (${contract.mode}/${contract.fence}) rejected a claim belonging to ${gotDesc}`,
+      `completeQueueItem on "${contract.qualified}" (${contract.mode}/${contract.fence}) rejected a claim belonging to ${gotDesc} or a mismatched descriptor contract`,
       {
         remediation:
-          "Pass the exact `item.claim` returned by `claimQueueBatch` on the same queue table and fencing configuration.",
+          "Pass the exact `item.claim` returned by `claimQueueBatch` on the same queue table, primary key, status column, and fencing configuration.",
       },
     );
   }
@@ -798,12 +885,7 @@ export function compileClaimQueueBatch(
   ].join("\n");
 
   const enforceNullability = options.enforceNullability !== false;
-  const claimQueueIdentity = Object.freeze({
-    schema: contract.schema,
-    table: contract.name,
-    mode: contract.mode,
-    fence: contract.fence,
-  });
+  const claimQueueIdentity = buildClaimQueueIdentity(contract);
 
   return {
     op,
@@ -937,13 +1019,21 @@ export function compileClaimQueueBatch(
           }
         }
 
-        const claim: QueueClaim = Object.freeze({
-          queue: claimQueueIdentity,
-          key: Object.freeze(claimKey),
-          ...(claimLeaseEpoch !== undefined ? { leaseEpoch: claimLeaseEpoch } : {}),
-          ...(claimAttempts !== undefined ? { attempts: claimAttempts } : {}),
-          ...(claimRev !== undefined ? { rev: claimRev } : {}),
-        });
+        const claim: QueueClaim =
+          contract.mode === "coalescing"
+            ? Object.freeze({
+                queue: claimQueueIdentity as QueueClaimIdentity<"coalescing">,
+                key: Object.freeze(claimKey),
+                ...(claimLeaseEpoch !== undefined ? { leaseEpoch: claimLeaseEpoch } : {}),
+                ...(claimAttempts !== undefined ? { attempts: claimAttempts } : {}),
+                rev: claimRev as bigint,
+              })
+            : Object.freeze({
+                queue: claimQueueIdentity as QueueClaimIdentity<"standard">,
+                key: Object.freeze(claimKey),
+                ...(claimLeaseEpoch !== undefined ? { leaseEpoch: claimLeaseEpoch } : {}),
+                ...(claimAttempts !== undefined ? { attempts: claimAttempts } : {}),
+              });
 
         return Object.freeze({ row: decoded, claim });
       });
@@ -953,7 +1043,11 @@ export function compileClaimQueueBatch(
 
 export function compileCompleteCoalescing(
   tbl: QueueTableDescriptor,
-  options: CompleteCoalescingQueueInTxOptions,
+  options: CompleteCoalescingQueueInTxOptions<
+    OutputShapeSpec,
+    readonly string[],
+    InTxStaleLeasePolicy
+  >,
 ): CompiledQueueStatement<
   {
     readonly status_after: string | null;
@@ -1165,7 +1259,11 @@ export function compileCompleteCoalescing(
 
 export function compileCompleteStandard(
   tbl: QueueTableDescriptor,
-  options: CompleteStandardQueueInTxOptions & { readonly skipDoneStatusValidation?: boolean },
+  options: CompleteStandardQueueInTxOptions<
+    OutputShapeSpec,
+    readonly string[],
+    InTxStaleLeasePolicy
+  > & { readonly skipDoneStatusValidation?: boolean },
 ): CompiledQueueStatement<
   {
     readonly status_after: string | null;

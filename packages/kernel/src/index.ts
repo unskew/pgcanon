@@ -10,19 +10,8 @@ export type {
   CodecShapeValue,
   CodecShapeWire,
   GraphInvariant,
-  InferStandardInput,
-  InferStandardOutput,
   PgReplicaRoutingDriver,
-  PreviewResult,
-  ReadFailure,
-  ReadResult,
-  StandardSchemaIssue,
-  StandardSchemaResult,
-  StandardSchemaV1,
   TableLifecycle,
-  TransitionFailure,
-  TransitionResult,
-  ValidationIssue,
 } from "@pgcanon/core/internal";
 export {
   assertNever,
@@ -35,7 +24,6 @@ export {
   quoteDoubleIdent,
   rewritePgConnectionString,
   sha256Hex,
-  validateStandardSchema,
 } from "@pgcanon/core/internal";
 export * from "@pgcanon/tx";
 export * from "@pgcanon/tx/internal";
@@ -182,6 +170,14 @@ export type { ScaffoldGraphOptions, ScaffoldGraphResult } from "./scaffold-graph
 export { scaffoldGraph } from "./scaffold-graph.js";
 export type { PgQueryParseResult, PgQueryParserPort } from "./sql-fragment-check.js";
 export { assertSafeSqlFragment, validateSqlFragmentWithParser } from "./sql-fragment-check.js";
+export type {
+  InferStandardInput,
+  InferStandardOutput,
+  StandardSchemaIssue,
+  StandardSchemaResult,
+  StandardSchemaV1,
+} from "./standard-schema.js";
+export { validateStandardSchema } from "./standard-schema.js";
 export { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 export type {
   TransitionBuilder,
@@ -219,6 +215,14 @@ export type {
   ViewSpec,
   WriteSurfaceOf,
 } from "./types/graph-types.js";
+export type {
+  PreviewResult,
+  ReadFailure,
+  ReadResult,
+  TransitionFailure,
+  TransitionResult,
+  ValidationIssue,
+} from "./types/kernel-result-types.js";
 export type {
   AnyProjection,
   CompiledBatchedBranchPlan,

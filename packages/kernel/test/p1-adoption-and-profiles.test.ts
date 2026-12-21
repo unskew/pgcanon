@@ -431,18 +431,18 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
           const live = await cloneTemplateDatabase(tpl, "pgc_prof_iac_live");
           const liveDrv = createPgDriver({ connectionString: live.urlFor("postgres"), max: 1 });
           try {
-            // Profile 3 passes with pinRoleSettings: false + allowSearchOwnerBypassRls: false
+            // Profile 3 passes with pinRoleSettings: false + expectSearchOwnerBypassRls: false
             const c3 = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
-              allowSearchOwnerBypassRls: false,
+              expectSearchOwnerBypassRls: false,
             });
             expect(c3.ok, JSON.stringify(c3.diagnostics)).toBe(true);
 
             // Negative control: default pinRoleSettings: true fails on unpinned IaC roles!
             const c3Strict = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
-              allowSearchOwnerBypassRls: false,
+              expectSearchOwnerBypassRls: false,
             });
             expect(c3Strict.ok).toBe(false);
             expect(c3Strict.diagnostics.some((d) => d.code === "KERNEL_ROLE_SETTING")).toBe(true);
@@ -467,7 +467,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             const c4Strict = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
-              allowSearchOwnerBypassRls: false,
+              expectSearchOwnerBypassRls: false,
             });
             expect(c4Strict.ok).toBe(false);
             expect(
@@ -479,8 +479,8 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             const c4 = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
-              allowSearchOwnerBypassRls: false,
-              allowMigratorBypassRls: false,
+              expectSearchOwnerBypassRls: false,
+              expectMigratorBypassRls: false,
             });
             expect(c4.ok, JSON.stringify(c4.diagnostics)).toBe(true);
 
@@ -564,8 +564,8 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             const strictContract = await verifyRuntimeContract(nonSuperDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
-              allowSearchOwnerBypassRls: false,
-              allowMigratorBypassRls: false,
+              expectSearchOwnerBypassRls: false,
+              expectMigratorBypassRls: false,
             });
             expect(strictContract.ok).toBe(false);
             expect(strictContract.diagnostics.map((d) => d.code)).toContain(
@@ -575,8 +575,8 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             const contract = await verifyRuntimeContract(nonSuperDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
-              allowSearchOwnerBypassRls: false,
-              allowMigratorBypassRls: false,
+              expectSearchOwnerBypassRls: false,
+              expectMigratorBypassRls: false,
               allowedRoleMembers: ["managed_admin"],
             });
             expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);

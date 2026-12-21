@@ -12,7 +12,6 @@ import {
   compareCodePoints,
   isSecurityBreachError,
   type PgReplicaRoutingDriver,
-  validateStandardSchema,
 } from "@pgcanon/core/internal";
 import { computeCommandFingerprint } from "@pgcanon/tx/internal";
 import { describe, expect, it } from "vitest";
@@ -52,6 +51,7 @@ import {
   unsafeSql,
 } from "../src/index.js";
 import { defineProjection } from "../src/projection.js";
+import { validateStandardSchema } from "../src/standard-schema.js";
 
 function expectInvariantCode(fn: () => unknown, code: string): void {
   try {

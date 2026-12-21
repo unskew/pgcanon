@@ -12,13 +12,12 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createPgDriver } from "@pgcanon/core";
+import { type CliIo, runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import {
-  type CliIo,
   extractAllFlagValues,
   loadOverlayFromModule,
   redactDatabaseUrls,
-  runCli as runVerifyCli,
-} from "@pgcanon/verify/cli";
+} from "@pgcanon/verify/internal";
 import { emitCatalogGuards } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
 import { scaffoldGraph } from "./scaffold-graph.js";

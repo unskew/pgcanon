@@ -20,6 +20,7 @@ import {
   isValidQueueLeaseTimestampPgType,
   normalizeQueueMode,
   QUEUE_INTEGER_PG_TYPES,
+  resolveOverlayQueueGrantPlan,
   resolveOverlayTableKey,
   resolveReceiptStoreSpec,
   validateCoalescingAttemptedRevCompatibility,
@@ -41,6 +42,7 @@ import {
   type CatalogTriggerInfo,
   qualifiedName,
   quoteIdent,
+  sortVerifyDiagnostics,
 } from "./catalog-types.js";
 
 export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pgcanon/core";
@@ -182,7 +184,7 @@ const EXPECTED_RECEIPT_UNIQUE_COLS = [
   "tenant_id",
   "scope_kind",
   "principal_key",
-  "transition_name",
+  "operation",
   "idempotency_key",
 ] as const;
 const WEB_SCOPE_KINDS = new Set<string>(["user", "tenant", "invite", "share", "guest", "actor"]);
@@ -232,16 +234,6 @@ function qTableKey(key: string): string {
 function resolveTableKey(name: string, overlay: SemanticOverlay): string {
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   return resolveOverlayTableKey(name, defaultSchema, "overlay.table");
-}
-
-function sortDiagnostics(diags: VerifyDiagnostic[]): VerifyDiagnostic[] {
-  return [...diags].sort((a, b) => {
-    if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
-    if (a.category !== b.category) return a.category < b.category ? -1 : 1;
-    if (a.code !== b.code) return a.code < b.code ? -1 : 1;
-    if (a.object !== b.object) return a.object < b.object ? -1 : 1;
-    return a.message < b.message ? -1 : a.message > b.message ? 1 : 0;
-  });
 }
 
 function roleHoldsAnyPrivilege(snap: CatalogSnapshot, tableKey: string, role: string): boolean {
@@ -1484,12 +1476,25 @@ export function verifyOverlay(
           requireWritable: true,
         });
       }
-      if (resolvedQueueRoles.deliveredAtColumn !== undefined) {
+      const explicitMutableDeliverySet =
+        tblSpec.lifecycle.mutableDeliveryColumns !== undefined
+          ? new Set(tblSpec.lifecycle.mutableDeliveryColumns)
+          : undefined;
+      if (
+        resolvedQueueRoles.deliveredAtColumn !== undefined &&
+        normalizedQueueMode !== "coalescing" &&
+        (explicitMutableDeliverySet === undefined ||
+          explicitMutableDeliverySet.has(resolvedQueueRoles.deliveredAtColumn))
+      ) {
         checkOverlayColumnExists(resolvedQueueRoles.deliveredAtColumn, "queue.deliveredAtColumn", {
           requireWritable: true,
         });
       }
-      if (resolvedQueueRoles.updatedAtColumn !== undefined) {
+      if (
+        resolvedQueueRoles.updatedAtColumn !== undefined &&
+        (explicitMutableDeliverySet === undefined ||
+          explicitMutableDeliverySet.has(resolvedQueueRoles.updatedAtColumn))
+      ) {
         checkOverlayColumnExists(resolvedQueueRoles.updatedAtColumn, "queue.updatedAtColumn", {
           requireWritable: true,
         });
@@ -1674,42 +1679,26 @@ export function verifyOverlay(
         checkOverlayColumnExists(tblSpec.lifecycle.ageColumn, "queue.ageColumn");
       }
       // Verify `app_worker` holds UPDATE on every scheduling/delivery column
-      // required to claim and complete work (`claimQueueBatch` / `completeQueueItem`).
+      // computed by the single shared queue grant plan (`resolveOverlayQueueGrantPlan`)
+      // used identically by `defineOverlay`, `emitOverlayPolicyStubs`, and `verifyOverlay`.
+      const tableColNames = tableCols !== undefined ? new Set(tableCols.keys()) : undefined;
+      const queueGrantPlan = resolveOverlayQueueGrantPlan(
+        {
+          mode: normalizedQueueMode,
+          leaseEpochColumn: resolvedQueueRoles.leaseEpochColumn,
+          attemptedRevColumn: resolvedQueueRoles.attemptedRevColumn,
+          mutableDeliveryColumns: tblSpec.lifecycle.mutableDeliveryColumns,
+        },
+        tableColNames,
+      );
       if (snapshot.runtimeRoles.includes("app_worker")) {
         const workerTblPriv = snapshot.privileges.tablePrivs[key]?.["app_worker"];
         if (workerTblPriv?.["UPDATE"] !== true) {
           const workerUpdateCols = new Set(
             snapshot.privileges.columnPrivs[key]?.["app_worker"]?.UPDATE ?? [],
           );
-          const requiredUpdateCols = new Set<string>();
-          if (resolvedQueueRoles.statusColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.statusColumn);
-          }
-          if (resolvedQueueRoles.availableAtColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.availableAtColumn);
-          }
-          if (resolvedQueueRoles.attemptsColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.attemptsColumn);
-          }
-          if (resolvedQueueRoles.leaseEpochColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.leaseEpochColumn);
-          }
-          if (resolvedQueueRoles.attemptedRevColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.attemptedRevColumn);
-          }
-          if (resolvedQueueRoles.deliveredAtColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.deliveredAtColumn);
-          }
-          if (resolvedQueueRoles.updatedAtColumn !== undefined) {
-            requiredUpdateCols.add(resolvedQueueRoles.updatedAtColumn);
-          }
-          for (const col of tblSpec.lifecycle.mutableDeliveryColumns ?? []) {
-            if (tableCols?.has(col) === true) {
-              requiredUpdateCols.add(col);
-            }
-          }
-          if (requiredUpdateCols.size > 0) {
-            const missingCols = [...requiredUpdateCols]
+          if (queueGrantPlan.requiredWorkerUpdateColumns.length > 0) {
+            const missingCols = queueGrantPlan.requiredWorkerUpdateColumns
               .filter((c) => !workerUpdateCols.has(c))
               .sort();
             if (missingCols.length > 0) {
@@ -1743,7 +1732,7 @@ export function verifyOverlay(
             requireWritable: true,
           });
         }
-        const allowedUpdateCols = new Set(tblSpec.lifecycle.mutableDeliveryColumns);
+        const allowedUpdateCols = queueGrantPlan.allowedWorkerUpdateColumns;
         for (const role of snapshot.runtimeRoles) {
           const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
           const colPriv = snapshot.privileges.columnPrivs[key]?.[role];
@@ -2044,7 +2033,7 @@ export function verifyOverlay(
     }
   }
 
-  const sorted = sortDiagnostics(diagnostics);
+  const sorted = sortVerifyDiagnostics(diagnostics);
   const errors = sorted.filter((d) => d.severity === "error");
   const warnings = sorted.filter((d) => d.severity === "warning");
   return {

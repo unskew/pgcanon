@@ -8,6 +8,7 @@ Requires **PostgreSQL 18+**, **Node.js `>=22.12.0`**, and **TypeScript `>=5.4`**
 
 ```bash
 pnpm add @pgcanon/core pg
+pnpm add -D @types/pg
 ```
 
 ## What It Owns

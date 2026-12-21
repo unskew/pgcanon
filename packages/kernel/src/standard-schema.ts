@@ -5,7 +5,7 @@
  * coupling `@pgcanon/kernel` to any validation library.
  */
 
-import type { ValidationIssue } from "./types.js";
+import type { ValidationIssue } from "./types/kernel-result-types.js";
 
 export interface StandardSchemaIssue {
   readonly message: string;
@@ -62,8 +62,6 @@ export async function validateStandardSchema<TOutput>(
   }
   const issues = (result as { readonly issues?: unknown }).issues;
   if (issues !== undefined) {
-    // Fail closed: per Standard Schema v1, ANY present `issues` array means failure.
-    // An empty `issues` array carries no `value`, so it must never be treated as success.
     if (!Array.isArray(issues) || issues.length === 0) {
       return {
         ok: false,
