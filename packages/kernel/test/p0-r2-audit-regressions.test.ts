@@ -35,6 +35,7 @@ import {
   assertCanonicalPgInstant,
   asTenant,
   asUser,
+  asWorker,
   canonicalJsonStringify,
   codecs,
   createPgDriver,
@@ -56,7 +57,6 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   withScope,
@@ -65,12 +65,12 @@ import { buildApplicationNameStatement } from "@pgcanon/tx/internal";
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   introspectCatalogRaw,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
@@ -151,7 +151,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
   beforeAll(async () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -231,7 +231,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(asTenant(upperTenant, upperUser).userId).toBe(USER_A);
     expect(asUser(upperUser).userId).toBe(USER_A);
     expect(asActor(upperUser).actorId).toBe(USER_A);
-    expect(asSystem("worker").forTenant(upperTenant, "check").tenantId).toBe(TENANT_A);
+    expect(asSystem("worker", upperTenant, "check").tenantId).toBe(TENANT_A);
 
     // Astra M-09: sparse arrays rejected by outputShape array codecs
     const arrShape = outputShape({ items: shape.array(codecs.integer) });
@@ -324,7 +324,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       columns: { id: codecs.uuid, attempts: codecs.integer },
     });
     await completeQueueItem(captureQueueDriver, minimalQueue, {
-      scope: asSystem("w"),
+      scope: asWorker("w"),
       key: { id: ROW_1 },
       outcome: "retry",
       expectedAttempts: 1,
@@ -446,7 +446,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     ).rejects.toThrow("Query read timeout");
     await expect(
       claimQueueBatch(beginTimeoutDriver, minimalQueue, {
-        scope: asSystem("w"),
+        scope: asWorker("w"),
         limit: 1,
         leaseSeconds: 30,
       }),
@@ -526,7 +526,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
     try {
       // Runtime contract includes app.web_scope_pinned()
-      const rt = await verifyKernelRuntimeContract(admin);
+      const rt = await verifyRuntimeContract(admin);
       expect(rt.ok, JSON.stringify(rt.diagnostics)).toBe(true);
 
       // Seed tenants, users, members, items, and coalescing tile row
@@ -628,7 +628,7 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
       const claim1 = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 1,
@@ -636,42 +636,38 @@ describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       });
       expect(claim1.items).toHaveLength(1);
       const item1 = claim1.items[0];
-      expect(item1?.dirty_rev).toBe(1n);
-      expect(item1?.attempts).toBe(1);
-      expect(item1?.lease_epoch).toBe(1n);
+      expect(item1?.row.dirty_rev).toBe(1n);
+      expect(item1?.row.attempts).toBe(1);
+      expect(item1?.row.lease_epoch).toBe(1n);
 
       // Producer bumps dirty_rev to 2 while worker is processing rev 1
       await admin.query("UPDATE public.tile_dirty SET dirty_rev = 2 WHERE rx = 10 AND ry = 20");
 
-      const done1 = await completeCoalescingItem(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
-        key: { rx: 10, ry: 20 },
-        claimedRev: 1n,
-        expectedLeaseEpoch: 1n,
+      const done1 = await completeQueueItem(worker, tileQueue, {
+        scope: asWorker("tile-worker"),
+        claim: item1?.claim as NonNullable<typeof item1>["claim"],
       });
-      expect(done1.found).toBe(true);
+      expect(done1.updated).toBe(true);
       expect(done1.requeued).toBe(true);
 
       // Rev 2 MUST be claimable even with maxAttempts: 1, and lease_epoch MUST advance to 2!
       const claim2 = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 1,
         unsafeAllowRevisionBlindMaxAttempts: true,
       });
       expect(claim2.items).toHaveLength(1);
-      expect(claim2.items[0]?.dirty_rev).toBe(2n);
-      expect(claim2.items[0]?.attempts).toBe(1);
-      expect(claim2.items[0]?.lease_epoch).toBe(2n);
+      expect(claim2.items[0]?.row.dirty_rev).toBe(2n);
+      expect(claim2.items[0]?.row.attempts).toBe(1);
+      expect(claim2.items[0]?.row.lease_epoch).toBe(2n);
 
-      const done2 = await completeCoalescingItem(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
-        key: { rx: 10, ry: 20 },
-        claimedRev: 2n,
-        expectedLeaseEpoch: 2n,
+      const done2 = await completeQueueItem(worker, tileQueue, {
+        scope: asWorker("tile-worker"),
+        claim: claim2.items[0]?.claim as NonNullable<(typeof claim2.items)[0]>["claim"],
       });
-      expect(done2.found).toBe(true);
+      expect(done2.updated).toBe(true);
       expect(done2.requeued).toBe(false);
 
       // 4. Opus H2 + Astra M-04 LIVE TEST: verifyOverlay catches TRUNCATE/TRIGGER/REFERENCES

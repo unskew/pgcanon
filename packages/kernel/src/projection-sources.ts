@@ -6,13 +6,7 @@
  * `outputShape` codecs, `.toWire()`/`.fromWire()`, `run()`, and `runAll()`.
  */
 
-import type {
-  CodecObjectShape,
-  OutputShapeSpec,
-  OutputValueOf,
-  OutputWireOf,
-  StandardSchemaV1,
-} from "@pgcanon/core";
+import type { CodecObjectShape, OutputShapeSpec, OutputValueOf, OutputWireOf } from "@pgcanon/core";
 import {
   type AnyScope,
   assertValidCodec,
@@ -20,6 +14,7 @@ import {
   PgCanonInvariantError,
   type PgCodec,
 } from "@pgcanon/core";
+import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import {
   assertPgTypeName,
   assertQualifiedFunctionName,

@@ -11,7 +11,6 @@
 import {
   type AnyPgCodec,
   type AnyScope,
-  assertSqlIdentifier,
   assertValidCodec,
   canonicalJsonStringify,
   codecs,
@@ -20,18 +19,19 @@ import {
   type OutputShapeSpec,
   type OutputValueOf,
   PgCanonInvariantError,
-  quoteDoubleIdent,
   type ScopeRuntimeContext,
   type SemanticOverlay,
 } from "@pgcanon/core";
 import {
   assertPgTypeName,
+  assertSqlIdentifier,
   canonicalizeIdentityArg,
   extractStrictPlainEntries,
   formatPgArrayLiteral,
   isNonOrderablePgType,
   isPgTextCollateType,
   opComment,
+  quoteDoubleIdent,
   resolveCodecArrayDelimiter,
   resolveOverlayTableKey,
   resolveOverlayTenantColumn,
@@ -198,6 +198,32 @@ export type AcquiredLockResultFor<TLock> = TLock extends OverlayAdvisoryLockRequ
       ? RowLockResultForReturning<TLock["returning"], TLock>
       : DefaultRowLockResult<TLock>
     : AcquiredLockResult;
+
+type KeysOfUnion<T> = T extends unknown ? keyof T & string : never;
+
+type ExpectedLockKeyObject<TKeyCodecs extends Readonly<Record<string, AnyPgCodec>>> =
+  string extends keyof TKeyCodecs
+    ? Readonly<Record<string, unknown>>
+    : { readonly [K in keyof TKeyCodecs & string]?: OutputValueOf<TKeyCodecs>[K] };
+
+type ValidateLockRequest<TLock> = TLock extends {
+  readonly kind: "rows";
+  readonly keys: readonly (infer TKeyObj extends Readonly<Record<string, unknown>>)[];
+  readonly keyCodecs: infer TKeyCodecs extends Readonly<Record<string, AnyPgCodec>>;
+}
+  ? string extends keyof TKeyCodecs
+    ? unknown
+    : [Exclude<KeysOfUnion<TKeyObj>, keyof TKeyCodecs & string>] extends [never]
+      ? [TKeyObj] extends [ExpectedLockKeyObject<TKeyCodecs>]
+        ? unknown
+        : { readonly keys: readonly ExpectedLockKeyObject<TKeyCodecs>[] }
+      : { readonly keys: readonly ExpectedLockKeyObject<TKeyCodecs>[] }
+  : unknown;
+
+/** Validates every row-lock request's `keys` entries against its declared `keyCodecs`. */
+export type ValidatedOverlayLockRequests<TLocks extends readonly OverlayLockRequest[]> = {
+  readonly [K in keyof TLocks]: ValidateLockRequest<TLocks[K]>;
+};
 
 /** Tuple-preserving decoded results array returned by `acquireLocks`. */
 export type AcquiredLockResults<TLocks extends readonly OverlayLockRequest[]> = {
@@ -1025,15 +1051,21 @@ function chooseUniqueAlias(existing: ReadonlySet<string>, base: string): string 
  * requests into a single total-ordered acquisition (and failing closed with
  * `PGCANON_SPLIT_TABLE_LOCK` on incompatible same-table splits), and returning
  * decoded results aligned 1:1 with the caller's declared `locks` array order.
+ *
+ * Pass your `SemanticOverlay` as the third argument (or `null` explicitly for
+ * ad-hoc unmodeled tables) so two call sites cannot silently diverge in table
+ * lock ordering. Prefer `tx.acquireLocks(locks)` when `overlay` is bound via
+ * `withScope(..., { overlay })` or `createTxRunner(driver, { overlay })`.
  */
 export async function acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
   tx: ScopedTxQueryContext,
-  locks: TLocks,
-  overlay?: SemanticOverlay,
+  locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+  overlay: SemanticOverlay | null,
 ): Promise<AcquiredLockResults<TLocks>> {
-  const planned = planOverlayLockOrder(locks, overlay);
+  const effectiveOverlay = overlay ?? undefined;
+  const planned = planOverlayLockOrder(locks, effectiveOverlay);
   const compileOpts: CompileOverlayLockOptions = {
-    overlay,
+    overlay: effectiveOverlay,
     scope: tx.scope,
     runtime: tx.runtime,
     operation: "acquire_locks",
@@ -1099,17 +1131,21 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
       continue;
     }
     const rowLock = item.lock;
-    const { schema, table, qualified } = qualifyTable(resultTable, rowLock.schema, overlay);
+    const { schema, table, qualified } = qualifyTable(
+      resultTable,
+      rowLock.schema,
+      effectiveOverlay,
+    );
     const strength = rowLock.strength ?? "FOR NO KEY UPDATE";
     const { normalizedKeys } = normalizeOverlayLockKeys(
       rowLock,
       qualified,
-      overlay,
+      effectiveOverlay,
       tx.scope,
       tx.runtime,
     );
     const keyCols = Object.keys(normalizedKeys[0] ?? {}).sort(compareCodeUnits);
-    const overlayTable = overlay?.tables.get(qualified);
+    const overlayTable = effectiveOverlay?.tables.get(qualified);
     const overlayPk = overlayTable?.primaryKey;
     const overlayPkCodecs = overlayTable?.primaryKeyCodecs;
     const overlayPkSet = new Set(overlayPk ?? []);
@@ -1326,7 +1362,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         return `${guardedExpr} AS ${quoteDoubleIdent(col)}`;
       })
       .join(", ");
-    const mergedOverlayTable = overlay?.tables.get(qualified);
+    const mergedOverlayTable = effectiveOverlay?.tables.get(qualified);
     const mergedOverlayPkSet = new Set(mergedOverlayTable?.primaryKey ?? []);
     const mergedOverlayPkCodecs = mergedOverlayTable?.primaryKeyCodecs;
     const orderByClause = first.orderByCols

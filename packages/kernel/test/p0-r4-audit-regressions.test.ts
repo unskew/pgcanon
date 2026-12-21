@@ -8,7 +8,7 @@
  * - Astra M3: compatible mode tolerates inherited PG 18 `NOT NULL` constraints on child partitions
  *   when a safe defaulted column is added to a partitioned parent.
  * - Astra M4: schema-qualified collation identity (`a.fold` vs `b.fold`) detects cross-schema drift.
- * - Astra M5: `introspectCatalogRaw` & `verifyKernelRuntimeContract` fail closed on active caller
+ * - Astra M5: `introspectCatalogRaw` & `verifyRuntimeContract` fail closed on active caller
  *   `READ COMMITTED` connections (`PGCANON_INCOHERENT_SNAPSHOT_ISOLATION`), passing under
  *   `REPEATABLE READ` or explicit `allowNonRepeatableSnapshot: true`.
  * - Astra M6 + Opus L1: schema-scoped `defaultAcls` honor `ignoreSchemas`, while kernel `app` schema
@@ -16,7 +16,7 @@
  * - Opus M1: extra live table with runtime-role grants fails closed as `EXTRA_UNPROTECTED_TABLE`
  *   even in `compatible` mode with no overlay.
  * - Opus L4: `--ref-url` (`kind: "driver"`) emits `SAME_CLUSTER_REFERENCE` warning when sharing cluster.
- * - Astra M7: `verifyKernelRuntimeContract` checks ALL emitted role settings (timeouts + float digits)
+ * - Astra M7: `verifyRuntimeContract` checks ALL emitted role settings (timeouts + float digits)
  *   with canonical PG duration equivalence (`3000ms` === `3s`, `0` !== `10s`).
  * - Astra M12: mixed-case `tableSchema` (`"Billing"`) quotes cleanly in DDL & verifies identically.
  * - Astra M8: `codecs.jsonb` rejects non-JSON values (`NaN`, `Date`, `undefined`, etc.) before commit
@@ -27,7 +27,7 @@
  *   via `VALUES` without PostgreSQL flattening `text[][]`.
  * - Astra L2 + L4 + Opus L5: empty queue `selectColumns`/`orderByColumns` rejected upfront,
  *   `waitUntilBlockedBy` handles `bigint` early settlement without masking `PGCANON_DID_NOT_BLOCK`,
- *   and `ensurePg18Cluster` enforces `scram-sha-256` authentication.
+ *   and `ensurePgCluster` enforces `scram-sha-256` authentication.
  */
 
 import {
@@ -37,9 +37,9 @@ import {
   defineCodec,
   isPgCanonInvariantError,
   outputShape,
-  rewritePgConnectionString,
   type TransitionIsolation,
 } from "@pgcanon/core";
+import { rewritePgConnectionString } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
@@ -58,12 +58,12 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -98,7 +98,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -486,10 +486,10 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
         );
         await expectInvariant(
-          () => verifyKernelRuntimeContract(isoConn),
+          () => verifyRuntimeContract(isoConn),
           "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
         );
-        const optInContract = await verifyKernelRuntimeContract(isoConn, {
+        const optInContract = await verifyRuntimeContract(isoConn, {
           allowNonRepeatableSnapshot: true,
         });
         expect(optInContract.ok).toBe(true);
@@ -693,11 +693,11 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ),
       ).toBe(true);
 
-      // Astra M7: verifyKernelRuntimeContract checks ALL emitted role settings (timeouts + float digits)
+      // Astra M7: verifyRuntimeContract checks ALL emitted role settings (timeouts + float digits)
       await adminLive.query(
         `ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET lock_timeout = '3000ms'`,
       );
-      const equivDur = await verifyKernelRuntimeContract(adminLive);
+      const equivDur = await verifyRuntimeContract(adminLive);
       expect(
         equivDur.diagnostics.some((d) => d.object === "role:app_web.lock_timeout"),
         "3000ms must match canonical 3s",
@@ -707,7 +707,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET statement_timeout = '0';
         ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET extra_float_digits = 0;
       `);
-      const brokenSettings = await verifyKernelRuntimeContract(adminLive);
+      const brokenSettings = await verifyRuntimeContract(adminLive);
       expect(
         brokenSettings.diagnostics.some(
           (d) => d.code === "KERNEL_ROLE_SETTING" && d.object === "role:app_web.statement_timeout",
@@ -725,7 +725,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       `);
 
       // Astra M12: mixed-case tableSchema ("Billing") creates "Billing", reruns idempotently, and verifies cleanly!
-      const mixedSql = emitKernelBootstrapSql({
+      const mixedSql = emitBootstrapSql({
         tableSchema: "Billing",
         createRoles: false,
         pinRoleSettings: false,
@@ -745,7 +745,7 @@ describe("Round 4 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           max: 1,
         });
         try {
-          const mixedContract = await verifyKernelRuntimeContract(mixedDrv, {
+          const mixedContract = await verifyRuntimeContract(mixedDrv, {
             tableSchema: "Billing",
             pinRoleSettings: false,
           });

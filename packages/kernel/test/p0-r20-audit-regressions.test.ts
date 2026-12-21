@@ -39,8 +39,8 @@
  */
 
 import {
-  asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
@@ -54,7 +54,6 @@ import {
 } from "@pgcanon/core";
 import {
   cloneTemplateDatabase,
-  isRecoverableCloneMethodError,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
@@ -62,7 +61,6 @@ import {
   acquireLocks,
   claimQueueBatch,
   compileOverlayLock,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   planOverlayLockOrder,
@@ -71,12 +69,13 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { isRecoverableCloneMethodError } from "../../pgtest/src/template-db.js";
 
 const TENANT_ID = "01950000-0000-7000-8000-000000000020";
 const TENANT_ID_COMPACT = TENANT_ID.replaceAll("-", "");
@@ -91,7 +90,7 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -516,12 +515,12 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
         columns: { id: codecs.integer, status: codecs.text, attempts: codecs.integer },
       });
       const mutableOpts: {
-        scope: ReturnType<typeof asSystem>;
+        scope: ReturnType<typeof asWorker>;
         limit: number;
         leaseSeconds: number;
         onTrace: () => void;
       } = {
-        scope: asSystem("worker-r20"),
+        scope: asWorker("worker-r20"),
         limit: 5,
         leaseSeconds: 30,
         onTrace: () => {
@@ -556,7 +555,7 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, colOnlyQueue, {
-          scope: asSystem("worker-r20"),
+          scope: asWorker("worker-r20"),
           limit: 5,
           leaseSeconds: 30,
         }),
@@ -674,7 +673,7 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
           "claim",
           (d: PgDriver) =>
             claimQueueBatch(d, jobsQueue, {
-              scope: asSystem("w"),
+              scope: asWorker("w"),
               limit: 1,
               leaseSeconds: 10,
             }),
@@ -683,7 +682,7 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
           "complete",
           (d: PgDriver) =>
             completeQueueItem(d, jobsQueue, {
-              scope: asSystem("w"),
+              scope: asWorker("w"),
               key: { id: 1 },
               outcome: "delivered",
               expectedAttempts: 1,
@@ -692,8 +691,8 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
         [
           "coalescing",
           (d: PgDriver) =>
-            completeCoalescingItem(d, coalQueue, {
-              scope: asSystem("w"),
+            completeQueueItem(d, coalQueue, {
+              scope: asWorker("w"),
               key: { id: 1 },
               claimedRev: 1n,
               expectedLeaseEpoch: 1n,

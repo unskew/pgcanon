@@ -8,7 +8,7 @@
  * - Astra M1: `smallint CYCLE` and giant-`CACHE` non-cycling extra `IDENTITY` columns fail closed
  *   (including live 2-session cache-exhaustion proof).
  * - Astra M2: Shared receipt-table column contract rejects missing `outcome_schema_version` (and
- *   other required/incompatible receipt columns) in both `verifyOverlay` and `verifyKernelRuntimeContract`.
+ *   other required/incompatible receipt columns) in both `verifyOverlay` and `verifyRuntimeContract`.
  * - Astra M3: `codecs.array` / `codecs.textArray` / `codecs.intArray` fail closed with
  *   `PGCANON_NON_DEFAULT_ARRAY_BOUNDS` on non-1-based PostgreSQL arrays (`'[0:1]={11,22}'`).
  * - Astra M4: `sink` tables without `tenantKey` never get a phantom `tenant_id` predicate in
@@ -48,7 +48,6 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   withScope,
@@ -57,10 +56,10 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
@@ -74,7 +73,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -84,7 +83,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
         migrator: "pgcanon_migrator",
       },
     });
-    const sysTablesSql = emitKernelBootstrapSql({
+    const sysTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,
@@ -207,22 +206,19 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
 
       const h1Missing = await withScope(
         missingTagDriver,
-        asSystem("test-worker").forTenant(TENANT_ID, "r15-h1-missing-tag"),
+        asSystem("test-worker", TENANT_ID, "r15-h1-missing-tag"),
         { operation: "r15_h1_missing_tag" },
         async (tx) => {
           await tx.conn.query("INSERT INTO public.global_outbox (id) VALUES (99)");
           return { ok: true };
         },
       );
-      expect(h1Missing.status).toBe("rejected");
-      if (h1Missing.status === "rejected") {
-        expect(h1Missing.reason.kind).toBe("CommitUnknown");
-        if (h1Missing.reason.kind === "CommitUnknown") {
-          expect(h1Missing.reason.cause).toBeInstanceOf(PgCanonInvariantError);
-          expect((h1Missing.reason.cause as PgCanonInvariantError).code).toBe(
-            "PGCANON_UNEXPECTED_COMMIT_TAG",
-          );
-        }
+      expect(h1Missing.status).toBe("commit_unknown");
+      if (h1Missing.status === "commit_unknown") {
+        expect(h1Missing.cause).toBeInstanceOf(PgCanonInvariantError);
+        expect((h1Missing.cause as PgCanonInvariantError).code).toBe(
+          "PGCANON_UNEXPECTED_COMMIT_TAG",
+        );
       }
       expect(missingTagDestroyed).toBe(true);
       // Confirm the write DID commit in PostgreSQL (which is why CommitUnknown was mandatory!)
@@ -268,7 +264,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(queueMissingDriver, outboxQueue, {
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-h1-queue"),
+          scope: asSystem("test-worker", TENANT_ID, "r15-h1-queue"),
           limit: 1,
           leaseSeconds: 30,
         }),
@@ -306,7 +302,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       await expect(
         withScope(
           rollbackTagDriver,
-          asSystem("test-worker").forTenant(TENANT_ID, "r15-h1-rollback-tag"),
+          asSystem("test-worker", TENANT_ID, "r15-h1-rollback-tag"),
           { operation: "r15_h1_rollback_tag" },
           async (tx) => {
             await tx.conn.query("SELECT 1");
@@ -318,7 +314,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       // 3. Astra L3: pipeline([]) -> 0 bodyRoundTrips; sequential pg pipeline(3) -> 3; true pipelining -> 1
       const emptyPipe = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r15-l3-empty"),
+        asSystem("test-worker", TENANT_ID, "r15-l3-empty"),
         { operation: "r15_l3_empty" },
         async (tx) => {
           const res = await tx.conn.pipeline?.([]);
@@ -330,7 +326,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
 
       const seqPipe = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r15-l3-seq"),
+        asSystem("test-worker", TENANT_ID, "r15-l3-seq"),
         { operation: "r15_l3_seq" },
         async (tx) => {
           const res = await tx.conn.pipeline?.([
@@ -362,7 +358,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       };
       const wirePipe = await withScope(
         truePipeDriver,
-        asSystem("test-worker").forTenant(TENANT_ID, "r15-l3-wire"),
+        asSystem("test-worker", TENANT_ID, "r15-l3-wire"),
         { operation: "r15_l3_wire" },
         async (tx) => {
           await tx.conn.pipeline?.([{ sql: "SELECT 1" }, { sql: "SELECT 2" }, { sql: "SELECT 3" }]);
@@ -505,7 +501,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
         "SET ROLE migrator; DROP TABLE public.ev_leaf_pk_2027; RESET ROLE;",
       );
 
-      // --- Astra M2: Missing outcome_schema_version fails BOTH verifyOverlay and verifyKernelRuntimeContract ---
+      // --- Astra M2: Missing outcome_schema_version fails BOTH verifyOverlay and verifyRuntimeContract ---
       await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.command_receipts DROP COLUMN outcome_schema_version;
@@ -531,7 +527,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
         ),
       ).toBe(true);
 
-      const rtRes = await verifyKernelRuntimeContract(liveAdmin, {
+      const rtRes = await verifyRuntimeContract(liveAdmin, {
         pinRoleSettings: false,
         includeSystemTables: true,
       });
@@ -638,7 +634,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       const tracedSql: string[] = [];
       const lockRes = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r15-m4-sink-lock"),
+        asSystem("test-worker", TENANT_ID, "r15-m4-sink-lock"),
         {
           operation: "r15_m4_sink_lock",
           onTrace: (ev) => {
@@ -704,7 +700,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, outboxQueue, {
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-claim-collide"),
+          scope: asSystem("test-worker", TENANT_ID, "r15-m5-claim-collide"),
           limit: 1,
           leaseSeconds: 30,
           pendingStatus: "active",
@@ -714,7 +710,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
 
       await expect(
         completeQueueItem(worker, outboxQueue, {
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-complete-collide"),
+          scope: asSystem("test-worker", TENANT_ID, "r15-m5-complete-collide"),
           key: { id: 1 },
           outcome: "retry",
           doneStatus: "queued",
@@ -738,8 +734,8 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
         },
       });
       await expect(
-        completeCoalescingItem(worker, coalQueue, {
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-coal-collide"),
+        completeQueueItem(worker, coalQueue, {
+          scope: asSystem("test-worker", TENANT_ID, "r15-m5-coal-collide"),
           key: { id: 1 },
           claimedRev: 1n,
           expectedLeaseEpoch: 1n,
@@ -750,7 +746,7 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
 
       // Valid retry leaves delivered_at NULL so the item is claimable again immediately (delay 0)
       const claimed = await claimQueueBatch(worker, outboxQueue, {
-        scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-claim"),
+        scope: asSystem("test-worker", TENANT_ID, "r15-m5-claim"),
         limit: 1,
         leaseSeconds: 30,
         selectColumns: ["id", "attempts"],
@@ -760,20 +756,22 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       expect(firstItem).toBeDefined();
       if (firstItem === undefined) return;
       const retried = await completeQueueItem(worker, outboxQueue, {
-        scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-retry"),
-        key: { id: firstItem.id },
+        scope: asSystem("test-worker", TENANT_ID, "r15-m5-retry"),
+        key: { id: firstItem.row.id },
         outcome: "retry",
         retryDelaySeconds: 0,
-        expectedAttempts: firstItem.attempts,
+        expectedAttempts: firstItem.row.attempts,
       });
       expect(retried.updated).toBe(true);
       const reClaimed = await claimQueueBatch(worker, outboxQueue, {
-        scope: asSystem("test-worker").forTenant(TENANT_ID, "r15-m5-reclaim"),
+        scope: asSystem("test-worker", TENANT_ID, "r15-m5-reclaim"),
         limit: 2,
         leaseSeconds: 30,
         selectColumns: ["id", "attempts"],
       });
-      expect(reClaimed.items.some((r) => r.id === firstItem.id && r.attempts === 2)).toBe(true);
+      expect(
+        reClaimed.items.some((r) => r.row.id === firstItem.row.id && r.row.attempts === 2),
+      ).toBe(true);
     } finally {
       await worker.close();
       await clone.drop();

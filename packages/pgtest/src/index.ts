@@ -11,20 +11,22 @@ export type {
   PgLeasedConnection,
   PgQueryResult,
   PgTxStatus,
+  SqlMigrationStep,
 } from "@pgcanon/core";
 export { createPgDriver, fromPgPool } from "@pgcanon/core";
 export type { ConnectionUrlOverride, PgClusterHandle } from "./cluster.js";
 export {
   buildConnectionUrl,
-  ensurePg18Cluster,
-  verifyPg18Server,
-  withPg18Cluster,
+  ensurePgCluster,
+  verifyPgServer,
+  withPgCluster,
 } from "./cluster.js";
 export type {
   ActiveLockRow,
   SyncBarrier,
   TwoConnectionsContext,
   WaitBlockedOptions,
+  WithTwoConnectionsOptions,
 } from "./concurrency.js";
 export {
   createBarrier,
@@ -43,14 +45,11 @@ export type {
   ClonedDatabaseContext,
   ClonedDatabaseHandle,
   PrepareTemplateOptions,
-  SqlMigrationStep,
   TemplateDatabaseHandle,
   WithClonedDatabaseOptions,
 } from "./template-db.js";
 export {
-  assertPgIdentifier,
   cloneTemplateDatabase,
-  isRecoverableCloneMethodError,
   prepareTemplateDatabase,
   withClonedDatabase,
   withTemplateDatabase,

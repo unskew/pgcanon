@@ -14,9 +14,8 @@ import {
   isConnectionLossError,
   PgCanonInvariantError,
   type PgDriver,
-  validateStandardSchema,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import { safeReleaseConnection, validateStandardSchema } from "@pgcanon/core/internal";
 import {
   enterScopeOnConn,
   prepareScopedTransaction,

@@ -31,6 +31,7 @@
   "files": [
     "dist",
     "!dist/**/*.map",
+    "!dist/internal.*",
     "README.md",
     "LICENSE"
   ],
@@ -59,10 +60,6 @@
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
-      },
-      "./internal": {
-        "types": "./dist/internal.d.ts",
-        "default": "./dist/internal.js"
       },
       "./package.json": "./package.json"
     }

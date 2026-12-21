@@ -1,8 +1,7 @@
 /**
  * Core invariant: Pure, zero-runtime type definitions shared across
- * `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/kernel` so active packages
- * share overlay, scope, lifecycle, invariant, diagnostic, and transaction
- * contract types with zero runtime cross-coupling.
+ * `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel`
+ * with zero runtime cross-coupling.
  */
 
 import type { AnyPgCodec } from "./codecs.js";
@@ -25,9 +24,6 @@ export type TableScope =
   | {
       readonly kind: "tenant";
       readonly tenantKey?: "tenant_id" | "id" | (string & {});
-      readonly memberUserBridge?: boolean;
-      readonly tokenPolicy?: "invite" | "share";
-      readonly polymorphicReceipts?: boolean;
     }
   | {
       readonly kind: "principal";
@@ -39,6 +35,16 @@ export type TableScope =
   | { readonly kind: "global"; readonly public: boolean }
   | { readonly kind: "world"; readonly readPolicy: "public" | "custom" };
 
+/** @internal Legacy kernel Graph table scope (retained for private `@pgcanon/kernel`). */
+export type KernelTableScope =
+  | (Extract<TableScope, { readonly kind: "tenant" }> & {
+      readonly memberUserBridge?: boolean;
+      readonly tokenPolicy?: "invite" | "share";
+      readonly polymorphicReceipts?: boolean;
+    })
+  | Exclude<TableScope, { readonly kind: "tenant" }>;
+
+/** @internal Legacy kernel Graph lifecycle (retained for private `@pgcanon/kernel`). */
 export type TableLifecycle =
   | { readonly kind: "mutable" }
   | { readonly kind: "softArchivable"; readonly archivedAtColumn: string }
@@ -53,7 +59,7 @@ export type TableLifecycle =
   | {
       readonly kind: "queue";
       readonly claimable: true;
-      readonly mode?: "appendOnly" | "coalescing";
+      readonly mode?: "standard" | "appendOnly" | "coalescing";
       readonly revColumn?: string;
       readonly retentionDays: number;
       readonly ageColumn: string;
@@ -111,8 +117,11 @@ export interface AggregateFootprintInvariant {
   readonly errorCode: string;
 }
 
-export type GraphInvariant =
+export type OverlayInvariant =
   StateMachineInvariant | CounterAnchorInvariant | SetInvariant | AggregateFootprintInvariant;
+
+/** @internal Legacy kernel alias for `OverlayInvariant`. */
+export type GraphInvariant = OverlayInvariant;
 
 export type OverlayTableLifecycle =
   | { readonly kind: "mutable" }
@@ -127,9 +136,8 @@ export type OverlayTableLifecycle =
     }
   | {
       readonly kind: "queue";
-      readonly claimable?: true | undefined;
-      /** Queue delivery mode: `"standard"` (default; `"appendOnly"` accepted as legacy alias). */
-      readonly mode?: "standard" | "appendOnly" | undefined;
+      /** Standard delivery queue mode (default `"standard"`). */
+      readonly mode?: "standard" | undefined;
       readonly revColumn?: undefined;
       readonly attemptedRevColumn?: undefined;
       readonly leaseEpochColumn?: string | undefined;
@@ -140,7 +148,6 @@ export type OverlayTableLifecycle =
     }
   | {
       readonly kind: "queue";
-      readonly claimable?: true | undefined;
       /** Coalescing work-queue mode (requires `revColumn` for revision-guarded completion). */
       readonly mode: "coalescing";
       readonly revColumn: string;
@@ -174,10 +181,14 @@ export interface OverlayTableSpec {
   readonly companionOf?: string | undefined;
 }
 
-export interface SemanticOverlaySpec {
+export interface SemanticOverlaySpec<
+  TTables extends Readonly<Record<string, OverlayTableSpec>> = Readonly<
+    Record<string, OverlayTableSpec>
+  >,
+> {
   readonly defaultSchema?: string | undefined;
-  readonly tables: Readonly<Record<string, OverlayTableSpec>>;
-  readonly invariants?: readonly GraphInvariant[] | undefined;
+  readonly tables: TTables;
+  readonly invariants?: readonly OverlayInvariant[] | undefined;
   readonly lockOrder?: readonly (readonly [string, string])[] | undefined;
   readonly receipts?: ReceiptStoreSpec | undefined;
   readonly trackedRoles?: readonly string[] | undefined;
@@ -191,21 +202,28 @@ export interface SemanticOverlaySpec {
   readonly allowedRoleMembers?: readonly string[] | undefined;
   /**
    * Tables excluded from overlay `UNCLASSIFIED_TABLE` checks ONLY — they remain
-   * structurally and privilege-diffed by `diffCatalogSnapshots` (safe for
-   * bootstrap secret tables such as `app._scope_secret`).
+   * structurally and privilege-diffed by `diffCatalogSnapshots`.
    */
-  readonly ignoreOverlayTables?: readonly string[] | undefined;
-  /** Tables excluded from overlay classification (bootstrap secret tables remain catalog-diffed). */
+  readonly unclassifiedTables?: readonly string[] | undefined;
+  /**
+   * Tables excluded from BOTH catalog diffing and overlay classification (e.g.
+   * migration ledger tables such as `public._prisma_migrations`). Bootstrap secret
+   * tables and kernel system/receipt tables are always catalog-diffed.
+   */
   readonly ignoreTables?: readonly string[] | undefined;
   /** Schemas excluded from both catalog diffing and overlay classification (e.g. `drizzle`, `auth`). */
   readonly ignoreSchemas?: readonly string[] | undefined;
 }
 
-export interface SemanticOverlay {
-  readonly spec: SemanticOverlaySpec;
+export interface SemanticOverlay<
+  TTables extends Readonly<Record<string, OverlayTableSpec>> = Readonly<
+    Record<string, OverlayTableSpec>
+  >,
+> {
+  readonly spec: SemanticOverlaySpec<TTables>;
   readonly tables: ReadonlyMap<string, OverlayTableSpec>;
   readonly ignoreTables: ReadonlySet<string>;
-  readonly ignoreOverlayTables?: ReadonlySet<string> | undefined;
+  readonly unclassifiedTables?: ReadonlySet<string> | undefined;
   readonly ignoreSchemas?: ReadonlySet<string> | undefined;
 }
 
@@ -232,4 +250,18 @@ export interface IdempotencyDescriptor {
   readonly scope?: "principal" | "shared";
   readonly canonicalInput: unknown;
   readonly outcomeSchemaVersion?: number;
+}
+
+/** Shared SQL migration step contract used by `@pgcanon/core`, `@pgcanon/pgtest`, and `@pgcanon/verify`. */
+export interface SqlMigrationStep {
+  readonly name: string;
+  readonly sql: string;
+  /** Role executing this step in template/reference runners: `"admin"` (default) or `"migrator"`. */
+  readonly runAs?: "admin" | "migrator" | undefined;
+  /**
+   * Optional explicit migration execution mode (default `"auto"`).
+   * - `"transactional"`: executes the script as a single Simple Query call.
+   * - `"statement-by-statement"`: splits top-level statements and runs each individually.
+   */
+  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }

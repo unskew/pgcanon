@@ -6,13 +6,8 @@
  * properly quoted actionable remediation SQL.
  */
 
-import {
-  sha256Hex,
-  type VerifyDiagnostic,
-  type VerifyMode,
-  type VerifySeverity,
-} from "@pgcanon/core";
-import { formatPgGucSetValue, quotePgGucName } from "@pgcanon/core/internal";
+import type { VerifyDiagnostic, VerifyMode, VerifySeverity } from "@pgcanon/core";
+import { formatPgGucSetValue, quotePgGucName, sha256Hex } from "@pgcanon/core/internal";
 import {
   assertVerifyMode,
   type CatalogColumnInfo,
@@ -6417,41 +6412,72 @@ export function diffCatalogSnapshots(
     return ignoreSchemas.has(schema) || ignoreTables.has(fq);
   };
 
-  // Fixed-point descendant protection: any partition or INHERITS child with a non-ignored
+  // O(V + E) BFS descendant protection: any partition or INHERITS child with a non-ignored
   // direct or transitive ancestor is NEVER ignorable via child-side ignoreSchemas/ignoreTables.
   const unignorableRelations = new Set<string>();
-  for (const t of [...live.tables, ...reference.tables]) {
+  const childrenByParent = new Map<string, string[]>();
+  const addChildEdge = (parentKey: string, childKey: string): void => {
+    let list = childrenByParent.get(parentKey);
+    if (list === undefined) {
+      list = [];
+      childrenByParent.set(parentKey, list);
+    }
+    list.push(childKey);
+  };
+  for (const t of live.tables) {
+    const childKey = tupleKey(t.schema, t.name);
     if (!baseIsIgnored(t.schema, t.name)) {
-      unignorableRelations.add(tupleKey(t.schema, t.name));
+      unignorableRelations.add(childKey);
     }
-  }
-  for (const p of [...live.partitions, ...reference.partitions]) {
-    if (!baseIsIgnored(p.parentSchema, p.parentName)) {
-      unignorableRelations.add(tupleKey(p.parentSchema, p.parentName));
-    }
-  }
-  let closureChanged = true;
-  while (closureChanged) {
-    closureChanged = false;
-    for (const p of [...live.partitions, ...reference.partitions]) {
-      const parentKey = tupleKey(p.parentSchema, p.parentName);
-      const childKey = tupleKey(p.schema, p.name);
-      if (unignorableRelations.has(parentKey) && !unignorableRelations.has(childKey)) {
-        unignorableRelations.add(childKey);
-        closureChanged = true;
-      }
-    }
-    for (const t of [...live.tables, ...reference.tables]) {
-      if (t.inherits === undefined || t.inherits.length === 0) continue;
-      const childKey = tupleKey(t.schema, t.name);
-      if (unignorableRelations.has(childKey)) continue;
+    if (t.inherits !== undefined && t.inherits.length > 0) {
       for (const rawParent of t.inherits) {
         const parsed = parsePgQualifiedIdent(rawParent);
-        if (parsed !== undefined && unignorableRelations.has(tupleKey(parsed[0], parsed[1]))) {
-          unignorableRelations.add(childKey);
-          closureChanged = true;
-          break;
+        if (parsed !== undefined) {
+          addChildEdge(tupleKey(parsed[0], parsed[1]), childKey);
         }
+      }
+    }
+  }
+  for (const t of reference.tables) {
+    const childKey = tupleKey(t.schema, t.name);
+    if (!baseIsIgnored(t.schema, t.name)) {
+      unignorableRelations.add(childKey);
+    }
+    if (t.inherits !== undefined && t.inherits.length > 0) {
+      for (const rawParent of t.inherits) {
+        const parsed = parsePgQualifiedIdent(rawParent);
+        if (parsed !== undefined) {
+          addChildEdge(tupleKey(parsed[0], parsed[1]), childKey);
+        }
+      }
+    }
+  }
+  for (const p of live.partitions) {
+    const parentKey = tupleKey(p.parentSchema, p.parentName);
+    const childKey = tupleKey(p.schema, p.name);
+    if (!baseIsIgnored(p.parentSchema, p.parentName)) {
+      unignorableRelations.add(parentKey);
+    }
+    addChildEdge(parentKey, childKey);
+  }
+  for (const p of reference.partitions) {
+    const parentKey = tupleKey(p.parentSchema, p.parentName);
+    const childKey = tupleKey(p.schema, p.name);
+    if (!baseIsIgnored(p.parentSchema, p.parentName)) {
+      unignorableRelations.add(parentKey);
+    }
+    addChildEdge(parentKey, childKey);
+  }
+  const bfsQueue = [...unignorableRelations];
+  for (let head = 0; head < bfsQueue.length; head += 1) {
+    const current = bfsQueue[head];
+    if (current === undefined) continue;
+    const children = childrenByParent.get(current);
+    if (children === undefined) continue;
+    for (const childKey of children) {
+      if (!unignorableRelations.has(childKey)) {
+        unignorableRelations.add(childKey);
+        bfsQueue.push(childKey);
       }
     }
   }

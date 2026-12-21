@@ -13,14 +13,16 @@ import type {
   OutputShapeSpec,
   OutputValueOf,
   PgInstant,
-  PreviewResult,
   RoundTripMetrics,
+  TransitionIsolation,
+} from "@pgcanon/core";
+import type {
+  PreviewResult,
   StandardSchemaV1,
   TransitionFailure,
-  TransitionIsolation,
   TransitionResult,
   ValidationIssue,
-} from "@pgcanon/core";
+} from "@pgcanon/core/internal";
 import type { AnyExprNode } from "../ast.js";
 import type { EffectBuilders } from "../compile-write.js";
 import type { Graph, ScopeKind } from "./graph-types.js";

@@ -9,24 +9,18 @@
  * filesystem imports.
  */
 
+import { type OverlayTableSpec, PgCanonInvariantError, type SemanticOverlay } from "@pgcanon/core";
 import {
   assertSqlIdentifier,
-  type OverlayTableSpec,
-  PgCanonInvariantError,
-  type SemanticOverlay,
-  sha256Hex,
-} from "@pgcanon/core";
-import {
   BOOTSTRAP_SECRET_TABLES,
   CANONICAL_APP_SCHEMA,
   MAX_PG_IDENT_BYTES,
+  sha256Hex,
   UTF8,
 } from "@pgcanon/core/internal";
 import { quoteIdent } from "./catalog-types.js";
 
 export interface OverlayPolicyStubsOptions {
-  /** Kernel helper schema (default `"app"`). */
-  readonly schema?: string | undefined;
   /**
    * Role to `SET LOCAL ROLE` to inside the emitted transaction (default `"migrator"`;
    * pass `false` to omit `SET LOCAL ROLE`).
@@ -325,13 +319,7 @@ export function emitOverlayPolicyStubs(
   overlay: SemanticOverlay,
   options?: OverlayPolicyStubsOptions,
 ): string {
-  const helperSchema = assertSqlIdentifier(options?.schema ?? CANONICAL_APP_SCHEMA, "stubs.schema");
-  if (helperSchema !== CANONICAL_APP_SCHEMA) {
-    throw new PgCanonInvariantError(
-      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
-      `Unsupported helper schema ${JSON.stringify(helperSchema)}: pgcanon 0.1.x runtime scope helpers and verifiers require helper schema "${CANONICAL_APP_SCHEMA}".`,
-    );
-  }
+  const helperSchema = CANONICAL_APP_SCHEMA;
   const hs = quoteIdent(helperSchema);
   const setRole =
     options?.setRole === false

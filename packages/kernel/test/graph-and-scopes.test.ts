@@ -6,8 +6,6 @@
 
 import {
   assertValidCodec,
-  type CodecShapeValue,
-  type CodecShapeWire,
   codecs,
   defineCodec,
   isPgCodec,
@@ -15,6 +13,7 @@ import {
   outputShape,
   shape,
 } from "@pgcanon/core";
+import type { CodecShapeValue, CodecShapeWire } from "@pgcanon/core/internal";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type {
   CatalogSnapshot,
@@ -31,6 +30,7 @@ import {
   assertValidScope,
   asTenant,
   asUser,
+  asWorker,
   col,
   defineGraph,
   defineTable,
@@ -226,11 +226,12 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     const inv = u.withInvitation("secret-invite-token");
     const t = asTenant("01960000-0000-7000-8000-000000000010", u.userId);
     const tOwner = t.requireRole("owner", "member");
-    const w = asSystem("worker:billing");
-    const sys = w.forTenant(t.tenantId, "monthly settlement");
+    const w = asWorker("worker:billing");
+    const sys = asSystem("worker:billing", t.tenantId, "monthly settlement");
+    const sysViaWorker = w.forTenant(t.tenantId, "monthly settlement");
     const sh = asShareToken("share-token-xyz");
 
-    for (const s of [u, inv, t, tOwner, w, sys, sh]) {
+    for (const s of [u, inv, t, tOwner, w, sys, sysViaWorker, sh]) {
       expect(isValidScope(s)).toBe(true);
       expect(Object.isFrozen(s)).toBe(true);
       expect(assertValidScope(s)).toBe(s);

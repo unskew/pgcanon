@@ -11,9 +11,9 @@ Adopt any of the three user-facing entry points independently—no all-or-nothin
 | Entry Point | Package | What It Owns |
 |---|---|---|
 | **Testing-first** | `@pgcanon/pgtest` | Standalone `STRATEGY FILE_COPY` template DB cloning + deterministic 2-connection `pg_blocking_pids()` / `pg_locks` concurrency harness + optional PgBouncer helper. Zero custody setup required. |
-| **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). |
-| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions, `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), typed deterministic `acquireLocks`, typed lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch`, `completeQueueItem`, `completeCoalescingItem`), and keyed idempotency receipts. |
-| **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, single module-private `WeakSet` scope/codec brands, lossless codecs, canonical JSON, error classifiers, and shared types. |
+| **Verification-first** | `@pgcanon/verify` | Reference-DB `pg_catalog` oracle (`verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`), compact `SemanticOverlay` (`defineOverlay`, `verifyOverlay`), PG 18+ bootstrap SQL (`emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract`), opt-in RLS/trigger starter stubs (`emitOverlayPolicyStubs`), and the `pgcanon` CLI (`diff`, `bootstrap`, `stubs`). Pure `devDependency`. |
+| **Execution-first** | `@pgcanon/tx` | Operation-owned `withScope` transactions (top-level `status: "commit_unknown"`, `guards` allowlist, narrowed `tx.runtime`, 3-RT folded scope entry), `createTxRunner` bound service runner, zero-cast `tx.pgClient` (`pg.PoolClient` query facade), `defineOverlay` + bound `tx.acquireLocks` / standalone `acquireLocks`, completion-ready lease-fenced queues (`defineQueue`, `queueFromOverlay`, `claimQueueBatch` returning `{ row, claim }`, unified `completeQueueItem` for standard & coalescing queues), and keyed idempotency receipts. |
+| **Shared leaf** | `@pgcanon/core` | Shared primitives: `PgDriver`, `createPgDriver`, `fromPgPool`, `asPgClient`, `defineOverlay`, single module-private `WeakSet` scope/codec brands (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken`), lossless codecs, canonical JSON, error classifiers, and shared types. |
 
 > **Internal workspace package:** `@pgcanon/kernel` (hosting full-`Graph` `Transition`, `atomic`, `verifySchema`, `emitCatalogGuards`, frozen optional `Projection`, and the workspace-only `pgcanon-kernel` CLI) stays permanently private as an internal reference/verification suite so the public surface stays focused on the composable toolkit ([ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md)).
 
@@ -28,12 +28,12 @@ import {
   inspectActiveLocks,
   waitUntilBlockedBy,
   withClonedDatabase,
-  withPg18Cluster,
+  withPgCluster,
   withTemplateDatabase,
   withTwoConnections,
 } from "@pgcanon/pgtest";
 
-await withPg18Cluster(async (cluster) => {
+await withPgCluster(async (cluster) => {
   await withTemplateDatabase(
     {
       adminUrl: cluster.adminUrl,
@@ -41,7 +41,7 @@ await withPg18Cluster(async (cluster) => {
       migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
     },
     async (template) => {
-      await withClonedDatabase(template, "pgc_lock_demo_run", async ({ driver }) => {
+      await withClonedDatabase(template, async ({ driver }) => {
         await driver.query("INSERT INTO items (id) VALUES (1)");
         await withTwoConnections(driver, async ({ c1, c2, pid1, pid2, track }) => {
           await c1.query("BEGIN");
@@ -69,26 +69,28 @@ await withPg18Cluster(async (cluster) => {
 Diff a live PostgreSQL 18 database's catalog (schemas, extensions, tables & partitions, enums, columns, constraints & constraint triggers, indexes, triggers & rewrite rules, views & materialized views, RLS policies + `pg_depend` proof functions, privileges, roles, DB/role settings, default ACLs, and `pg_get_functiondef` SHA-256 digests) against a pre-migrated reference DB (`--ref-url`) or flat ordered `.sql` migrations, optionally paired with a compact `defineOverlay`:
 
 ```ts
-import { createPgDriver, defineOverlay, verifyAgainstReference } from "@pgcanon/verify";
+import { defineOverlay } from "@pgcanon/tx"; // runtime-safe; @pgcanon/verify stays a devDependency
+import { createPgDriver, verifyAgainstReference } from "@pgcanon/verify";
 
 export const overlay = defineOverlay({
   tables: {
-    tenants: { scope: { kind: "tenant", tenantKey: "id" }, lifecycle: { kind: "mutable" } },
-    wallets: { scope: { kind: "tenant" }, lifecycle: { kind: "mutable" } },
+    tenants: { scope: { kind: "tenant", tenantKey: "id" }, primaryKey: ["id"] },
+    wallets: { scope: { kind: "tenant" }, primaryKey: ["tenant_id", "id"] },
     wallet_events: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
     webhook_outbox: {
       scope: { kind: "sink", tenantKey: "tenant_id" },
+      primaryKey: ["tenant_id", "id"],
       lifecycle: { kind: "queue", mode: "standard" },
     },
   },
   lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
   receipts: { table: "public.command_receipts" },
-  ignoreOverlayTables: ["public.system_access_log", "public.command_receipts"],
 });
 
 const liveDriver = createPgDriver({ connectionString: process.env["LIVE_MIGRATOR_URL"], max: 2 });
 const referenceDriver = createPgDriver({ connectionString: process.env["REF_MIGRATOR_URL"], max: 2 });
 try {
+  // Automatically runs verifyRuntimeContract when app._scope_secret is present (report.runtimeContractChecked === true).
   const report = await verifyAgainstReference(
     liveDriver,
     { kind: "driver", driver: referenceDriver },
@@ -116,7 +118,7 @@ pnpm exec pgcanon diff \
 
 ### 3. `@pgcanon/tx` — `withScope` / `createTxRunner` Wrapping Drizzle, Kysely, `sqlc`, or Raw `pg`
 
-`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and `CommitUnknown` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call ORM `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
+`withScope` (or a pre-bound `createTxRunner(driver, { overlay, applicationName: true })`) owns `BEGIN ISOLATION LEVEL ...`, DB-verified scope entry (`app.enter_*`, folded into 3 envelope round trips even with `lockTimeoutMs` and `applicationName`), bounded retries (`maxRetries`, default `2` — keep external side effects outside the callback), timeouts (`57014`/`25P03`/`25P04`), and top-level `status: "commit_unknown"` socket-drop preservation while handing Drizzle, Kysely, `sqlc-gen-ts`, or raw `pg` a guarded `tx.pgClient` (`pg.PoolClient` query facade) that parses standard `pg` JS types, blocks manual `BEGIN`/`COMMIT`/`ROLLBACK` (do not call ORM `db.transaction()` inside `withScope`), and catches leaked/unawaited queries:
 
 ```ts
 import pg from "pg";
@@ -131,9 +133,15 @@ const txRunner = createTxRunner(driver, { overlay: billingOverlay, applicationNa
 
 const result = await txRunner.withScope(
   asTenant(tenantId, userId),
-  { operation: "billing.transfer", allowedScopes: ["tenant"], requiredRoles: ["owner", "admin"] },
+  {
+    operation: "billing.transfer",
+    allowedScopes: ["tenant"],
+    requiredRoles: ["owner", "admin"],
+    guards: ["SELF_TRANSFER", "INSUFFICIENT_FUNDS"] as const,
+  },
   async (tx) => {
-    const [walletLock] = await txRunner.acquireLocks(tx, [
+    if (fromId === toId) return tx.reject("SELF_TRANSFER");
+    const [walletLock] = await tx.acquireLocks([
       {
         kind: "rows",
         table: "wallets",
@@ -143,10 +151,15 @@ const result = await txRunner.withScope(
       },
     ]);
     // `walletLock.rows` is typed `{ readonly id: string; readonly balance_minor: bigint }[]`!
+    // `tx.runtime.tenantId` is narrowed to `string` for `asTenant(...)`!
     const db = drizzle(tx.pgClient, { schema }); // zero-cast pg.PoolClient query facade
     return { locked: walletLock.rows.length, rows: await db.select().from(schema.wallets) };
   },
 );
+if (result.status === "commit_unknown") {
+  // Ambiguous post-dispatch COMMIT outcome — never confuse with a clean rollback!
+  throw result.cause;
+}
 ```
 
 ## Documentation & Examples

@@ -11,6 +11,7 @@
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import { isPgDatabaseError, markPgServerError, PgCanonInvariantError } from "./errors.js";
+import type { SqlMigrationStep } from "./shared-types.js";
 import {
   containsPreparedTxControl,
   lexSqlStatementTokens,
@@ -277,12 +278,6 @@ export interface PgLeasedConnection extends PgConnection {
 
 export interface PgDriver {
   connect(): Promise<PgLeasedConnection>;
-  /**
-   * Optional read-your-writes replica router selecting a connection expected to
-   * have replayed at least `minLsn` (`X/Y`). Executors still verify
-   * `pg_last_wal_replay_lsn() >= minLsn` when connected to a standby.
-   */
-  selectConnectionForLsn?(minLsn: string): Promise<PgLeasedConnection>;
   query<TRow = Record<string, unknown>>(
     sql: string,
     params?: readonly unknown[],
@@ -292,9 +287,16 @@ export interface PgDriver {
   close(): Promise<void>;
 }
 
+/** @internal Optional replica-routing extension used by private `@pgcanon/kernel`. */
+export interface PgReplicaRoutingDriver extends PgDriver {
+  selectConnectionForLsn?(minLsn: string): Promise<PgLeasedConnection>;
+}
+
 export type PgDriverConfig = Omit<pg.PoolConfig, "types" | "binary"> & {
   /** CamelCase alias for `application_name`. */
   readonly applicationName?: string | undefined;
+  /** Optional listener invoked when an idle pooled client emits an asynchronous `'error'` event. */
+  readonly onError?: ((error: Error) => void) | undefined;
 };
 
 export interface FromPgPoolOptions {
@@ -663,24 +665,25 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         if (queries.length === 0) {
           return [];
         }
-        // Dispatch all queued statements synchronously on the single pg client socket
-        // before awaiting any reply; drain all replies via Promise.allSettled so an
-        // early error never leaves unhandled rejections or unread socket frames behind.
-        const pending = queries.map((stmt) =>
-          client.query(buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement)),
-        );
-        const settled = await Promise.allSettled(pending);
-        if (asyncFatalError !== undefined) {
-          throw asyncFatalError;
-        }
+        // Execute sequentially on node-postgres (which deprecates concurrent client.query()
+        // queueing in pg 8.23+ and removes it in pg@9) while keeping supportsProtocolPipelining: false.
         const out: PgQueryResult[] = [];
-        for (const item of settled) {
-          if (item.status === "rejected") {
-            throw item.reason;
+        for (const stmt of queries) {
+          if (asyncFatalError !== undefined) {
+            throw asyncFatalError;
           }
-          out.push(
-            normalizePgQueryResult(item.value as pg.QueryResult | readonly pg.QueryResult[]),
-          );
+          try {
+            const result = await client.query(
+              buildRawTextQueryConfig(stmt.sql, stmt.params, stmt.singleStatement),
+            );
+            out.push(normalizePgQueryResult(result as pg.QueryResult | readonly pg.QueryResult[]));
+          } catch (error) {
+            tagIfPgWireError(error);
+            if (asyncFatalError !== undefined) {
+              throw asyncFatalError;
+            }
+            throw error;
+          }
         }
         return out;
       },
@@ -827,7 +830,7 @@ export function fromPgPool(pool: pg.Pool, options?: FromPgPoolOptions): PgDriver
 
 export function createPgDriver(config: PgDriverConfig): PgDriver {
   assertNoBinaryMode(config, "createPgDriver");
-  const { applicationName, ...rest } = config;
+  const { applicationName, onError, ...rest } = config;
   const poolConfig: pg.PoolConfig = { ...rest };
   if (
     typeof poolConfig.connectionString === "string" &&
@@ -841,8 +844,11 @@ export function createPgDriver(config: PgDriverConfig): PgDriver {
   }
 
   const pool = new pg.Pool(poolConfig);
-  // Prevent unhandled EventEmitter errors on owned idle-client disconnects / FATAL timeouts.
-  pool.on("error", () => {});
+  // Prevent unhandled EventEmitter errors on owned idle-client disconnects / FATAL timeouts;
+  // forward to `onError` when supplied by the caller.
+  pool.on("error", (err) => {
+    onError?.(err);
+  });
 
   return wrapPgPool(pool, true);
 }
@@ -899,11 +905,7 @@ export function safeReleaseConnection(
   }
 }
 
-export interface SqlMigrationExecutionStep {
-  readonly name: string;
-  readonly sql: string;
-  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
-}
+export type SqlMigrationExecutionStep = Pick<SqlMigrationStep, "name" | "sql" | "executionMode">;
 
 async function probeMigrationCatalogContext(
   conn: PgLeasedConnection,

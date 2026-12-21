@@ -21,15 +21,15 @@
  *   `leaseEpochColumn: "attempts"`, and all pairwise column-role collisions.
  * - Astra M7: `diffCatalogSnapshots` detects child-partition ownership drift (`PARTITION_OWNER_DRIFT`).
  * - Astra L1: `pgcanon diff` rejects blank `--overlay ""` and `--overlay-export` without `--overlay`.
- * - Astra L2: `emitKernelBootstrapSql` and `emitTenantEntrySql` quote reserved schema/table names
+ * - Astra L2: `emitBootstrapSql` and `emitTenantEntrySql` quote reserved schema/table names
  *   (`"order".tenants`, `"order"."user"`).
  * - Astra L3: `verifyAgainstReference` propagates `allowNonRepeatableSnapshot: true` to
- *   `verifyKernelRuntimeContract`.
+ *   `verifyRuntimeContract`.
  * - Opus M1: non-forced zero-policy RLS on `app._scope_secret`/`app._system_audit_secret` blocks
- *   `pg_read_all_data`/`pg_write_all_data` rows, and `verifyKernelRuntimeContract` audits every
+ *   `pg_read_all_data`/`pg_write_all_data` rows, and `verifyRuntimeContract` audits every
  *   non-superuser role via `has_table_privilege` + transitive `pg_has_role` (catching
  *   `pg_read_all_data`, `pg_write_all_data`, and indirect admin-role inheritance `GRANT mgadmin TO rogue`).
- * - Opus L1: standalone `verifyKernelRuntimeContract` rejects `OR true` bypasses on system ceilings.
+ * - Opus L1: standalone `verifyRuntimeContract` rejects `OR true` bypasses on system ceilings.
  * - Opus L2: PG 16+ multi-grantor `pg_auth_members` rows are aggregated via `bool_or`.
  * - Opus L3: `--allow-member` and contract-tuning flags preserve `"auto"` gating on non-kernel DBs.
  * - Opus Design #3: `pgcanon bootstrap --emit-passwords --out` writes files with `0o600` mode.
@@ -63,11 +63,11 @@ import { claimQueueBatch, completeQueueItem, defineQueue, withScope } from "@pgc
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
@@ -135,7 +135,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
     const baseSql = [
-      emitKernelBootstrapSql({
+      emitBootstrapSql({
         passwords: {
           migrator: "pgcanon_migrator",
           appWeb: "pgcanon_app_web",
@@ -228,10 +228,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       },
       async () => ({ ok: true }),
     );
-    expect(txRes.status).toBe("rejected");
-    if (txRes.status === "rejected") {
-      expect(txRes.reason.kind).toBe("CommitUnknown");
-    }
+    expect(txRes.status).toBe("commit_unknown");
 
     const graph = defineGraph({
       tenants: defineTable("tenants", {
@@ -284,7 +281,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       b: codecs.bytea,
       iv: codecs.interval,
       r: codecs.tstzrange,
-      e: codecs.enum("open", "closed"),
+      e: codecs.textEnum("open", "closed"),
       pe: codecs.pgEnum("public.state", ["open", "closed"]),
     });
     await expectInvariant(
@@ -316,7 +313,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       "PGCANON_INVALID_TSTZRANGE",
     );
     await expectInvariant(
-      () => codecs.enum("open", "closed").toWire(["open"] as unknown as "open"),
+      () => codecs.textEnum("open", "closed").toWire(["open"] as unknown as "open"),
       "PGCANON_INVALID_ENUM",
     );
     await expectInvariant(
@@ -659,8 +656,8 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expect(updRes.rowCount).toBe(0);
         await m1Conn.query("RESET ROLE");
 
-        // verifyKernelRuntimeContract catches r7_reporting, r7_etl, AND r7_rogue even when r7_mgadmin is allowlisted!
-        const m1Contract = await verifyKernelRuntimeContract(m1Conn, {
+        // verifyRuntimeContract catches r7_reporting, r7_etl, AND r7_rogue even when r7_mgadmin is allowlisted!
+        const m1Contract = await verifyRuntimeContract(m1Conn, {
           allowedRoleMembers: ["r7_mgadmin"],
           allowNonRepeatableSnapshot: true,
         });
@@ -703,12 +700,12 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
       // Secret-table RLS tamper caught by KERNEL_SECRET_TABLE_RLS
       await liveDriver.execScript?.("ALTER TABLE app._scope_secret DISABLE ROW LEVEL SECURITY;");
-      const rlsTamper = await verifyKernelRuntimeContract(liveDriver);
+      const rlsTamper = await verifyRuntimeContract(liveDriver);
       expect(rlsTamper.ok).toBe(false);
       expect(rlsTamper.diagnostics.map((d) => d.code)).toContain("KERNEL_SECRET_TABLE_RLS");
       await liveDriver.execScript?.("ALTER TABLE app._scope_secret ENABLE ROW LEVEL SECURITY;");
 
-      // 3. Opus L1: standalone verifyKernelRuntimeContract rejects `app.web_scope_proven() OR true`
+      // 3. Opus L1: standalone verifyRuntimeContract rejects `app.web_scope_proven() OR true`
       await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER POLICY command_receipts_web_scope_ceiling ON public.command_receipts
@@ -716,7 +713,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           WITH CHECK (app.web_scope_proven() OR true);
         RESET ROLE;
       `);
-      const l1Contract = await verifyKernelRuntimeContract(liveDriver);
+      const l1Contract = await verifyRuntimeContract(liveDriver);
       expect(l1Contract.ok).toBe(false);
       expect(
         l1Contract.diagnostics.some(
@@ -734,7 +731,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         RESET ROLE;
       `);
 
-      // 4. Astra L3: allowNonRepeatableSnapshot: true propagates into verifyKernelRuntimeContract!
+      // 4. Astra L3: allowNonRepeatableSnapshot: true propagates into verifyRuntimeContract!
       const callerConn = await liveDriver.connect();
       try {
         await callerConn.query("BEGIN ISOLATION LEVEL READ COMMITTED");
@@ -819,7 +816,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       });
       expect(ownerIgnored.errors.map((d) => d.code)).not.toContain("PARTITION_OWNER_DRIFT");
 
-      // 7. Opus L3: non-kernel DB with --allow-member does NOT force verifyKernelRuntimeContract!
+      // 7. Opus L3: non-kernel DB with --allow-member does NOT force verifyRuntimeContract!
       const plainTpl = await prepareTemplateDatabase({
         adminUrl,
         templateName: "pgcanon_r7_plain_tpl",
@@ -880,7 +877,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           );
           RESET ROLE;
         `);
-        const bootSql = emitKernelBootstrapSql({
+        const bootSql = emitBootstrapSql({
           tableSchema: "order",
           tenantsTable: "order.tenants",
           createRoles: false,

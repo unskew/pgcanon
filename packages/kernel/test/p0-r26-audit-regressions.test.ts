@@ -30,6 +30,7 @@
 
 import {
   asSystem,
+  asWorker,
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
@@ -60,7 +61,7 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
@@ -147,7 +148,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       migrations: [
         {
           name: "0001_bootstrap.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             includeSystemTables: true,
             passwords: {
               migrator: "pgcanon_migrator",
@@ -182,14 +183,11 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       const mock = makeCommitErrDriver(err);
       const res = await withScope(
         mock.driver,
-        asSystem("r26-m1").forTenant(TENANT_A, "r26_m1"),
+        asSystem("r26-m1", TENANT_A, "r26_m1"),
         { operation: "r26.dberr_commit", maxRetries: 2 },
         async () => "ok",
       );
-      expect(res.status).toBe("rejected");
-      if (res.status === "rejected") {
-        expect(res.reason.kind).toBe("CommitUnknown");
-      }
+      expect(res.status).toBe("commit_unknown");
       expect(mock.destroyed[mock.destroyed.length - 1]).toBe(true);
 
       const q = defineQueue({
@@ -205,7 +203,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       const qMock = makeCommitErrDriver(err);
       await expect(
         completeQueueItem(qMock.driver, q, {
-          scope: asSystem("r26-m1").forTenant(TENANT_A, "r26_m1_q"),
+          scope: asSystem("r26-m1", TENANT_A, "r26_m1_q"),
           key: { id: JOB_ID },
           outcome: "delivered",
           expectedAttempts: 1,
@@ -243,7 +241,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
 
     await expect(
       claimQueueBatch(unusedDriver, uuidStatusQueue, {
-        scope: asSystem("r26-m2"),
+        scope: asWorker("r26-m2"),
         limit: 1,
         leaseSeconds: 30,
         pendingStatus: statusLower,
@@ -254,7 +252,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
     );
     await expect(
       completeQueueItem(unusedDriver, uuidStatusQueue, {
-        scope: asSystem("r26-m2"),
+        scope: asWorker("r26-m2"),
         key: { id: JOB_ID },
         outcome: "delivered",
         pendingStatus: statusLower,
@@ -525,7 +523,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, omittingDesc, {
-          scope: asSystem("r26-h1"),
+          scope: asWorker("r26-h1"),
           limit: 1,
           leaseSeconds: 60,
         }),
@@ -566,12 +564,12 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
         [TENANT_A, JOB_ID],
       );
       const claimOrig = await claimQueueBatch(worker, updUuidQueue, {
-        scope: asSystem("r26-h2-a"),
+        scope: asWorker("r26-h2-a"),
         limit: 1,
         leaseSeconds: 60,
       });
-      const leaseOrig = claimOrig.items[0]?.lease_epoch as string;
-      expect(claimOrig.items[0]?.attempts).toBe(1);
+      const leaseOrig = claimOrig.items[0]?.row.lease_epoch as string;
+      expect(claimOrig.items[0]?.row.attempts).toBe(1);
 
       // Parent PK update cascades TENANT_A -> TENANT_B on the claimed row!
       await admin.query("UPDATE public.parents SET id = $2::uuid WHERE id = $1::uuid", [
@@ -586,17 +584,17 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
         [TENANT_A, JOB_ID],
       );
       const claimRepl = await claimQueueBatch(worker, updUuidQueue, {
-        scope: asSystem("r26-h2-b"),
+        scope: asWorker("r26-h2-b"),
         limit: 1,
         leaseSeconds: 60,
       });
-      const leaseRepl = claimRepl.items[0]?.lease_epoch as string;
-      expect(claimRepl.items[0]?.attempts).toBe(1);
+      const leaseRepl = claimRepl.items[0]?.row.lease_epoch as string;
+      expect(claimRepl.items[0]?.row.attempts).toBe(1);
       expect(leaseRepl).not.toBe(leaseOrig);
 
       // Stale Worker A tries to complete (TENANT_A, JOB_ID) with attempts=1 + leaseOrig -> MUST return updated: false!
       const staleDone = await completeQueueItem(worker, updUuidQueue, {
-        scope: asSystem("r26-h2-a"),
+        scope: asWorker("r26-h2-a"),
         key: { parent_id: TENANT_A, id: JOB_ID },
         outcome: "delivered",
         expectedLeaseEpoch: leaseOrig,
@@ -606,7 +604,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
 
       // Worker B completes the replacement job cleanly with leaseRepl!
       const replDone = await completeQueueItem(worker, updUuidQueue, {
-        scope: asSystem("r26-h2-b"),
+        scope: asWorker("r26-h2-b"),
         key: { parent_id: TENANT_A, id: JOB_ID },
         outcome: "delivered",
         expectedLeaseEpoch: leaseRepl,
@@ -619,7 +617,7 @@ describe("P0 Round 26 pre-publish audit regressions (live PG 18.7)", () => {
       await expect(
         withScope(
           worker,
-          asSystem("r26-m1-live"),
+          asWorker("r26-m1-live"),
           { operation: "r26.custom_errcode_commit", maxRetries: 0 },
           async (tx) => {
             await tx.query("INSERT INTO public.custom_err_t (id) VALUES (1)");

@@ -351,7 +351,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
 
     const previewRes = await withScope(
       harness.worker,
-      asSystem("billing-bot").forTenant(TENANT_A, "nightly inspection"),
+      asSystem("billing-bot", TENANT_A, "nightly inspection"),
       {
         operation: "ws.sys_preview",
         accessMode: "READ ONLY",
@@ -384,7 +384,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     let rejectedAuditId: string | undefined;
     const rejectRes = await withScope(
       harness.worker,
-      asSystem("billing-bot").forTenant(TENANT_B, "rejected inspection"),
+      asSystem("billing-bot", TENANT_B, "rejected inspection"),
       {
         operation: "ws.sys_reject",
         accessMode: "READ ONLY",
@@ -413,6 +413,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
 
     await expectAsyncInvariantCode(
       () =>
+        // @ts-expect-error idempotency without output is rejected at compile time and runtime
         withScope(
           h.web,
           asTenant(TENANT_A, USER_OWNER),
@@ -429,6 +430,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         withScope(
           h.web,
           asTenant(TENANT_A, USER_OWNER),
+          // @ts-expect-error READ ONLY + idempotency is rejected at compile time and runtime
           {
             operation: "ws.idem_readonly",
             accessMode: "READ ONLY",
@@ -540,10 +542,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       { operation: "ws.commit_drop", maxRetries: 1 },
       async () => "ok",
     );
-    expect(unknownRes.status).toBe("rejected");
-    if (unknownRes.status === "rejected") {
-      expect(unknownRes.reason).toEqual({ kind: "CommitUnknown" });
-    }
+    expect(unknownRes.status).toBe("commit_unknown");
     expect(destroyed).toBe(1);
 
     // 2. Dropped after COMMIT with keyed idempotency -> retry fails on reconnect -> still CommitUnknown.
@@ -581,10 +580,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       },
       async () => ({ ok: true }),
     );
-    expect(unknownIdemRes.status).toBe("rejected");
-    if (unknownIdemRes.status === "rejected") {
-      expect(unknownIdemRes.reason).toEqual({ kind: "CommitUnknown" });
-    }
+    expect(unknownIdemRes.status).toBe("commit_unknown");
 
     // 3. Dropped BEFORE COMMIT -> ConnectionLost.
     const preCommitDriver = makeMockDriver(async () =>
@@ -1066,10 +1062,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       { operation: "ws.commit_timeout", maxRetries: 1 },
       async () => "ok",
     );
-    expect(timeoutRes.status).toBe("rejected");
-    if (timeoutRes.status === "rejected") {
-      expect(timeoutRes.reason).toEqual({ kind: "CommitUnknown" });
-    }
+    expect(timeoutRes.status).toBe("commit_unknown");
     expect(timeoutRollback).toBe(false);
     expect(timeoutDestroyed).toBe(true);
 
@@ -1163,10 +1156,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         return { ok: true };
       },
     );
-    expect(guardAfterUnknown.status).toBe("rejected");
-    if (guardAfterUnknown.status === "rejected") {
-      expect(guardAfterUnknown.reason).toEqual({ kind: "CommitUnknown" });
-    }
+    expect(guardAfterUnknown.status).toBe("commit_unknown");
 
     let constraintAttempt = 0;
     const constraintAfterUnknown = await withScope(
@@ -1187,10 +1177,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         return { ok: true };
       },
     );
-    expect(constraintAfterUnknown.status).toBe("rejected");
-    if (constraintAfterUnknown.status === "rejected") {
-      expect(constraintAfterUnknown.reason).toEqual({ kind: "CommitUnknown" });
-    }
+    expect(constraintAfterUnknown.status).toBe("commit_unknown");
   });
 
   it("rejects SERIALIZABLE+idempotency, enforces allowedScopes and non-tenant requiredRoles, validates preview output, and maps exhausted receipt 23505", async () => {
@@ -1205,6 +1192,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         withScope(
           noopDriver,
           asTenant(TENANT_A, USER_OWNER),
+          // @ts-expect-error SERIALIZABLE + idempotency is rejected at compile time and runtime
           {
             operation: "ws.ser_idem",
             isolation: "SERIALIZABLE",

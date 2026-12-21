@@ -21,8 +21,8 @@ import { join, resolve } from "node:path";
 import {
   apply,
   asShareToken,
-  asSystem,
   asTenant,
+  asWorker,
   claimQueueBatch,
   codecs,
   col,
@@ -90,14 +90,14 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     const [batchA, batchB] = await Promise.all([
       claimQueueBatch(db.worker, antiTodoGraph, {
         table: "outbox_messages",
-        scope: asSystem("worker-a"),
+        scope: asWorker("worker-a"),
         limit: 1,
         leaseSeconds: 60,
         selectColumns: ["tenant_id", "id", "topic", "status", "attempts"],
       }),
       claimQueueBatch(db.worker, antiTodoGraph, {
         table: "outbox_messages",
-        scope: asSystem("worker-b"),
+        scope: asWorker("worker-b"),
         limit: 1,
         leaseSeconds: 60,
         selectColumns: ["tenant_id", "id", "topic", "status", "attempts"],
@@ -114,7 +114,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Complete item A -> delivered (fenced on attempts = 1, sets delivered_at)
     const completed = await completeQueueItem(db.worker, antiTodoGraph, {
       table: "outbox_messages",
-      scope: asSystem("worker-a"),
+      scope: asWorker("worker-a"),
       key: { tenant_id: acmeId, id: itemA?.["id"] },
       status: "delivered",
       expectedAttempts: 1,
@@ -144,7 +144,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
 
     const reclaimed = await claimQueueBatch(db.worker, antiTodoGraph, {
       table: "outbox_messages",
-      scope: asSystem("worker-c"),
+      scope: asWorker("worker-c"),
       limit: 5,
       leaseSeconds: 60,
       selectColumns: ["tenant_id", "id", "status", "attempts"],
@@ -156,7 +156,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Stale worker-b (attempts = 1) cannot complete reclaimed itemB!
     const staleComplete = await completeQueueItem(db.worker, antiTodoGraph, {
       table: "outbox_messages",
-      scope: asSystem("worker-b"),
+      scope: asWorker("worker-b"),
       key: { tenant_id: acmeId, id: itemB?.["id"] },
       status: "delivered",
       expectedAttempts: 1,
@@ -166,7 +166,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Active worker-c (attempts = 2) completes itemB cleanly.
     const fencedComplete = await completeQueueItem(db.worker, antiTodoGraph, {
       table: "outbox_messages",
-      scope: asSystem("worker-c"),
+      scope: asWorker("worker-c"),
       key: { tenant_id: acmeId, id: itemB?.["id"] },
       status: "delivered",
       expectedAttempts: 2,
@@ -181,7 +181,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     const pendingId = pendingSeed.rows[0]?.id ?? "";
     const unclaimedComplete = await completeQueueItem(db.worker, antiTodoGraph, {
       table: "outbox_messages",
-      scope: asSystem("worker-c"),
+      scope: asWorker("worker-c"),
       key: { tenant_id: acmeId, id: pendingId },
       status: "delivered",
       expectedAttempts: 0,
@@ -248,7 +248,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Claim tile (10, -4) at rev 1 (bumps lease_epoch to 1)
     const claimed1 = await claimQueueBatch(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
-      scope: asSystem("tile-renderer"),
+      scope: asWorker("tile-renderer"),
       limit: 5,
       leaseSeconds: 60,
       selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "lease_epoch", "status"],
@@ -265,7 +265,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Worker finishes rendering rev 1 -> CAS detects dirty_rev (2) != claimedRev (1) and REQUEUES to 'pending' (keeping lease_epoch = 1)!
     const casStale = await completeCoalescingItem(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
-      scope: asSystem("tile-renderer"),
+      scope: asWorker("tile-renderer"),
       key: { chunk_x: 10, chunk_y: -4 },
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
@@ -278,7 +278,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
     // Re-claim at rev 2 (bumps lease_epoch to 2); stale worker with epoch 1 cannot clobber it!
     const claimed2 = await claimQueueBatch(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
-      scope: asSystem("tile-renderer"),
+      scope: asWorker("tile-renderer"),
       limit: 5,
       leaseSeconds: 60,
       selectColumns: ["chunk_x", "chunk_y", "dirty_rev", "lease_epoch", "status"],
@@ -288,7 +288,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
 
     const staleEpochAttempt = await completeCoalescingItem(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
-      scope: asSystem("tile-renderer"),
+      scope: asWorker("tile-renderer"),
       key: { chunk_x: 10, chunk_y: -4 },
       claimedRev: 2n,
       expectedLeaseEpoch: 1n,
@@ -297,7 +297,7 @@ describe("Iteration 4 — Live PG 18.7 Queues, Views/Functions, Observability, e
 
     const casDone = await completeCoalescingItem(db.worker, worldQueueGraph, {
       table: "tile_dirty_outbox",
-      scope: asSystem("tile-renderer"),
+      scope: asWorker("tile-renderer"),
       key: { chunk_x: 10, chunk_y: -4 },
       claimedRev: 2n,
       expectedLeaseEpoch: 2n,

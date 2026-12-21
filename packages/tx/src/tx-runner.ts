@@ -2,49 +2,56 @@
  * Core invariant: Lightweight, zero-magic bound service runner (`createTxRunner`)
  * pre-binding `driver`, optional `SemanticOverlay`, default `receipts` (falling
  * back to `overlay.spec.receipts`), `applicationName`, `maxRetries`, `isolation`,
- * `lockTimeoutMs`, and `onTrace` while preserving full type inference across
- * `withScope`, `acquireLocks`, and queue operations.
+ * `lockTimeoutMs`, `onTrace`, and `onReleaseError` while preserving full type
+ * inference across `withScope`, `acquireLocks`, and queue operations.
  */
 
-import type {
-  AnyScope,
-  OutputShapeSpec,
-  PgDriver,
-  ReceiptStoreSpec,
-  RoundTripMetrics,
-  SemanticOverlay,
-  TransitionIsolation,
+import {
+  type AnyScope,
+  type OutputShapeSpec,
+  PgCanonInvariantError,
+  type PgDriver,
+  type ReceiptStoreSpec,
+  type RoundTripMetrics,
+  type SemanticOverlay,
+  type TransitionIsolation,
 } from "@pgcanon/core";
 import { resolveReceiptStoreSpec } from "@pgcanon/core/internal";
 import {
-  type ClaimDescriptorQueueOptions,
+  type ClaimedQueueItem,
   type ClaimedQueueRowOf,
+  type ClaimQueueBatchOptions,
+  type CompleteCoalescingQueueOptions,
   type CompleteCoalescingResult,
-  type CompleteDescriptorCoalescingOptions,
-  type CompleteDescriptorQueueOptions,
+  type CompleteQueueItemOptions,
+  type CompleteQueueItemResult,
   type CompleteQueueResult,
+  type CompleteStandardQueueOptions,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
+  type QueueKeyOf,
+  type QueueMode,
   type QueueTableDescriptor,
 } from "./exec-queues.js";
-import type { ReadTraceEvent } from "./exec-scope.js";
+import type { TraceEvent } from "./exec-scope.js";
 import {
   type ScopedTxContext,
   type ScopedTxQueryContext,
   type ScopeOutputCodec,
   type WithScopeOptions,
   type WithScopeResult,
+  type WithScopeUnkeyedOptions,
   withScope,
 } from "./exec-with-scope.js";
 import {
   type AcquiredLockResults,
   acquireLocks,
   type OverlayLockRequest,
+  type ValidatedOverlayLockRequests,
 } from "./overlay-locks.js";
 
 export interface TxRunnerDefaults {
-  /** Default `SemanticOverlay` used by `acquireLocks` and fallback `receipts`. */
+  /** Default `SemanticOverlay` bound to `tx.acquireLocks`, `runner.acquireLocks`, and fallback `receipts`. */
   readonly overlay?: SemanticOverlay | undefined;
   /** Default receipt store (falls back to `overlay.spec.receipts`, then `public.command_receipts`). */
   readonly receipts?: ReceiptStoreSpec | undefined;
@@ -57,67 +64,95 @@ export interface TxRunnerDefaults {
   /** Default `SET LOCAL lock_timeout` in milliseconds. */
   readonly lockTimeoutMs?: number | undefined;
   /** Default SQL trace observer (sensitive tokens redacted; async rejections are safely observed). */
-  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
-  /** Default diagnostic callback invoked if connection release throws after an outcome is established (sync throws and async rejections are safely observed). */
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  /** Default diagnostic callback invoked if connection release throws after an outcome is established. */
   readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
 export interface TxRunner {
   readonly driver: PgDriver;
   readonly overlay?: SemanticOverlay | undefined;
-  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
-    scope: AnyScope,
-    options: WithScopeOptions<TValue, TConstraint> & {
+  withScope<
+    TValue,
+    const TGuard extends string = string,
+    const TConstraint extends string = never,
+    TScope extends AnyScope = AnyScope,
+  >(
+    scope: TScope,
+    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope> & {
       readonly output: ScopeOutputCodec<TValue, unknown>;
     },
-    body: (tx: ScopedTxContext<TGuard>) => Promise<NoInfer<TValue>>,
+    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<NoInfer<TValue>>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
-  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
-    scope: AnyScope,
-    options: WithScopeOptions<TValue, TConstraint> & { readonly output?: undefined },
-    body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  withScope<
+    TValue,
+    const TGuard extends string = string,
+    const TConstraint extends string = never,
+    TScope extends AnyScope = AnyScope,
+  >(
+    scope: TScope,
+    options: WithScopeUnkeyedOptions<TValue, TGuard, TConstraint> & { readonly output?: undefined },
+    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
-  withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
-    scope: AnyScope,
-    options: WithScopeOptions<TValue, TConstraint>,
-    body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  withScope<
+    TValue,
+    const TGuard extends string = string,
+    const TConstraint extends string = never,
+    TScope extends AnyScope = AnyScope,
+  >(
+    scope: TScope,
+    options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
+    body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
   ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
   acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
     tx: ScopedTxQueryContext,
-    locks: TLocks,
-    overlay?: SemanticOverlay,
+    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+    overlay?: SemanticOverlay | null,
   ): Promise<AcquiredLockResults<TLocks>>;
   claimQueueBatch<
     TCols extends OutputShapeSpec,
     TPk extends readonly string[],
+    TMode extends QueueMode = QueueMode,
     const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
   >(
-    queue: QueueTableDescriptor<TCols, TPk>,
-    options: ClaimDescriptorQueueOptions<TCols, TSelect>,
+    queue: QueueTableDescriptor<TCols, TPk, TMode>,
+    options: ClaimQueueBatchOptions<TCols, TSelect>,
   ): Promise<{
-    readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
+    readonly items: readonly ClaimedQueueItem<
+      ClaimedQueueRowOf<TCols, TSelect>,
+      QueueKeyOf<TCols, TPk>,
+      TMode
+    >[];
     readonly metrics: RoundTripMetrics;
   }>;
   completeQueueItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
-    queue: QueueTableDescriptor<TCols, TPk>,
-    options: CompleteDescriptorQueueOptions<TCols, TPk>,
-  ): Promise<CompleteQueueResult>;
-  completeCoalescingItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
-    queue: QueueTableDescriptor<TCols, TPk>,
-    options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
+    queue: QueueTableDescriptor<TCols, TPk, "coalescing">,
+    options: CompleteCoalescingQueueOptions<TCols, TPk>,
   ): Promise<CompleteCoalescingResult>;
+  completeQueueItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
+    queue: QueueTableDescriptor<TCols, TPk, "standard">,
+    options: CompleteStandardQueueOptions<TCols, TPk>,
+  ): Promise<CompleteQueueResult>;
+  completeQueueItem<
+    TCols extends OutputShapeSpec,
+    TPk extends readonly string[],
+    TMode extends QueueMode = QueueMode,
+  >(
+    queue: QueueTableDescriptor<TCols, TPk, TMode>,
+    options: CompleteQueueItemOptions<TCols, TPk, TMode>,
+  ): Promise<CompleteQueueItemResult<TMode>>;
 }
 
-// Compile-time exhaustive key maps ensure `createTxRunner` reads every supported
-// option via direct property access (preserving inherited prototype getters and
-// methods on class instances, unlike `Object.entries()`). Adding a new option to
-// `WithScopeOptions` or queue options without updating these maps fails compilation.
-const WITH_SCOPE_OPTION_KEY_MAP: Record<keyof WithScopeOptions<unknown, string>, true> = {
+// Exhaustive option key lists preserve inherited prototype getters/methods on
+// class instances (unlike `Object.entries()`). Adding a new option without
+// updating its key map fails compilation.
+const WITH_SCOPE_OPTION_KEY_MAP: Record<keyof WithScopeOptions<unknown, string, string>, true> = {
   operation: true,
   allowedScopes: true,
   isolation: true,
   accessMode: true,
   requiredRoles: true,
+  guards: true,
   maxRetries: true,
   lockTimeoutMs: true,
   applicationName: true,
@@ -126,16 +161,14 @@ const WITH_SCOPE_OPTION_KEY_MAP: Record<keyof WithScopeOptions<unknown, string>,
   idempotency: true,
   output: true,
   receipts: true,
+  overlay: true,
   onTrace: true,
   onReleaseError: true,
 };
-const WITH_SCOPE_OPTION_KEYS = Object.keys(
-  WITH_SCOPE_OPTION_KEY_MAP,
-) as readonly (keyof WithScopeOptions<unknown, string>)[];
-const WITH_SCOPE_BOUND_METHODS = new Set<string>(["idempotency", "onTrace", "onReleaseError"]);
+const WITH_SCOPE_OPTION_KEYS = Object.keys(WITH_SCOPE_OPTION_KEY_MAP);
+const WITH_SCOPE_BOUND_METHODS = new Set(["idempotency", "onTrace", "onReleaseError"]);
 
-const CLAIM_QUEUE_OPTION_KEY_MAP: Record<keyof ClaimDescriptorQueueOptions, true> = {
-  table: true,
+const CLAIM_QUEUE_KEY_MAP: Record<keyof ClaimQueueBatchOptions, true> = {
   scope: true,
   limit: true,
   leaseSeconds: true,
@@ -151,25 +184,32 @@ const CLAIM_QUEUE_OPTION_KEY_MAP: Record<keyof ClaimDescriptorQueueOptions, true
   deliveredAtColumn: true,
   selectColumns: true,
   orderByColumns: true,
+  maxRetries: true,
+  lockTimeoutMs: true,
+  applicationName: true,
   onTrace: true,
   onReleaseError: true,
 };
-const CLAIM_QUEUE_OPTION_KEYS = Object.keys(
-  CLAIM_QUEUE_OPTION_KEY_MAP,
-) as readonly (keyof ClaimDescriptorQueueOptions)[];
+const CLAIM_QUEUE_KEYS = Object.keys(CLAIM_QUEUE_KEY_MAP);
 
-const COMPLETE_QUEUE_OPTION_KEY_MAP: Record<keyof CompleteDescriptorQueueOptions, true> = {
-  table: true,
+const COMPLETE_QUEUE_KEY_MAP: Record<
+  keyof CompleteStandardQueueOptions | keyof CompleteCoalescingQueueOptions,
+  true
+> = {
   scope: true,
+  claim: true,
   key: true,
-  status: true,
+  claimedRev: true,
   outcome: true,
+  retryDelaySeconds: true,
+  lastErrorColumn: true,
+  lastError: true,
   doneStatus: true,
   failedStatus: true,
   pendingStatus: true,
+  processingStatus: true,
   statusColumn: true,
   availableAtColumn: true,
-  processingStatus: true,
   deliveredAtColumn: true,
   updatedAtColumn: true,
   attemptsColumn: true,
@@ -177,62 +217,36 @@ const COMPLETE_QUEUE_OPTION_KEY_MAP: Record<keyof CompleteDescriptorQueueOptions
   expectedLeaseEpoch: true,
   expectedAttempts: true,
   unsafeAllowUnfenced: true,
-  retryDelaySeconds: true,
-  lastErrorColumn: true,
-  lastError: true,
+  maxRetries: true,
+  lockTimeoutMs: true,
+  applicationName: true,
   onTrace: true,
   onReleaseError: true,
 };
-const COMPLETE_QUEUE_OPTION_KEYS = Object.keys(
-  COMPLETE_QUEUE_OPTION_KEY_MAP,
-) as readonly (keyof CompleteDescriptorQueueOptions)[];
+const COMPLETE_QUEUE_KEYS = Object.keys(COMPLETE_QUEUE_KEY_MAP);
+const QUEUE_BOUND_METHODS = new Set(["onTrace", "onReleaseError"]);
 
-const COMPLETE_COALESCING_OPTION_KEY_MAP: Record<keyof CompleteDescriptorCoalescingOptions, true> =
-  {
-    table: true,
-    scope: true,
-    key: true,
-    claimedRev: true,
-    statusColumn: true,
-    availableAtColumn: true,
-    updatedAtColumn: true,
-    doneStatus: true,
-    pendingStatus: true,
-    processingStatus: true,
-    attemptsColumn: true,
-    leaseEpochColumn: true,
-    expectedLeaseEpoch: true,
-    expectedAttempts: true,
-    unsafeAllowUnfenced: true,
-    onTrace: true,
-    onReleaseError: true,
-  };
-const COMPLETE_COALESCING_OPTION_KEYS = Object.keys(
-  COMPLETE_COALESCING_OPTION_KEY_MAP,
-) as readonly (keyof CompleteDescriptorCoalescingOptions)[];
-
-const QUEUE_BOUND_METHODS = new Set<string>(["onTrace", "onReleaseError"]);
-
-function snapshotDefinedOptions<T extends object>(
-  source: T,
-  keys: readonly (keyof T & string)[],
+function snapshotDefinedOptions(
+  source: object,
+  keys: readonly string[],
   boundMethods: ReadonlySet<string>,
-): Partial<T> {
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  const rec = source as Record<string, unknown>;
   for (const key of keys) {
-    const value = source[key];
+    const value = rec[key];
     if (value !== undefined) {
       out[key] = boundMethods.has(key) && typeof value === "function" ? value.bind(source) : value;
     }
   }
-  return out as Partial<T>;
+  return out;
 }
 
 /**
  * Creates a frozen, lightweight service runner pre-binding `driver` and common
  * defaults (`overlay`, `receipts`, `applicationName`, `maxRetries`, `isolation`,
- * `lockTimeoutMs`, `onTrace`). Per-call defined options always override runner
- * defaults; explicit `undefined` properties preserve runner defaults.
+ * `lockTimeoutMs`, `onTrace`, `onReleaseError`). Per-call defined options always
+ * override runner defaults; explicit `undefined` properties preserve runner defaults.
  */
 export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): TxRunner {
   const defaultOverlay = defaults?.overlay;
@@ -248,18 +262,31 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
   const defaultOnReleaseError =
     defaults?.onReleaseError !== undefined ? defaults.onReleaseError.bind(defaults) : undefined;
 
+  const queueDefaults = {
+    ...(defaultMaxRetries !== undefined ? { maxRetries: defaultMaxRetries } : {}),
+    ...(defaultLockTimeoutMs !== undefined ? { lockTimeoutMs: defaultLockTimeoutMs } : {}),
+    ...(defaultApplicationName !== undefined ? { applicationName: defaultApplicationName } : {}),
+    ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
+    ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
+  };
+
   return Object.freeze({
     driver,
     ...(defaultOverlay !== undefined ? { overlay: defaultOverlay } : {}),
 
-    withScope<TValue, TGuard extends string = string, TConstraint extends string = never>(
-      scope: AnyScope,
-      options: WithScopeOptions<TValue, TConstraint>,
-      body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+    withScope<
+      TValue,
+      const TGuard extends string = string,
+      const TConstraint extends string = never,
+      TScope extends AnyScope = AnyScope,
+    >(
+      scope: TScope,
+      options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
+      body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
     ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
       const definedOptions = snapshotDefinedOptions(
         options,
-        WITH_SCOPE_OPTION_KEYS as readonly (keyof WithScopeOptions<TValue, TConstraint> & string)[],
+        WITH_SCOPE_OPTION_KEYS,
         WITH_SCOPE_BOUND_METHODS,
       );
       const merged = {
@@ -270,83 +297,69 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
           ? { applicationName: defaultApplicationName }
           : {}),
         ...(defaultReceipts !== undefined ? { receipts: defaultReceipts } : {}),
+        ...(defaultOverlay !== undefined ? { overlay: defaultOverlay } : {}),
         ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
         ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
         ...definedOptions,
-      } as WithScopeOptions<TValue, TConstraint>;
-      return withScope<TValue, TGuard, TConstraint>(driver, scope, merged, body);
+      } as WithScopeOptions<TValue, TGuard, TConstraint, TScope>;
+      return withScope<TValue, TGuard, TConstraint, TScope>(driver, scope, merged, body);
     },
 
     acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
       tx: ScopedTxQueryContext,
-      locks: TLocks,
-      overlay?: SemanticOverlay,
+      locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+      overlay?: SemanticOverlay | null,
     ): Promise<AcquiredLockResults<TLocks>> {
-      return acquireLocks(tx, locks, overlay ?? defaultOverlay);
+      const effectiveOverlay = overlay !== undefined ? overlay : defaultOverlay;
+      if (effectiveOverlay === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MISSING_LOCK_OVERLAY",
+          "runner.acquireLocks requires a SemanticOverlay (or explicit null for overlay-less locking)",
+          {
+            remediation:
+              "Pass `overlay` to `createTxRunner(driver, { overlay })`, or pass `overlay` (or `null`) to `runner.acquireLocks(tx, locks, overlay)`.",
+          },
+        );
+      }
+      return acquireLocks<TLocks>(tx, locks, effectiveOverlay);
     },
 
     claimQueueBatch<
       TCols extends OutputShapeSpec,
       TPk extends readonly string[],
+      TMode extends QueueMode = QueueMode,
       const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
     >(
-      queue: QueueTableDescriptor<TCols, TPk>,
-      options: ClaimDescriptorQueueOptions<TCols, TSelect>,
+      queue: QueueTableDescriptor<TCols, TPk, TMode>,
+      options: ClaimQueueBatchOptions<TCols, TSelect>,
     ): Promise<{
-      readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
+      readonly items: readonly ClaimedQueueItem<
+        ClaimedQueueRowOf<TCols, TSelect>,
+        QueueKeyOf<TCols, TPk>,
+        TMode
+      >[];
       readonly metrics: RoundTripMetrics;
     }> {
-      const definedOptions = snapshotDefinedOptions(
-        options,
-        CLAIM_QUEUE_OPTION_KEYS as readonly (keyof ClaimDescriptorQueueOptions<TCols, TSelect> &
-          string)[],
-        QUEUE_BOUND_METHODS,
-      );
       const merged = {
-        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
-        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...definedOptions,
-      } as ClaimDescriptorQueueOptions<TCols, TSelect>;
+        ...queueDefaults,
+        ...snapshotDefinedOptions(options, CLAIM_QUEUE_KEYS, QUEUE_BOUND_METHODS),
+      } as ClaimQueueBatchOptions<TCols, TSelect>;
       return claimQueueBatch(driver, queue, merged);
     },
 
-    completeQueueItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
-      queue: QueueTableDescriptor<TCols, TPk>,
-      options: CompleteDescriptorQueueOptions<TCols, TPk>,
-    ): Promise<CompleteQueueResult> {
-      const definedOptions = snapshotDefinedOptions(
-        options,
-        COMPLETE_QUEUE_OPTION_KEYS as readonly (keyof CompleteDescriptorQueueOptions<TCols, TPk> &
-          string)[],
-        QUEUE_BOUND_METHODS,
-      );
+    completeQueueItem<
+      TCols extends OutputShapeSpec,
+      TPk extends readonly string[],
+      TMode extends QueueMode = QueueMode,
+    >(
+      queue: QueueTableDescriptor<TCols, TPk, TMode>,
+      options: CompleteQueueItemOptions<TCols, TPk, TMode>,
+    ): Promise<CompleteQueueItemResult<TMode>> {
       const merged = {
-        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
-        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...definedOptions,
-      } as CompleteDescriptorQueueOptions<TCols, TPk>;
+        ...queueDefaults,
+        ...snapshotDefinedOptions(options, COMPLETE_QUEUE_KEYS, QUEUE_BOUND_METHODS),
+      } as CompleteQueueItemOptions<TCols, TPk, TMode>;
       return completeQueueItem(driver, queue, merged);
     },
-
-    completeCoalescingItem<TCols extends OutputShapeSpec, TPk extends readonly string[]>(
-      queue: QueueTableDescriptor<TCols, TPk>,
-      options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
-    ): Promise<CompleteCoalescingResult> {
-      const definedOptions = snapshotDefinedOptions(
-        options,
-        COMPLETE_COALESCING_OPTION_KEYS as readonly (keyof CompleteDescriptorCoalescingOptions<
-          TCols,
-          TPk
-        > &
-          string)[],
-        QUEUE_BOUND_METHODS,
-      );
-      const merged = {
-        ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
-        ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...definedOptions,
-      } as CompleteDescriptorCoalescingOptions<TCols, TPk>;
-      return completeCoalescingItem(driver, queue, merged);
-    },
-  });
+  }) as TxRunner;
 }

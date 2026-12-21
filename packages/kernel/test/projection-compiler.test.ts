@@ -15,9 +15,9 @@ import {
   asActor,
   asGuest,
   asShareToken,
-  asSystem,
   asTenant,
   asUser,
+  asWorker,
   type CounterAnchorInvariant,
   codecs,
   col,
@@ -609,7 +609,7 @@ describe("Iteration 2 — Pure Projection Compiler, Golden SQL & Fail-Closed AST
       select: ({ cols }) => ({ id: cols.id, provider: cols.provider }),
     });
 
-    const res = await run(fakeDriver, webhookProj, asSystem("worker:retry"), {}, { maxRetries: 2 });
+    const res = await run(fakeDriver, webhookProj, asWorker("worker:retry"), {}, { maxRetries: 2 });
     expect(res.status).toBe("ok");
     expect(attempts).toBe(2);
     if (res.status === "ok") {

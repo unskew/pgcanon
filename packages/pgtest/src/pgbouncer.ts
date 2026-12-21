@@ -10,13 +10,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  createPgDriver,
-  PgCanonInvariantError,
-  type PgLeasedConnection,
-  rewritePgConnectionString,
-} from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import { createPgDriver, PgCanonInvariantError, type PgLeasedConnection } from "@pgcanon/core";
+import { rewritePgConnectionString, safeReleaseConnection } from "@pgcanon/core/internal";
 
 export interface PgBouncerUserEntry {
   readonly username: string;

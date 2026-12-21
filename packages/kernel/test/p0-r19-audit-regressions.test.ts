@@ -29,8 +29,8 @@
 
 import {
   asPgClient,
-  asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   defineCodec,
@@ -40,8 +40,8 @@ import {
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  rewritePgConnectionString,
 } from "@pgcanon/core";
+import { rewritePgConnectionString } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -54,7 +54,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
 } from "@pgcanon/verify";
 import pg from "pg";
@@ -70,7 +70,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -191,7 +191,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, inhQueue, {
-          scope: asSystem("worker-1"),
+          scope: asWorker("worker-1"),
           limit: 1,
           leaseSeconds: 30,
         }),
@@ -217,7 +217,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
         },
       });
       const claim1 = await claimQueueBatch(worker, dupQueue, {
-        scope: asSystem("worker-1"),
+        scope: asWorker("worker-1"),
         limit: 1,
         leaseSeconds: 30,
       });
@@ -232,7 +232,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
 
       // Claim the 2nd physical row too, so both id=7 rows are in 'processing' with attempts=1
       const claim2 = await claimQueueBatch(worker, dupQueue, {
-        scope: asSystem("worker-2"),
+        scope: asWorker("worker-2"),
         limit: 1,
         leaseSeconds: 30,
       });
@@ -241,7 +241,7 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
       // Completing logical key { id: 7 } now matches 2 rows -> MUST reject with PGCANON_QUEUE_CARDINALITY_VIOLATION and roll back!
       await expect(
         completeQueueItem(worker, dupQueue, {
-          scope: asSystem("worker-1"),
+          scope: asWorker("worker-1"),
           key: { id: 7 },
           outcome: "delivered",
           expectedAttempts: 1,

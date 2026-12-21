@@ -1,8 +1,24 @@
 /**
- * `@pgcanon/tx/internal` — Unstable low-level scope-entry and receipt-table
- * plumbing shared with `@pgcanon/kernel`. Not covered by semver guarantees.
+ * `@pgcanon/tx/internal` — Unstable low-level scope-entry, receipt-table, and
+ * Graph-target queue plumbing shared with private `@pgcanon/kernel`. Not
+ * published in `publishConfig.exports` and not covered by semver guarantees.
  */
 
+export type {
+  ClaimGraphQueueOptions,
+  CompleteGraphCoalescingOptions,
+  CompleteGraphCoalescingResult,
+  CompleteGraphQueueOptions,
+  QueueGraphLike,
+  QueueTableLike,
+  QueueTarget,
+} from "./exec-queues.js";
+export {
+  claimGraphQueueBatch,
+  completeGraphCoalescingItem,
+  completeGraphQueueItem,
+  isQueueTableDescriptor,
+} from "./exec-queues.js";
 export type {
   InsertedCommandReceipt,
   KernelReceiptDescriptor,
@@ -17,7 +33,9 @@ export {
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 export type {
+  LocalTxSettings,
   PreparedScopeEntryStatement,
+  ReadTraceEvent,
   ScopedTxPlan,
   ScopeEntryResult,
 } from "./exec-scope.js";
@@ -32,4 +50,5 @@ export {
   issueSystemAuditTicket,
   prepareScopedTransaction,
   securityBreachToThrow,
+  wrapTraceObserver,
 } from "./exec-scope.js";

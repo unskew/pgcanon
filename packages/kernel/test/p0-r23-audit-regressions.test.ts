@@ -70,7 +70,7 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
@@ -88,7 +88,7 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -251,7 +251,7 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
       membersTable: "public.memberships",
     });
 
-    const systemTablesSql = emitKernelBootstrapSql({
+    const systemTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,

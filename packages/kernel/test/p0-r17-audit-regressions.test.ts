@@ -29,7 +29,7 @@
  *   preserved and compared in `sameIdentitySequence` (`COLUMN_IDENTITY_DRIFT`).
  * - Astra M4: Scalar `codecs.uuid`, `codecs.bigint`, and `codecs.xid8` enforce
  *   PostgreSQL domain validity symmetrically across encode/decode/wire/outputShape
- *   while `codecs.sumBigInt` (`numeric`) preserves arbitrary precision.
+ *   while `codecs.sumNumeric` (`numeric`) preserves arbitrary precision.
  * - Astra L1: Table and partition `pg_class.reloptions` are introspected and
  *   compared (`TABLE_OPTIONS_DRIFT` / `PARTITION_OPTIONS_DRIFT`) with executable
  *   `SET`/`RESET` remediation SQL.
@@ -37,7 +37,7 @@
 
 import {
   asGuest,
-  asSystem,
+  asWorker,
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
@@ -62,7 +62,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
@@ -78,7 +78,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -550,7 +550,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, omittedAvailBadQueue, {
-          scope: asSystem("worker-1"),
+          scope: asWorker("worker-1"),
           limit: 5,
           leaseSeconds: 30,
         }),
@@ -571,13 +571,13 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
         },
       });
       const claim1 = await claimQueueBatch(worker, goodQueue, {
-        scope: asSystem("worker-1"),
+        scope: asWorker("worker-1"),
         limit: 5,
         leaseSeconds: 30,
       });
       expect(claim1.items).toHaveLength(1);
       const claim2 = await claimQueueBatch(worker, goodQueue, {
-        scope: asSystem("worker-2"),
+        scope: asWorker("worker-2"),
         limit: 5,
         leaseSeconds: 30,
       });
@@ -673,7 +673,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
       id: codecs.uuid,
       n: codecs.bigint,
       x: codecs.xid8,
-      total: codecs.sumBigInt,
+      total: codecs.sumNumeric,
     });
     expect(() => shape.toWire({ id: "not-a-uuid", n: 1n, x: "1", total: "1" })).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_UUID" }),
@@ -726,7 +726,7 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
     const _typeCheck = async (driver: Parameters<typeof withScope>[0]): Promise<void> => {
       const rejectOther = (tx: ScopedTxContext): never => tx.reject("OverLimit");
       const queryOnlyHelper = async (tx: ScopedTxQueryContext): Promise<void> => {
-        await acquireLocks(tx, [{ kind: "advisory", key: "demo" }]);
+        await acquireLocks(tx, [{ kind: "advisory", key: "demo" }], null);
       };
       await withScope<number, "NotFound">(
         driver,

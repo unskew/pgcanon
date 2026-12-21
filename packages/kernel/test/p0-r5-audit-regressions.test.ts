@@ -21,7 +21,7 @@
  * - Astra M8: `claimQueueBatch`, `completeQueueItem`, and `completeCoalescingItem` bind declared
  *   `statusColumn` codecs (`codecs.pgEnum`) instead of hardcoding `$n::text`.
  * - Astra M9: mixed-case (`"Billing"`) and reserved-keyword (`"order"`) `tableSchema` work across
- *   `emitKernelBootstrapSql`, `verifyKernelRuntimeContract`, `resolveReceiptStoreSpec`,
+ *   `emitBootstrapSql`, `verifyRuntimeContract`, `resolveReceiptStoreSpec`,
  *   `defineOverlay`, and live `withScope` keyed idempotency receipts.
  * - Astra M10: `defineOverlay` rejects `lockOrder` cycles/self-loops/anchor conflicts immediately,
  *   and `verifyOverlay` reports `INVALID_LOCK_ORDER` if bypassed.
@@ -32,7 +32,7 @@
  *   captured in `trackedMemberships` and flagged as `EXTRA_ROLE_MEMBERSHIP`.
  * - Opus L1 + L2: per-privilege partition escalations (when role already holds another grant) and
  *   PG 17+ `MAINTAIN` privilege caught across `diffCatalogSnapshots`, `verifyOverlay`, and
- *   `verifyKernelRuntimeContract`.
+ *   `verifyRuntimeContract`.
  * - Opus L3: same-database `--ref-url` fails closed (`PGCANON_SAME_DATABASE_REFERENCE`), and
  *   different-DB same-cluster `--ref-url` emits accurate `SAME_CLUSTER_REFERENCE` warning text.
  * - Opus L4: dropped `command_receipts` / `system_access_log` restrictive policies cannot be hidden
@@ -58,22 +58,16 @@ import {
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
-import {
-  claimQueueBatch,
-  completeCoalescingItem,
-  completeQueueItem,
-  defineQueue,
-  withScope,
-} from "@pgcanon/tx";
+import { claimQueueBatch, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
@@ -99,7 +93,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -341,7 +335,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             lifecycle: { kind: "softArchivable", archivedAtColumn: "archived_at" },
           },
         },
-        ignoreOverlayTables: [
+        unclassifiedTables: [
           "tenants",
           "users",
           "tenant_members",
@@ -504,7 +498,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ).toBe(true);
 
         // Opus L4: dropped command_receipts policy caught BOTH by catalog diff (despite ignoreTables)
-        // AND by verifyKernelRuntimeContract (even if public schema were ignored!)
+        // AND by verifyRuntimeContract (even if public schema were ignored!)
         expect(
           compatReport.errors.some(
             (e) =>
@@ -527,7 +521,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             lookup_items: { scope: { kind: "global", public: true } },
             metrics: { scope: { kind: "global", public: true } },
           },
-          ignoreOverlayTables: [
+          unclassifiedTables: [
             "tenants",
             "users",
             "tenant_members",
@@ -734,17 +728,17 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
       const claimedStd = await claimQueueBatch(worker, stdQueue, {
-        scope: asSystem("worker:r5").forTenant(TENANT_A, "enum queue claim"),
+        scope: asSystem("worker:r5", TENANT_A, "enum queue claim"),
         limit: 5,
         leaseSeconds: 60,
       });
       expect(claimedStd.items).toHaveLength(1);
-      expect(claimedStd.items[0]?.status).toBe("processing");
+      expect(claimedStd.items[0]?.row.status).toBe("processing");
       const completedStd = await completeQueueItem(worker, stdQueue, {
-        scope: asSystem("worker:r5").forTenant(TENANT_A, "enum queue complete"),
+        scope: asSystem("worker:r5", TENANT_A, "enum queue complete"),
         key: { tenant_id: TENANT_A, id: JOB_1 },
         outcome: "delivered",
-        expectedLeaseEpoch: claimedStd.items[0]?.lease_epoch ?? 1n,
+        expectedLeaseEpoch: claimedStd.items[0]?.row.lease_epoch ?? 1n,
       });
       expect(completedStd.updated).toBe(true);
       expect(completedStd.statusAfter).toBe("delivered");
@@ -764,19 +758,19 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
       const claimedCoal = await claimQueueBatch(worker, coalQueue, {
-        scope: asSystem("worker:r5").forTenant(TENANT_A, "enum coalesce claim"),
+        scope: asSystem("worker:r5", TENANT_A, "enum coalesce claim"),
         limit: 5,
         leaseSeconds: 60,
       });
       expect(claimedCoal.items).toHaveLength(1);
-      expect(claimedCoal.items[0]?.status).toBe("processing");
-      const completedCoal = await completeCoalescingItem(worker, coalQueue, {
-        scope: asSystem("worker:r5").forTenant(TENANT_A, "enum coalesce complete"),
+      expect(claimedCoal.items[0]?.row.status).toBe("processing");
+      const completedCoal = await completeQueueItem(worker, coalQueue, {
+        scope: asSystem("worker:r5", TENANT_A, "enum coalesce complete"),
         key: { tenant_id: TENANT_A, id: JOB_2 },
-        claimedRev: claimedCoal.items[0]?.dirty_rev ?? 1n,
-        expectedLeaseEpoch: claimedCoal.items[0]?.lease_epoch ?? 1n,
+        claimedRev: claimedCoal.items[0]?.row.dirty_rev ?? 1n,
+        expectedLeaseEpoch: claimedCoal.items[0]?.row.lease_epoch ?? 1n,
       });
-      expect(completedCoal.found).toBe(true);
+      expect(completedCoal.updated).toBe(true);
       expect(completedCoal.requeued).toBe(false);
       expect(completedCoal.statusAfter).toBe("done");
     } finally {
@@ -787,7 +781,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
   it("Astra M9 + M11: reserved-keyword ('order') and mixed-case ('Billing') tableSchema work end-to-end with keyed receipts, and pgtest advisory-lock lifecycle stays clean", async () => {
     for (const schemaName of ["order", "Billing"] as const) {
-      const bootSql = emitKernelBootstrapSql({
+      const bootSql = emitBootstrapSql({
         tableSchema: schemaName,
         passwords: {
           migrator: "pgcanon_migrator",
@@ -844,7 +838,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       try {
         // Re-running bootstrap is idempotent for reserved-keyword & mixed-case schemas!
         await admin.execScript?.(bootSql);
-        const contract = await verifyKernelRuntimeContract(admin, { tableSchema: schemaName });
+        const contract = await verifyRuntimeContract(admin, { tableSchema: schemaName });
         expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);
 
         await admin.query("INSERT INTO public.tenants (id) VALUES ($1::uuid)", [TENANT_A]);

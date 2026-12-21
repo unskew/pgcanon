@@ -5,9 +5,17 @@
  * Not covered by `@pgcanon/core`'s semver public API guarantee.
  */
 
-export { compareCodePoints, isValidGregorianDate } from "./canonical-json.js";
+export {
+  CANONICAL_FINGERPRINT_VERSION,
+  compareCodePoints,
+  isValidGregorianDate,
+  parsePgBigInt,
+} from "./canonical-json.js";
+export type { CodecShape, CodecShapeValue, CodecShapeWire } from "./codec-shape.js";
 export { extractStrictPlainEntries } from "./codec-shape.js";
 export { formatPgArrayLiteral, resolveCodecArrayDelimiter } from "./codecs.js";
+export type { PgConnectionStringOverrides } from "./conn-url.js";
+export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
 export type {
   QueueColumnRoles,
   ReceiptColumnContract,
@@ -41,20 +49,29 @@ export {
   validateQueueLifecycleFieldCompatibility,
   validateReceiptTableColumns,
 } from "./contracts.js";
+export type { PgReplicaRoutingDriver } from "./driver.js";
 export { safeReleaseConnection } from "./driver.js";
 export {
+  assertNever,
+  isCommitOutcomeUnknownSqlState,
   isKnownPgSqlStateClass,
   isSecurityBreachError,
   isVerifiedPgServerError,
   toSecurityBreachError,
 } from "./errors.js";
+export { functionBodySha256, sha256Hex } from "./hash.js";
+export { validateOverlayInvariant } from "./overlay.js";
 export { canonicalizeIdentityArg } from "./scopes.js";
+export type { GraphInvariant, KernelTableScope, TableLifecycle } from "./shared-types.js";
 export {
   assertOperationLabel,
   assertPgTypeName,
   assertQualifiedFunctionName,
+  assertSqlIdentifier,
   MAX_PG_IDENT_BYTES,
   opComment,
+  ParamCollector,
+  quoteDoubleIdent,
   SAFE_IDENT_RE,
   UTF8,
 } from "./sql-ident.js";
@@ -81,3 +98,19 @@ export {
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "./sql-lex.js";
+export type {
+  InferStandardInput,
+  InferStandardOutput,
+  StandardSchemaIssue,
+  StandardSchemaResult,
+  StandardSchemaV1,
+} from "./standard-schema.js";
+export { validateStandardSchema } from "./standard-schema.js";
+export type {
+  PreviewResult,
+  ReadFailure,
+  ReadResult,
+  TransitionFailure,
+  TransitionResult,
+  ValidationIssue,
+} from "./types.js";

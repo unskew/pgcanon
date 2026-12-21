@@ -5,6 +5,38 @@
  */
 
 export * from "@pgcanon/core";
+export type {
+  CodecShape,
+  CodecShapeValue,
+  CodecShapeWire,
+  GraphInvariant,
+  InferStandardInput,
+  InferStandardOutput,
+  PgReplicaRoutingDriver,
+  PreviewResult,
+  ReadFailure,
+  ReadResult,
+  StandardSchemaIssue,
+  StandardSchemaResult,
+  StandardSchemaV1,
+  TableLifecycle,
+  TransitionFailure,
+  TransitionResult,
+  ValidationIssue,
+} from "@pgcanon/core/internal";
+export {
+  assertNever,
+  assertSqlIdentifier,
+  CANONICAL_FINGERPRINT_VERSION,
+  isCommitOutcomeUnknownSqlState,
+  normalizePgConnectionString,
+  ParamCollector,
+  parsePgBigInt,
+  quoteDoubleIdent,
+  rewritePgConnectionString,
+  sha256Hex,
+  validateStandardSchema,
+} from "@pgcanon/core/internal";
 export * from "@pgcanon/tx";
 export * from "@pgcanon/tx/internal";
 export * from "@pgcanon/verify";
@@ -118,6 +150,11 @@ export {
 } from "./format-sql.js";
 export type { ColumnBuilder, DefineTableInput, GraphBuilder } from "./graph.js";
 export { col, defineGraph, defineTable, validateGraph } from "./graph.js";
+export {
+  claimQueueBatch,
+  completeCoalescingItem,
+  completeQueueItem,
+} from "./kernel-queues.js";
 export type {
   BranchContext,
   DefineProjectionSpec,
@@ -175,6 +212,7 @@ export type {
   RowOf,
   TableDef,
   TableGrantMatrix,
+  TableScope,
   TriggerContractSpec,
   UniqueConstraintSpec,
   UpdateRowOf,

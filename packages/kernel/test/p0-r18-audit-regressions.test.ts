@@ -38,6 +38,7 @@ import { join } from "node:path";
 import {
   asGuest,
   asSystem,
+  asWorker,
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
@@ -45,7 +46,7 @@ import {
 } from "@pgcanon/core";
 import {
   cloneTemplateDatabase,
-  ensurePg18Cluster,
+  ensurePgCluster,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
@@ -61,7 +62,7 @@ import {
   type CatalogColumnInfo,
   type CatalogSnapshot,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -76,7 +77,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -86,7 +87,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
         migrator: "pgcanon_migrator",
       },
     });
-    const sysTablesSql = emitKernelBootstrapSql({
+    const sysTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,
@@ -300,7 +301,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
       const out = outputShape({ insertedId: codecs.integer });
 
       const first = await runner.withScope(
-        asSystem("worker-r18").forTenant(TENANT_ID, "r18-h2-first"),
+        asSystem("worker-r18", TENANT_ID, "r18-h2-first"),
         {
           operation: "r18_h2_idem",
           output: out,
@@ -328,7 +329,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
       };
 
       const second = await runner.withScope(
-        asSystem("worker-r18").forTenant(TENANT_ID, "r18-h2-second"),
+        asSystem("worker-r18", TENANT_ID, "r18-h2-second"),
         {
           operation: "r18_h2_idem",
           output: out,
@@ -530,7 +531,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
     expect(() => codecs.jsonb.encode({ nul: "a\0b" })).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_JSONB" }),
     );
-    expect(() => codecs.enum(loneSurrogate)).toThrowError(
+    expect(() => codecs.textEnum(loneSurrogate)).toThrowError(
       expect.objectContaining({ code: "PGCANON_INVALID_CODEC" }),
     );
     // Valid emoji & multibyte UTF-8 pass cleanly!
@@ -552,14 +553,14 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
     try {
       await expect(
         claimQueueBatch(unusedDriver, q, {
-          scope: asSystem("w"),
+          scope: asWorker("w"),
           limit: 1,
           leaseSeconds: 1e-9,
         }),
       ).rejects.toMatchObject({ code: "PGCANON_INVALID_LEASE" });
       await expect(
         completeQueueItem(unusedDriver, q, {
-          scope: asSystem("w"),
+          scope: asWorker("w"),
           key: { id: 1 },
           outcome: "retry",
           expectedAttempts: 1,
@@ -612,7 +613,7 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
       delete process.env["PGCANON_TEST_ADMIN_URL"];
       process.env["PGCANON_PG18_BIN"] = fakeBinDir;
       try {
-        await expect(ensurePg18Cluster()).rejects.toSatisfy((err: unknown) => {
+        await expect(ensurePgCluster()).rejects.toSatisfy((err: unknown) => {
           return (
             err instanceof Error &&
             "code" in err &&

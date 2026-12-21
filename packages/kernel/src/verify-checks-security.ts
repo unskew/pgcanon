@@ -8,12 +8,8 @@
  * function hygiene (pinned trusted `search_path`, undeclared definers).
  */
 
-import {
-  functionBodySha256,
-  type VerifyCategory,
-  type VerifyDiagnostic,
-  type VerifySeverity,
-} from "@pgcanon/core";
+import type { VerifyCategory, VerifyDiagnostic, VerifySeverity } from "@pgcanon/core";
+import { functionBodySha256 } from "@pgcanon/core/internal";
 import type { CatalogSnapshot } from "@pgcanon/verify";
 import { qualifiedName } from "@pgcanon/verify/internal";
 import { graphRoleSets } from "./catalog-introspect.js";

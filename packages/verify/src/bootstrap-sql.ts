@@ -1,40 +1,38 @@
 /**
  * Core invariant: Self-contained, zero-extension PostgreSQL 18+ bootstrap DDL
- * (`emitKernelBootstrapSql`) for any `pgcanon` application — emitting the full
+ * (`emitBootstrapSql`) for any `pgcanon` application — emitting the full
  * role topology, session/timeout pinning, schema & default-ACL lockdown,
  * owner-only secret tables with nested SHA-256 keyed digests, secret rotation,
  * unforgeable scope accessors & proof verifiers, guest/actor/worker entrypoints,
  * rollback-proof 2-step system audit custody, canonical instant / SHA-256 /
  * append-only helpers, `system_access_log`, and `command_receipts`. Also exports
- * `verifyKernelRuntimeContract` to verify live PG 18 catalogs match the contract.
+ * `verifyRuntimeContract` to verify live PG 18 catalogs match the contract.
  */
 
 import {
-  assertSqlIdentifier,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
-  sha256Hex,
   type VerifyDiagnostic,
 } from "@pgcanon/core";
 import {
+  assertSqlIdentifier,
   CANONICAL_APP_SCHEMA,
   MAX_PG_IDENT_BYTES,
+  sha256Hex,
   UTF8,
   validateReceiptTableColumns,
 } from "@pgcanon/core/internal";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
 
-export interface KernelBootstrapPasswords {
+export interface BootstrapPasswords {
   readonly migrator?: string;
   readonly appWeb?: string;
   readonly appWorker?: string;
 }
 
-export interface KernelBootstrapOptions {
-  /** Schema holding kernel helpers, entry functions, and secret tables (default `"app"`). */
-  readonly schema?: string;
+export interface BootstrapOptions {
   /** Schema holding `system_access_log` and `command_receipts` (default `"public"`). */
   readonly tableSchema?: string;
   /**
@@ -42,7 +40,7 @@ export interface KernelBootstrapOptions {
    * `CREATE ROLE` emits no `PASSWORD` clause (for IAM/peer/cert or external
    * secret provisioning). Never falls back to hardcoded defaults.
    */
-  readonly passwords?: KernelBootstrapPasswords;
+  readonly passwords?: BootstrapPasswords;
   /** Rotate passwords on existing `LOGIN` roles during re-run (default `false` preserves externally managed credentials). */
   readonly rotatePasswords?: boolean;
   /** Optional schema-qualified tenants table (e.g. `"public.tenants"`) for FK and audit checks. */
@@ -63,8 +61,7 @@ export interface KernelBootstrapOptions {
   readonly pinRoleSettings?: boolean;
 }
 
-export interface VerifyKernelContractOptions {
-  readonly schema?: string;
+export interface VerifyRuntimeContractOptions {
   readonly tableSchema?: string;
   readonly includeSystemTables?: boolean;
   readonly allowSearchOwnerBypassRls?: boolean;
@@ -88,8 +85,6 @@ export interface VerifyKernelContractOptions {
 }
 
 export interface TenantEntrySqlOptions {
-  /** Schema holding kernel helper functions (default `"app"`). */
-  readonly schema?: string | undefined;
   /** Optional schema-qualified users table (e.g. `"public.users"`) to emit `app.enter_user(uuid)`. */
   readonly usersTable?: string | undefined;
   /** Primary key column on `usersTable` (default `"id"`). */
@@ -108,24 +103,13 @@ export interface TenantEntrySqlOptions {
   readonly actorsTable?: string | undefined;
 }
 
-export interface VerifyKernelContractReport {
+export interface VerifyRuntimeContractReport {
   readonly ok: boolean;
   readonly diagnostics: readonly VerifyDiagnostic[];
 }
 
 const SYSTEM_PIN_CLASS_ID = 1885823793; // 0x70676331 ('pgc1')
 const WEB_PIN_CLASS_ID = 1885823794; // 0x70676332 ('pgc2')
-
-function assertCanonicalHelperSchema(schema: string | undefined, label: string): string {
-  const s = assertSqlIdentifier(schema ?? CANONICAL_APP_SCHEMA, label);
-  if (s !== CANONICAL_APP_SCHEMA) {
-    throw new PgCanonInvariantError(
-      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
-      `Unsupported helper schema ${JSON.stringify(s)} for ${label}: pgcanon 0.1.x runtime scope helpers and verifiers require helper schema "${CANONICAL_APP_SCHEMA}". Use tableSchema for application/system tables.`,
-    );
-  }
-  return s;
-}
 
 const LOWER_UNQUOTED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const UNQUOTED_KERNEL_SCHEMAS = new Set(["public", "app"]);
@@ -702,7 +686,7 @@ function matchesPinnedRoleSetting(
 }
 
 function emitRolesAndSettingsSql(
-  passwords: KernelBootstrapPasswords,
+  passwords: BootstrapPasswords,
   searchBypass: boolean,
   createRoles: boolean,
   pinRoleSettings: boolean,
@@ -1961,8 +1945,8 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
  * `pgcanon` application. Run as cluster admin on a fresh database before
  * applying domain migrations.
  */
-export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string {
-  const s = assertCanonicalHelperSchema(options?.schema, "bootstrap.schema");
+export function emitBootstrapSql(options?: BootstrapOptions): string {
+  const s = CANONICAL_APP_SCHEMA;
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "bootstrap.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
   const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
@@ -2008,7 +1992,7 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
       "rotatePasswords: true requires explicit non-empty passwords; refusing to rotate without credentials.",
     );
   }
-  const passwords: KernelBootstrapPasswords = {
+  const passwords: BootstrapPasswords = {
     ...(migratorPw !== undefined ? { migrator: migratorPw } : {}),
     ...(appWebPw !== undefined ? { appWeb: appWebPw } : {}),
     ...(appWorkerPw !== undefined ? { appWorker: appWorkerPw } : {}),
@@ -2059,7 +2043,7 @@ export function emitKernelBootstrapSql(options?: KernelBootstrapOptions): string
  * `SELECT` grants and permissive RLS policies required under `FORCE ROW LEVEL SECURITY`.
  */
 export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
-  const s = assertCanonicalHelperSchema(options.schema, "tenantEntry.schema");
+  const s = CANONICAL_APP_SCHEMA;
   const usersTable =
     options.usersTable !== undefined
       ? assertQualifiedTable(options.usersTable, "tenantEntry.usersTable")
@@ -2668,11 +2652,11 @@ function isSoundSystemRestrictiveCeiling(
  * bootstrap roles, session defaults, default ACLs, owner-only secret tables,
  * scope/audit functions, and (when enabled) `system_access_log` & `command_receipts`.
  */
-export async function verifyKernelRuntimeContract(
+export async function verifyRuntimeContract(
   driverOrConn: PgDriver | PgConnection,
-  options?: VerifyKernelContractOptions,
-): Promise<VerifyKernelContractReport> {
-  const s = assertCanonicalHelperSchema(options?.schema, "contract.schema");
+  options?: VerifyRuntimeContractOptions,
+): Promise<VerifyRuntimeContractReport> {
+  const s = CANONICAL_APP_SCHEMA;
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
   const includeSystemTables = options?.includeSystemTables ?? true;
   const allowSearchOwnerBypassRls = options?.allowSearchOwnerBypassRls ?? true;
@@ -2766,7 +2750,7 @@ export async function verifyKernelRuntimeContract(
             "KERNEL_MISSING_ROLE",
             `role:${want.name}`,
             `Required kernel role "${want.name}" is missing`,
-            "-- Re-run emitKernelBootstrapSql()",
+            "-- Re-run emitBootstrapSql()",
           );
           continue;
         }
@@ -3018,7 +3002,7 @@ export async function verifyKernelRuntimeContract(
             "KERNEL_MISSING_SECRET_TABLE",
             `table:${s}.${tbl}`,
             `Missing owner-only secret table ${s}.${tbl}`,
-            "-- Re-run emitKernelBootstrapSql()",
+            "-- Re-run emitBootstrapSql()",
           );
         } else {
           const pubPriv = parsePgBool(row.public_priv);
@@ -3365,7 +3349,7 @@ export async function verifyKernelRuntimeContract(
             "KERNEL_MISSING_FUNCTION",
             `function:${s}.${sig}`,
             `Required kernel function ${s}.${sig} is missing`,
-            "-- Re-run emitKernelBootstrapSql()",
+            "-- Re-run emitBootstrapSql()",
             "integrity",
           );
           continue;
@@ -3484,7 +3468,7 @@ export async function verifyKernelRuntimeContract(
               "KERNEL_MISSING_SYSTEM_TABLE",
               `table:${ts}.${tbl}`,
               `Required kernel table ${ts}.${tbl} is missing`,
-              "-- Re-run emitKernelBootstrapSql()",
+              "-- Re-run emitBootstrapSql()",
               "integrity",
             );
           } else {
@@ -3576,7 +3560,7 @@ export async function verifyKernelRuntimeContract(
               "KERNEL_SYSTEM_TABLE_RLS",
               `table:${ts}.${tbl}`,
               `Kernel table ${ts}.${tbl} has zero permissive RLS policies`,
-              "-- Re-run emitKernelBootstrapSql() to restore RLS policies",
+              "-- Re-run emitBootstrapSql() to restore RLS policies",
             );
           }
           const requiredCmds =
@@ -3604,7 +3588,7 @@ export async function verifyKernelRuntimeContract(
                 "KERNEL_SYSTEM_TABLE_RLS",
                 `policy:${ts}.${tbl}:${role}`,
                 `Kernel table ${ts}.${tbl} is missing a proof-verified (or deny-all) AS RESTRICTIVE scope ceiling policy covering role "${role}"`,
-                `-- Re-run emitKernelBootstrapSql() to restore AS RESTRICTIVE scope ceiling policy for ${role} on ${qts}.${tbl}`,
+                `-- Re-run emitBootstrapSql() to restore AS RESTRICTIVE scope ceiling policy for ${role} on ${qts}.${tbl}`,
               );
             }
           }
@@ -3698,7 +3682,7 @@ export async function verifyKernelRuntimeContract(
             "KERNEL_RECEIPT_COLUMN",
             `column:${ts}.command_receipts.${issue.column}`,
             `Kernel table ${ts}.command_receipts: ${issue.reason}`,
-            `-- Re-run emitKernelBootstrapSql() to restore the command_receipts column contract on ${qts}.command_receipts`,
+            `-- Re-run emitBootstrapSql() to restore the command_receipts column contract on ${qts}.command_receipts`,
             "integrity",
           );
         }

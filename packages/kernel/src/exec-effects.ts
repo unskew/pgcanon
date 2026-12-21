@@ -5,8 +5,9 @@
  * swallowed SQL failure or a zero-row OCC update as `applied`.
  */
 
-import type { PgConnection, PgQueryResult, TransitionFailure } from "@pgcanon/core";
+import type { PgConnection, PgQueryResult } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
+import type { TransitionFailure } from "@pgcanon/core/internal";
 import { mintUuidV7 } from "@pgcanon/tx";
 import { assertReadOnlySql, compileCteStatementWithAnalysis } from "./compile-cte.js";
 import { compileEffect, compileLockStatement, createEffectBuilders } from "./compile-write.js";

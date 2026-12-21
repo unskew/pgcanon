@@ -774,7 +774,7 @@ describe("Iteration 0b — Empirical PG 18 EXPLAIN & Transaction-Mode PgBouncer 
         const sysRes = await run(
           pidSpyWorker,
           tenantSystemOverviewProjection,
-          asSystem("pgbouncer-audit-lane").forTenant(acmeId, "cross-backend attach proof"),
+          asSystem("pgbouncer-audit-lane", acmeId, "cross-backend attach proof"),
           {},
         );
         expect(sysRes.status).toBe("ok");
@@ -806,7 +806,7 @@ describe("Iteration 0b — Empirical PG 18 EXPLAIN & Transaction-Mode PgBouncer 
       const rollbackRead = await run(
         pooledWorker,
         missingProposalSystemProj,
-        asSystem("pgbouncer-rollback-probe").forTenant(acmeId, "survives rollback"),
+        asSystem("pgbouncer-rollback-probe", acmeId, "survives rollback"),
         {},
       );
       expect(rollbackRead.status).toBe("failed");

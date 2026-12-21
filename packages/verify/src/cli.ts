@@ -1,10 +1,10 @@
 /**
  * Core invariant: Thin Graph-free CLI (`pgcanon`) over `@pgcanon/verify`
- * primitives (`verifyAgainstReference`, `emitKernelBootstrapSql`). Injects I/O
+ * primitives (`verifyAgainstReference`, `emitBootstrapSql`). Injects I/O
  * (`stdout`, `stderr`, `env`, `cwd`) for pure testing, closes every `PgDriver`
  * in `finally`, redacts URL credentials and password env vars from diagnostics,
  * and returns explicit exit codes (`0` ok, `1` verify failure, `2` usage,
- * config, runtime, or legacy-command redirect error).
+ * config, or runtime error).
  */
 
 import { randomBytes } from "node:crypto";
@@ -20,9 +20,14 @@ import {
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { createPgDriver, type VerifyMode } from "@pgcanon/core";
-import { emitKernelBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
-import { defineOverlay, type SemanticOverlay } from "./overlay.js";
+import {
+  createPgDriver,
+  defineOverlay,
+  isPgCanonInvariantError,
+  type SemanticOverlay,
+  type VerifyMode,
+} from "@pgcanon/core";
+import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 import { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 import {
   loadSqlMigrationsFromDir,
@@ -57,8 +62,6 @@ const BOOTSTRAP_PASSWORD_ENV_VARS = [
   "PGCANON_APP_WORKER_PASSWORD",
 ] as const;
 const REDACT_PASSWORD_ENV_VARS = [...BOOTSTRAP_PASSWORD_ENV_VARS, "PGPASSWORD"] as const;
-
-const LEGACY_GRAPH_COMMANDS = new Set(["verify", "guards", "scaffold"]);
 
 let cachedCliVersion: string | undefined;
 
@@ -100,7 +103,6 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
   bootstrap: `Usage: pgcanon bootstrap [options]
 
 Options:
-  --schema <name>           Kernel helper/secret schema (must be "app"; default: app)
   --table-schema <name>     Schema for system_access_log & command_receipts (default: public)
   --tenants-table <s.t>     Optional schema-qualified tenants table for FKs/checks/policies
   --actors-table <s.t>      Optional schema-qualified actors table for enter_actor()
@@ -138,14 +140,14 @@ Options:
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)
   --system-tables           Explicitly require kernel system tables (system_access_log & command_receipts) in runtime contract checks
   --no-system-tables        Explicitly disable kernel system-table contract checks (for --no-system-tables bootstrap profiles)
-  --no-runtime-contract     Skip automatic verifyKernelRuntimeContract when app._scope_secret exists
+  --no-runtime-contract     Skip automatic verifyRuntimeContract when app._scope_secret exists
   --no-pin-role-settings    Do not require ALTER ROLE ... SET pinning in runtime contract checks
   --no-search-bypass-rls    Expect search_owner as NOBYPASSRLS in runtime contract checks
   --no-migrator-bypass-rls  Expect migrator as NOBYPASSRLS in runtime contract checks
   --allow-runtime-temp      Allow PUBLIC/app_web/app_worker TEMPORARY database privilege in runtime contract checks
   --allow-same-cluster      Allow --migrations on the same/unverified PG cluster (dev/CI only; emits warning)
   --mode <exact|compatible> Verification mode (default: exact)
-  --json                    Emit structured JSON report
+  --json                    Emit structured JSON report (including on operational exit-2 errors)
   -h, --help                Show this help
 `,
   stubs: `Usage: pgcanon stubs --overlay <path> [options]
@@ -156,7 +158,6 @@ trigger SQL directly from a SemanticOverlay (not a schema migration generator).
 Options:
   --overlay <path>          Required JS module, or native TS module on Node >=22.18 (use --experimental-strip-types on 22.12–22.17)
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
-  --schema <name>           Kernel helper schema (must be "app"; default: app)
   --set-role <role>         Role for SET ROLE wrapper (default: migrator)
   --no-set-role             Omit SET ROLE / RESET ROLE wrapper
   --lock-timeout <dur>      Optional SET LOCAL lock_timeout (e.g. 2s)
@@ -248,15 +249,14 @@ function redactEnvPasswords(
   return out;
 }
 
-function errorText(
-  err: unknown,
+function redactAllStrings(
+  text: string,
   rawUrl?: string,
   env?: Readonly<Record<string, string | undefined>>,
   extraUrls?: readonly (string | undefined)[],
   extraSecrets?: readonly (string | undefined)[],
 ): string {
-  let out = err instanceof Error ? err.message : String(err);
-  out = redactDatabaseUrls(out, rawUrl);
+  let out = redactDatabaseUrls(text, rawUrl);
   for (const url of extraUrls ?? []) {
     if (url !== undefined && url.length > 0) {
       out = redactDatabaseUrls(out, url);
@@ -268,6 +268,52 @@ function errorText(
     }
   }
   return env !== undefined ? redactEnvPasswords(out, env) : out;
+}
+
+function errorText(
+  err: unknown,
+  rawUrl?: string,
+  env?: Readonly<Record<string, string | undefined>>,
+  extraUrls?: readonly (string | undefined)[],
+  extraSecrets?: readonly (string | undefined)[],
+): string {
+  return redactAllStrings(
+    err instanceof Error ? err.message : String(err),
+    rawUrl,
+    env,
+    extraUrls,
+    extraSecrets,
+  );
+}
+
+function emitDiffJsonError(
+  io: ResolvedCliIo,
+  err: unknown,
+  redactedMessage: string,
+  rawUrl?: string,
+  extraUrls?: readonly (string | undefined)[],
+  extraSecrets?: readonly (string | undefined)[],
+): void {
+  const code = isPgCanonInvariantError(err) ? err.code : "PGCANON_CLI_ERROR";
+  const remediation =
+    isPgCanonInvariantError(err) && err.remediation !== undefined
+      ? redactAllStrings(err.remediation, rawUrl, io.env, extraUrls, extraSecrets)
+      : undefined;
+  io.stdout(
+    `${JSON.stringify(
+      {
+        ok: false,
+        exitCode: EXIT_USAGE_ERROR,
+        error: {
+          code,
+          message: redactedMessage,
+          ...(remediation !== undefined ? { remediation } : {}),
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
 }
 
 function resolveIo(io?: CliIo): ResolvedCliIo {
@@ -444,7 +490,6 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     allowNegative: true,
     allowPositionals: true,
     options: {
-      schema: { type: "string" },
       "table-schema": { type: "string" },
       "tenants-table": { type: "string" },
       "actors-table": { type: "string" },
@@ -467,12 +512,6 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     return EXIT_OK;
   }
   rejectPositionals("bootstrap", positionals);
-
-  if (values.schema !== undefined && values.schema !== "app") {
-    throw new Error(
-      `Unsupported --schema ${JSON.stringify(values.schema)}: the runtime kernel (exec-scope/codecs) currently targets helper schema "app". Omit --schema or pass --schema app; use --table-schema <name> for application/system tables.`,
-    );
-  }
 
   if (!values["create-roles"] && (values["rotate-passwords"] || values["emit-passwords"])) {
     throw new Error(
@@ -499,8 +538,7 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
   const shouldEmbedPasswords =
     hasAnyPassword && (values["rotate-passwords"] || values["emit-passwords"]);
 
-  let sql = emitKernelBootstrapSql({
-    ...(values.schema !== undefined ? { schema: values.schema } : {}),
+  let sql = emitBootstrapSql({
     ...(values["table-schema"] !== undefined ? { tableSchema: values["table-schema"] } : {}),
     ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
     ...(values["actors-table"] !== undefined ? { actorsTable: values["actors-table"] } : {}),
@@ -520,7 +558,6 @@ async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise
     values["actors-table"] !== undefined
   ) {
     sql = `${sql}\n${emitTenantEntrySql({
-      ...(values.schema !== undefined ? { schema: values.schema } : {}),
       ...(values["users-table"] !== undefined ? { usersTable: values["users-table"] } : {}),
       ...(values["members-table"] !== undefined ? { membersTable: values["members-table"] } : {}),
       ...(values["tenants-table"] !== undefined ? { tenantsTable: values["tenants-table"] } : {}),
@@ -540,7 +577,6 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
     options: {
       overlay: { type: "string" },
       "overlay-export": { type: "string" },
-      schema: { type: "string" },
       "set-role": { type: "string" },
       "no-set-role": { type: "boolean", default: false },
       "lock-timeout": { type: "string" },
@@ -554,18 +590,12 @@ async function cmdStubs(args: readonly string[], io: ResolvedCliIo): Promise<num
   }
   rejectPositionals("stubs", positionals);
 
-  if (values.schema !== undefined && values.schema !== "app") {
-    throw new Error(
-      `Unsupported --schema ${JSON.stringify(values.schema)}: the runtime kernel and verifiers currently target helper schema "app". Omit --schema or pass --schema app.`,
-    );
-  }
   const overlayPath = values.overlay;
   if (overlayPath === undefined || overlayPath.trim() === "") {
     throw new Error("Missing required --overlay <path> for `pgcanon stubs`.");
   }
   const overlay = await loadOverlayFromModule(io.cwd, overlayPath, values["overlay-export"]);
   const sql = emitOverlayPolicyStubs(overlay, {
-    ...(values.schema !== undefined ? { schema: values.schema } : {}),
     ...(values["no-set-role"]
       ? { setRole: false as const }
       : values["set-role"] !== undefined
@@ -776,6 +806,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
           {
             ok: report.ok,
             mode: report.mode,
+            runtimeContractChecked: report.runtimeContractChecked,
             errorCount: report.errors.length,
             warningCount: report.warnings.length,
             diagnostics: report.diagnostics,
@@ -811,7 +842,11 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       ...extractAllFlagValues(args, "--admin-url"),
     ];
     const allSecrets = [migratorPassword];
-    io.stderr(`pgcanon diff error: ${errorText(err, liveUrl, io.env, allUrls, allSecrets)}\n`);
+    const redacted = errorText(err, liveUrl, io.env, allUrls, allSecrets);
+    if (values.json) {
+      emitDiffJsonError(io, err, redacted, liveUrl, allUrls, allSecrets);
+    }
+    io.stderr(`pgcanon diff error: ${redacted}\n`);
     return EXIT_USAGE_ERROR;
   } finally {
     await Promise.allSettled([liveDriver.close(), refDriver?.close()]);
@@ -836,14 +871,6 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
     return EXIT_OK;
   }
 
-  if (LEGACY_GRAPH_COMMANDS.has(first)) {
-    resolved.stderr(
-      `\`pgcanon ${first}\` is a legacy Graph-mode command (available only in the workspace-only \`pgcanon-kernel\` binary, not published in 0.1.0). ` +
-        "This `@pgcanon/verify` `pgcanon` CLI exposes the Graph-free commands: `pgcanon diff`, `pgcanon bootstrap`, and `pgcanon stubs`.\n",
-    );
-    return EXIT_USAGE_ERROR;
-  }
-
   const rest = argv.slice(1);
   try {
     switch (first) {
@@ -865,9 +892,12 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
       resolved.env["PGCANON_ADMIN_URL"],
     ];
     const migratorPasswords = extractAllFlagValues(rest, "--migrator-password");
-    resolved.stderr(
-      `pgcanon ${first} error: ${errorText(err, rawUrls[0], resolved.env, [...rawUrls, ...refUrls, ...adminUrls], migratorPasswords)}\n`,
-    );
+    const allUrls = [...rawUrls, ...refUrls, ...adminUrls];
+    const redacted = errorText(err, rawUrls[0], resolved.env, allUrls, migratorPasswords);
+    if (first === "diff" && rest.includes("--json")) {
+      emitDiffJsonError(resolved, err, redacted, rawUrls[0], allUrls, migratorPasswords);
+    }
+    resolved.stderr(`pgcanon ${first} error: ${redacted}\n`);
     return EXIT_USAGE_ERROR;
   }
 }

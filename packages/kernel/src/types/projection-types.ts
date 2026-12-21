@@ -5,7 +5,8 @@
  * on unauthorized capability scopes (e.g., `share` tokens in R2).
  */
 
-import type { AnyScope, ScopeRuntimeContext, StandardSchemaV1 } from "@pgcanon/core";
+import type { AnyScope, ScopeRuntimeContext } from "@pgcanon/core";
+import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import type {
   AggregateExprNode,
   AnyArrayExprNode,

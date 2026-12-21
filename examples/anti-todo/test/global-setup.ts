@@ -7,7 +7,7 @@
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensurePg18Cluster, prepareTemplateDatabase } from "@pgcanon/kernel/testing";
+import { ensurePgCluster, prepareTemplateDatabase } from "@pgcanon/kernel/testing";
 import type { TestProject } from "vitest/node";
 
 export interface PgTestInjectedConfig {
@@ -27,7 +27,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const SQL_DIR = resolve(THIS_DIR, "../sql");
 
 export default async function globalSetup(project: TestProject): Promise<() => Promise<void>> {
-  const cluster = await ensurePg18Cluster();
+  const cluster = await ensurePgCluster();
   try {
     const templateName = `pgcanon_tpl_0b_${process.pid}`;
 

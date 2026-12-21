@@ -1203,11 +1203,11 @@ function createPgEnumCodec<const TValues extends readonly [string, ...string[]]>
   });
 }
 
-function createEnumCodec<const TValues extends readonly [string, ...string[]]>(
+function createTextEnumCodec<const TValues extends readonly [string, ...string[]]>(
   ...allowed: TValues
 ): PgCodec<TValues[number], TValues[number]> {
   for (const label of allowed) {
-    assertWellFormedPgText(label, "PGCANON_INVALID_CODEC", "codecs.enum label");
+    assertWellFormedPgText(label, "PGCANON_INVALID_CODEC", "codecs.textEnum label");
   }
   const allowedSet = new Set<string>(allowed);
   const check = (raw: string, code: string): TValues[number] => {
@@ -1296,10 +1296,9 @@ export const codecs = {
   jsonb: jsonbCodec,
   xid8: xid8Codec,
   tsvector: tsvectorCodec,
-  count: bigintCodec,
   countNumber: countNumberCodec,
-  sumBigInt: numericCodec,
-  enum: createEnumCodec,
+  sumNumeric: numericCodec,
+  textEnum: createTextEnumCodec,
   pgEnum: createPgEnumCodec,
   jsonArray: createJsonArrayCodec,
 } as const;

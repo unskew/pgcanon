@@ -10,6 +10,7 @@ import {
   asSystem,
   asTenant,
   asUser,
+  asWorker,
   codecs,
   defineProjection,
   type PgDriver,
@@ -486,7 +487,7 @@ export async function runR5WebhooksProjection(
   workerDriver: PgDriver,
   input: { readonly actor: string; readonly provider?: string; readonly limit: number },
 ): Promise<ReadResult<readonly WebhookEventView[]> & WithMetrics> {
-  const res = await run(workerDriver, recentWebhooksProjection, asSystem(input.actor), {
+  const res = await run(workerDriver, recentWebhooksProjection, asWorker(input.actor), {
     provider: input.provider,
     limit: input.limit,
   });
@@ -536,7 +537,7 @@ export async function runR5TenantOverviewProjection(
   const res = await run(
     workerDriver,
     tenantSystemOverviewProjection,
-    asSystem(input.actor).forTenant(input.tenantId, input.reason),
+    asSystem(input.actor, input.tenantId, input.reason),
     {},
   );
   if (res.status === "failed") {

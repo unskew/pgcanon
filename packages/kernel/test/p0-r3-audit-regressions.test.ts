@@ -6,7 +6,7 @@
  *   `SET/RESET standard_conforming_strings` & `U&"..."` Unicode-escaped tx/role control, while
  *   preserving legitimate backslash literals like `'C:\'`.
  * - Opus H-2: `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC, app_web, app_worker` (preserving
- *   `migrator` TEMP), live PG 18.7 `42501` denial for runtime roles, `verifyKernelRuntimeContract`
+ *   `migrator` TEMP), live PG 18.7 `42501` denial for runtime roles, `verifyRuntimeContract`
  *   `KERNEL_DATABASE_TEMP_GRANT`, and `verifyAgainstReference` `DATABASE_PUBLIC_TEMP_GRANT` /
  *   `DATABASE_TEMP_PRIVILEGE_ESCALATION`.
  * - Astra H-01 + Opus M-3: throwing `onTrace` before `COMMIT` rolls back cleanly on a `max: 1` pool
@@ -24,7 +24,7 @@
  *   and partition-key (`PARTITION_KEY_DRIFT`) drift.
  * - Opus M-1: `verifyOverlay` enforces `AS RESTRICTIVE` + proven ceilings on `principal`, `sink`,
  *   `system`, and non-public `global` tables.
- * - Opus M-2: `verifyKernelRuntimeContract` catches column-level secret grants (`attacl`), per-DB
+ * - Opus M-2: `verifyRuntimeContract` catches column-level secret grants (`attacl`), per-DB
  *   `ALTER ROLE ... IN DATABASE ... SET`, and tampered `app.enter_user` / `app.enter_tenant_user`.
  * - Opus M-4: non-superuser `migrator` runs `SELECT app.rotate_scope_secrets()` while `app_web` &
  *   `app_worker` are denied (`42501`).
@@ -66,7 +66,6 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   type OverlayLockStrength,
@@ -76,13 +75,13 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -238,7 +237,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
   beforeAll(async () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -386,7 +385,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(sTenant.userId).toBe(USER_A);
     expect(asUser(USER_A_COMPACT).userId).toBe(USER_A);
     expect(asActor(ACTOR_A_BRACED).actorId).toBe(ACTOR_A);
-    expect(asSystem("worker-r3").forTenant(TENANT_A_BRACED, "sync").tenantId).toBe(TENANT_A);
+    expect(asSystem("worker-r3", TENANT_A_BRACED, "sync").tenantId).toBe(TENANT_A);
 
     // Astra M-04: defineQueue forbids nullable or non-integer/bigint revColumn on coalescing queues
     await expectInvariant(
@@ -612,14 +611,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(codeActors).toBe(0);
     expect(outActors.join("")).toContain("GRANT SELECT ON TABLE public.actors TO invariant_owner");
 
-    await expectInvariant(
-      () => emitKernelBootstrapSql({ schema: "custom_app" }),
-      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
-    );
-    await expectInvariant(
-      () => emitOverlayPolicyStubs(r3Overlay, { schema: "custom_app" }),
-      "PGCANON_UNSUPPORTED_HELPER_SCHEMA",
-    );
+    // Note: dead single-value `schema` option was removed in Wave 1 DX redesign.
 
     // Astra M-14: startPgBouncer with a non-executable binary fails cleanly with PGCANON_PGBOUNCER_SPAWN_FAILED
     const badBinDir = await mkdtemp(join(tmpdir(), "pgc-r3-bad-pgb-"));
@@ -687,7 +679,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
     try {
       // Baseline runtime contract passes cleanly
-      const rtBaseline = await verifyKernelRuntimeContract(admin);
+      const rtBaseline = await verifyRuntimeContract(admin);
       expect(rtBaseline.ok, JSON.stringify(rtBaseline.diagnostics)).toBe(true);
 
       // Seed fixtures
@@ -960,7 +952,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       // -----------------------------------------------------------------------
       const compactSys = await withScope(
         worker,
-        asSystem("r3-worker").forTenant(TENANT_A_BRACED, "compact-uuid-live"),
+        asSystem("r3-worker", TENANT_A_BRACED, "compact-uuid-live"),
         {
           operation: "r3.compact_uuid",
           idempotency: () => ({ key: "k-compact", canonicalInput: { id: ROW_1 } }),
@@ -1036,7 +1028,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       expect(postRotateWeb.status).toBe("applied");
       const postRotateSys = await withScope(
         worker,
-        asSystem("r3-worker").forTenant(TENANT_A, "post-rotate"),
+        asSystem("r3-worker", TENANT_A, "post-rotate"),
         { operation: "r3.post_rotate_sys" },
         async () => "ok",
       );
@@ -1173,7 +1165,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           lease_epoch: codecs.bigint,
         },
       });
-      const sysScope = asSystem("r3-q").forTenant(TENANT_A, "queue-decode-check");
+      const sysScope = asSystem("r3-q", TENANT_A, "queue-decode-check");
       const stdClaim = await claimQueueBatch(worker, stdQ, {
         scope: sysScope,
         limit: 1,
@@ -1219,7 +1211,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
             scope: sysScope,
             key: { tenant_id: TENANT_A, id: ROW_1 },
             outcome: "delivered",
-            expectedAttempts: stdItem.attempts,
+            expectedAttempts: stdItem.row.attempts,
           }),
         "PGCANON_QUEUE_NULL_COLUMN",
       );
@@ -1231,12 +1223,12 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
       await expectInvariant(
         () =>
-          completeCoalescingItem(worker, coalQ, {
+          completeQueueItem(worker, coalQ, {
             scope: sysScope,
             key: { tenant_id: TENANT_A, id: ROW_1 },
-            claimedRev: coalItem.rev,
-            expectedLeaseEpoch: coalItem.lease_epoch,
-            expectedAttempts: coalItem.attempts,
+            claimedRev: coalItem.row.rev,
+            expectedLeaseEpoch: coalItem.row.lease_epoch,
+            expectedAttempts: coalItem.row.attempts,
           }),
         "PGCANON_QUEUE_NULL_COLUMN",
       );
@@ -1247,7 +1239,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       expect(coalRow.rows[0]?.status).toBe("processing");
 
       // -----------------------------------------------------------------------
-      // Opus M-2 + H-2: verifyKernelRuntimeContract catches database TEMP grant,
+      // Opus M-2 + H-2: verifyRuntimeContract catches database TEMP grant,
       // column-level secret grants (attacl), per-database ALTER ROLE IN DATABASE
       // overrides, and tampered enter_user / enter_tenant_user.
       // -----------------------------------------------------------------------
@@ -1257,7 +1249,7 @@ describe("Round 3 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       );
       await admin.query("ALTER FUNCTION app.enter_user(uuid) SECURITY INVOKER");
 
-      const rtBroken = await verifyKernelRuntimeContract(admin);
+      const rtBroken = await verifyRuntimeContract(admin);
       expect(rtBroken.ok).toBe(false);
       expect(rtBroken.diagnostics.some((d) => d.code === "KERNEL_DATABASE_TEMP_GRANT")).toBe(true);
       expect(

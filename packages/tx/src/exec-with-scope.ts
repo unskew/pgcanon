@@ -15,7 +15,6 @@ import {
   assertValidScope,
   classifyInsufficientPrivilege,
   type IdempotencyDescriptor,
-  isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
   isPgCanonInvariantError,
   isPgDatabaseError,
@@ -33,12 +32,14 @@ import {
   type RoundTripMetrics,
   type ScopeKind,
   type ScopeRuntimeContext,
-  type TransitionFailure,
+  type ScopeRuntimeContextFor,
+  type SemanticOverlay,
   type TransitionIsolation,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
 import {
   assertOperationLabel,
+  isCommitOutcomeUnknownSqlState,
   lexSqlSegments,
   opComment,
   type ResolvedReceiptStore,
@@ -53,16 +54,22 @@ import {
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
-  applyLocalApplicationName,
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
   prepareScopedTransaction,
-  type ReadTraceEvent,
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
+  type TraceEvent,
   type TxAccessMode,
+  wrapTraceObserver,
 } from "./exec-scope.js";
+import {
+  type AcquiredLockResults,
+  acquireLocks,
+  type OverlayLockRequest,
+  type ValidatedOverlayLockRequests,
+} from "./overlay-locks.js";
 import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
 
 const MAX_RETRY_BACKOFF_MS = 50;
@@ -114,21 +121,41 @@ export interface ScopeOutputCodec<TValue, TWire = unknown> {
   readonly fromWire: (wire: unknown) => TValue;
 }
 
+/**
+ * Definitive rollback failure union for `withScope`. Every `status: "rejected"`
+ * result guarantees PostgreSQL rolled back the transaction; indeterminate commit
+ * outcomes use top-level `status: "commit_unknown"` instead.
+ */
 export type WithScopeFailure<TGuard extends string = string, TConstraint extends string = never> =
-  | Exclude<TransitionFailure<TGuard, TConstraint>, { readonly kind: "Contended" }>
-  | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" | "23505" };
+  | { readonly kind: "NotFound" }
+  | { readonly kind: "Forbidden" }
+  | { readonly kind: "GuardFailed"; readonly guard: TGuard; readonly detail?: string | undefined }
+  | {
+      readonly kind: "ConstraintViolation";
+      readonly code: TConstraint;
+      readonly constraint: string;
+    }
+  | { readonly kind: "IdempotencyConflict"; readonly key: string }
+  | { readonly kind: "Contended"; readonly code: "40001" | "40P01" | "55P03" | "23505" }
+  | { readonly kind: "TimedOut"; readonly code: "57014" | "25P03" | "25P04" }
+  | { readonly kind: "ConnectionLost" };
 
-export interface WithScopeOptions<TValue, TConstraint extends string = never> {
+export interface WithScopeBaseOptions<
+  TGuard extends string = string,
+  TConstraint extends string = never,
+> {
   /** Operation label emitted in `/* pgcanon:op=... *\/` SQL comments and optional `application_name`. */
   readonly operation: string;
   /** Optional allowlist of scope kinds permitted to enter this operation (checked pre-`BEGIN`). */
   readonly allowedScopes?: readonly ScopeKind[] | undefined;
-  /** Transaction isolation level (default: `"READ COMMITTED"`). */
-  readonly isolation?: TransitionIsolation | undefined;
-  /** Access mode (default: `"READ WRITE"`). */
-  readonly accessMode?: TxAccessMode | undefined;
   /** Optional DB-verified tenant roles required for this operation. */
   readonly requiredRoles?: readonly string[] | undefined;
+  /**
+   * Optional allowlist of domain guard codes accepted by `tx.reject(guard)`.
+   * Infers `TGuard` automatically without explicit generic arguments and fails
+   * closed at runtime if an undeclared guard code is passed.
+   */
+  readonly guards?: readonly TGuard[] | undefined;
   /** Bounded retry count on 40001/40P01/55P03/receipt-23505 (default: `2`, or `0` in `preview` mode). */
   readonly maxRetries?: number | undefined;
   /** Optional `SET LOCAL lock_timeout` in milliseconds (default: `500` in `preview` mode). */
@@ -139,29 +166,66 @@ export interface WithScopeOptions<TValue, TConstraint extends string = never> {
   readonly preview?: boolean | undefined;
   /** Explicit `23505`/`23503`/`23514` constraint-name (or `table.constraint` / `schema.table.constraint`) map. */
   readonly onConstraint?: Readonly<Record<string, TConstraint>> | undefined;
-  /** Optional keyed idempotency descriptor (requires `output` codec shape and `READ WRITE`). */
-  readonly idempotency?:
-    | ((ctx: {
-        readonly scope: AnyScope;
-        readonly runtime: ScopeRuntimeContext;
-      }) => IdempotencyDescriptor | undefined)
-    | undefined;
-  /** Required when `idempotency` is provided: canonical lossless codec shape for receipt storage/replay. */
-  readonly output?: ScopeOutputCodec<TValue, unknown> | undefined;
-  /** Optional custom receipt store (defaults to `public.command_receipts` / `command_receipts_idempotency_unique`). */
+  /** Optional custom receipt store (defaults to `overlay.spec.receipts`, then `public.command_receipts`). */
   readonly receipts?: ReceiptStoreSpec | undefined;
+  /** Optional `SemanticOverlay` bound to `tx.acquireLocks(...)` and fallback `receipts`. */
+  readonly overlay?: SemanticOverlay | undefined;
   /** Optional SQL trace observer (sensitive tokens redacted; async rejections are safely observed). */
-  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
   /** Optional diagnostic callback invoked if pooled connection release throws after an outcome is established (sync throws and async rejections are safely observed). */
   readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
+
+export interface WithScopeUnkeyedOptions<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+> extends WithScopeBaseOptions<TGuard, TConstraint> {
+  /** Transaction isolation level (default: `"READ COMMITTED"`). */
+  readonly isolation?: TransitionIsolation | undefined;
+  /** Access mode (default: `"READ WRITE"`). */
+  readonly accessMode?: TxAccessMode | undefined;
+  readonly idempotency?: undefined;
+  /** Optional canonical output codec shape (applied on initial execution and preview). */
+  readonly output?: ScopeOutputCodec<TValue, unknown> | undefined;
+}
+
+export interface WithScopeKeyedOptions<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
+> extends WithScopeBaseOptions<TGuard, TConstraint> {
+  /** Keyed idempotency receipts require `"READ COMMITTED"` (the default). */
+  readonly isolation?: "READ COMMITTED" | undefined;
+  /** Keyed idempotency receipts require `"READ WRITE"` (the default). */
+  readonly accessMode?: "READ WRITE" | undefined;
+  /** Keyed idempotency descriptor (requires `output` codec shape, `READ WRITE`, and `READ COMMITTED`). */
+  readonly idempotency?:
+    | ((ctx: {
+        readonly scope: TScope;
+        readonly runtime: ScopeRuntimeContextFor<TScope>;
+      }) => IdempotencyDescriptor | undefined)
+    | undefined;
+  /** Required when `idempotency` is provided: canonical lossless codec shape for receipt storage/replay. */
+  readonly output: ScopeOutputCodec<TValue, unknown>;
+}
+
+export type WithScopeOptions<
+  TValue,
+  TGuard extends string = string,
+  TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
+> =
+  | WithScopeUnkeyedOptions<TValue, TGuard, TConstraint>
+  | WithScopeKeyedOptions<TValue, TGuard, TConstraint, TScope>;
 
 /**
  * Query-and-lock subset of `ScopedTxContext` without guard-rejection variance,
  * safe for helpers (`acquireLocks`, hooks, shared query utilities) that operate
  * inside any narrowly typed `withScope<TValue, TGuard>` transaction.
  */
-export interface ScopedTxQueryContext {
+export interface ScopedTxQueryContext<TScope extends AnyScope = AnyScope> {
   /** Guarded `PgConnection` bound to the active scoped transaction (raw PostgreSQL text decoding). */
   readonly conn: PgConnection;
   /**
@@ -178,12 +242,21 @@ export interface ScopedTxQueryContext {
     sql: string,
     params?: readonly unknown[],
   ): Promise<PgQueryResult<TRow>>;
+  /**
+   * Acquires advisory and row locks in deterministic overlay order using the
+   * runner/operation's bound `SemanticOverlay` (or an explicit per-call `overlay`
+   * / `null` for overlay-less locking).
+   */
+  acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
+    locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+    overlay?: SemanticOverlay | null,
+  ): Promise<AcquiredLockResults<TLocks>>;
   /** The validated effective scope for this transaction. */
-  readonly scope: AnyScope;
+  readonly scope: TScope;
   /** Canonical DB `PgInstant` returned by scope entry. */
   readonly nowUtc: PgInstant;
-  /** Resolved runtime context (`tenantId`, `userId`, `actor`, etc.). */
-  readonly runtime: ScopeRuntimeContext;
+  /** Scope-narrowed runtime context (`tenantId`, `userId`, `actor`, etc.). */
+  readonly runtime: ScopeRuntimeContextFor<TScope>;
   /** DB-verified tenant role (under tenant scope). */
   readonly actorRole?: string | undefined;
   /** Pre-committed `system_access_log` audit ID (under system scope). */
@@ -192,7 +265,8 @@ export interface ScopedTxQueryContext {
   readonly preview: boolean;
 }
 
-export interface ScopedTxContext<TGuard extends string = string> extends ScopedTxQueryContext {
+export interface ScopedTxContext<TGuard extends string = string, TScope extends AnyScope = AnyScope>
+  extends ScopedTxQueryContext<TScope> {
   /** Signal a clean domain guard rejection (triggers immediate `ROLLBACK`, never inserts receipt). */
   readonly reject: (guard: TGuard, detail?: string) => never;
 }
@@ -216,6 +290,16 @@ export type WithScopeResult<
   | {
       readonly status: "rejected";
       readonly reason: WithScopeFailure<TGuard, TConstraint>;
+      readonly metrics: RoundTripMetrics;
+    }
+  | {
+      /**
+       * Indeterminate commit outcome: `COMMIT` was dispatched and the transport or
+       * server answer did not confirm rollback. For keyed idempotent operations,
+       * re-run with the same idempotency key to resolve via durable receipt replay.
+       */
+      readonly status: "commit_unknown";
+      readonly cause?: unknown;
       readonly metrics: RoundTripMetrics;
     };
 
@@ -265,7 +349,7 @@ function actorRoleSatisfiesRoles(
 function mapWriteSqlState<TGuard extends string, TConstraint extends string>(
   error: unknown,
   onConstraint: Readonly<Record<string, TConstraint>> | undefined,
-): TransitionFailure<TGuard, TConstraint> | undefined {
+): WithScopeFailure<TGuard, TConstraint> | undefined {
   if (!isPgDatabaseError(error)) return undefined;
   if (
     onConstraint !== undefined &&
@@ -600,36 +684,11 @@ function wrapTrackedConnection(conn: PgConnection, dbOriginErrors: WeakSet<objec
   };
 }
 
-function wrapTraceObserver(
-  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
-): ((event: ReadTraceEvent) => void) | undefined {
-  if (rawOnTrace === undefined) return undefined;
-  return (event: ReadTraceEvent): void => {
-    const maybePromise: unknown = rawOnTrace(event);
-    if (
-      maybePromise !== null &&
-      (typeof maybePromise === "object" || typeof maybePromise === "function") &&
-      typeof (maybePromise as PromiseLike<unknown>).then === "function"
-    ) {
-      (maybePromise as PromiseLike<unknown>).then(undefined, (err: unknown) => {
-        try {
-          const detail = err instanceof Error ? err.message : String(err);
-          process.emitWarning(`Async onTrace observer rejected: ${detail}`, {
-            code: "PGCANON_OBSERVER_ERROR",
-          });
-        } catch {
-          // Never allow observer rejection warnings to mask transaction outcomes.
-        }
-      });
-    }
-  };
-}
-
 function createGuardedConnection(
   conn: PgConnection,
   operation: string,
   onBodyQuery: (count?: number) => void,
-  onTrace: ((event: ReadTraceEvent) => void) | undefined,
+  onTrace: ((event: TraceEvent) => void) | undefined,
 ): {
   readonly guarded: PgConnection;
   markFinished(): void;
@@ -805,45 +864,49 @@ function createGuardedConnection(
  */
 export function withScope<
   TValue,
-  TGuard extends string = string,
-  TConstraint extends string = never,
+  const TGuard extends string = string,
+  const TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
 >(
   driver: PgDriver,
-  scope: AnyScope,
-  options: WithScopeOptions<TValue, TConstraint> & {
+  scope: TScope,
+  options: WithScopeOptions<TValue, TGuard, TConstraint, TScope> & {
     readonly output: ScopeOutputCodec<TValue, unknown>;
   },
-  body: (tx: ScopedTxContext<TGuard>) => Promise<NoInfer<TValue>>,
+  body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<NoInfer<TValue>>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
 export function withScope<
   TValue,
-  TGuard extends string = string,
-  TConstraint extends string = never,
+  const TGuard extends string = string,
+  const TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
 >(
   driver: PgDriver,
-  scope: AnyScope,
-  options: WithScopeOptions<TValue, TConstraint> & { readonly output?: undefined },
-  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  scope: TScope,
+  options: WithScopeUnkeyedOptions<TValue, TGuard, TConstraint> & { readonly output?: undefined },
+  body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
 export function withScope<
   TValue,
-  TGuard extends string = string,
-  TConstraint extends string = never,
+  const TGuard extends string = string,
+  const TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
 >(
   driver: PgDriver,
-  scope: AnyScope,
-  options: WithScopeOptions<TValue, TConstraint>,
-  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  scope: TScope,
+  options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
+  body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>>;
 export async function withScope<
   TValue,
-  TGuard extends string = string,
-  TConstraint extends string = never,
+  const TGuard extends string = string,
+  const TConstraint extends string = never,
+  TScope extends AnyScope = AnyScope,
 >(
   driver: PgDriver,
-  scope: AnyScope,
-  options: WithScopeOptions<TValue, TConstraint>,
-  body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
+  scope: TScope,
+  options: WithScopeOptions<TValue, TGuard, TConstraint, TScope>,
+  body: (tx: ScopedTxContext<TGuard, TScope>) => Promise<TValue>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
   const validScope = assertValidScope(scope);
   assertOperationLabel(options.operation);
@@ -935,6 +998,8 @@ export async function withScope<
     options.idempotency !== undefined ? options.idempotency.bind(options) : undefined;
   const requiredRoles =
     options.requiredRoles !== undefined ? [...options.requiredRoles] : undefined;
+  const allowedGuards = options.guards !== undefined ? new Set<string>(options.guards) : undefined;
+  const boundOverlay = options.overlay;
   const applicationName = options.applicationName;
   const onTrace = wrapTraceObserver(
     options.onTrace !== undefined ? options.onTrace.bind(options) : undefined,
@@ -944,7 +1009,7 @@ export async function withScope<
   const onConstraint: Readonly<Record<string, TConstraint>> | undefined =
     options.onConstraint !== undefined ? Object.freeze({ ...options.onConstraint }) : undefined;
 
-  const receiptStore = resolveReceiptStoreSpec(options.receipts);
+  const receiptStore = resolveReceiptStoreSpec(options.receipts ?? boundOverlay?.spec.receipts);
   const receiptDot = receiptStore.table.indexOf(".");
   const receiptSchemaName = receiptDot === -1 ? "public" : receiptStore.table.slice(0, receiptDot);
   const receiptTableName =
@@ -1041,22 +1106,6 @@ export async function withScope<
             : trackedConn.query(beginSql));
           lease.markBeginConfirmed();
 
-          if (lockTimeoutMs !== undefined) {
-            const timeoutSql = `${opComment(`${operation}.lock_timeout`)} SELECT pg_catalog.set_config('lock_timeout', $1::text, true)`;
-            const timeoutParams = [`${lockTimeoutMs}ms`];
-            traceEnvelope(`${operation}.lock_timeout`, timeoutSql, timeoutParams);
-            onEnvelope();
-            await trackedConn.query(timeoutSql, timeoutParams);
-          }
-
-          await applyLocalApplicationName(
-            trackedConn,
-            operation,
-            applicationName,
-            onEnvelope,
-            onTrace,
-          );
-
           onEnvelope();
           const entry: ScopeEntryResult | null = await enterScopeOnConn(
             trackedConn,
@@ -1064,25 +1113,30 @@ export async function withScope<
             operation,
             onTrace,
             plan.ticket,
+            { lockTimeoutMs, applicationName },
           );
           if (entry === null) {
             const activeConn = trackedConn;
             await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-            return {
-              status: "rejected",
-              reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "NotFound" },
-              metrics: { envelopeRoundTrips, bodyRoundTrips },
-            };
+            return commitUncertain
+              ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+              : {
+                  status: "rejected",
+                  reason: { kind: "NotFound" },
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
           }
 
           if (!actorRoleSatisfiesRoles(requiredRoles, effectiveScope.kind, entry.actorRole)) {
             const activeConn = trackedConn;
             await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-            return {
-              status: "rejected",
-              reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "Forbidden" },
-              metrics: { envelopeRoundTrips, bodyRoundTrips },
-            };
+            return commitUncertain
+              ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+              : {
+                  status: "rejected",
+                  reason: { kind: "Forbidden" },
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
           }
 
           let receiptDesc: KernelReceiptDescriptor | undefined;
@@ -1090,8 +1144,8 @@ export async function withScope<
           let lockedOutputCodec: NonNullable<typeof outputCodec> | undefined;
           if (lockedIdempotency === undefined) {
             const idem = idempotencyFn?.({
-              scope: effectiveScope,
-              runtime: entry.runtimeContext,
+              scope: effectiveScope as TScope,
+              runtime: entry.runtimeContext as ScopeRuntimeContextFor<TScope>,
             });
             if (idem !== undefined) {
               if (outputCodec === undefined) {
@@ -1137,13 +1191,13 @@ export async function withScope<
             if (lookup.kind === "contended") {
               const activeConn = trackedConn;
               await lease.rollbackSafe(() => rollbackQuietly(activeConn, `${operation}.rollback`));
-              return {
-                status: "rejected",
-                reason: commitUncertain
-                  ? { kind: "CommitUnknown" }
-                  : { kind: "Contended", code: "55P03" },
-                metrics: { envelopeRoundTrips, bodyRoundTrips },
-              };
+              return commitUncertain
+                ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+                : {
+                    status: "rejected",
+                    reason: { kind: "Contended", code: "55P03" },
+                    metrics: { envelopeRoundTrips, bodyRoundTrips },
+                  };
             }
             if (lookup.kind === "conflict") {
               commitUncertain = false;
@@ -1177,7 +1231,7 @@ export async function withScope<
           let latchedReject:
             | { readonly guard: string; readonly detail?: string | undefined }
             | undefined;
-          const tx: ScopedTxContext<TGuard> = {
+          const tx: ScopedTxContext<TGuard, TScope> = {
             conn: guard.guarded,
             pgClient: asPgClient(guard.guarded, {
               onQueryPromise(promise) {
@@ -1190,13 +1244,36 @@ export async function withScope<
             ): Promise<PgQueryResult<TRow>> {
               return guard.guarded.query<TRow>(sql, params);
             },
-            scope: effectiveScope,
+            acquireLocks: (<const TLocks extends readonly OverlayLockRequest[]>(
+              locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+              lockOverlay?: SemanticOverlay | null,
+            ): Promise<AcquiredLockResults<TLocks>> => {
+              const effectiveOverlay = lockOverlay !== undefined ? lockOverlay : boundOverlay;
+              if (effectiveOverlay === undefined) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_MISSING_LOCK_OVERLAY",
+                  `tx.acquireLocks inside "${operation}" requires a SemanticOverlay (or explicit null for overlay-less locking)`,
+                  {
+                    remediation:
+                      "Pass `overlay` to `createTxRunner(driver, { overlay })` / `withScope(..., { overlay })`, or pass `overlay` (or `null`) to `tx.acquireLocks(locks, overlay)`.",
+                  },
+                );
+              }
+              return acquireLocks<TLocks>(tx as ScopedTxQueryContext, locks, effectiveOverlay);
+            }) as ScopedTxQueryContext["acquireLocks"],
+            scope: effectiveScope as TScope,
             nowUtc: entry.nowUtc,
-            runtime: entry.runtimeContext,
+            runtime: entry.runtimeContext as ScopeRuntimeContextFor<TScope>,
             ...(entry.actorRole !== undefined ? { actorRole: entry.actorRole } : {}),
             ...(entry.auditId !== undefined ? { auditId: entry.auditId } : {}),
             preview: isPreview,
             reject(guardCode: TGuard, detail?: string): never {
+              if (allowedGuards !== undefined && !allowedGuards.has(guardCode)) {
+                throw new PgCanonInvariantError(
+                  "PGCANON_UNKNOWN_GUARD",
+                  `withScope("${operation}") rejected with undeclared guard ${JSON.stringify(guardCode)} (declared: ${[...allowedGuards].join(", ")})`,
+                );
+              }
               if (latchedReject === undefined) {
                 latchedReject = { guard: guardCode, detail };
               }
@@ -1267,19 +1344,19 @@ export async function withScope<
             await lease.rollbackSafe(() =>
               rollbackQuietly(activeConn, `${operation}.reject_rollback`),
             );
-            return {
-              status: "rejected",
-              reason: commitUncertain
-                ? { kind: "CommitUnknown" }
-                : {
+            return commitUncertain
+              ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+              : {
+                  status: "rejected",
+                  reason: {
                     kind: "GuardFailed",
                     guard: rejectedSignal.guard as TGuard,
                     ...(rejectedSignal.detail !== undefined
                       ? { detail: rejectedSignal.detail }
                       : {}),
                   },
-              metrics: { envelopeRoundTrips, bodyRoundTrips },
-            };
+                  metrics: { envelopeRoundTrips, bodyRoundTrips },
+                };
           }
 
           if (isPreview) {
@@ -1345,11 +1422,8 @@ export async function withScope<
           if (commitOutcome === "unknown") {
             commitUncertain = true;
             return {
-              status: "rejected",
-              reason: {
-                kind: "CommitUnknown",
-                cause: inconclusiveCommitTagError(commitRes.command, operation),
-              },
+              status: "commit_unknown",
+              cause: inconclusiveCommitTagError(commitRes.command, operation),
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
@@ -1370,8 +1444,8 @@ export async function withScope<
             lease.markPoisoned();
             if (commitUncertain) {
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown", cause: breach },
+                status: "commit_unknown",
+                cause: breach,
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1415,8 +1489,8 @@ export async function withScope<
                 return RETRY_ATTEMPT;
               }
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown", cause: invariant },
+                status: "commit_unknown",
+                cause: invariant,
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1430,8 +1504,8 @@ export async function withScope<
             }
             if (commitUncertain) {
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown", cause: invariant },
+                status: "commit_unknown",
+                cause: invariant,
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1444,8 +1518,7 @@ export async function withScope<
                 return RETRY_ATTEMPT;
               }
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown" },
+                status: "commit_unknown",
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1461,18 +1534,19 @@ export async function withScope<
               if (attempt < maxRetries) {
                 return RETRY_ATTEMPT;
               }
-              return {
-                status: "rejected",
-                reason: commitUncertain ? { kind: "CommitUnknown" } : { kind: "ConnectionLost" },
-                metrics: { envelopeRoundTrips, bodyRoundTrips },
-              };
+              return commitUncertain
+                ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+                : {
+                    status: "rejected",
+                    reason: { kind: "ConnectionLost" },
+                    metrics: { envelopeRoundTrips, bodyRoundTrips },
+                  };
             }
             if (isKeyedIdempotent && attempt < maxRetries) {
               return RETRY_ATTEMPT;
             }
             return {
-              status: "rejected",
-              reason: { kind: "CommitUnknown" },
+              status: "commit_unknown",
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
@@ -1485,8 +1559,7 @@ export async function withScope<
                 return RETRY_ATTEMPT;
               }
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown" },
+                status: "commit_unknown",
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1529,8 +1602,7 @@ export async function withScope<
               }
               if (commitUncertain) {
                 return {
-                  status: "rejected",
-                  reason: { kind: "CommitUnknown" },
+                  status: "commit_unknown",
                   metrics: { envelopeRoundTrips, bodyRoundTrips },
                 };
               }
@@ -1559,8 +1631,7 @@ export async function withScope<
             // such as `42501 permission denied for table command_receipts`).
             if (commitUncertain) {
               return {
-                status: "rejected",
-                reason: { kind: "CommitUnknown" },
+                status: "commit_unknown",
                 metrics: { envelopeRoundTrips, bodyRoundTrips },
               };
             }
@@ -1580,11 +1651,8 @@ export async function withScope<
           // triggering additional retries on observer bugs.
           if (commitUncertain) {
             return {
-              status: "rejected",
-              reason:
-                pgError !== undefined || isFromThisConn(error)
-                  ? { kind: "CommitUnknown" }
-                  : { kind: "CommitUnknown", cause: error },
+              status: "commit_unknown",
+              ...(pgError !== undefined || isFromThisConn(error) ? {} : { cause: error }),
               metrics: { envelopeRoundTrips, bodyRoundTrips },
             };
           }
@@ -1600,11 +1668,11 @@ export async function withScope<
     await sleepRetryBackoff(attempt);
   }
 
-  return {
-    status: "rejected",
-    reason: commitUncertain
-      ? { kind: "CommitUnknown" }
-      : { kind: "Contended", code: lastContendedCode },
-    metrics: { envelopeRoundTrips, bodyRoundTrips },
-  };
+  return commitUncertain
+    ? { status: "commit_unknown", metrics: { envelopeRoundTrips, bodyRoundTrips } }
+    : {
+        status: "rejected",
+        reason: { kind: "Contended", code: lastContendedCode },
+        metrics: { envelopeRoundTrips, bodyRoundTrips },
+      };
 }

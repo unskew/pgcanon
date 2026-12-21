@@ -44,13 +44,12 @@ import {
   defineCodec,
   fromPgPool,
   isPgCanonInvariantError,
-  normalizePgConnectionString,
   outputShape,
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
-  rewritePgConnectionString,
 } from "@pgcanon/core";
+import { normalizePgConnectionString, rewritePgConnectionString } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -61,13 +60,13 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   loadSqlMigrationsFromDir,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -97,7 +96,7 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       migrations: [
         {
           name: "0001_bootstrap_no_sys.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             includeSystemTables: false,
             passwords: {
               migrator: "pgcanon_migrator",
@@ -226,7 +225,7 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         {
           name: "0003_system_and_entry.sql",
           sql: [
-            emitKernelBootstrapSql({
+            emitBootstrapSql({
               createRoles: false,
               pinRoleSettings: false,
               managePublicSchema: false,
@@ -697,10 +696,7 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         },
         async () => "done",
       );
-      expect(cuRes.status).toBe("rejected");
-      if (cuRes.status === "rejected") {
-        expect(cuRes.reason.kind).toBe("CommitUnknown");
-      }
+      expect(cuRes.status).toBe("commit_unknown");
       expect(cuErrors).toHaveLength(1);
 
       // 4. Queue executor with throwing release(): preserves claimed batch + calls onReleaseError
@@ -879,7 +875,7 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         await m6Conn.query(
           `ALTER ROLE app_web IN DATABASE "${liveClone.dbName}" SET statement_timeout = '750ms'`,
         );
-        const contract = await verifyKernelRuntimeContract(m6Conn, {
+        const contract = await verifyRuntimeContract(m6Conn, {
           allowNonRepeatableSnapshot: true,
         });
         const contractDiag = contract.diagnostics.find(

@@ -6,13 +6,14 @@
 
 import { execFile as execFileCallback, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createPgDriver, PgCanonInvariantError, rewritePgConnectionString } from "@pgcanon/core";
+import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
+import { rewritePgConnectionString } from "@pgcanon/core/internal";
 
 const execFile = promisify(execFileCallback);
 
@@ -37,12 +38,35 @@ export function buildConnectionUrl(baseUrl: string, override: ConnectionUrlOverr
   return rewritePgConnectionString(baseUrl, override);
 }
 
+function discoverInstalledPgBinDirs(): readonly string[] {
+  const dirs: { readonly major: number; readonly dir: string }[] = [];
+  const scanParent = (parentDir: string, prefix: string, suffix: string): void => {
+    if (!existsSync(parentDir)) return;
+    try {
+      for (const entry of readdirSync(parentDir)) {
+        if (!entry.startsWith(prefix)) continue;
+        const verStr = entry.slice(prefix.length);
+        const major = Number.parseInt(verStr, 10);
+        if (Number.isInteger(major) && major >= 18) {
+          dirs.push({ major, dir: join(parentDir, entry, suffix) });
+        }
+      }
+    } catch {
+      // Ignore unreadable system directories.
+    }
+  };
+  scanParent("/opt/homebrew/opt", "postgresql@", "bin");
+  scanParent("/usr/local/opt", "postgresql@", "bin");
+  scanParent("/usr/lib/postgresql", "", "bin");
+  dirs.sort((a, b) => b.major - a.major);
+  return dirs.map((d) => d.dir);
+}
+
 function findPg18BinDir(): string {
   const candidates = [
+    process.env["PGCANON_PG_BIN"],
     process.env["PGCANON_PG18_BIN"],
-    "/opt/homebrew/opt/postgresql@18/bin",
-    "/usr/local/opt/postgresql@18/bin",
-    "/usr/lib/postgresql/18/bin",
+    ...discoverInstalledPgBinDirs(),
     "",
   ].filter((value): value is string => value !== undefined);
 
@@ -85,7 +109,7 @@ async function reserveEphemeralPort(): Promise<number> {
   });
 }
 
-export async function verifyPg18Server(
+export async function verifyPgServer(
   adminUrl: string,
 ): Promise<{ readonly serverVersion: string; readonly serverVersionNum: number }> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
@@ -120,10 +144,10 @@ export async function verifyPg18Server(
   }
 }
 
-export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
+export async function ensurePgCluster(): Promise<PgClusterHandle> {
   const externalUrl = process.env["PGCANON_TEST_ADMIN_URL"];
   if (externalUrl !== undefined && externalUrl.trim() !== "") {
-    const info = await verifyPg18Server(externalUrl);
+    const info = await verifyPgServer(externalUrl);
     return {
       adminUrl: externalUrl,
       serverVersion: info.serverVersion,
@@ -303,7 +327,7 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
       await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
 
       const adminUrl = `postgres://postgres:${adminPassword}@127.0.0.1:${port}/postgres`;
-      const info = await verifyPg18Server(adminUrl);
+      const info = await verifyPgServer(adminUrl);
 
       return {
         adminUrl,
@@ -430,8 +454,8 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
  * Boots (or connects to) a PostgreSQL 18+ cluster, runs `fn`, and guarantees
  * `cluster.stop()` runs in `finally` without masking a primary failure from `fn`.
  */
-export async function withPg18Cluster<T>(fn: (cluster: PgClusterHandle) => Promise<T>): Promise<T> {
-  const cluster = await ensurePg18Cluster();
+export async function withPgCluster<T>(fn: (cluster: PgClusterHandle) => Promise<T>): Promise<T> {
+  const cluster = await ensurePgCluster();
   let primaryError: unknown;
   let hasPrimaryError = false;
   try {

@@ -5,10 +5,13 @@
  */
 
 export type {
+  AggregateFootprintInvariant,
   AnyPgCodec,
+  CounterAnchorInvariant,
   FromPgPoolOptions,
-  GraphInvariant,
+  OverlayInvariant,
   OverlayTableLifecycle,
+  OverlayTableSpec,
   PgClientLike,
   PgCodec,
   PgCodecName,
@@ -27,7 +30,11 @@ export type {
   ReceiptStoreSpec,
   RoleName,
   ScopeKind,
-  TableLifecycle,
+  SemanticOverlay,
+  SemanticOverlaySpec,
+  SetInvariant,
+  SqlMigrationStep,
+  StateMachineInvariant,
   TableScope,
   VerifyCategory,
   VerifyDiagnostic,
@@ -38,22 +45,23 @@ export {
   codecs,
   createPgDriver,
   defineCodec,
+  defineOverlay,
   fromPgPool,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
 } from "@pgcanon/core";
 export type {
-  KernelBootstrapOptions,
-  KernelBootstrapPasswords,
+  BootstrapOptions,
+  BootstrapPasswords,
   TenantEntrySqlOptions,
-  VerifyKernelContractOptions,
-  VerifyKernelContractReport,
+  VerifyRuntimeContractOptions,
+  VerifyRuntimeContractReport,
 } from "./bootstrap-sql.js";
 export {
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "./bootstrap-sql.js";
 export type { CatalogDiffOptions, CatalogDiffReport } from "./catalog-diff.js";
 export { diffCatalogSnapshots } from "./catalog-diff.js";
@@ -87,8 +95,7 @@ export type {
   TablePrivilegeFlags,
   TriggerEvent,
 } from "./catalog-types.js";
-export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "./overlay.js";
-export { defineOverlay, verifyOverlay } from "./overlay.js";
+export { verifyOverlay } from "./overlay.js";
 export type { OverlayPolicyStubsOptions } from "./overlay-stubs.js";
 export { emitOverlayPolicyStubs } from "./overlay-stubs.js";
 export type {

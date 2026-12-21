@@ -9,9 +9,9 @@
  *   and non-unique partial indexes) while still tolerating plain additive columns/indexes.
  * - Opus M1 + Design #2: `ADMIN`-only role membership (`WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`,
  *   where `MEMBER=true, USAGE=false, SET=false`) on secret owners or allowlisted admins is caught
- *   by BOTH `verifyKernelRuntimeContract` (`pg_has_role(..., 'MEMBER')`) and `verifyAgainstReference`
+ *   by BOTH `verifyRuntimeContract` (`pg_has_role(..., 'MEMBER')`) and `verifyAgainstReference`
  *   (upstream `pg_auth_members` closure); tracked kernel roles cannot be placed in `allowedRoleMembers`.
- * - Opus L1: standalone `verifyKernelRuntimeContract` verifies system-table `AS RESTRICTIVE` ceilings
+ * - Opus L1: standalone `verifyRuntimeContract` verifies system-table `AS RESTRICTIVE` ceilings
  *   by walking PostgreSQL's real `pg_node_tree` (`polqual::text` / `polwithcheck::text`) with exact
  *   proof-function OID checks, rejecting string-literal `CASE WHEN ... THEN true` bypasses.
  * - Astra M1: `withScope` preserves unresolved `CommitUnknown` even when a retry observer (`onTrace`)
@@ -33,7 +33,7 @@
  *   kernel provenance (ignoring unrelated `billing.command_receipts` under `--no-system-tables`),
  *   exposes `--system-tables`/`--no-system-tables`, and fails closed on dual-schema ambiguity.
  * - Astra M8: `emitTenantEntrySql` grants custom-schema `USAGE` to `invariant_owner`/`audit_writer`
- *   so private-schema `directory.members` entrypoints execute cleanly, and `verifyKernelRuntimeContract`
+ *   so private-schema `directory.members` entrypoints execute cleanly, and `verifyRuntimeContract`
  *   flags missing schema `USAGE` (`KERNEL_MISSING_SCHEMA_USAGE`).
  * - Astra M9 + Opus Design #3: `@pgcanon/pgtest` fails closed (`PGCANON_COORDINATION_DB_UNAVAILABLE`)
  *   when the shared coordination database is inaccessible (never silently falling back to `template1`
@@ -72,11 +72,11 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -106,7 +106,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       migrations: [
         {
           name: "0001_bootstrap.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             passwords: {
               migrator: "pgcanon_migrator",
               appWeb: "pgcanon_app_web",
@@ -259,12 +259,9 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       },
       async () => ({ ok: true }),
     );
-    expect(res.status).toBe("rejected");
-    if (res.status === "rejected") {
-      expect(res.reason.kind).toBe("CommitUnknown");
-      if (res.reason.kind === "CommitUnknown") {
-        expect(res.reason.cause).toBe(observerError);
-      }
+    expect(res.status).toBe("commit_unknown");
+    if (res.status === "commit_unknown") {
+      expect(res.cause).toBe(observerError);
     }
     expect(connectCount).toBe(2);
 
@@ -588,7 +585,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           GRANT invariant_owner TO r8_direct WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
         `);
 
-        const contractM1 = await verifyKernelRuntimeContract(m1Conn, {
+        const contractM1 = await verifyRuntimeContract(m1Conn, {
           allowedRoleMembers: ["r8_mgadmin"],
           allowNonRepeatableSnapshot: true,
         });
@@ -679,7 +676,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           WITH CHECK (CASE WHEN ((SELECT app.web_scope_proven()) OR 'x THEN y AND app.web_scope_proven() AND z' IS NOT NULL) THEN true ELSE false END);
         RESET ROLE;
       `);
-      const contractAttack = await verifyKernelRuntimeContract(liveDriver);
+      const contractAttack = await verifyRuntimeContract(liveDriver);
       expect(contractAttack.ok).toBe(false);
       expect(
         contractAttack.diagnostics.some(
@@ -697,7 +694,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           WITH CHECK ((SELECT app.web_scope_proven()) AND (SELECT app.scope_kind()) = 'tenant' AND tenant_id = (SELECT app.current_tenant_id()) AND scope_kind = 'tenant' AND (principal_key IS NULL OR principal_key = 'user:' || (SELECT app.current_user_id())::text));
         RESET ROLE;
       `);
-      const contractRestored = await verifyKernelRuntimeContract(liveDriver);
+      const contractRestored = await verifyRuntimeContract(liveDriver);
       expect(contractRestored.ok, JSON.stringify(contractRestored.diagnostics)).toBe(true);
 
       // 3. Astra M6: compiled LANGUAGE internal routine drift caught via pg_get_functiondef
@@ -769,11 +766,11 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         await webDriver.close();
       }
 
-      // Negative control: revoking schema USAGE is caught by verifyKernelRuntimeContract
+      // Negative control: revoking schema USAGE is caught by verifyRuntimeContract
       await liveDriver.execScript?.(
         "SET ROLE migrator; REVOKE USAGE ON SCHEMA directory FROM invariant_owner; RESET ROLE;",
       );
-      const missingUsageContract = await verifyKernelRuntimeContract(liveDriver);
+      const missingUsageContract = await verifyRuntimeContract(liveDriver);
       expect(missingUsageContract.ok).toBe(false);
       expect(
         missingUsageContract.diagnostics.some(
@@ -828,7 +825,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
 
-      const sysScope = asSystem("r8-worker").forTenant(TENANT_A, "round 8 queue/lock tests");
+      const sysScope = asSystem("r8-worker", TENANT_A, "round 8 queue/lock tests");
 
       // Astra M2: claiming row with 10^400 JSONB throws PGCANON_INVALID_JSONB and rolls back lease!
       await expectInvariant(
@@ -867,14 +864,14 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       expect(claimed.items).toHaveLength(1);
       const item = claimed.items[0];
       if (item === undefined) expect.unreachable("missing claimed item");
-      expect(item.attempts).toBe(hugeStartAttempts + 1n);
+      expect(item.row.attempts).toBe(hugeStartAttempts + 1n);
 
-      // Direct pass-through of bigint `item.attempts` compiles and fences completion cleanly!
+      // Direct pass-through of bigint `item.row.attempts` compiles and fences completion cleanly!
       const completed = await completeQueueItem(workerDrv, bigintQueue, {
         scope: sysScope,
-        key: { tenant_id: item.tenant_id, id: item.id },
+        key: { tenant_id: item.row.tenant_id, id: item.row.id },
         outcome: "delivered",
-        expectedAttempts: item.attempts,
+        expectedAttempts: item.row.attempts,
       });
       expect(completed.updated).toBe(true);
       expect(completed.statusAfter).toBe("delivered");
@@ -885,22 +882,26 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         sysScope,
         { operation: "r8.merged_lock_guarded_codecs" },
         async (tx) => {
-          const [reqA, reqB] = await acquireLocks(tx, [
-            {
-              kind: "rows",
-              table: "public.lock_items",
-              keys: [{ tenant_id: TENANT_A, id: lockFinite }],
-              keyCodecs: { tenant_id: codecs.uuid, id: codecs.uuid },
-              returning: { id: codecs.uuid, expires_at: codecs.timestamptz },
-            },
-            {
-              kind: "rows",
-              table: "public.lock_items",
-              keys: [{ tenant_id: TENANT_A, id: lockInf }],
-              keyCodecs: { tenant_id: codecs.uuid, id: codecs.uuid },
-              returning: { id: codecs.uuid },
-            },
-          ] as const);
+          const [reqA, reqB] = await acquireLocks(
+            tx,
+            [
+              {
+                kind: "rows",
+                table: "public.lock_items",
+                keys: [{ tenant_id: TENANT_A, id: lockFinite }],
+                keyCodecs: { tenant_id: codecs.uuid, id: codecs.uuid },
+                returning: { id: codecs.uuid, expires_at: codecs.timestamptz },
+              },
+              {
+                kind: "rows",
+                table: "public.lock_items",
+                keys: [{ tenant_id: TENANT_A, id: lockInf }],
+                keyCodecs: { tenant_id: codecs.uuid, id: codecs.uuid },
+                returning: { id: codecs.uuid },
+              },
+            ] as const,
+            null,
+          );
           return { a: reqA.rows, b: reqB.rows };
         },
       );
@@ -931,7 +932,7 @@ describe("Round 8 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       const noSysMigrations = [
         {
           name: "0001_bootstrap.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             includeSystemTables: false,
             passwords: {
               migrator: "pgcanon_migrator",

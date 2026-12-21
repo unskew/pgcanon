@@ -12,10 +12,9 @@ pnpm add -D @pgcanon/verify
 
 ## APIs
 
-- **Reference-DB Catalog Oracle:** `verifyAgainstReference`, `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertPg18Server`, `loadSqlMigrationsFromDir`
-- **Compact Semantic Overlay & Starter Stubs:** `defineOverlay`, `verifyOverlay`, `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
-- **Bootstrap & Runtime Contract:** `emitKernelBootstrapSql`, `emitTenantEntrySql`, `verifyKernelRuntimeContract`
-- **Internal subpath (`@pgcanon/verify/internal`):** unstable low-level introspection helpers (`withCatalogSession`, `runIntrospectionOnConn`, `introspectSchemaObjects`, `userSchemaPredicate`, `qualifiedName`, `quoteIdent`, etc.) shared across workspace packages.
+- **Reference-DB Catalog Oracle:** `verifyAgainstReference` (defaults `checkRuntimeContract: "auto"` and reports `runtimeContractChecked`), `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertPg18Server`, `loadSqlMigrationsFromDir`
+- **Compact Semantic Overlay & Starter Stubs:** `defineOverlay` (re-exported from `@pgcanon/core` so runtime apps can import it from `@pgcanon/tx` while keeping `@pgcanon/verify` a pure `devDependency`), `verifyOverlay` (auto-classifies bootstrap `command_receipts` and `system_access_log` when `app._scope_secret` is present), `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
+- **Bootstrap & Runtime Contract:** `emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract`
 
 Pure modules (`catalog-diff.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`) perform zero I/O and never import `pg`.
 
@@ -50,11 +49,11 @@ pnpm exec pgcanon diff \
   --ignore-owners
 ```
 
-Exit codes: `0` ok, `1` verification failed (`diff`), `2` usage/config/module-load/runtime error.
+Exit codes: `0` ok, `1` verification failed (`diff`), `2` usage/config/module-load/runtime error (emits structured redacted `{ ok: false, exitCode: 2, error }` JSON on stdout when `--json` is set).
 
 ## Bootstrap Scope Functions & Policy Proof Verification (`0.1.0`)
 
-- `emitKernelBootstrapSql()` provisions `app.enter_guest()`, `app.enter_actor(uuid)`, `app.enter_worker(text)`, `app.issue_system_audit(...)`, `app.attach_system_audit(...)`, non-superuser-capable `app.rotate_scope_secrets()`, and database-level `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC, app_web, app_worker` — all enforcing a fail-closed `PGC02` guard rejecting `SUPERUSER`/`BYPASSRLS` roles and un-releasable transaction-scoped advisory-lock `PGC01` single-entry guards (`app.web_scope_pinned()` / `app.system_scope_pinned()`) preventing mid-transaction scope switching even if GUCs are cleared.
+- `emitBootstrapSql()` provisions `app.enter_guest()`, `app.enter_actor(uuid)`, `app.enter_worker(text)`, `app.issue_system_audit(...)`, `app.attach_system_audit(...)`, non-superuser-capable `app.rotate_scope_secrets()`, and database-level `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC, app_web, app_worker` — all enforcing a fail-closed `PGC02` guard rejecting `SUPERUSER`/`BYPASSRLS` roles and un-releasable transaction-scoped advisory-lock `PGC01` single-entry guards (`app.web_scope_pinned()` / `app.system_scope_pinned()`) preventing mid-transaction scope switching even if GUCs are cleared.
 - `emitTenantEntrySql()` (or `pgcanon bootstrap --tenants-table ... --actors-table ... --users-table ... --members-table ...`) provisions `invariant_owner`-owned `app.enter_user(uuid)` and `app.enter_tenant_user(uuid, uuid, text[])` (clearing all scope GUCs including `app.actor_id`, acquiring the web advisory-lock pin, and enforcing `PGC01` re-entry protection) plus idempotent `GRANT SELECT` and permissive `SELECT` RLS policies for `invariant_owner` and `audit_writer`.
 - `emitOverlayPolicyStubs()` / `pgcanon stubs` revokes all runtime table privileges before granting minimal DML, gates `app_worker` on `tenant` tables strictly on audited `scope_kind() = 'system' AND tenant_id = (SELECT app.current_tenant_id()) AND (SELECT app.system_entry_proven())` (never bare `'worker'`, never `system_scope_pinned()`/`web_scope_pinned()`), and `verifyOverlay` verifies via `pg_depend` that restrictive ceilings across all scoped table kinds depend on `app.web_scope_proven()` / `app.system_entry_proven()`, verifies declared queue/lifecycle columns against the catalog, and rejects `TRUNCATE`, `TRIGGER`, and `REFERENCES` grants on runtime roles.
 - Applications using `asUser(id).withInvitation(token)` or `asShareToken(token)` supply `app.enter_invitation(uuid, text)` / `app.enter_share_token(text)` (owned by `invariant_owner`, checking `app.web_scope_pinned() OR app.system_scope_pinned()`, acquiring `pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid())`, setting `app.web_scope_proof = app._web_scope_mac()`, and returning `(now_utc, tenant_id, resource_id)` with `app.share_resource_id` for share tokens) in their own migrations. `0.1.0` requires `uuid` principal/tenant/actor IDs.

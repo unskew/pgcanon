@@ -17,24 +17,25 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createPgDriver, isPgCanonInvariantError, rewritePgConnectionString } from "@pgcanon/core";
+import { createPgDriver, isPgCanonInvariantError } from "@pgcanon/core";
 import {
   requiresNonTransactionalExecution,
+  rewritePgConnectionString,
   splitTopLevelSqlStatements,
 } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
-  ensurePg18Cluster,
+  ensurePgCluster,
   type PgClusterHandle,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
-  verifyPg18Server,
+  verifyPgServer,
 } from "@pgcanon/pgtest";
 import {
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   loadSqlMigrationsFromDir,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, describe, expect, inject, it } from "vitest";
@@ -269,7 +270,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
     let cluster: PgClusterHandle;
     const profileExternalUrl = process.env["PGCANON_PROFILE_TEST_ADMIN_URL"];
     if (profileExternalUrl !== undefined && profileExternalUrl.trim() !== "") {
-      const info = await verifyPg18Server(profileExternalUrl);
+      const info = await verifyPgServer(profileExternalUrl);
       cluster = {
         adminUrl: profileExternalUrl,
         serverVersion: info.serverVersion,
@@ -280,7 +281,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
     } else {
       const prevExternal = process.env["PGCANON_TEST_ADMIN_URL"];
       delete process.env["PGCANON_TEST_ADMIN_URL"];
-      const clusterPromise = ensurePg18Cluster();
+      const clusterPromise = ensurePgCluster();
       if (prevExternal !== undefined) {
         process.env["PGCANON_TEST_ADMIN_URL"] = prevExternal;
       }
@@ -294,7 +295,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
         {
           const dir = join(tmpRoot, "selfhosted");
           await mkdir(dir, { recursive: true });
-          const sql = emitKernelBootstrapSql({});
+          const sql = emitBootstrapSql({});
           await writeFile(join(dir, "0001_bootstrap.sql"), sql, "utf8");
           const migrations = await loadSqlMigrationsFromDir(dir);
           const tpl = await prepareTemplateDatabase({
@@ -305,7 +306,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
           const live = await cloneTemplateDatabase(tpl, "pgc_prof_selfhosted_live");
           const liveDrv = createPgDriver({ connectionString: live.urlFor("postgres"), max: 1 });
           try {
-            const contract = await verifyKernelRuntimeContract(liveDrv);
+            const contract = await verifyRuntimeContract(liveDrv);
             expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);
             const cli = await execVerifyCli([
               "diff",
@@ -354,7 +355,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             );
             expect(pubOwner.rows[0]?.owner).toBe("pg_database_owner");
 
-            const contract = await verifyKernelRuntimeContract(liveDrv, { tableSchema: "app" });
+            const contract = await verifyRuntimeContract(liveDrv, { tableSchema: "app" });
             expect(contract.ok, JSON.stringify(contract.diagnostics)).toBe(true);
 
             // pgcanon diff auto-detects tableSchema: "app" from the reference DB!
@@ -431,7 +432,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
           const liveDrv = createPgDriver({ connectionString: live.urlFor("postgres"), max: 1 });
           try {
             // Profile 3 passes with pinRoleSettings: false + allowSearchOwnerBypassRls: false
-            const c3 = await verifyKernelRuntimeContract(liveDrv, {
+            const c3 = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,
@@ -439,7 +440,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
             expect(c3.ok, JSON.stringify(c3.diagnostics)).toBe(true);
 
             // Negative control: default pinRoleSettings: true fails on unpinned IaC roles!
-            const c3Strict = await verifyKernelRuntimeContract(liveDrv, {
+            const c3Strict = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               allowSearchOwnerBypassRls: false,
             });
@@ -463,7 +464,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
 
             // Profile 4: restricted host where migrator is also LOGIN NOBYPASSRLS!
             await admin.query("ALTER ROLE migrator WITH LOGIN NOBYPASSRLS");
-            const c4Strict = await verifyKernelRuntimeContract(liveDrv, {
+            const c4Strict = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,
@@ -475,7 +476,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
               ),
             ).toBe(true);
 
-            const c4 = await verifyKernelRuntimeContract(liveDrv, {
+            const c4 = await verifyRuntimeContract(liveDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,
@@ -525,7 +526,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
           });
           const nonSuperDrv = createPgDriver({ connectionString: managedAdminUrl, max: 1 });
           try {
-            const bootSql = emitKernelBootstrapSql({
+            const bootSql = emitBootstrapSql({
               tableSchema: "app",
               managePublicSchema: false,
               createRoles: false,
@@ -560,7 +561,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
 
             // Verify un-allowlisted secret-owner memberships fail closed while allowlisting
             // the managed-host admin role passes cleanly AND zero definer roles retain CREATE on app!
-            const strictContract = await verifyKernelRuntimeContract(nonSuperDrv, {
+            const strictContract = await verifyRuntimeContract(nonSuperDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,
@@ -571,7 +572,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
               "KERNEL_SECRET_OWNER_MEMBERSHIP",
             );
 
-            const contract = await verifyKernelRuntimeContract(nonSuperDrv, {
+            const contract = await verifyRuntimeContract(nonSuperDrv, {
               tableSchema: "app",
               pinRoleSettings: false,
               allowSearchOwnerBypassRls: false,

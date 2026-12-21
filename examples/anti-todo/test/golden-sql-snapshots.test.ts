@@ -14,6 +14,7 @@ import {
   asSystem,
   asTenant,
   asUser,
+  asWorker,
   compileCteStatement,
   compileEffect,
   compileLockStatement,
@@ -257,7 +258,7 @@ describe("Anti-Todo Golden Compiled-SQL Snapshots (R1–R5 & W0–W6)", () => {
   });
 
   it("R5 recentWebhooksProjection & tenantSystemOverviewProjection — worker scope & row_number() branch limits", () => {
-    const whPlan = recentWebhooksProjection.compile(asSystem("worker:sync"), {
+    const whPlan = recentWebhooksProjection.compile(asWorker("worker:sync"), {
       provider: "stripe",
       limit: 25,
     });
@@ -281,7 +282,7 @@ describe("Anti-Todo Golden Compiled-SQL Snapshots (R1–R5 & W0–W6)", () => {
       expect(whPlan.query.params).toEqual(["stripe", 25]);
     }
 
-    const sysScope = asSystem("worker:audit").forTenant(TENANT_ID, "snapshot-audit");
+    const sysScope = asSystem("worker:audit", TENANT_ID, "snapshot-audit");
     const ovLat = tenantSystemOverviewProjection.compile(sysScope, {}, { strategy: "lateral" });
     expect(ovLat.strategy).toBe("lateral");
     if (ovLat.strategy === "lateral") {

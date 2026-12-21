@@ -5,8 +5,8 @@
  */
 
 import {
-  asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   defineCodec,
@@ -20,10 +20,10 @@ import {
   type TemplateDatabaseHandle,
   waitUntilBlockedBy,
 } from "@pgcanon/pgtest";
-import { claimQueueBatch, completeCoalescingItem, defineQueue, withScope } from "@pgcanon/tx";
+import { claimQueueBatch, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
 import {
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
 } from "@pgcanon/verify";
@@ -40,7 +40,7 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -412,8 +412,8 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
       const mutableOpts: {
         operation: string;
-        output?: typeof orderedEntriesCodec;
-        idempotency?: () => {
+        output: typeof orderedEntriesCodec;
+        idempotency: () => {
           readonly key: string;
           readonly canonicalInput: { readonly n: number };
         };
@@ -425,8 +425,8 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
       const first = await withScope(web, asTenant(TENANT_A, USER_A), mutableOpts, async (tx) => {
         // Mutate caller's shared options object mid-flight, deleting `output` and `idempotency`!
-        delete mutableOpts.output;
-        delete mutableOpts.idempotency;
+        delete (mutableOpts as { output?: unknown }).output;
+        delete (mutableOpts as { idempotency?: unknown }).idempotency;
         await tx.query("INSERT INTO public.accounts (tenant_id, id) VALUES ($1::uuid, 77)", [
           TENANT_A,
         ]);
@@ -500,7 +500,7 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
       });
       await expect(
         claimQueueBatch(worker, tileQueueNoAttRev, {
-          scope: asSystem("w"),
+          scope: asWorker("w"),
           limit: 1,
           leaseSeconds: 30,
           maxAttempts: 3,
@@ -519,16 +519,16 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
       // 1. Final permitted claim of rev 7 -> attempts becomes 3, lease_epoch becomes 3
       const claimRev7 = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 3,
       });
       expect(claimRev7.items).toHaveLength(1);
-      expect(claimRev7.items[0]?.dirty_rev).toBe(7n);
-      expect(claimRev7.items[0]?.attempts).toBe(3);
-      expect(claimRev7.items[0]?.attempted_rev).toBe(7n);
-      expect(claimRev7.items[0]?.lease_epoch).toBe(3n);
+      expect(claimRev7.items[0]?.row.dirty_rev).toBe(7n);
+      expect(claimRev7.items[0]?.row.attempts).toBe(3);
+      expect(claimRev7.items[0]?.row.attempted_rev).toBe(7n);
+      expect(claimRev7.items[0]?.row.lease_epoch).toBe(3n);
 
       // 2. New write arrives -> increments dirty_rev to 8 WITHOUT resetting attempts (still 3!)
       //    and worker crashes (no completeCoalescingItem) -> lease expires!
@@ -541,16 +541,16 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
       // 3. Subsequent claim MUST NOT strand rev 8: claims rev 8 with fresh attempts = 1, attempted_rev = 8, lease_epoch = 4!
       const claimRev8 = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 3,
       });
       expect(claimRev8.items).toHaveLength(1);
-      expect(claimRev8.items[0]?.dirty_rev).toBe(8n);
-      expect(claimRev8.items[0]?.attempts).toBe(1);
-      expect(claimRev8.items[0]?.attempted_rev).toBe(8n);
-      expect(claimRev8.items[0]?.lease_epoch).toBe(4n);
+      expect(claimRev8.items[0]?.row.dirty_rev).toBe(8n);
+      expect(claimRev8.items[0]?.row.attempts).toBe(1);
+      expect(claimRev8.items[0]?.row.attempted_rev).toBe(8n);
+      expect(claimRev8.items[0]?.row.lease_epoch).toBe(4n);
 
       // 4. Exhaust rev 8 (2 more crashes -> attempts = 3 on rev 8) -> now rev 8 IS excluded by maxAttempts = 3
       for (const expectedAtt of [2, 3]) {
@@ -558,19 +558,19 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           "UPDATE public.tile_queue SET available_at = now() - interval '5 seconds' WHERE rx = 1 AND ry = 2;",
         );
         const retryClaim = await claimQueueBatch(worker, tileQueue, {
-          scope: asSystem("tile-worker"),
+          scope: asWorker("tile-worker"),
           limit: 5,
           leaseSeconds: 60,
           maxAttempts: 3,
         });
         expect(retryClaim.items).toHaveLength(1);
-        expect(retryClaim.items[0]?.attempts).toBe(expectedAtt);
+        expect(retryClaim.items[0]?.row.attempts).toBe(expectedAtt);
       }
       await admin.execScript?.(
         "UPDATE public.tile_queue SET available_at = now() - interval '5 seconds' WHERE rx = 1 AND ry = 2;",
       );
       const exhausted = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 3,
@@ -582,19 +582,19 @@ describe("Round 13 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         "UPDATE public.tile_queue SET dirty_rev = 9, available_at = now() - interval '5 seconds' WHERE rx = 1 AND ry = 2;",
       );
       const claimRev9 = await claimQueueBatch(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         limit: 5,
         leaseSeconds: 60,
         maxAttempts: 3,
       });
       expect(claimRev9.items).toHaveLength(1);
-      const done9 = await completeCoalescingItem(worker, tileQueue, {
-        scope: asSystem("tile-worker"),
+      const done9 = await completeQueueItem(worker, tileQueue, {
+        scope: asWorker("tile-worker"),
         key: { rx: 1, ry: 2 },
         claimedRev: 9n,
-        expectedLeaseEpoch: claimRev9.items[0]?.lease_epoch ?? 0n,
+        expectedLeaseEpoch: claimRev9.items[0]?.row.lease_epoch ?? 0n,
       });
-      expect(done9.found).toBe(true);
+      expect(done9.updated).toBe(true);
       expect(done9.statusAfter).toBe("done");
 
       // --- Astra L3: waitUntilBlockedBy clears observer deadline timer immediately on mid-flight early settlement ---

@@ -13,7 +13,7 @@ import { type AntiTodoPort, seedScenario } from "@pgcanon/example-anti-todo";
 import { createPgDriver, type PgInstant, type RoundTripMetrics } from "@pgcanon/kernel";
 import {
   cloneTemplateDatabase,
-  ensurePg18Cluster,
+  ensurePgCluster,
   prepareTemplateDatabase,
 } from "@pgcanon/kernel/testing";
 import { createClassicOrmBaseline } from "@pgcanon/rosetta-classic-orm";
@@ -259,7 +259,7 @@ export interface RosettaBenchmarkReport {
 }
 
 export async function collectRosettaMetrics(): Promise<RosettaBenchmarkReport> {
-  const cluster = await ensurePg18Cluster();
+  const cluster = await ensurePgCluster();
   try {
     const [sql0001, sql0002, sql0003, sql0004] = await Promise.all([
       readFile(resolve(SQL_DIR, "0001_roles_and_helpers.sql"), "utf8"),

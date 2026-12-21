@@ -33,9 +33,9 @@ import {
 } from "@pgcanon/example-anti-todo";
 import {
   apply,
-  asSystem,
   assertCanonicalPgInstant,
   asTenant,
+  asWorker,
   claimQueueBatch,
   codecs,
   completeQueueItem,
@@ -130,7 +130,7 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
 
     listRecentWebhooks: (input) => runR5WebhooksProjection(drivers.worker, input),
     ingestWebhookEvent: async (input) =>
-      await apply(drivers.worker, ingestWebhookTransition, asSystem(input.actor), {
+      await apply(drivers.worker, ingestWebhookTransition, asWorker(input.actor), {
         provider: input.provider,
         eventId: input.eventId,
         payload: input.payload,
@@ -139,7 +139,7 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
     claimOutboxBatch: async (input) => {
       const res = await claimQueueBatch(drivers.worker, antiTodoGraph, {
         table: "outbox_messages",
-        scope: asSystem(input.actor),
+        scope: asWorker(input.actor),
         limit: input.limit,
         leaseSeconds: input.leaseSeconds,
         selectColumns: [
@@ -173,7 +173,7 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
     markOutboxDelivered: async (input) => {
       const res = await completeQueueItem(drivers.worker, antiTodoGraph, {
         table: "outbox_messages",
-        scope: asSystem(input.actor),
+        scope: asWorker(input.actor),
         key: { tenant_id: input.tenantId, id: input.messageId },
         status: "delivered",
         ...(input.expectedAttempts !== undefined
@@ -190,7 +190,7 @@ export function createPgCanonBaseline(drivers: RosettaPgCanonDrivers): AntiTodoP
       };
     },
     pruneExpiredWebhooks: async (input) => {
-      const res = await apply(drivers.worker, pruneWebhooksTransition, asSystem("retention"), {
+      const res = await apply(drivers.worker, pruneWebhooksTransition, asWorker("retention"), {
         batchLimit: input.batchLimit ?? 1_000,
       });
       if (res.status === "applied" || res.status === "replayed") {

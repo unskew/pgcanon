@@ -1,11 +1,13 @@
 /**
- * Core invariant: Scope/capability descriptors (`asUser`, `asTenant`, `asSystem`,
- * `asShareToken`) are pure immutable values branded strictly via a module-private
- * `WeakSet` (never `Symbol.for`), making forged plain objects or duplicate kernel
- * bundle copies fail closed loudly before touching the database.
+ * Core invariant: Scope/capability descriptors (`asUser`, `asTenant`, `asWorker`,
+ * `asSystem`, `asShareToken`, `asGuest`, `asActor`) are pure immutable values
+ * branded strictly via a module-private `WeakSet` (never `Symbol.for`), making
+ * forged plain objects or duplicate bundle copies fail closed loudly before
+ * touching the database.
  */
 
 import { PgCanonInvariantError } from "./errors.js";
+import type { ScopeRuntimeContext } from "./types.js";
 
 /** Module-private brand registry — unforgeable outside this `@pgcanon/core` module instance. */
 const VALID_SCOPES = new WeakSet<object>();
@@ -91,6 +93,70 @@ export type AnyScope =
   | ActorScope;
 
 /**
+ * Scope-narrowed runtime context populated after DB scope entry. Eliminates
+ * unnecessary `undefined` checks on guaranteed fields (e.g. `tx.runtime.tenantId`
+ * and `tx.runtime.userId` are `string` under `TenantScope`).
+ */
+export type ScopeRuntimeContextFor<TScope extends AnyScope> =
+  TScope extends TenantScope<readonly string[] | undefined>
+    ? {
+        readonly tenantId: string;
+        readonly userId: string;
+        readonly shareResourceId?: undefined;
+        readonly inviteId?: undefined;
+        readonly actor?: undefined;
+      }
+    : TScope extends UserScope
+      ? {
+          readonly tenantId?: undefined;
+          readonly userId: string;
+          readonly shareResourceId?: undefined;
+          readonly inviteId?: undefined;
+          readonly actor?: undefined;
+        }
+      : TScope extends InviteScope
+        ? {
+            readonly tenantId: string;
+            readonly userId: string;
+            readonly inviteId: string;
+            readonly shareResourceId?: undefined;
+            readonly actor?: undefined;
+          }
+        : TScope extends ShareTokenScope
+          ? {
+              readonly tenantId: string;
+              readonly shareResourceId: string;
+              readonly userId?: undefined;
+              readonly inviteId?: undefined;
+              readonly actor?: undefined;
+            }
+          : TScope extends SystemTenantScope
+            ? {
+                readonly tenantId: string;
+                readonly actor: string;
+                readonly userId?: undefined;
+                readonly shareResourceId?: undefined;
+                readonly inviteId?: undefined;
+              }
+            : TScope extends WorkerScope
+              ? {
+                  readonly actor: string;
+                  readonly tenantId?: undefined;
+                  readonly userId?: undefined;
+                  readonly shareResourceId?: undefined;
+                  readonly inviteId?: undefined;
+                }
+              : TScope extends ActorScope
+                ? {
+                    readonly actor: string;
+                    readonly tenantId?: undefined;
+                    readonly userId?: undefined;
+                    readonly shareResourceId?: undefined;
+                    readonly inviteId?: undefined;
+                  }
+                : ScopeRuntimeContext;
+
+/**
  * Matches every PostgreSQL `uuid` input spelling accepted by `string_to_uuid`:
  * 16 hex byte pairs with optional single hyphens between pairs (covering
  * standard `8-4-4-4-12`, compact 32-hex, and group-hyphenated forms), optionally
@@ -99,6 +165,12 @@ export type AnyScope =
 const PG_UUID_BODY_RE = /^[0-9a-f]{2}(?:-?[0-9a-f]{2}){15}$/i;
 
 function assertNonEmpty(value: string, field: string): string {
+  if (typeof value !== "string") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must be a non-empty string`,
+    );
+  }
   const trimmed = value.trim();
   if (trimmed === "") {
     throw new PgCanonInvariantError(
@@ -109,24 +181,45 @@ function assertNonEmpty(value: string, field: string): string {
   return trimmed;
 }
 
+function assertExactSecretToken(value: string, field: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.trim() === "") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must be a non-empty string`,
+    );
+  }
+  if (value.trim() !== value) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must not contain leading or trailing whitespace`,
+    );
+  }
+  return value;
+}
+
 /**
- * Canonicalizes identity scope arguments (`tenantId`, `userId`, `actorId`):
- * trims whitespace and normalizes every PostgreSQL-accepted UUID spelling
- * (hyphenated, uppercase, 32-hex compact, `{...}` braced, or group-hyphenated)
- * to PostgreSQL's canonical lowercase `8-4-4-4-12` `uuid::text` form at scope
- * construction so receipt principals, system audit tickets, and lock parameters
- * match PostgreSQL everywhere.
+ * Validates and canonicalizes PostgreSQL UUID identity scope arguments
+ * (`tenantId`, `userId`, `actorId`): accepts every PostgreSQL-accepted UUID
+ * spelling (hyphenated, uppercase, 32-hex compact, `{...}` braced, or
+ * group-hyphenated), normalizes to canonical lowercase `8-4-4-4-12`, and fails
+ * closed with `PGCANON_INVALID_SCOPE_ARG` on non-UUID inputs before touching DB.
  */
 export function canonicalizeIdentityArg(value: string, field: string): string {
   const trimmed = assertNonEmpty(value, field);
   const startsBrace = trimmed.startsWith("{");
   const endsBrace = trimmed.endsWith("}");
   if (startsBrace !== endsBrace) {
-    return trimmed;
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must be a valid PostgreSQL UUID (got ${JSON.stringify(value)})`,
+    );
   }
   const body = startsBrace ? trimmed.slice(1, -1) : trimmed;
   if (!PG_UUID_BODY_RE.test(body)) {
-    return trimmed;
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_SCOPE_ARG",
+      `Scope argument "${field}" must be a valid PostgreSQL UUID (got ${JSON.stringify(value)})`,
+    );
   }
   const hex = body.replaceAll("-", "").toLowerCase();
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
@@ -145,7 +238,7 @@ export function asUser(userId: string): UserScope {
     roleTier: "app_web",
     userId: cleanUserId,
     withInvitation(token: string): InviteScope {
-      const cleanToken = assertNonEmpty(token, "token");
+      const cleanToken = assertExactSecretToken(token, "token");
       return brandScope<InviteScope>({
         kind: "invite",
         roleTier: "app_web",
@@ -218,25 +311,39 @@ export function asShareToken(token: string): ShareTokenScope {
   return brandScope<ShareTokenScope>({
     kind: "share",
     roleTier: "app_web",
-    token: assertNonEmpty(token, "token"),
+    token: assertExactSecretToken(token, "token"),
   });
 }
 
-export function asSystem(actor: string): WorkerScope {
+/**
+ * Constructs a background worker scope (`kind: "worker"`, `app_worker` role tier)
+ * for cross-tenant `sink` and `system` tables. Call `.forTenant(tenantId, reason)`
+ * (or construct `asSystem(actor, tenantId, reason)`) for audited tenant-scoped access.
+ */
+export function asWorker(actor: string): WorkerScope {
   const cleanActor = assertNonEmpty(actor, "actor");
   return brandScope<WorkerScope>({
     kind: "worker",
     roleTier: "app_worker",
     actor: cleanActor,
     forTenant(tenantId: string, reason: string): SystemTenantScope {
-      return brandScope<SystemTenantScope>({
-        kind: "system",
-        roleTier: "app_worker",
-        tenantId: canonicalizeIdentityArg(tenantId, "tenantId"),
-        actor: cleanActor,
-        reason: assertNonEmpty(reason, "reason"),
-      });
+      return asSystem(cleanActor, tenantId, reason);
     },
+  });
+}
+
+/**
+ * Constructs an audited tenant-scoped system scope (`kind: "system"`, `app_worker`
+ * role tier) that writes a pre-committed `system_access_log` audit ticket before
+ * entering tenant RLS scope.
+ */
+export function asSystem(actor: string, tenantId: string, reason: string): SystemTenantScope {
+  return brandScope<SystemTenantScope>({
+    kind: "system",
+    roleTier: "app_worker",
+    tenantId: canonicalizeIdentityArg(tenantId, "tenantId"),
+    actor: assertNonEmpty(actor, "actor"),
+    reason: assertNonEmpty(reason, "reason"),
   });
 }
 
@@ -263,7 +370,7 @@ export function assertValidScope(value: unknown): AnyScope {
   if (!isValidScope(value)) {
     throw new PgCanonInvariantError(
       "PGCANON_FORGED_SCOPE",
-      "Invalid or forged scope descriptor: construct scopes exclusively via asUser/asTenant/asSystem/asShareToken/asGuest/asActor from the active @pgcanon/core (or @pgcanon/tx) instance.",
+      "Invalid or forged scope descriptor: construct scopes exclusively via asUser/asTenant/asWorker/asSystem/asShareToken/asGuest/asActor from the active @pgcanon/core (or @pgcanon/tx) instance.",
       {
         remediation:
           "Never pass plain object literals as scopes, and ensure no duplicate @pgcanon/core bundles are loaded.",

@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "Standalone Graph-free Drizzle + plain SQL migrations starter using @pgcanon/tx, @pgcanon/verify, and @pgcanon/pgtest.",
+  "description": "Standalone Graph-free Drizzle + plain SQL migrations starter using @pgcanon/tx in production and @pgcanon/verify + @pgcanon/pgtest in dev/test.",
   "exports": {
     ".": {
       "types": "./src/index.ts",
@@ -15,10 +15,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pgcanon/pgtest": "workspace:*",
     "@pgcanon/tx": "workspace:*",
-    "@pgcanon/verify": "workspace:*",
     "drizzle-orm": "^0.45.1",
     "pg": "^8.15.0"
+  },
+  "devDependencies": {
+    "@pgcanon/pgtest": "workspace:*",
+    "@pgcanon/verify": "workspace:*"
   }
 }

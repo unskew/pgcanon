@@ -1,4 +1,4 @@
-export { billingOverlay, loadStarterMigrations, webhookOutboxQueue } from "./overlay.js";
+export { billingOverlay, webhookOutboxQueue } from "./overlay.js";
 export {
   billingSchema,
   tenantMembers,

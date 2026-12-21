@@ -1336,10 +1336,16 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       code: "PGCANON_SAME_CLUSTER_REFERENCE",
     });
 
+    // Anti-Todo's hand-written Iteration 0 SQL predates emitBootstrapSql, so disable auto runtime contract here.
     const report = await verifyAgainstReference(
       liveDriver,
       { kind: "migrations", adminUrl, migrations },
-      { mode: "exact", overlay: antiTodoOverlay, allowSameCluster: true },
+      {
+        mode: "exact",
+        overlay: antiTodoOverlay,
+        allowSameCluster: true,
+        checkRuntimeContract: false,
+      },
     );
     expect(report.ok).toBe(true);
     expect(report.errors).toEqual([]);
@@ -1629,9 +1635,9 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
       "utf8",
     );
 
-    // Anti-Todo's hand-written Iteration 0 SQL predates emitKernelBootstrapSql (no enter_guest /
+    // Anti-Todo's hand-written Iteration 0 SQL predates emitBootstrapSql (no enter_guest /
     // enter_actor / rotate_scope_secrets), so pass --no-runtime-contract here; auto runtime-contract
-    // verification on emitKernelBootstrapSql databases is tested in p0-publish-hardening.test.ts.
+    // verification on emitBootstrapSql databases is tested in p0-publish-hardening.test.ts.
     const cleanRes = await execCli([
       "diff",
       "--url",

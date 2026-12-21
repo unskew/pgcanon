@@ -6,8 +6,8 @@
  * excluding extension-owned objects and temp relations.
  */
 
-import { type PgConnection, quoteDoubleIdent } from "@pgcanon/core";
-import { lexSqlSegments } from "@pgcanon/core/internal";
+import type { PgConnection } from "@pgcanon/core";
+import { lexSqlSegments, quoteDoubleIdent } from "@pgcanon/core/internal";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,

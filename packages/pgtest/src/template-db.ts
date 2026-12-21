@@ -4,6 +4,7 @@
  * `CREATE DATABASE ... STRATEGY FILE_COPY` with per-clone database ACL hygiene.
  */
 
+import { randomBytes } from "node:crypto";
 import {
   createPgDriver,
   executeSqlMigrationStep,
@@ -11,9 +12,12 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
+  type SqlMigrationStep,
 } from "@pgcanon/core";
 import { formatPgGucSetValue, quotePgGucName, safeReleaseConnection } from "@pgcanon/core/internal";
-import { buildConnectionUrl, verifyPg18Server } from "./cluster.js";
+import { buildConnectionUrl, verifyPgServer } from "./cluster.js";
+
+export type { SqlMigrationStep } from "@pgcanon/core";
 
 const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -58,19 +62,6 @@ export function assertPgIdentifier(ident: string, label: string): string {
     );
   }
   return ident;
-}
-
-export interface SqlMigrationStep {
-  readonly name: string;
-  readonly sql: string;
-  /** Role executing this step: `"admin"` (default) or `"migrator"`. */
-  readonly runAs?: "admin" | "migrator" | undefined;
-  /**
-   * Optional explicit migration execution mode (default `"auto"`).
-   * - `"transactional"`: executes the script as a single Simple Query call.
-   * - `"statement-by-statement"`: splits top-level statements and runs each individually.
-   */
-  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
 }
 
 export interface PrepareTemplateOptions {
@@ -331,7 +322,7 @@ export async function prepareTemplateDatabase(
     ),
   );
 
-  await verifyPg18Server(adminUrl);
+  await verifyPgServer(adminUrl);
 
   let templateOid: string | undefined;
 
@@ -515,7 +506,7 @@ export async function cloneTemplateDatabase(
     (template.connectRoles ?? []).map((r) => assertPgIdentifier(r, "connectRole")),
   );
 
-  await verifyPg18Server(adminUrl);
+  await verifyPgServer(adminUrl);
 
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneOid: string | undefined;
@@ -803,6 +794,8 @@ export async function cloneTemplateDatabase(
 }
 
 export interface WithClonedDatabaseOptions {
+  /** Optional PostgreSQL database name for the clone (auto-generated uniquely when omitted). */
+  readonly name?: string | undefined;
   /** Optional PostgreSQL role to connect as (defaults to the template's admin identity). */
   readonly role?: string | undefined;
   /** Optional password paired with `role`. */
@@ -817,8 +810,12 @@ export interface ClonedDatabaseContext {
   readonly connectionString: string;
 }
 
+function generateCloneDbName(): string {
+  return `pgc_clone_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+}
+
 /**
- * Prepares a migrated PostgreSQL 18 template database, invokes `fn`, and
+ * Prepares a migrated PostgreSQL 18+ template database, invokes `fn`, and
  * guarantees `template.drop()` runs in `finally` without masking failures from `fn`.
  */
 export async function withTemplateDatabase<T>(
@@ -845,25 +842,43 @@ export async function withTemplateDatabase<T>(
  * Clones a template database via `STRATEGY FILE_COPY`, opens a managed `PgDriver`
  * (default `max: 4` so 2 racing connections plus an observer fit cleanly), invokes `fn`,
  * and guarantees both `driver.close()` and `clone.drop()` run cleanly in `finally`.
+ * Auto-generates a unique database name when `options.name` is omitted.
  */
 export async function withClonedDatabase<T>(
   template: TemplateDatabaseHandle,
-  dbName: string,
   fn: (ctx: ClonedDatabaseContext) => Promise<T>,
-  options?: WithClonedDatabaseOptions,
+): Promise<T>;
+export async function withClonedDatabase<T>(
+  template: TemplateDatabaseHandle,
+  options: WithClonedDatabaseOptions,
+  fn: (ctx: ClonedDatabaseContext) => Promise<T>,
+): Promise<T>;
+export async function withClonedDatabase<T>(
+  template: TemplateDatabaseHandle,
+  optionsOrFn: WithClonedDatabaseOptions | ((ctx: ClonedDatabaseContext) => Promise<T>),
+  maybeFn?: (ctx: ClonedDatabaseContext) => Promise<T>,
 ): Promise<T> {
+  const options = typeof optionsOrFn === "function" ? undefined : optionsOrFn;
+  const fn = typeof optionsOrFn === "function" ? optionsOrFn : maybeFn;
+  if (typeof fn !== "function") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_ARGUMENT",
+      "withClonedDatabase requires a callback function",
+    );
+  }
+  const dbName = options?.name ?? generateCloneDbName();
   const role = options?.role;
   const password = options?.password;
   const max = options?.max ?? 4;
   const clone = await cloneTemplateDatabase(template, dbName);
-  const connectionString =
-    role !== undefined
-      ? clone.urlFor(role, password)
-      : buildConnectionUrl(template.adminUrl, { database: clone.dbName });
   let driver: ReturnType<typeof createPgDriver> | undefined;
   let result!: T;
   const teardownErrors: unknown[] = [];
   try {
+    const connectionString =
+      role !== undefined
+        ? clone.urlFor(role, password)
+        : buildConnectionUrl(template.adminUrl, { database: clone.dbName });
     driver = createPgDriver({ connectionString, max });
     result = await fn({ clone, driver, connectionString });
   } finally {

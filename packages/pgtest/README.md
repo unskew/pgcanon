@@ -17,13 +17,13 @@ import {
   inspectActiveLocks,
   waitUntilBlockedBy,
   withClonedDatabase,
-  withPg18Cluster,
+  withPgCluster,
   withTemplateDatabase,
   withTwoConnections,
 } from "@pgcanon/pgtest";
 
-// Boots a disposable local PG 18 cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
-await withPg18Cluster(async (cluster) => {
+// Boots a disposable local PG 18+ cluster (or reuses PGCANON_TEST_ADMIN_URL when set).
+await withPgCluster(async (cluster) => {
   await withTemplateDatabase(
     {
       adminUrl: cluster.adminUrl,
@@ -31,7 +31,8 @@ await withPg18Cluster(async (cluster) => {
       migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE items (id integer PRIMARY KEY);" }],
     },
     async (template) => {
-      await withClonedDatabase(template, "pgc_quickstart_run", async ({ driver }) => {
+      // Omit options to auto-generate a unique clone DB name (or pass `{ name: "..." }`).
+      await withClonedDatabase(template, async ({ driver }) => {
         await driver.query("INSERT INTO items (id) VALUES (1)");
         await withTwoConnections(driver, async ({ c1, c2, pid1, pid2, track }) => {
           await c1.query("BEGIN ISOLATION LEVEL READ COMMITTED");
@@ -56,17 +57,17 @@ await withPg18Cluster(async (cluster) => {
 
 ## Exports
 
-- **Scoped lifecycle helpers (recommended):** `withPg18Cluster`, `withTemplateDatabase`, `withClonedDatabase`, `withTwoConnections` — handle setup, rollback of open transactions, settlement of tracked racing queries, and teardown automatically.
+- **Scoped lifecycle helpers (recommended):** `withPgCluster`, `withTemplateDatabase`, `withClonedDatabase`, `withTwoConnections` (with bounded `acquireTimeoutMs` and unified `teardownTimeoutMs`) — handle setup, rollback of open transactions, settlement of tracked racing queries, and teardown automatically.
 - **Driver (`@pgcanon/core` re-exports):** `createPgDriver`, `fromPgPool`, `PgDriver`, `PgConnection`, `PgDriverConfig`, `FromPgPoolOptions`
-- **Cluster (`cluster.ts`):** `ensurePg18Cluster`, `verifyPg18Server`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster.
-- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `assertPgIdentifier`, `isRecoverableCloneMethodError`, `SqlMigrationStep`, `PrepareTemplateOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` unless `replaceExisting: true`, serializing lifecycle sections via advisory locks on `coordinationDatabase`, and binding teardown to the created database OID) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic `'copy'` fallback and full `datacl` / `pg_db_role_setting` parity).
+- **Cluster (`cluster.ts`):** `ensurePgCluster`, `verifyPgServer`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 18+ cluster (dynamically discovering installed PG `>= 18` binaries).
+- **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `SqlMigrationStep`, `PrepareTemplateOptions`, `WithClonedDatabaseOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` unless `replaceExisting: true`, serializing lifecycle sections via advisory locks on `coordinationDatabase`, and binding teardown to the created database OID) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic `'copy'` fallback and full `datacl` / `pg_db_role_setting` parity).
 - **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps.
 - **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port.
 
 ## Environment Variables
 
-| Variable                 | Purpose                                                                     |
-| ------------------------ | --------------------------------------------------------------------------- |
-| `PGCANON_TEST_ADMIN_URL` | Use an existing PostgreSQL 18+ cluster instead of booting an ephemeral one. |
-| `PGCANON_PG18_BIN`       | Override the directory containing PostgreSQL 18 `initdb` and `pg_ctl`.      |
-| `PGCANON_PGBOUNCER_BIN`  | Override the path to the `pgbouncer` executable.                            |
+| Variable                 | Purpose                                                                                                         |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `PGCANON_TEST_ADMIN_URL` | Use an existing PostgreSQL 18+ cluster instead of booting an ephemeral one.                                     |
+| `PGCANON_PG_BIN`         | Override the directory containing PostgreSQL `>= 18` `initdb` & `pg_ctl` (legacy fallback: `PGCANON_PG18_BIN`). |
+| `PGCANON_PGBOUNCER_BIN`  | Override the path to the `pgbouncer` executable.                                                                |

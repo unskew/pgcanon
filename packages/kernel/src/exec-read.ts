@@ -14,10 +14,7 @@ import type {
   PgDriver,
   PgLeasedConnection,
   PgStatement,
-  ReadFailure,
-  ReadResult,
   RoundTripMetrics,
-  ValidationIssue,
 } from "@pgcanon/core";
 import {
   type AnyScope,
@@ -27,10 +24,16 @@ import {
   PgCanonInvariantError,
   type PgDatabaseError,
   toPrivilegeMisconfigError,
-  validateStandardSchema,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
-import type { ReadTraceEvent, SystemAuditTicket } from "@pgcanon/tx";
+import {
+  type PgReplicaRoutingDriver,
+  type ReadFailure,
+  type ReadResult,
+  safeReleaseConnection,
+  type ValidationIssue,
+  validateStandardSchema,
+} from "@pgcanon/core/internal";
+import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
@@ -39,6 +42,7 @@ import {
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
   prepareScopedTransaction,
+  type ReadTraceEvent,
   type ScopeEntryResult,
   securityBreachToThrow,
 } from "@pgcanon/tx/internal";
@@ -52,12 +56,9 @@ import type {
   ScopeRuntimeContext,
 } from "./types/projection-types.js";
 
-// Import compatibility re-exports for `packages/kernel/src/index.ts` until Wave B.
-export type {
-  ReadTraceEvent,
-  SystemAuditTicket,
-  TxAccessMode,
-} from "@pgcanon/tx";
+// Import compatibility re-exports for `packages/kernel/src/index.ts`.
+export type { SystemAuditTicket, TxAccessMode } from "@pgcanon/tx";
+export type { ReadTraceEvent } from "@pgcanon/tx/internal";
 export {
   applyLocalApplicationName,
   enterScopeOnConn,
@@ -389,9 +390,10 @@ async function runWithReadRetries<TValue>(
   let systemTicket: SystemAuditTicket | undefined;
 
   for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
+    const routingDriver = driver as PgReplicaRoutingDriver;
     const conn: PgLeasedConnection =
-      config.minLsn !== undefined && driver.selectConnectionForLsn !== undefined
-        ? await driver.selectConnectionForLsn(config.minLsn)
+      config.minLsn !== undefined && routingDriver.selectConnectionForLsn !== undefined
+        ? await routingDriver.selectConnectionForLsn(config.minLsn)
         : await driver.connect();
     let destroyOnRelease = false;
     let txOpen = false;

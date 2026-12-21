@@ -3,6 +3,9 @@
  * Drizzle starter (`@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`).
  */
 
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildConnectionUrl,
   type ClonedDatabaseHandle,
@@ -16,6 +19,7 @@ import {
 import {
   asSystem,
   asTenant,
+  asWorker,
   claimQueueBatch,
   completeQueueItem,
   createPgDriver,
@@ -23,7 +27,13 @@ import {
   type PgDriver,
   withScope,
 } from "@pgcanon/tx";
-import { verifyAgainstReference, verifyKernelRuntimeContract } from "@pgcanon/verify";
+import {
+  type BootstrapPasswords,
+  emitBootstrapSql,
+  type SqlMigrationStep,
+  verifyAgainstReference,
+  verifyRuntimeContract,
+} from "@pgcanon/verify";
 import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import {
@@ -41,11 +51,44 @@ import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from "vi
 import {
   billingOverlay,
   getWalletSummary,
-  loadStarterMigrations,
   processOutboxBatch,
   transferBetweenWallets,
   webhookOutboxQueue,
 } from "../src/index.js";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const SCHEMA_SQL_PATH = resolve(THIS_DIR, "../sql/0001_billing_schema.sql");
+
+async function loadStarterMigrations(options?: {
+  readonly passwords?: BootstrapPasswords;
+}): Promise<readonly SqlMigrationStep[]> {
+  const billingSchemaSql = await readFile(SCHEMA_SQL_PATH, "utf8");
+  return [
+    {
+      name: "0000_kernel_bootstrap.sql",
+      sql: emitBootstrapSql({
+        includeSystemTables: false,
+        ...(options?.passwords !== undefined ? { passwords: options.passwords } : {}),
+      }),
+      runAs: "admin",
+    },
+    {
+      name: "0001_billing_schema.sql",
+      sql: billingSchemaSql,
+      runAs: "admin",
+    },
+    {
+      name: "0002_kernel_system_tables.sql",
+      sql: emitBootstrapSql({
+        tenantsTable: "public.tenants",
+        includeSystemTables: true,
+        createRoles: false,
+        pinRoleSettings: false,
+      }),
+      runAs: "admin",
+    },
+  ];
+}
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -226,9 +269,10 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     );
     expect(cleanReport.errors).toEqual([]);
     expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.runtimeContractChecked).toBe(true);
     expect(cleanReport.warnings.some((w) => w.code === "SAME_CLUSTER_REFERENCE")).toBe(true);
 
-    const runtimeReport = await verifyKernelRuntimeContract(h.admin);
+    const runtimeReport = await verifyRuntimeContract(h.admin);
     expect(runtimeReport.diagnostics).toEqual([]);
     expect(runtimeReport.ok).toBe(true);
 
@@ -338,7 +382,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     // Audited READ ONLY system scope persists a committed system_access_log entry.
     const sysSummary = await getWalletSummary(
       h.worker,
-      asSystem("support-bot").forTenant(TENANT_A, "ticket-123"),
+      asSystem("support-bot", TENANT_A, "ticket-123"),
       WALLET_A1,
     );
     expect(sysSummary.status).toBe("applied");
@@ -574,7 +618,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(xfer.status).toBe("applied");
 
     // Claim batch directly and prove stale expectedAttempts is rejected.
-    const workerScope = asSystem("webhook-dispatcher");
+    const workerScope = asWorker("webhook-dispatcher");
     const claimed = await claimQueueBatch(h.worker, webhookOutboxQueue, {
       scope: workerScope,
       limit: 10,
@@ -583,34 +627,25 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     });
     expect(claimed.items).toHaveLength(1);
     const firstItem = claimed.items[0];
-    expect(firstItem?.["topic"]).toBe("billing.wallet.transferred");
-    const claimedAttempts = Number(firstItem?.["attempts"] ?? 0);
+    expect(firstItem?.row.topic).toBe("billing.wallet.transferred");
+    const claimedAttempts = firstItem?.row.attempts ?? 0;
     expect(claimedAttempts).toBe(1);
-    const claimedLeaseEpoch = firstItem?.["lease_epoch"];
-    expect(typeof claimedLeaseEpoch).toBe("string");
+    expect(typeof firstItem?.claim.leaseEpoch).toBe("string");
 
     const staleComplete = await completeQueueItem(h.worker, webhookOutboxQueue, {
       scope: workerScope,
-      key: {
-        tenant_id: String(firstItem?.["tenant_id"] ?? ""),
-        id: String(firstItem?.["id"] ?? ""),
-      },
+      key: firstItem?.claim.key ?? { tenant_id: "", id: "" },
       outcome: "delivered",
       expectedLeaseEpoch: "01950000-0000-7000-8000-000000000000",
       expectedAttempts: claimedAttempts - 1,
     });
     expect(staleComplete.updated).toBe(false);
 
-    // Return item to pending for retry, then deliver via processOutboxBatch.
+    // Return item to pending for retry using the claim handle, then deliver via processOutboxBatch.
     const requeued = await completeQueueItem(h.worker, webhookOutboxQueue, {
       scope: workerScope,
-      key: {
-        tenant_id: String(firstItem?.["tenant_id"] ?? ""),
-        id: String(firstItem?.["id"] ?? ""),
-      },
+      claim: firstItem?.claim as NonNullable<typeof firstItem>["claim"],
       outcome: "retry",
-      expectedLeaseEpoch: String(claimedLeaseEpoch ?? ""),
-      expectedAttempts: claimedAttempts,
       retryDelaySeconds: 0,
     });
     expect(requeued.updated).toBe(true);

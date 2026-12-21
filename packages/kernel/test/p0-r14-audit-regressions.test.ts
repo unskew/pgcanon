@@ -42,18 +42,13 @@ import {
   startPgBouncer,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
-import {
-  acquireLocks,
-  claimQueueBatch,
-  completeCoalescingItem,
-  defineQueue,
-  withScope,
-} from "@pgcanon/tx";
+import { acquireLocks, claimQueueBatch, defineQueue, withScope } from "@pgcanon/tx";
+import { completeGraphCoalescingItem } from "@pgcanon/tx/internal";
 import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
@@ -69,7 +64,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
   beforeAll(async () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -79,7 +74,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
         migrator: "pgcanon_migrator",
       },
     });
-    const sysTablesSql = emitKernelBootstrapSql({
+    const sysTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,
@@ -616,7 +611,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(worker, queueWithNarrowExtra, {
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r14-m2"),
+          scope: asSystem("test-worker", TENANT_ID, "r14-m2"),
           limit: 1,
           leaseSeconds: 30,
           attemptedRevColumn: "narrow_rev",
@@ -651,9 +646,9 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
         },
       };
       await expect(
-        completeCoalescingItem(worker, badGraphLike, {
+        completeGraphCoalescingItem(worker, badGraphLike, {
           table: "coalescing_jobs",
-          scope: asSystem("test-worker").forTenant(TENANT_ID, "r14-m2-complete"),
+          scope: asSystem("test-worker", TENANT_ID, "r14-m2-complete"),
           key: { tenant_id: TENANT_ID, job_key: "k1" },
           claimedRev: 1n,
           expectedLeaseEpoch: 1n,
@@ -683,7 +678,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
         "dirty_rev",
       ];
       const claimed = await claimQueueBatch(worker, goodQueue, {
-        scope: asSystem("test-worker").forTenant(TENANT_ID, "r14-m3"),
+        scope: asSystem("test-worker", TENANT_ID, "r14-m3"),
         limit: 1,
         leaseSeconds: 30,
         selectColumns: mutableSelect,
@@ -696,7 +691,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
       });
       expect(mutableSelect).toEqual(["job_key"]);
       expect(claimed.items).toHaveLength(1);
-      expect(claimed.items[0]).toEqual({
+      expect(claimed.items[0]?.row).toEqual({
         job_key: "k1",
         lease_epoch: 1n,
         dirty_rev: 1n,
@@ -741,34 +736,42 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
     try {
       const res = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r14-m5-locks"),
+        asSystem("test-worker", TENANT_ID, "r14-m5-locks"),
         { operation: "r14_m5_locks" },
         async (tx) => {
-          const single = await acquireLocks(tx, [
-            {
-              kind: "rows",
-              table: "ci_items",
-              keys: [{ id: "A" }, { id: "a" }],
-              keyCodecs: { id: codecs.text },
-              returning: { id: codecs.text, amount: codecs.integer },
-            },
-          ]);
-          const merged = await acquireLocks(tx, [
-            {
-              kind: "rows",
-              table: "ci_items",
-              keys: [{ id: "A" }, { id: "a" }],
-              keyCodecs: { id: codecs.text },
-              returning: { id: codecs.text },
-            },
-            {
-              kind: "rows",
-              table: "ci_items",
-              keys: [{ id: "a" }],
-              keyCodecs: { id: codecs.text },
-              returning: { id: codecs.text, amount: codecs.integer },
-            },
-          ]);
+          const single = await acquireLocks(
+            tx,
+            [
+              {
+                kind: "rows",
+                table: "ci_items",
+                keys: [{ id: "A" }, { id: "a" }],
+                keyCodecs: { id: codecs.text },
+                returning: { id: codecs.text, amount: codecs.integer },
+              },
+            ],
+            null,
+          );
+          const merged = await acquireLocks(
+            tx,
+            [
+              {
+                kind: "rows",
+                table: "ci_items",
+                keys: [{ id: "A" }, { id: "a" }],
+                keyCodecs: { id: codecs.text },
+                returning: { id: codecs.text },
+              },
+              {
+                kind: "rows",
+                table: "ci_items",
+                keys: [{ id: "a" }],
+                keyCodecs: { id: codecs.text },
+                returning: { id: codecs.text, amount: codecs.integer },
+              },
+            ],
+            null,
+          );
           return { single, merged };
         },
       );
@@ -839,26 +842,23 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
 
       const m6Res = await withScope(
         wrappedDriver,
-        asSystem("test-worker").forTenant(TENANT_ID, "r14-m6"),
+        asSystem("test-worker", TENANT_ID, "r14-m6"),
         { operation: "r14_m6_wrapped_commit", maxRetries: 0 },
         async (tx) => {
           await tx.conn.query("SELECT 1");
           return { ok: true };
         },
       );
-      expect(m6Res.status).toBe("rejected");
-      if (m6Res.status === "rejected") {
-        expect(m6Res.reason.kind).toBe("CommitUnknown");
-        if (m6Res.reason.kind === "CommitUnknown") {
-          expect(m6Res.reason.cause).toBeInstanceOf(PgCanonInvariantError);
-          expect((m6Res.reason.cause as PgCanonInvariantError).code).toBe("DRIVER_WRAPPED_NET");
-        }
+      expect(m6Res.status).toBe("commit_unknown");
+      if (m6Res.status === "commit_unknown") {
+        expect(m6Res.cause).toBeInstanceOf(PgCanonInvariantError);
+        expect((m6Res.cause as PgCanonInvariantError).code).toBe("DRIVER_WRAPPED_NET");
       }
 
       // --- Astra L1: Mutating options.onConstraint mid-flight does not break ConstraintViolation mapping ---
       await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r14-l1-seed"),
+        asSystem("test-worker", TENANT_ID, "r14-l1-seed"),
         { operation: "r14_l1_seed" },
         async (tx) => {
           await tx.conn.query(
@@ -872,7 +872,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
       };
       const l1Res = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r14-l1-dup"),
+        asSystem("test-worker", TENANT_ID, "r14-l1-dup"),
         {
           operation: "r14_l1_dup",
           onConstraint: mutableOnConstraint,
@@ -934,7 +934,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
 
       const l3Res = await withScope(
         spyDriver,
-        asSystem("test-worker").forTenant(TENANT_ID, "r14-l3-unnamed"),
+        asSystem("test-worker", TENANT_ID, "r14-l3-unnamed"),
         { operation: "r14_l3_unnamed" },
         async (tx) => {
           const r = await tx.pgClient.query({

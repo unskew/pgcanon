@@ -32,16 +32,19 @@ import {
   asSystem,
   asTenant,
   asUser,
+  asWorker,
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
-  normalizePgConnectionString,
   outputShape,
   type PgConnection,
   type PgDriver,
-  rewritePgConnectionString,
 } from "@pgcanon/core";
-import { requiresNonTransactionalExecution } from "@pgcanon/core/internal";
+import {
+  normalizePgConnectionString,
+  requiresNonTransactionalExecution,
+  rewritePgConnectionString,
+} from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
@@ -52,7 +55,7 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
+  completeQueueItem,
   createTxRunner,
   defineQueue,
   withScope,
@@ -68,13 +71,13 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import pg from "pg";
 import { afterAll, describe, expect, inject, it } from "vitest";
@@ -235,12 +238,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
     );
     await expectInvariant(
       () =>
-        issueSystemAuditTicket(
-          dummyConn,
-          asSystem("w").forTenant(TENANT_A, "why"),
-          "bad */ op",
-          () => {},
-        ),
+        issueSystemAuditTicket(dummyConn, asSystem("w", TENANT_A, "why"), "bad */ op", () => {}),
       "PGCANON_INVALID_OPERATION_NAME",
     );
 
@@ -350,8 +348,8 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
     };
     await expectInvariant(
       () =>
-        completeCoalescingItem(unusedDriver, noEpochCoalescing, {
-          scope: asSystem("worker"),
+        completeQueueItem(unusedDriver, noEpochCoalescing, {
+          scope: asWorker("worker"),
           key: { rx: 1 },
           claimedRev: 1n,
           expectedAttempts: 1,
@@ -371,22 +369,26 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
     } as never;
     await expectInvariant(
       () =>
-        acquireLocks(mockTx, [
-          {
-            kind: "rows",
-            table: "wallets",
-            keys: [{ id: USER_A }],
-            keyCodecs: { id: codecs.uuid },
-            returning: { id: codecs.uuid, n: codecs.bigint },
-          },
-          {
-            kind: "rows",
-            table: "wallets",
-            keys: [{ id: TENANT_A }],
-            keyCodecs: { id: codecs.uuid },
-            returning: { id: codecs.uuid, n: codecs.countNumber },
-          },
-        ]),
+        acquireLocks(
+          mockTx,
+          [
+            {
+              kind: "rows",
+              table: "wallets",
+              keys: [{ id: USER_A }],
+              keyCodecs: { id: codecs.uuid },
+              returning: { id: codecs.uuid, n: codecs.bigint },
+            },
+            {
+              kind: "rows",
+              table: "wallets",
+              keys: [{ id: TENANT_A }],
+              keyCodecs: { id: codecs.uuid },
+              returning: { id: codecs.uuid, n: codecs.countNumber },
+            },
+          ],
+          null,
+        ),
       "PGCANON_SPLIT_TABLE_LOCK",
     );
 
@@ -516,7 +518,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       },
       // Astra M5: receipts: {} without table MUST still verify default public.command_receipts!
       receipts: {},
-      ignoreOverlayTables: ["public.system_access_log", "public.command_receipts"],
+      unclassifiedTables: ["public.system_access_log", "public.command_receipts"],
     });
 
     const stubsSql = emitOverlayPolicyStubs(polishOverlay, { lockTimeout: "2s" });
@@ -591,13 +593,13 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       migrations: [
         {
           name: "0001_boot.sql",
-          sql: emitKernelBootstrapSql({ includeSystemTables: false, passwords: PASSWORDS }),
+          sql: emitBootstrapSql({ includeSystemTables: false, passwords: PASSWORDS }),
         },
         { name: "0002_domain.sql", sql: domainDdl },
         {
           name: "0003_entries_and_sys.sql",
           sql: [
-            emitKernelBootstrapSql({
+            emitBootstrapSql({
               tenantsTable: "public.tenants",
               includeSystemTables: true,
               createRoles: false,
@@ -686,7 +688,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       // Legitimate audited system scope for Tenant A sees ONLY Tenant A!
       const sysRead = await withScope(
         worker,
-        asSystem("billing-auditor").forTenant(TENANT_A, "regression check"),
+        asSystem("billing-auditor", TENANT_A, "regression check"),
         { operation: "polish.sys_read", accessMode: "READ ONLY" },
         async (tx) => {
           const r = await tx.pgClient.query<{ readonly secret_text: string }>(
@@ -748,7 +750,7 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       await expectInvariant(
         () =>
           claimQueueBatch(worker, strictSinkQueue, {
-            scope: asSystem("sink-worker"),
+            scope: asWorker("sink-worker"),
             limit: 5,
             leaseSeconds: 60,
           }),
@@ -835,13 +837,13 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
         plantConn.release();
       }
 
-      // 9. Opus Arch 3 LIVE NEGATIVE CONTROL: granting a role membership to app_web fails verifyKernelRuntimeContract!
+      // 9. Opus Arch 3 LIVE NEGATIVE CONTROL: granting a role membership to app_web fails verifyRuntimeContract!
       //    Run inside a rolled-back transaction so cluster-global pg_auth_members never leaks to parallel test files.
       const memberConn = await admin.connect();
       try {
         await memberConn.query("BEGIN");
         await memberConn.query("GRANT invariant_owner TO app_web");
-        const memberContract = await verifyKernelRuntimeContract(memberConn, {
+        const memberContract = await verifyRuntimeContract(memberConn, {
           allowNonRepeatableSnapshot: true,
         });
         expect(memberContract.ok).toBe(false);

@@ -13,7 +13,7 @@
  *   standalone zero-role usage)
  * - 3-state fail-closed cluster identity (`PGCANON_UNVERIFIED_CLUSTER_ISOLATION`), write-breaking
  *   `INCOMPATIBLE_EXTRA_COLUMN` in compatible mode, secret-table visibility through `overlay.ignoreTables`,
- *   `verifyKernelRuntimeContract` savepoint safety inside active caller tx, `loadSqlMigrationsFromDir`
+ *   `verifyRuntimeContract` savepoint safety inside active caller tx, `loadSqlMigrationsFromDir`
  *   tool-layout fail-closed guards, and `pgcanon bootstrap` credential-emission safety.
  */
 
@@ -30,13 +30,12 @@ import {
 import {
   acquireLocks,
   asGuest,
-  asSystem,
   asTenant,
   asUser,
+  asWorker,
   claimQueueBatch,
   codecs,
   compileOverlayLock,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   fromPgPool,
@@ -50,12 +49,12 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   loadSqlMigrationsFromDir,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
@@ -108,7 +107,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       migrations: [
         {
           name: "0001_bootstrap.sql",
-          sql: emitKernelBootstrapSql({ passwords: PASSWORDS }),
+          sql: emitBootstrapSql({ passwords: PASSWORDS }),
         },
         {
           name: "0002_domain.sql",
@@ -307,13 +306,13 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
         await superDriver.query("REVOKE EXECUTE ON FUNCTION app.enter_guest() FROM migrator");
       }
 
-      // H2: verifyKernelRuntimeContract is safe inside an already-active caller PgConnection transaction!
+      // H2: verifyRuntimeContract is safe inside an already-active caller PgConnection transaction!
       const callerConn = await migratorDriver.connect();
       try {
         await callerConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
         await callerConn.query("CREATE TEMP TABLE caller_sentinel (n integer)");
         await callerConn.query("INSERT INTO caller_sentinel VALUES (99)");
-        const contractRes = await verifyKernelRuntimeContract(callerConn);
+        const contractRes = await verifyRuntimeContract(callerConn);
         expect(contractRes.ok).toBe(true);
         // Caller's transaction and temp table MUST still be alive!
         const afterCheck = await callerConn.query<{ readonly n: string }>(
@@ -454,7 +453,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
     await expectInvariantCode(
       () =>
         completeQueueItem(unusedDriver, minimalQueue, {
-          scope: asSystem("w"),
+          scope: asWorker("w"),
           key: { id: USER_1 },
           outcome: "delivered",
         }),
@@ -475,7 +474,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
     await expectInvariantCode(
       () =>
         completeQueueItem(unusedDriver, fencedQueue, {
-          scope: asSystem("w"),
+          scope: asWorker("w"),
           key: { id: USER_1 },
           outcome: "retry",
           expectedAttempts: 1,
@@ -536,7 +535,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       async close() {},
     };
     await claimQueueBatch(captureDriver, epochQueue, {
-      scope: asSystem("w"),
+      scope: asWorker("w"),
       limit: 5,
       leaseSeconds: 30,
     });
@@ -544,8 +543,8 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
 
     await expectInvariantCode(
       () =>
-        completeCoalescingItem(captureDriver, epochQueue, {
-          scope: asSystem("w"),
+        completeQueueItem(captureDriver, epochQueue, {
+          scope: asWorker("w"),
           key: { rx: 1, ry: 0 },
           claimedRev: 1n,
           expectedAttempts: 1,
@@ -553,13 +552,13 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       "PGCANON_MISSING_LEASE_FENCE",
     );
 
-    const epochDone = await completeCoalescingItem(captureDriver, epochQueue, {
-      scope: asSystem("w"),
+    const epochDone = await completeQueueItem(captureDriver, epochQueue, {
+      scope: asWorker("w"),
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
       expectedLeaseEpoch: 7n,
     });
-    expect(epochDone.found).toBe(true);
+    expect(epochDone.updated).toBe(true);
     const completeSql =
       executedSql.find(
         (s) => s.includes("queue.complete_coalescing.tile_dirty") && s.includes("UPDATE "),
@@ -603,19 +602,26 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
       nowUtc: "2026-12-20T03:00:00.000000Z" as never,
       runtime: { tenantId: TENANT_1, userId: USER_1 },
       preview: false,
+      acquireLocks() {
+        throw new Error("unreachable");
+      },
       reject() {
         throw new Error("unreachable");
       },
     };
-    const mergedResults = await acquireLocks(fakeTx, [
-      {
-        kind: "rows",
-        table: "items",
-        keys: [{ id: 1 }, { id: 3 }],
-        keyCodecs: { id: codecs.integer },
-      },
-      { kind: "rows", table: "items", keys: [{ id: 2 }], keyCodecs: { id: codecs.integer } },
-    ]);
+    const mergedResults = await acquireLocks(
+      fakeTx,
+      [
+        {
+          kind: "rows",
+          table: "items",
+          keys: [{ id: 1 }, { id: 3 }],
+          keyCodecs: { id: codecs.integer },
+        },
+        { kind: "rows", table: "items", keys: [{ id: 2 }], keyCodecs: { id: codecs.integer } },
+      ],
+      null,
+    );
     expect(lockSqls).toHaveLength(1);
     expect(mergedResults[0]).toEqual({
       kind: "rows",
@@ -626,22 +632,26 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
 
     await expectInvariantCode(
       () =>
-        acquireLocks(fakeTx, [
-          {
-            kind: "rows",
-            table: "items",
-            keys: [{ id: 1 }],
-            keyCodecs: { id: codecs.integer },
-            strength: "FOR SHARE",
-          },
-          {
-            kind: "rows",
-            table: "items",
-            keys: [{ id: 2 }],
-            keyCodecs: { id: codecs.integer },
-            strength: "FOR NO KEY UPDATE",
-          },
-        ]),
+        acquireLocks(
+          fakeTx,
+          [
+            {
+              kind: "rows",
+              table: "items",
+              keys: [{ id: 1 }],
+              keyCodecs: { id: codecs.integer },
+              strength: "FOR SHARE",
+            },
+            {
+              kind: "rows",
+              table: "items",
+              keys: [{ id: 2 }],
+              keyCodecs: { id: codecs.integer },
+              strength: "FOR NO KEY UPDATE",
+            },
+          ],
+          null,
+        ),
       "PGCANON_SPLIT_TABLE_LOCK",
     );
   });
@@ -919,7 +929,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
   it("H4/Opus-H2 & C2: secret table grants are caught even when ignored in overlay, and unknown cluster identity fails closed", async () => {
     const cfg = inject("pgTestConfig");
     const baseMigrations = [
-      { name: "0001_bootstrap.sql", sql: emitKernelBootstrapSql({ passwords: PASSWORDS }) },
+      { name: "0001_bootstrap.sql", sql: emitBootstrapSql({ passwords: PASSWORDS }) },
     ];
     const tpl = await prepareTemplateDatabase({
       adminUrl: cfg.adminUrl,

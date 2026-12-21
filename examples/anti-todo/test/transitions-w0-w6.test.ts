@@ -1587,7 +1587,7 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
 
     // 3. U6: can() / canApply() under system scope must succeed (never fail with 25006)
     // and enforce deterministic input guards matching apply() (`minLegs`, `unbalanced`).
-    const sysScope = asSystem("ops-auditor").forTenant(acmeId, "audit-can-check");
+    const sysScope = asSystem("ops-auditor", acmeId, "audit-can-check");
     const sysCan = await can(db.worker, postLedgerTransactionTransition, sysScope, {});
     expect(sysCan.status === "ok" && sysCan.value).toEqual({ allowed: true });
     const sysCanApplyValid = await canApply(db.worker, postLedgerTransactionTransition, sysScope, {

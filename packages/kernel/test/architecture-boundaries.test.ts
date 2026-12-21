@@ -200,8 +200,17 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
     expect(pgtest.bin).toBeUndefined();
 
     // Every publishable package explicitly declares `files` excluding src/, tests, and dangling source maps.
-    for (const pkg of [core, tx, verify, pgtest]) {
+    for (const pkg of [core, pgtest]) {
       expect(pkg.files).toEqual(["dist", "!dist/**/*.map", "README.md", "LICENSE"]);
+    }
+    for (const pkg of [tx, verify]) {
+      expect(pkg.files).toEqual([
+        "dist",
+        "!dist/**/*.map",
+        "!dist/internal.*",
+        "README.md",
+        "LICENSE",
+      ]);
     }
     expect(kernel.files).toEqual(["dist", "README.md"]);
   });
@@ -417,7 +426,7 @@ describe("Physical package architecture boundaries (ADR-001 through ADR-005)", (
     expect(typeof verify.defineOverlay).toBe("function");
     expect(typeof verify.verifyOverlay).toBe("function");
     expect(typeof verify.introspectCatalogRaw).toBe("function");
-    expect(typeof verify.emitKernelBootstrapSql).toBe("function");
+    expect(typeof verify.emitBootstrapSql).toBe("function");
     expect("defineProjection" in verify).toBe(false);
     expect("defineGraph" in verify).toBe(false);
     expect("verifySchema" in verify).toBe(false);

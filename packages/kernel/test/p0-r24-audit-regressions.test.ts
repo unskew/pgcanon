@@ -58,7 +58,6 @@ import {
   codecs,
   createPgDriver,
   executeSqlMigrationStep,
-  isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
@@ -68,7 +67,11 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { containsPreparedTxControl, safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  containsPreparedTxControl,
+  isCommitOutcomeUnknownSqlState,
+  safeReleaseConnection,
+} from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -77,7 +80,6 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   withScope,
@@ -86,7 +88,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
@@ -140,7 +142,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -300,7 +302,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       tenantsTable: "public.tenants",
       membersTable: "public.memberships",
     });
-    const systemTablesSql = emitKernelBootstrapSql({
+    const systemTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,
@@ -423,21 +425,18 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         const { driver, destroyed } = makeCommitFailDriver(sqlstate, wrapped);
         const res = await withScope(
           driver,
-          asSystem("r24-worker").forTenant(TENANT_ID, "r24_commit"),
+          asSystem("r24-worker", TENANT_ID, "r24_commit"),
           { operation: `r24.commit_${sqlstate}_${String(wrapped)}`, maxRetries: 0 },
           async () => "ok",
         );
-        expect(res.status).toBe("rejected");
-        if (res.status === "rejected") {
-          expect(res.reason.kind).toBe("CommitUnknown");
-        }
+        expect(res.status).toBe("commit_unknown");
         expect(destroyed[destroyed.length - 1]).toBe(true);
       }
       // Queue claim & completion -> PgCanonCommitUnknownError + connection destroyed!
       const qMock = makeCommitFailDriver(sqlstate, false);
       await expect(
         claimQueueBatch(qMock.driver, qDesc, {
-          scope: asSystem("r24-worker").forTenant(TENANT_ID, "r24_claim"),
+          scope: asSystem("r24-worker", TENANT_ID, "r24_claim"),
           limit: 1,
           leaseSeconds: 30,
         }),
@@ -459,7 +458,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       const qCompMock = makeCommitFailDriver(sqlstate, false);
       await expect(
         completeQueueItem(qCompMock.driver, stdQueue, {
-          scope: asSystem("r24-worker").forTenant(TENANT_ID, "r24_complete"),
+          scope: asSystem("r24-worker", TENANT_ID, "r24_complete"),
           key: { tenant_id: TENANT_ID, id: 1 },
           outcome: "delivered",
           expectedAttempts: 1,
@@ -475,7 +474,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
     await expect(
       withScope(
         fkDriver,
-        asSystem("r24-worker").forTenant(TENANT_ID, "r24_fk"),
+        asSystem("r24-worker", TENANT_ID, "r24_fk"),
         { operation: "r24.commit_23503", maxRetries: 0 },
         async () => "ok",
       ),
@@ -552,7 +551,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       };
       const obsRes = await withScope(
         okDriver,
-        asSystem("r24-obs").forTenant(TENANT_ID, "r24_obs"),
+        asSystem("r24-obs", TENANT_ID, "r24_obs"),
         {
           operation: "r24.async_observers",
           onTrace: async () => {
@@ -611,7 +610,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         },
       },
     };
-    const [advRes, rowRes] = await acquireLocks(fakeTx as never, [advReq, rowReq]);
+    const [advRes, rowRes] = await acquireLocks(fakeTx as never, [advReq, rowReq], null);
     expect(recordedParams[0]).toEqual(["old-lock-key"]);
     expect(advRes).toEqual({ kind: "advisory", key: "old-lock-key" });
     expect(rowRes.kind).toBe("rows");
@@ -647,7 +646,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
           updated_at: codecs.timestamptz,
         },
       });
-      const scope = asSystem("r24-worker").forTenant(TENANT_ID, "tile_render");
+      const scope = asSystem("r24-worker", TENANT_ID, "tile_render");
 
       // Step 1: Enqueue entity K (rev=1), Worker A claims K -> receives PG 18 uuidv7() token u1!
       await admin.query(
@@ -661,7 +660,7 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         leaseSeconds: 60,
       });
       expect(claimA.items).toHaveLength(1);
-      const u1 = claimA.items[0]?.lease_epoch;
+      const u1 = claimA.items[0]?.row.lease_epoch;
       expect(typeof u1).toBe("string");
       expect(u1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -676,17 +675,17 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         limit: 1,
         leaseSeconds: 60,
       });
-      const u2 = claimB.items[0]?.lease_epoch;
+      const u2 = claimB.items[0]?.row.lease_epoch;
       expect(typeof u2).toBe("string");
       expect(u2).not.toBe(u1);
 
-      const doneB = await completeCoalescingItem(worker, uuidQueue, {
+      const doneB = await completeQueueItem(worker, uuidQueue, {
         scope,
         key: { tenant_id: TENANT_ID, entity_key: "tile:42" },
         claimedRev: 1n,
         expectedLeaseEpoch: u2 as string,
       });
-      expect(doneB.found).toBe(true);
+      expect(doneB.updated).toBe(true);
       expect(doneB.statusAfter).toBe("done");
 
       // Step 3 & 4: Retention prunes completed row K (`DELETE`), then new work recreates K (rev=1, lease_epoch=NULL)!
@@ -706,19 +705,19 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
         limit: 1,
         leaseSeconds: 60,
       });
-      const u3 = claimC.items[0]?.lease_epoch;
+      const u3 = claimC.items[0]?.row.lease_epoch;
       expect(typeof u3).toBe("string");
       expect(u3).not.toBe(u1);
       expect(u3).not.toBe(u2);
 
-      // Step 6: Delayed Worker A submits its stale completion with original (rev=1, u1) -> REJECTED (found: false)!
-      const staleA = await completeCoalescingItem(worker, uuidQueue, {
+      // Step 6: Delayed Worker A submits its stale completion with original (rev=1, u1) -> REJECTED (updated: false)!
+      const staleA = await completeQueueItem(worker, uuidQueue, {
         scope,
         key: { tenant_id: TENANT_ID, entity_key: "tile:42" },
         claimedRev: 1n,
         expectedLeaseEpoch: u1 as string,
       });
-      expect(staleA.found).toBe(false);
+      expect(staleA.updated).toBe(false);
 
       // Verify Worker C's row is STILL processing with u3, then Worker C completes cleanly!
       const midRow = await admin.query<{ readonly status: string; readonly lease_epoch: string }>(
@@ -727,13 +726,13 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(midRow.rows[0]).toEqual({ status: "processing", lease_epoch: u3 });
 
-      const doneC = await completeCoalescingItem(worker, uuidQueue, {
+      const doneC = await completeQueueItem(worker, uuidQueue, {
         scope,
         key: { tenant_id: TENANT_ID, entity_key: "tile:42" },
         claimedRev: 1n,
         expectedLeaseEpoch: u3 as string,
       });
-      expect(doneC.found).toBe(true);
+      expect(doneC.updated).toBe(true);
       expect(doneC.statusAfter).toBe("done");
 
       // verifyOverlay matrix:

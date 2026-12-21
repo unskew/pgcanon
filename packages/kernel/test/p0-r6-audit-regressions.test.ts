@@ -8,12 +8,12 @@
  *   sequence, timestamp, UUID, and IDENTITY defaults.
  * - Opus M1: untracked-role grants on secret tables (`app._scope_secret`), app tables, functions,
  *   and secret-owner role memberships (`invariant_owner`/`audit_writer`) are caught by
- *   `verifyKernelRuntimeContract`, `diffCatalogSnapshots` / `verifyAgainstReference`, and `verifyOverlay`.
+ *   `verifyRuntimeContract`, `diffCatalogSnapshots` / `verifyAgainstReference`, and `verifyOverlay`.
  * - Opus M2: managed-host admin role memberships fail closed by default and pass cleanly via
  *   `--allow-member` / `allowedRoleMembers`, while runtime roles (`app_web`/`app_worker`) can never
  *   be exempted.
  * - Opus L1: neutralizing `command_receipts_web_scope_ceiling` to `USING (true)` cannot be hidden
- *   by `--ignore-schema public` and fails both `verifyAgainstReference` and `verifyKernelRuntimeContract`.
+ *   by `--ignore-schema public` and fails both `verifyAgainstReference` and `verifyRuntimeContract`.
  * - Opus L2: `set_config('standard_conforming_strings', 'off', false)` inside `withScope` marks
  *   the pooled connection tainted via `ParameterStatus` and destroys it on release.
  * - Opus L3 + Astra L4: `asPgClient` / `tx.pgClient` synchronously rejects callback queries and
@@ -69,14 +69,13 @@ import { apply, col, defineGraph, defineTable, transition } from "@pgcanon/kerne
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
-  ensurePg18Cluster,
+  ensurePgCluster,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   planOverlayLockOrder,
@@ -86,12 +85,12 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
@@ -160,7 +159,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
     const baseSql = [
-      emitKernelBootstrapSql({
+      emitBootstrapSql({
         passwords: {
           migrator: "pgcanon_migrator",
           appWeb: "pgcanon_app_web",
@@ -251,10 +250,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       },
       async () => ({ ok: true }),
     );
-    expect(txRes.status).toBe("rejected");
-    if (txRes.status === "rejected") {
-      expect(txRes.reason.kind).toBe("CommitUnknown");
-    }
+    expect(txRes.status).toBe("commit_unknown");
 
     const graph = defineGraph({
       tenants: defineTable("tenants", {
@@ -607,7 +603,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           GRANT invariant_owner TO r6_reporting;
         `);
 
-        const contractM1 = await verifyKernelRuntimeContract(m1Conn, {
+        const contractM1 = await verifyRuntimeContract(m1Conn, {
           allowNonRepeatableSnapshot: true,
         });
         expect(contractM1.ok).toBe(false);
@@ -674,7 +670,7 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expect(diffWithAllowSnap.ok, JSON.stringify(diffWithAllowSnap.errors)).toBe(true);
 
         await m2Conn.query("GRANT invariant_owner TO app_web");
-        const contractRuntimeAllow = await verifyKernelRuntimeContract(m2Conn, {
+        const contractRuntimeAllow = await verifyRuntimeContract(m2Conn, {
           allowedRoleMembers: ["r6_mgadmin", "app_web"],
           allowNonRepeatableSnapshot: true,
         });
@@ -694,12 +690,12 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       // can never collide with concurrent test files sharing the global cluster.
       const prevExternalUrl = process.env["PGCANON_TEST_ADMIN_URL"];
       delete process.env["PGCANON_TEST_ADMIN_URL"];
-      const isoCluster = await ensurePg18Cluster();
+      const isoCluster = await ensurePgCluster();
       if (prevExternalUrl !== undefined) {
         process.env["PGCANON_TEST_ADMIN_URL"] = prevExternalUrl;
       }
       try {
-        const isoBoot = emitKernelBootstrapSql({
+        const isoBoot = emitBootstrapSql({
           includeSystemTables: false,
           passwords: {
             migrator: "pgcanon_migrator",
@@ -755,14 +751,14 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       }
 
       // 3. Opus L1: neutralizing command_receipts_web_scope_ceiling to USING (true) WITH CHECK (true)
-      //    cannot be hidden by --ignore-schema public and fails verifyKernelRuntimeContract!
+      //    cannot be hidden by --ignore-schema public and fails verifyRuntimeContract!
       await liveDriver.execScript?.(`
         SET ROLE migrator;
         ALTER POLICY command_receipts_web_scope_ceiling ON public.command_receipts
           USING (true) WITH CHECK (true);
         RESET ROLE;
       `);
-      const contractNeutralized = await verifyKernelRuntimeContract(liveDriver);
+      const contractNeutralized = await verifyRuntimeContract(liveDriver);
       expect(contractNeutralized.ok).toBe(false);
       expect(contractNeutralized.diagnostics.map((d) => d.code)).toContain(
         "KERNEL_SYSTEM_TABLE_RLS",
@@ -1024,16 +1020,16 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
       const claimed = await claimQueueBatch(workerPool, r6Queue, {
-        scope: asSystem("worker:r6").forTenant(TENANT_A, "r6 claim"),
+        scope: asSystem("worker:r6", TENANT_A, "r6 claim"),
         limit: 2,
         leaseSeconds: 60,
         pendingStatus: "queued",
         processingStatus: "running",
       });
       expect(claimed.items).toHaveLength(2);
-      expect(claimed.items.map((r) => r.status)).toEqual(["running", "running"]);
-      const item1 = claimed.items.find((r) => r.id === JOB_1);
-      const item2 = claimed.items.find((r) => r.id === JOB_2);
+      expect(claimed.items.map((r) => r.row.status)).toEqual(["running", "running"]);
+      const item1 = claimed.items.find((r) => r.row.id === JOB_1);
+      const item2 = claimed.items.find((r) => r.row.id === JOB_2);
       expect(item1).toBeDefined();
       expect(item2).toBeDefined();
 
@@ -1051,11 +1047,11 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         },
       });
       const comp1 = await completeQueueItem(workerPool, r6StdQueue, {
-        scope: asSystem("worker:r6").forTenant(TENANT_A, "r6 complete 1"),
+        scope: asSystem("worker:r6", TENANT_A, "r6 complete 1"),
         key: { id: JOB_1 },
         outcome: "delivered",
         doneStatus: "done",
-        expectedLeaseEpoch: item1?.lease_epoch ?? 1n,
+        expectedLeaseEpoch: item1?.row.lease_epoch ?? 1n,
         processingStatus: "running",
       });
       expect(comp1.updated).toBe(true);
@@ -1063,38 +1059,38 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
       // Bump JOB_2 rev concurrently before coalescing completion -> must requeue with statusAfter="queued" and requeued=true!
       await admin.query(`UPDATE public.r6_jobs SET rev = rev + 1 WHERE id = $1::uuid`, [JOB_2]);
-      const comp2 = await completeCoalescingItem(workerPool, r6Queue, {
-        scope: asSystem("worker:r6").forTenant(TENANT_A, "r6 coalesce 2"),
+      const comp2 = await completeQueueItem(workerPool, r6Queue, {
+        scope: asSystem("worker:r6", TENANT_A, "r6 coalesce 2"),
         key: { id: JOB_2 },
-        claimedRev: item2?.rev ?? 1n,
+        claimedRev: item2?.row.rev ?? 1n,
         doneStatus: "done",
         pendingStatus: "queued",
         processingStatus: "running",
-        expectedLeaseEpoch: item2?.lease_epoch ?? 1n,
+        expectedLeaseEpoch: item2?.row.lease_epoch ?? 1n,
       });
-      expect(comp2.found).toBe(true);
+      expect(comp2.updated).toBe(true);
       expect(comp2.requeued).toBe(true);
       expect(comp2.statusAfter).toBe("queued");
 
       // Re-claim JOB_2 and complete without concurrent rev bump -> requeued=false, statusAfter="done"!
       const reclaimed = await claimQueueBatch(workerPool, r6Queue, {
-        scope: asSystem("worker:r6").forTenant(TENANT_A, "r6 reclaim 2"),
+        scope: asSystem("worker:r6", TENANT_A, "r6 reclaim 2"),
         limit: 2,
         leaseSeconds: 60,
         pendingStatus: "queued",
         processingStatus: "running",
       });
       expect(reclaimed.items).toHaveLength(1);
-      const comp2Done = await completeCoalescingItem(workerPool, r6Queue, {
-        scope: asSystem("worker:r6").forTenant(TENANT_A, "r6 coalesce 2 done"),
+      const comp2Done = await completeQueueItem(workerPool, r6Queue, {
+        scope: asSystem("worker:r6", TENANT_A, "r6 coalesce 2 done"),
         key: { id: JOB_2 },
-        claimedRev: reclaimed.items[0]?.rev ?? 2n,
+        claimedRev: reclaimed.items[0]?.row.rev ?? 2n,
         doneStatus: "done",
         pendingStatus: "queued",
         processingStatus: "running",
-        expectedLeaseEpoch: reclaimed.items[0]?.lease_epoch ?? 2n,
+        expectedLeaseEpoch: reclaimed.items[0]?.row.lease_epoch ?? 2n,
       });
-      expect(comp2Done.found).toBe(true);
+      expect(comp2Done.updated).toBe(true);
       expect(comp2Done.requeued).toBe(false);
       expect(comp2Done.statusAfter).toBe("done");
 

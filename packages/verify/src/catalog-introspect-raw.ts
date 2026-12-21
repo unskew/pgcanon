@@ -653,7 +653,8 @@ export async function introspectCatalogRaw(
   clientOrPool: PgDriver | PgConnection,
   options?: IntrospectCatalogRawOptions,
 ): Promise<CatalogSnapshot> {
-  const runtime = options?.runtimeRoles ?? FALLBACK_RUNTIME_ROLES;
+  const runtime =
+    options?.runtimeRoles !== undefined ? [...options.runtimeRoles] : FALLBACK_RUNTIME_ROLES;
   const tracked = [...new Set([...(options?.trackedRoles ?? FALLBACK_TRACKED_ROLES), ...runtime])];
   return withCatalogSession(
     clientOrPool,

@@ -7,7 +7,7 @@
  */
 
 import {
-  asSystem,
+  asWorker,
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
@@ -15,14 +15,8 @@ import {
   nullableField,
   type PgDriver,
 } from "@pgcanon/core";
-import {
-  claimQueueBatch,
-  completeCoalescingItem,
-  completeQueueItem,
-  defineQueue,
-  queueFromOverlay,
-} from "@pgcanon/tx";
-import { defineOverlay, emitKernelBootstrapSql } from "@pgcanon/verify";
+import { claimQueueBatch, completeQueueItem, defineQueue, queueFromOverlay } from "@pgcanon/tx";
+import { defineOverlay, emitBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   type ClonedDatabaseHandle,
@@ -135,7 +129,6 @@ const queueOverlay = defineOverlay({
       sensitive: ["recipient", "internal_dkim_token"],
       lifecycle: {
         kind: "queue",
-        claimable: true,
         ageColumn: "updated_at",
         mutableDeliveryColumns: [
           "status",
@@ -151,7 +144,6 @@ const queueOverlay = defineOverlay({
       scope: { kind: "world", readPolicy: "custom" },
       lifecycle: {
         kind: "queue",
-        claimable: true,
         mode: "coalescing",
         revColumn: "dirty_rev",
         ageColumn: "created_at",
@@ -198,7 +190,7 @@ const tileQueueColumns = {
 
 describe("defineQueue & queueFromOverlay pure validation", () => {
   it("parses qualified names, freezes descriptors, and marks sensitive columns", () => {
-    const pk = ["rx", "ry"];
+    const pk: ("rx" | "ry")[] = ["rx", "ry"];
     const desc = defineQueue({
       table: "jobs.tile_dirty_outbox",
       primaryKey: pk,
@@ -207,7 +199,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
       mode: "coalescing",
       revColumn: "dirty_rev",
     });
-    pk.push("extra");
+    (pk as string[]).push("extra");
 
     expect(desc.kind).toBe("pgcanon.queue");
     expect(desc.schema).toBe("jobs");
@@ -246,7 +238,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     expect(() =>
       defineQueue({
         table: "outbox",
-        primaryKey: ["tenant_id", "id"],
+        primaryKey: ["tenant_id" as "id", "id"],
         columns: { id: codecs.uuid },
       }),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_UNKNOWN_COLUMN" }));
@@ -264,7 +256,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         table: "outbox",
         primaryKey: ["id"],
         columns: { id: codecs.uuid },
-        sensitive: ["secret_token"],
+        sensitive: ["secret_token" as "id"],
       }),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_UNKNOWN_COLUMN" }));
   });
@@ -293,7 +285,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         primaryKey: ["id"],
         columns: { id: codecs.uuid },
         mode: "coalescing",
-      }),
+      } as never),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_COALESCING_QUEUE" }));
 
     expect(() =>
@@ -303,7 +295,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         columns: { id: codecs.uuid },
         mode: "coalescing",
         revColumn: "dirty_rev",
-      }),
+      } as never),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_COALESCING_QUEUE" }));
 
     expect(() =>
@@ -312,7 +304,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         primaryKey: ["id"],
         columns: { id: codecs.uuid, dirty_rev: codecs.bigint },
         revColumn: "dirty_rev",
-      }),
+      } as never),
     ).toThrowError(expect.objectContaining({ code: "PGCANON_INVALID_QUEUE_SPEC" }));
   });
 
@@ -377,7 +369,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_COALESCING_QUEUE" }));
   });
 
-  it("rejects mismatched table names and wrong completion helpers before touching the DB", async () => {
+  it("rejects mismatched table names and wrong completion options before touching the DB", async () => {
     const standardDesc = queueFromOverlay(queueOverlay, "email_outbox", {
       primaryKey: ["id"],
       columns: emailQueueColumns,
@@ -386,7 +378,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
       primaryKey: ["rx", "ry"],
       columns: tileQueueColumns,
     });
-    const scope = asSystem("unit-worker");
+    const scope = asWorker("unit-worker");
 
     await expect(
       claimQueueBatch(unusedDriver, standardDesc, {
@@ -394,7 +386,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         scope,
         limit: 1,
         leaseSeconds: 30,
-      }),
+      } as never),
     ).rejects.toSatisfy(
       (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_QUEUE_TABLE_MISMATCH",
     );
@@ -405,21 +397,21 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
         key: { rx: 0, ry: 0 },
         outcome: "delivered",
         expectedAttempts: 1,
-      }),
+      } as never),
     ).rejects.toSatisfy(
       (err: unknown) =>
-        isPgCanonInvariantError(err) && err.code === "PGCANON_USE_COMPLETE_COALESCING",
+        isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_QUEUE_OPTIONS",
     );
 
     await expect(
-      completeCoalescingItem(unusedDriver, standardDesc, {
+      completeQueueItem(unusedDriver, standardDesc, {
         scope,
         key: { id: MSG_1 },
         claimedRev: 1n,
         expectedAttempts: 1,
-      }),
+      } as never),
     ).rejects.toSatisfy(
-      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_NOT_COALESCING_QUEUE",
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_QUEUE_STATUS",
     );
   });
 
@@ -465,7 +457,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     });
 
     await completeQueueItem(stubDriver, sensitivePkQueue, {
-      scope: asSystem("trace-worker"),
+      scope: asWorker("trace-worker"),
       key: { token: "super-secret-value" },
       outcome: "delivered",
       expectedAttempts: 1,
@@ -513,7 +505,7 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       migrations: [
         {
           name: "0001_kernel_bootstrap.sql",
-          sql: emitKernelBootstrapSql(),
+          sql: emitBootstrapSql(),
           runAs: "admin",
         },
         {
@@ -560,7 +552,7 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
   });
 
   it("claims, SKIP LOCKED skips, fences, completes, reclaims expired leases, and enforces maxAttempts on a standard outbox", async () => {
-    const scope = asSystem("email-worker");
+    const scope = asWorker("email-worker");
 
     // Hold a row lock on MSG_2 via admin so SKIP LOCKED must skip MSG_2 and claim only MSG_1.
     const blocker = await admin.connect();
@@ -578,7 +570,7 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
         maxAttempts: 2,
       });
       expect(claimedFirst.items).toHaveLength(1);
-      expect(claimedFirst.items[0]).toMatchObject({
+      expect(claimedFirst.items[0]?.row).toMatchObject({
         id: MSG_1,
         recipient: "alice@example.com",
         status: "processing",
@@ -602,7 +594,6 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
 
     // Stale worker with wrong expectedAttempts cannot complete MSG_1.
     const stale = await completeQueueItem(worker, emailQueueOverlay, {
-      table: "public.email_outbox",
       scope,
       key: { id: MSG_1 },
       outcome: "delivered",
@@ -624,14 +615,13 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
 
     // Claim remaining due rows with maxAttempts: 2 — MSG_3 (attempts = 2) is dead-letter excluded.
     const claimedSecond = await claimQueueBatch(worker, emailQueueOverlay, {
-      table: "email_outbox",
       scope,
       limit: 10,
       leaseSeconds: 60,
       maxAttempts: 2,
     });
     expect(claimedSecond.items).toHaveLength(1);
-    expect(claimedSecond.items[0]).toMatchObject({
+    expect(claimedSecond.items[0]?.row).toMatchObject({
       id: MSG_2,
       recipient: "bob@example.com",
       attempts: 1,
@@ -651,7 +641,7 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       maxAttempts: 2,
     });
     expect(reclaimed.items).toHaveLength(1);
-    expect(reclaimed.items[0]).toMatchObject({
+    expect(reclaimed.items[0]?.row).toMatchObject({
       id: MSG_2,
       attempts: 2,
     });
@@ -675,8 +665,8 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
     expect(activeReclaim.statusAfter).toBe("delivered");
   });
 
-  it("enforces coalescing dirty_rev CAS, blocks completeQueueItem, and resets attempts on done past maxAttempts", async () => {
-    const scope = asSystem("tile-worker");
+  it("enforces coalescing dirty_rev CAS via unified completeQueueItem and resets attempts on done past maxAttempts", async () => {
+    const scope = asWorker("tile-worker");
 
     await expect(
       completeQueueItem(worker, tileQueueOverlay, {
@@ -684,10 +674,10 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
         key: { rx: 0, ry: 0 },
         outcome: "delivered",
         expectedAttempts: 1,
-      }),
+      } as never),
     ).rejects.toSatisfy(
       (err: unknown) =>
-        isPgCanonInvariantError(err) && err.code === "PGCANON_USE_COMPLETE_COALESCING",
+        isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_QUEUE_OPTIONS",
     );
 
     const claimed = await claimQueueBatch(worker, tileQueueOverlay, {
@@ -696,10 +686,12 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       leaseSeconds: 60,
     });
     expect(claimed.items).toHaveLength(2);
-    expect(claimed.items.map((r) => [r["rx"], r["ry"], r["attempts"], r["dirty_rev"]])).toEqual([
-      [0, 0, 1, 1n],
-      [1, 0, 1, 1n],
-    ]);
+    expect(claimed.items.map((r) => [r.row.rx, r.row.ry, r.row.attempts, r.row.dirty_rev])).toEqual(
+      [
+        [0, 0, 1, 1n],
+        [1, 0, 1, 1n],
+      ],
+    );
 
     // Worker cannot mutate dirty_rev directly (column UPDATE grant omitted).
     await expect(
@@ -711,28 +703,28 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
       "UPDATE jobs.tile_dirty_outbox SET dirty_rev = dirty_rev + 1 WHERE rx = 0 AND ry = 0",
     );
 
-    const requeued = await completeCoalescingItem(worker, tileQueueOverlay, {
+    const requeued = await completeQueueItem(worker, tileQueueOverlay, {
       scope,
       key: { rx: 0, ry: 0 },
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
     });
     expect(requeued).toMatchObject({
-      found: true,
+      updated: true,
       statusAfter: "pending",
       revAfter: 2n,
       requeued: true,
     });
 
     // Clean completion on (1, 0) marks done and resets attempts = 0 while preserving monotonic lease_epoch = 1.
-    const cleanDone = await completeCoalescingItem(worker, tileQueueOverlay, {
+    const cleanDone = await completeQueueItem(worker, tileQueueOverlay, {
       scope,
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
     });
     expect(cleanDone).toMatchObject({
-      found: true,
+      updated: true,
       statusAfter: "done",
       revAfter: 1n,
       requeued: false,
@@ -755,30 +747,30 @@ describe("Graph-free queues live PostgreSQL 18.7 proof", () => {
         leaseSeconds: 60,
         maxAttempts: 2,
       });
-      const tile = batch.items.find((r) => r["rx"] === 1 && r["ry"] === 0);
+      const tile = batch.items.find((r) => r.row.rx === 1 && r.row.ry === 0);
       expect(tile).toBeDefined();
-      expect(tile?.["attempts"]).toBe(1);
-      const claimedRev = tile?.["dirty_rev"] as bigint;
-      const claimedEpoch = tile?.["lease_epoch"] as bigint;
+      expect(tile?.row.attempts).toBe(1);
+      const claimedRev = tile?.row.dirty_rev as bigint;
+      const claimedEpoch = tile?.row.lease_epoch as bigint;
       expect(claimedEpoch).toBe(BigInt(cycle + 1));
 
       // Delayed ABA completion carrying earlier cycle's lease_epoch = 1n + attempts = 1 MUST fail!
-      const staleAba = await completeCoalescingItem(worker, tileQueueOverlay, {
+      const staleAba = await completeQueueItem(worker, tileQueueOverlay, {
         scope,
         key: { rx: 1, ry: 0 },
         claimedRev,
         expectedLeaseEpoch: 1n,
         expectedAttempts: 1,
       });
-      expect(staleAba).toMatchObject({ found: false, requeued: false });
+      expect(staleAba).toMatchObject({ updated: false, requeued: false });
 
-      const done = await completeCoalescingItem(worker, tileQueueOverlay, {
+      const done = await completeQueueItem(worker, tileQueueOverlay, {
         scope,
         key: { rx: 1, ry: 0 },
         claimedRev,
         expectedLeaseEpoch: claimedEpoch,
       });
-      expect(done).toMatchObject({ found: true, statusAfter: "done", requeued: false });
+      expect(done).toMatchObject({ updated: true, statusAfter: "done", requeued: false });
 
       const dbRow = await admin.query<{ readonly status: string; readonly attempts: string }>(
         "SELECT status, attempts::text AS attempts FROM jobs.tile_dirty_outbox WHERE rx = 1 AND ry = 0",

@@ -6,13 +6,14 @@
  * `exec-locks.ts` and `exec-effects.ts` (re-exported here for compatibility).
  */
 
-import type { AnyScope, PgQueryResult, TransitionFailure } from "@pgcanon/core";
+import type { AnyScope, PgQueryResult } from "@pgcanon/core";
 import {
   classifyInsufficientPrivilege,
   isPgDatabaseError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
+import type { TransitionFailure } from "@pgcanon/core/internal";
 import type { KernelReceiptDescriptor } from "@pgcanon/tx/internal";
 import type { Graph } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";

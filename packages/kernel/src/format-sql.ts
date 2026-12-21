@@ -7,21 +7,17 @@
  * `to_json(subselect)` for JSON objects exceeding 50 fields.
  */
 
+import { type AnyScope, assertValidCodec, PgCanonInvariantError } from "@pgcanon/core";
 import {
-  type AnyScope,
   assertNever,
-  assertSqlIdentifier,
-  assertValidCodec,
-  ParamCollector,
-  PgCanonInvariantError,
-  quoteDoubleIdent,
-} from "@pgcanon/core";
-import {
   assertOperationLabel,
   assertPgTypeName,
   assertQualifiedFunctionName,
+  assertSqlIdentifier,
   MAX_PG_IDENT_BYTES,
   opComment,
+  ParamCollector,
+  quoteDoubleIdent,
   SAFE_IDENT_RE,
   UTF8,
 } from "@pgcanon/core/internal";

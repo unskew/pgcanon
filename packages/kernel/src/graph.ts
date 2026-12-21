@@ -7,13 +7,8 @@
  */
 
 import type { PgInstant } from "@pgcanon/core";
-import {
-  assertSqlIdentifier,
-  codecs,
-  PgCanonInvariantError,
-  type PgCodec,
-  type PgNumeric,
-} from "@pgcanon/core";
+import { codecs, PgCanonInvariantError, type PgCodec, type PgNumeric } from "@pgcanon/core";
+import { assertSqlIdentifier } from "@pgcanon/core/internal";
 import type {
   AnyColumnDef,
   CheckConstraintSpec,
@@ -96,7 +91,7 @@ export const col = Object.freeze({
   text: (): ColumnBuilder<string> => baseCol(codecs.text),
   enum: <const TValues extends readonly [string, ...string[]]>(
     ...values: TValues
-  ): ColumnBuilder<TValues[number]> => baseCol(codecs.enum(...values)),
+  ): ColumnBuilder<TValues[number]> => baseCol(codecs.textEnum(...values)),
   pgEnum: <const TValues extends readonly [string, ...string[]]>(
     pgType: string,
     values: TValues,

@@ -8,22 +8,22 @@
 
 import {
   asShareToken,
-  asSystem,
   assertCanonicalPgInstant,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
   type PgDriver,
 } from "@pgcanon/core";
-import { claimQueueBatch, completeQueueItem } from "@pgcanon/tx";
-import { emitKernelBootstrapSql } from "@pgcanon/verify";
+import { emitBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, expectTypeOf, inject, it } from "vitest";
 import { emitCatalogGuards } from "../src/emit-guards.js";
 import { run } from "../src/exec-read.js";
 import { explain } from "../src/explain.js";
 import { expr } from "../src/expr.js";
 import { col, defineGraph, defineTable } from "../src/graph.js";
+import { claimQueueBatch, completeQueueItem } from "../src/kernel-queues.js";
 import { defineProjection } from "../src/projection.js";
 import {
   type ClonedDatabaseHandle,
@@ -1582,7 +1582,7 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
       migrations: [
         {
           name: "0001_kernel_bootstrap.sql",
-          sql: emitKernelBootstrapSql({ includeSystemTables: false }),
+          sql: emitBootstrapSql({ includeSystemTables: false }),
           runAs: "admin",
         },
         {
@@ -1796,7 +1796,7 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
   });
 
   it("completeQueueItem returns exact DB-stamped canonical PgInstant deliveredAt and updatedAt", async () => {
-    const workerScope = asSystem("worker:delivery");
+    const workerScope = asWorker("worker:delivery");
 
     const claimed = await claimQueueBatch(worker, extGraph, {
       table: "delivery_queue",
@@ -1965,7 +1965,7 @@ describe("Slice 2 — Live PostgreSQL 18.7 execution & queue timestamp proofs", 
   });
 
   it("enforces mandatory expectedAttempts lease fencing on completeQueueItem and maxAttempts cutoff on claimQueueBatch", async () => {
-    const workerScope = asSystem("worker:fence-test");
+    const workerScope = asWorker("worker:fence-test");
     const poisonId = "01970000-0000-7000-8000-000000000402";
     await admin.query(
       `INSERT INTO app.delivery_queue (id, status, attempts, available_at, delivered_at, updated_at)

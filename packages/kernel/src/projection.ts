@@ -8,8 +8,8 @@
  * evaluation, so `select` may reference runtime params and scope).
  */
 
-import type { StandardSchemaV1 } from "@pgcanon/core";
 import { type AnyScope, assertValidScope, PgCanonInvariantError } from "@pgcanon/core";
+import type { StandardSchemaV1 } from "@pgcanon/core/internal";
 import type { AnyExprNode, ColumnExprNode, OrderBySpec } from "./ast.js";
 import { compileBatchedProjection } from "./compile-projection-batched.js";
 import {

@@ -10,14 +10,16 @@
 import type {
   AnyScope,
   CodecObjectShape,
-  InferStandardOutput,
   OutputShapeSpec,
   OutputValueOf,
   PgInstant,
-  StandardSchemaV1,
-  TransitionFailure,
 } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
+import type {
+  InferStandardOutput,
+  StandardSchemaV1,
+  TransitionFailure,
+} from "@pgcanon/core/internal";
 import type { EffectBuilders } from "./compile-write.js";
 import { definerTransition, lockedTransition, sqlTransition } from "./transition.js";
 import type { Graph, GraphTables, ScopeKind } from "./types/graph-types.js";

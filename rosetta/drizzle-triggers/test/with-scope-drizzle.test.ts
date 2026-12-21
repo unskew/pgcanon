@@ -368,7 +368,7 @@ describe("Slice B — Live Drizzle 0.45.4 inside withScope", () => {
 
     const sysRes = await withScope(
       h.worker,
-      asSystem("support-agent").forTenant(h.betaId, "verify beta proposal"),
+      asSystem("support-agent", h.betaId, "verify beta proposal"),
       { operation: "drizzle.system_read", accessMode: "READ ONLY" },
       async (tx) => {
         const db = drizzle(tx.pgClient, { schema: drizzleSchema });

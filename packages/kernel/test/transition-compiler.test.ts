@@ -7,12 +7,13 @@
  * semantics against an in-memory fake `PgDriver`.
  */
 
+import { classifyInsufficientPrivilege, isConnectionLossError } from "@pgcanon/core";
 import {
-  classifyInsufficientPrivilege,
-  isConnectionLossError,
+  compareCodePoints,
+  isSecurityBreachError,
+  type PgReplicaRoutingDriver,
   validateStandardSchema,
-} from "@pgcanon/core";
-import { compareCodePoints, isSecurityBreachError } from "@pgcanon/core/internal";
+} from "@pgcanon/core/internal";
 import { computeCommandFingerprint } from "@pgcanon/tx/internal";
 import { describe, expect, it } from "vitest";
 import { assertCounterAnchorsLocked, resolveReceiptStore } from "../src/exec-transition-core.js";
@@ -21,6 +22,7 @@ import {
   asSystem,
   asTenant,
   asUser,
+  asWorker,
   atomic,
   can,
   canApply,
@@ -496,7 +498,7 @@ describe("Iteration 3: write compiler, lock planner & fail-closed AST assertions
             set: { dirty_rev: 5n },
             where: { region_key: "r1", slot: 1 },
           },
-          asSystem("worker").forTenant(TENANT_ID, "sync"),
+          asSystem("worker", TENANT_ID, "sync"),
           runtime,
           "bad.rev",
         ),
@@ -1152,7 +1154,7 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
     execute: async () => ({ kind: "applied", value: { ok: true } }),
     evaluateCan: async () => ({ allowed: true }),
   });
-  const systemScope = asSystem("ops-bot").forTenant(TENANT_ID, "incident-42");
+  const systemScope = asSystem("ops-bot", TENANT_ID, "incident-42");
 
   function twoStepHandler(failAttachOnAttempt?: number) {
     return async (sql: string, _p: readonly unknown[] | undefined, attempt: number) => {
@@ -1245,7 +1247,7 @@ describe("Audit remediation: requiredRoles intersection (D1) and system-scope au
     const traces: SqlTraceEvent[] = [];
     const conn = await fake.driver.connect();
     try {
-      await enterScopeOnConn(conn, asSystem("bg-job"), "op.worker", (e) => traces.push(e));
+      await enterScopeOnConn(conn, asWorker("bg-job"), "op.worker", (e) => traces.push(e));
       await enterScopeOnConn(conn, asGuest(), "op.guest", (e) => traces.push(e));
       await enterScopeOnConn(conn, asActor(USER_ID), "op.actor", (e) => traces.push(e));
     } finally {
@@ -1931,7 +1933,7 @@ describe("Wave A runtime: 42501 classification, minLsn replica lag, pipeline, an
       readonly caughtUp: string;
     } = { inRecovery: "t", replayedLsn: "0/1000", caughtUp: "f" };
 
-    const driver: PgDriver = {
+    const driver: PgReplicaRoutingDriver = {
       async query() {
         return { rows: [], rowCount: 0 };
       },

@@ -13,12 +13,12 @@
  *    `run()`, `.toWire()`, and `.fromWire()`.
  */
 
-import { emitKernelBootstrapSql } from "@pgcanon/verify";
+import { emitBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   apply,
   asActor,
-  asSystem,
+  asWorker,
   claimQueueBatch,
   codecs,
   col,
@@ -839,7 +839,7 @@ describe("Canary findings — live PostgreSQL 18.7 proof", () => {
       migrations: [
         {
           name: "0001_kernel_bootstrap.sql",
-          sql: emitKernelBootstrapSql({ includeSystemTables: false }),
+          sql: emitBootstrapSql({ includeSystemTables: false }),
           runAs: "admin",
         },
         {
@@ -1107,7 +1107,7 @@ describe("Canary findings — live PostgreSQL 18.7 proof", () => {
   });
 
   it("Finding 4: completeQueueItem supports custom doneStatus/failedStatus/pendingStatus and auto-stamps updated_at without delivered_at", async () => {
-    const workerScope = asSystem("worker:propagator");
+    const workerScope = asWorker("worker:propagator");
 
     const batch = await claimQueueBatch(worker, canaryGraph, {
       table: "propagation_queue",

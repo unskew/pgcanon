@@ -24,7 +24,7 @@ import {
 } from "@pgcanon/core";
 import {
   cloneTemplateDatabase,
-  ensurePg18Cluster,
+  ensurePgCluster,
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
@@ -33,7 +33,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
@@ -123,7 +123,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       passwords: {
         migrator: "pgcanon_migrator",
         appWeb: "pgcanon_app_web",
@@ -515,7 +515,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
 
     let rdsStarted = false;
     const rdsUrl = `postgresql://rdsadmin_sim@127.0.0.1:${port}/postgres`;
-    const refCluster = await ensurePg18Cluster();
+    const refCluster = await ensurePgCluster();
     let rdsDriver: ReturnType<typeof createPgDriver> | undefined;
     let refDriver: ReturnType<typeof createPgDriver> | undefined;
 
@@ -845,6 +845,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_QUEUE_OUTCOME",
       );
       await expect(
+        // @ts-expect-error legacy status option is rejected on descriptor completeQueueItem
         completeQueueItem(poolDriver, jobsQueue, {
           scope: asTenant(TENANT_A, USER_A),
           key: { tenant_id: TENANT_A, id: 42n },
@@ -855,6 +856,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
         (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_QUEUE_STATUS",
       );
       await expect(
+        // @ts-expect-error legacy status option is rejected on descriptor completeQueueItem
         completeQueueItem(poolDriver, jobsQueue, {
           scope: asTenant(TENANT_A, USER_A),
           key: { tenant_id: TENANT_A, id: 42n },
@@ -961,7 +963,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
       },
       tables: new Map([["public.items", { scope: { kind: "tenant" as const } }]]),
       ignoreTables: new Set<string>(),
-      ignoreOverlayTables: new Set<string>(),
+      unclassifiedTables: new Set<string>(),
       ignoreSchemas: new Set<string>(),
     };
     const m1BypassReport = verifyOverlay(snap, rawMalformedOverlay);
@@ -1073,7 +1075,7 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
       process.env["PGCANON_PG18_BIN"] = fakeBinDir;
       delete process.env["PGCANON_TEST_ADMIN_URL"];
 
-      await expect(ensurePg18Cluster()).rejects.toSatisfy((err: unknown) => {
+      await expect(ensurePgCluster()).rejects.toSatisfy((err: unknown) => {
         if (!isPgCanonInvariantError(err)) return false;
         const rem = err.remediation ?? "";
         return rem.includes("PGCANON_TEST_ADMIN_URL") && !rem.includes("PGCANON_PG18_URL");

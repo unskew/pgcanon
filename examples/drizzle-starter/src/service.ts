@@ -1,12 +1,11 @@
 /**
  * Direct `withScope` + Drizzle ORM service layer — zero custom `envelope.ts`
- * wrapper, zero `Graph` / `Projection` AST imports.
+ * wrapper, zero `Graph` / `Projection` AST imports, zero `@pgcanon/verify`
+ * runtime imports.
  */
 
 import {
-  type AnyScope,
-  acquireLocks,
-  asSystem,
+  asWorker,
   claimQueueBatch,
   codecs,
   completeQueueItem,
@@ -65,17 +64,20 @@ export async function transferBetweenWallets(
     scope,
     {
       operation: "billing.transfer",
+      overlay: billingOverlay,
       allowedScopes: ["tenant"],
       requiredRoles: ["owner", "admin"],
+      guards: ["InvalidAmount", "SameWallet", "WalletNotFound"],
       isolation: "READ COMMITTED",
       ...(options?.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
       ...(options?.preview !== undefined ? { preview: options.preview } : {}),
       onConstraint: {
         "public.wallets.wallets_balance_nonnegative": "InsufficientFunds",
       },
-      ...(input.idempotencyKey !== undefined
-        ? {
-            idempotency: () => ({
+      output: transferOutputShape,
+      idempotency:
+        input.idempotencyKey !== undefined
+          ? () => ({
               key: input.idempotencyKey as string,
               canonicalInput: {
                 fromWalletId: input.fromWalletId,
@@ -83,10 +85,8 @@ export async function transferBetweenWallets(
                 amountMinor: input.amountMinor,
                 reason: input.reason ?? "transfer",
               },
-            }),
-            output: transferOutputShape,
-          }
-        : {}),
+            })
+          : undefined,
     },
     async (tx): Promise<TransferOutput> => {
       if (input.amountMinor <= 0n) {
@@ -97,25 +97,18 @@ export async function transferBetweenWallets(
       }
 
       const tenantId = tx.runtime.tenantId;
-      if (tenantId === undefined) {
-        return tx.reject("WalletNotFound", "Missing tenant scope");
-      }
 
       // 1. Acquire both wallet locks in deadlock-free canonical UUID order before CTE/DML.
-      const [walletLock] = await acquireLocks(
-        tx,
-        [
-          {
-            kind: "rows",
-            table: "wallets",
-            keys: [{ id: input.fromWalletId }, { id: input.toWalletId }],
-            keyCodecs: { id: codecs.uuid },
-            returning: { id: codecs.uuid, balance_minor: codecs.bigint },
-            strength: "FOR NO KEY UPDATE",
-          },
-        ],
-        billingOverlay,
-      );
+      const [walletLock] = await tx.acquireLocks([
+        {
+          kind: "rows",
+          table: "wallets",
+          keys: [{ id: input.fromWalletId }, { id: input.toWalletId }],
+          keyCodecs: { id: codecs.uuid },
+          returning: { id: codecs.uuid, balance_minor: codecs.bigint },
+          strength: "FOR NO KEY UPDATE",
+        },
+      ]);
 
       if (options?.afterLocks !== undefined) {
         await options.afterLocks(tx);
@@ -223,7 +216,7 @@ export async function getWalletSummary(
 ): Promise<WithScopeResult<WalletSummary | null>> {
   return await withScope(
     driver,
-    scope as AnyScope,
+    scope,
     {
       operation: "billing.wallet_summary",
       allowedScopes: ["tenant", "system"],
@@ -286,7 +279,7 @@ export async function processOutboxBatch(
   limit: number,
   deliverFn: (item: OutboxDeliveryItem) => Promise<"delivered" | "retry">,
 ): Promise<readonly ProcessedOutboxItem[]> {
-  const workerScope = asSystem(actor);
+  const workerScope = asWorker(actor);
   const { items } = await claimQueueBatch(workerDriver, webhookOutboxQueue, {
     scope: workerScope,
     limit,
@@ -295,7 +288,7 @@ export async function processOutboxBatch(
   });
 
   const processed: ProcessedOutboxItem[] = [];
-  for (const row of items) {
+  for (const { row, claim } of items) {
     const outcome = await deliverFn({
       tenantId: row.tenant_id,
       id: row.id,
@@ -305,10 +298,8 @@ export async function processOutboxBatch(
     });
     const completed = await completeQueueItem(workerDriver, webhookOutboxQueue, {
       scope: workerScope,
-      key: { tenant_id: row.tenant_id, id: row.id },
+      claim,
       outcome,
-      ...(row.lease_epoch !== null ? { expectedLeaseEpoch: row.lease_epoch } : {}),
-      expectedAttempts: row.attempts,
     });
     processed.push({
       tenantId: row.tenant_id,

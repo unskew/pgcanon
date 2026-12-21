@@ -8,7 +8,6 @@
 import type {
   AggregateFootprintInvariant,
   CounterAnchorInvariant,
-  GraphInvariant,
   PgCodec,
   PolicyCommand,
   ReceiptStoreSpec,
@@ -16,9 +15,12 @@ import type {
   ScopeKind,
   SetInvariant,
   StateMachineInvariant,
-  TableLifecycle,
-  TableScope,
 } from "@pgcanon/core";
+import type {
+  GraphInvariant,
+  TableLifecycle,
+  KernelTableScope as TableScope,
+} from "@pgcanon/core/internal";
 
 export type {
   AggregateFootprintInvariant,

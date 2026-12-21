@@ -1,19 +1,17 @@
 /**
- * Core invariant: Queue lease-claiming (`FOR NO KEY UPDATE SKIP LOCKED`,
+ * Core invariant: Lease-fenced queue claiming (`FOR NO KEY UPDATE SKIP LOCKED`,
  * committing the `available_at` lease BEFORE any external delivery I/O,
- * reclaiming expired `processing` leases), fenced completion (`status =
- * 'processing'` + optional claimed `attempts` fence, `delivered_at` stamped) and
- * coalescing dirty-set `dirty_rev` CAS completion (strictly updating delivery
- * status without ever writing `revColumn`, resetting `attempts` to `0` on
- * `done`, and re-queueing automatically if a new write incremented `dirty_rev`
- * during render/delivery).
+ * reclaiming expired `processing` leases) and unified fenced completion
+ * (`completeQueueItem`) for both standard outbox queues and coalescing
+ * dirty-set queues (`dirty_rev` CAS without ever writing `revColumn`, resetting
+ * `attempts = 0` on completion, and re-queueing immediately if a newer revision
+ * arrived during delivery).
  */
 
 import {
   type AnyPgCodec,
   type AnyScope,
   assertCanonicalPgInstant,
-  assertSqlIdentifier,
   assertValidCodec,
   assertValidScope,
   canonicalJsonStringify,
@@ -25,27 +23,29 @@ import {
   type OutputShapeField,
   type OutputShapeSpec,
   type OutputValueOf,
-  ParamCollector,
+  type OverlayTableSpec,
   PgCanonCommitUnknownError,
   PgCanonInvariantError,
   type PgDriver,
   type PgInstant,
   type PgLeasedConnection,
   type PgQueryResult,
-  parsePgBigInt,
-  quoteDoubleIdent,
   type RoundTripMetrics,
   type SemanticOverlay,
-  type TableLifecycle,
 } from "@pgcanon/core";
 import {
   assertPgTypeName,
+  assertSqlIdentifier,
   extractStrictPlainEntries,
   normalizeQueueMode,
   opComment,
+  ParamCollector,
+  parsePgBigInt,
   QUEUE_INTEGER_PG_TYPES,
+  quoteDoubleIdent,
   resolveOverlayTableKey,
   safeReleaseConnection,
+  type TableLifecycle,
   validateCoalescingAttemptedRevCompatibility,
   validateQueueColumnRoleDisjointness,
   validateQueueLeaseTimestampColumn,
@@ -53,11 +53,18 @@ import {
 } from "@pgcanon/core/internal";
 import {
   enterScopeOnConn,
+  FATAL_TIMEOUT_CODES,
   prepareScopedTransaction,
-  type ReadTraceEvent,
+  type SystemAuditTicket,
   securityBreachToThrow,
+  type TraceEvent,
+  wrapTraceObserver,
 } from "./exec-scope.js";
 import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
+
+const MAX_QUEUE_RETRY_BACKOFF_MS = 50;
+
+export type QueueMode = "standard" | "coalescing";
 
 export interface QueueColumnDef {
   readonly codec: AnyPgCodec;
@@ -65,9 +72,17 @@ export interface QueueColumnDef {
   readonly isSensitive: boolean;
 }
 
-export interface QueueTableSpec<
+/** Optional lifecycle status string mapping declared once on a queue descriptor. */
+export interface QueueStatusConfig {
+  readonly pending?: string | undefined;
+  readonly processing?: string | undefined;
+  readonly done?: string | undefined;
+  readonly failed?: string | undefined;
+}
+
+export interface QueueTableSpecBase<
   TCols extends OutputShapeSpec = OutputShapeSpec,
-  TPk extends readonly string[] = readonly string[],
+  TPk extends readonly (keyof TCols & string)[] = readonly (keyof TCols & string)[],
 > {
   /** Table name (`"outbox_messages"` or `"schema.outbox_messages"`). */
   readonly table: string;
@@ -82,44 +97,80 @@ export interface QueueTableSpec<
    */
   readonly columns: TCols;
   /** Optional columns marked sensitive for trace redaction. */
-  readonly sensitive?: readonly string[] | undefined;
-  /** Queue mode (`"standard"` default, or `"coalescing"` requiring `revColumn`). */
-  readonly mode?: "standard" | "coalescing" | undefined;
-  /** Required when `mode === "coalescing"`. */
-  readonly revColumn?: string | undefined;
+  readonly sensitive?: readonly (keyof TCols & string)[] | undefined;
+  /** Optional status column name (defaults to `"status"`). */
+  readonly statusColumn?: (keyof TCols & string) | undefined;
+  /** Optional lease/schedule timestamp column name (defaults to `"available_at"`). */
+  readonly availableAtColumn?: (keyof TCols & string) | undefined;
+  /** Optional attempt counter column name (auto-detected if `"attempts"` is declared). */
+  readonly attemptsColumn?: (keyof TCols & string) | undefined;
   /**
-   * Optional integer column tracking which revision of `revColumn` the current
-   * `attempts` count belongs to (auto-detected if `"attempted_rev"` is declared
-   * in `columns` on a coalescing queue). Required when combining `mode: "coalescing"`
-   * with `maxAttempts` so a worker crashing after exhausting attempts on an older
-   * revision can never strand newly enqueued revisions.
+   * Optional monotonic bigint or PG 18 `uuid` (`uuidv7()`) lease-generation column
+   * incremented/stamped on every claim and NEVER reset on completion. Auto-detected
+   * if `"lease_epoch"` is declared in `columns`.
    */
-  readonly attemptedRevColumn?: string | undefined;
-  /**
-   * Optional monotonic bigint lease-generation column incremented on every claim
-   * and NEVER reset on completion (eliminates ABA lease collisions in coalescing
-   * queues when `attempts` resets to `0`). Auto-detected if `"lease_epoch"` is
-   * declared in `columns`.
-   */
-  readonly leaseEpochColumn?: string | undefined;
+  readonly leaseEpochColumn?: (keyof TCols & string) | undefined;
+  /** Optional delivery timestamp column (auto-detected if `"delivered_at"` is declared). */
+  readonly deliveredAtColumn?: (keyof TCols & string) | undefined;
+  /** Optional update timestamp column (auto-detected if `"updated_at"` is declared). */
+  readonly updatedAtColumn?: (keyof TCols & string) | undefined;
+  /** Optional failure diagnostic column (auto-detected if `"last_error"` is declared). */
+  readonly lastErrorColumn?: (keyof TCols & string) | undefined;
+  /** Optional lifecycle status string mapping inherited by `claimQueueBatch` and `completeQueueItem`. */
+  readonly statuses?: QueueStatusConfig | undefined;
 }
+
+export type QueueTableSpec<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly (keyof TCols & string)[] = readonly (keyof TCols & string)[],
+> =
+  | (QueueTableSpecBase<TCols, TPk> & {
+      /** Standard queue mode (default). */
+      readonly mode?: "standard" | undefined;
+      readonly revColumn?: undefined;
+      readonly attemptedRevColumn?: undefined;
+    })
+  | (QueueTableSpecBase<TCols, TPk> & {
+      /** Coalescing dirty-set mode requiring a monotonic integer/bigint `revColumn`. */
+      readonly mode: "coalescing";
+      readonly revColumn: keyof TCols & string;
+      /**
+       * Optional integer column tracking which revision of `revColumn` the current
+       * `attempts` count belongs to (auto-detected if `"attempted_rev"` is declared
+       * in `columns` on a coalescing queue).
+       */
+      readonly attemptedRevColumn?: (keyof TCols & string) | undefined;
+    });
+
+export type QueueDescriptorLifecycle<TMode extends QueueMode = QueueMode> =
+  | (TMode extends "coalescing"
+      ? { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string }
+      : never)
+  | (TMode extends "standard" ? { readonly kind: "queue"; readonly mode: "standard" } : never);
 
 export interface QueueTableDescriptor<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TPk extends readonly string[] = readonly string[],
+  TMode extends QueueMode = QueueMode,
 > {
   readonly kind: "pgcanon.queue";
   readonly schema: string;
   readonly name: string;
   readonly primaryKey: TPk;
   readonly columns: Readonly<Record<string, QueueColumnDef>>;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
   readonly leaseEpochColumn?: string | undefined;
   readonly attemptedRevColumn?: string | undefined;
-  readonly lifecycle:
-    | { readonly kind: "queue"; readonly mode?: "standard" | undefined }
-    | { readonly kind: "queue"; readonly mode: "coalescing"; readonly revColumn: string };
-  /** Phantom type carrier preserving column codec & nullability types (absent at runtime). */
+  readonly deliveredAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly lastErrorColumn?: string | undefined;
+  readonly statuses?: QueueStatusConfig | undefined;
+  readonly lifecycle: QueueDescriptorLifecycle<TMode>;
+  /** Phantom type carriers preserving column and mode types (absent at runtime). */
   readonly _columnTypes?: TCols | undefined;
+  readonly _mode?: TMode | undefined;
 }
 
 type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
@@ -138,7 +189,7 @@ type MaybeSelectedKeys<TSelect extends readonly string[]> = TSelect extends read
   ? (IsUnion<Head> extends true ? Head : never) | MaybeSelectedKeys<Tail>
   : TSelect[number];
 
-/** Decoded row type returned by `claimQueueBatch` for a `QueueTableDescriptor`. */
+/** Decoded row type projected into `item.row` by `claimQueueBatch`. */
 export type ClaimedQueueRowOf<
   TCols extends OutputShapeSpec,
   TSelect extends readonly string[] | undefined = undefined,
@@ -163,7 +214,7 @@ export type ClaimedQueueRowOf<
               >
   : OutputValueOf<TCols>;
 
-/** Typed primary-key map expected by `completeQueueItem` / `completeCoalescingItem`. */
+/** Typed primary-key map expected by `completeQueueItem`. */
 export type QueueKeyOf<
   TCols extends OutputShapeSpec,
   TPk extends readonly string[],
@@ -171,24 +222,79 @@ export type QueueKeyOf<
   ? Readonly<Record<string, unknown>>
   : Pick<OutputValueOf<TCols>, TPk[number] & keyof OutputValueOf<TCols>>;
 
+/**
+ * Self-contained lease claim handle returned alongside `row` by `claimQueueBatch`.
+ * Always carries the primary key, lease fence (`leaseEpoch` / `attempts`), and
+ * coalescing `rev` even when `selectColumns` only selects payload columns.
+ */
+export interface QueueClaim<
+  TKey extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TMode extends QueueMode = QueueMode,
+> {
+  readonly key: TKey;
+  readonly leaseEpoch?: bigint | number | string | undefined;
+  readonly attempts?: bigint | number | undefined;
+  readonly rev?: TMode extends "coalescing" ? bigint : undefined;
+}
+
+/** Completion-ready batch entry returned by `claimQueueBatch`. */
+export interface ClaimedQueueItem<
+  TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TKey extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TMode extends QueueMode = QueueMode,
+> {
+  readonly row: TRow;
+  readonly claim: QueueClaim<TKey, TMode>;
+}
+
+/** @internal Graph-compatible queue table shape retained for `@pgcanon/kernel`. */
 export interface QueueTableLike {
   readonly schema: string;
   readonly name: string;
   readonly primaryKey: readonly string[];
   readonly columns: Readonly<Record<string, QueueColumnDef>>;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
   readonly leaseEpochColumn?: string | undefined;
   readonly attemptedRevColumn?: string | undefined;
-  readonly lifecycle: TableLifecycle | QueueTableDescriptor["lifecycle"];
+  readonly deliveredAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly lastErrorColumn?: string | undefined;
+  readonly statuses?: QueueStatusConfig | undefined;
+  readonly lifecycle: TableLifecycle | QueueDescriptorLifecycle;
 }
 
+/** @internal Graph-compatible target retained for `@pgcanon/kernel`. */
 export interface QueueGraphLike {
   readonly tables: Readonly<Record<string, QueueTableLike>>;
 }
 
+/** @internal Union target retained for `@pgcanon/kernel`. */
 export type QueueTarget = QueueTableDescriptor | QueueGraphLike;
 
-function isQueueTableDescriptor(target: QueueTarget): target is QueueTableDescriptor {
-  return "kind" in target && target.kind === "pgcanon.queue";
+export function isQueueTableDescriptor(target: unknown): target is QueueTableDescriptor {
+  return (
+    typeof target === "object" &&
+    target !== null &&
+    "kind" in target &&
+    (target as { readonly kind?: unknown }).kind === "pgcanon.queue"
+  );
+}
+
+const PG_INT2_MIN = -32_768n;
+const PG_INT2_MAX = 32_767n;
+const PG_INT4_MIN = -2_147_483_648n;
+const PG_INT4_MAX = 2_147_483_647n;
+const PG_INT8_MIN = -9_223_372_036_854_775_808n;
+const PG_INT8_MAX = 9_223_372_036_854_775_807n;
+
+function isColumnSensitive(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string | undefined,
+): boolean {
+  if (colName === undefined || !Object.hasOwn(columns, colName)) return false;
+  return columns[colName]?.isSensitive === true;
 }
 
 function assertIntegerQueueColumn(
@@ -266,8 +372,6 @@ function assertLeaseEpochQueueColumn(
     .toLowerCase()
     .replace(/^pg_catalog\./, "");
   if (pgType === "uuid") {
-    // PG 18 `uuidv7()` claim tokens survive row pruning/recreation without repeating;
-    // the column may be nullable before first claim or NOT NULL with a default UUID.
     return;
   }
   assertNonNullIntegerQueueColumn(columns, colName, "leaseEpochColumn", schema, name, missingCode);
@@ -380,6 +484,24 @@ function resolveBoundQueueColumn(
   return normalizedCall ?? implicitCol;
 }
 
+function resolveOptionalDescriptorColumn(
+  columns: Readonly<Record<string, QueueColumnDef>>,
+  colName: string | undefined,
+  roleLabel: string,
+  schema: string,
+  name: string,
+): string | undefined {
+  if (colName === undefined) return undefined;
+  const safe = assertSqlIdentifier(colName, `queue.${roleLabel}`);
+  if (!Object.hasOwn(columns, safe)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNKNOWN_COLUMN",
+      `Queue "${schema}.${name}" ${roleLabel} "${safe}" is not declared in columns`,
+    );
+  }
+  return safe;
+}
+
 function validateResolvedQueueRoles(
   tableLabel: string,
   columns: Readonly<Record<string, QueueColumnDef>>,
@@ -463,53 +585,60 @@ function validateResolvedQueueRoles(
   }
 }
 
-const PG_INT2_MIN = -32_768n;
-const PG_INT2_MAX = 32_767n;
-const PG_INT4_MIN = -2_147_483_648n;
-const PG_INT4_MAX = 2_147_483_647n;
-const PG_INT8_MIN = -9_223_372_036_854_775_808n;
-const PG_INT8_MAX = 9_223_372_036_854_775_807n;
-
 function addClaimedRevParam(
   params: ParamCollector,
   columns: Readonly<Record<string, QueueColumnDef>>,
   revCol: string,
   claimedRev: unknown,
 ): string {
-  if (typeof claimedRev !== "bigint") {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_CLAIMED_REV",
-      `claimedRev must be a bigint (got ${typeof claimedRev}); JavaScript numbers lose precision above Number.MAX_SAFE_INTEGER`,
-    );
-  }
   const pgType = Object.hasOwn(columns, revCol)
     ? columns[revCol]?.codec.pgType.toLowerCase()
     : undefined;
-  if (pgType === "smallint" || pgType === "int2") {
-    if (claimedRev < PG_INT2_MIN || claimedRev > PG_INT2_MAX) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_CLAIMED_REV",
-        `claimedRev (${claimedRev.toString()}) is outside PostgreSQL smallint range`,
-      );
-    }
-    return params.add(Number(claimedRev), "smallint", false);
-  }
-  if (pgType === "integer" || pgType === "int4" || pgType === "int") {
-    if (claimedRev < PG_INT4_MIN || claimedRev > PG_INT4_MAX) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_CLAIMED_REV",
-        `claimedRev (${claimedRev.toString()}) is outside PostgreSQL integer range`,
-      );
-    }
-    return params.add(Number(claimedRev), "integer", false);
-  }
-  if (claimedRev < PG_INT8_MIN || claimedRev > PG_INT8_MAX) {
+  const sensitive = isColumnSensitive(columns, revCol);
+  const isSmallOrInt =
+    pgType === "smallint" ||
+    pgType === "int2" ||
+    pgType === "integer" ||
+    pgType === "int4" ||
+    pgType === "int";
+  let revBigInt: bigint;
+  if (typeof claimedRev === "bigint") {
+    revBigInt = claimedRev;
+  } else if (isSmallOrInt && typeof claimedRev === "number" && Number.isSafeInteger(claimedRev)) {
+    revBigInt = BigInt(claimedRev);
+  } else {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_CLAIMED_REV",
-      `claimedRev (${claimedRev.toString()}) is outside PostgreSQL bigint range`,
+      isSmallOrInt
+        ? `claimedRev must be a bigint or safe integer for ${pgType} column "${revCol}" (got ${typeof claimedRev})`
+        : `claimedRev must be a bigint (got ${typeof claimedRev}); JavaScript numbers lose precision above Number.MAX_SAFE_INTEGER`,
     );
   }
-  return params.add(claimedRev.toString(), "bigint", false);
+  if (pgType === "smallint" || pgType === "int2") {
+    if (revBigInt < PG_INT2_MIN || revBigInt > PG_INT2_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CLAIMED_REV",
+        `claimedRev (${revBigInt.toString()}) is outside PostgreSQL smallint range`,
+      );
+    }
+    return params.add(Number(revBigInt), "smallint", sensitive);
+  }
+  if (pgType === "integer" || pgType === "int4" || pgType === "int") {
+    if (revBigInt < PG_INT4_MIN || revBigInt > PG_INT4_MAX) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CLAIMED_REV",
+        `claimedRev (${revBigInt.toString()}) is outside PostgreSQL integer range`,
+      );
+    }
+    return params.add(Number(revBigInt), "integer", sensitive);
+  }
+  if (revBigInt < PG_INT8_MIN || revBigInt > PG_INT8_MAX) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CLAIMED_REV",
+      `claimedRev (${revBigInt.toString()}) is outside PostgreSQL bigint range`,
+    );
+  }
+  return params.add(revBigInt.toString(), "bigint", sensitive);
 }
 
 function normalizeQueueIntegerParam(
@@ -547,6 +676,7 @@ function addAttemptsParam(
   const pgType = Object.hasOwn(columns, attemptsCol)
     ? columns[attemptsCol]?.codec.pgType.toLowerCase()
     : undefined;
+  const sensitive = isColumnSensitive(columns, attemptsCol);
   if (pgType === "bigint" || pgType === "int8") {
     if (value > PG_INT8_MAX) {
       throw new PgCanonInvariantError(
@@ -554,7 +684,7 @@ function addAttemptsParam(
         `${label} (${value.toString()}) exceeds PostgreSQL bigint range`,
       );
     }
-    return params.add(value.toString(), "bigint", false);
+    return params.add(value.toString(), "bigint", sensitive);
   }
   if (pgType === "smallint" || pgType === "int2") {
     if (value > PG_INT2_MAX) {
@@ -563,7 +693,7 @@ function addAttemptsParam(
         `${label} (${value.toString()}) exceeds PostgreSQL smallint range`,
       );
     }
-    return params.add(Number(value), "smallint", false);
+    return params.add(Number(value), "smallint", sensitive);
   }
   if (value > PG_INT4_MAX) {
     throw new PgCanonInvariantError(
@@ -571,7 +701,7 @@ function addAttemptsParam(
       `${label} (${value.toString()}) exceeds PostgreSQL integer range`,
     );
   }
-  return params.add(Number(value), "integer", false);
+  return params.add(Number(value), "integer", sensitive);
 }
 
 function unwrapQueueColumnField(
@@ -589,11 +719,46 @@ function unwrapQueueColumnField(
   return { codec: assertValidCodec(field, label), nullable: false };
 }
 
+function assertNonEmptyQueueStatus(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_STATUS",
+      `Queue ${label} must be a non-empty string, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 /** Validates and freezes a graph-free queue table descriptor for `@pgcanon/tx`. */
 export function defineQueue<
   const TCols extends OutputShapeSpec,
-  const TPk extends readonly string[],
->(spec: QueueTableSpec<TCols, TPk>): QueueTableDescriptor<TCols, TPk> {
+  const TPk extends readonly (keyof TCols & string)[],
+>(
+  spec: QueueTableSpecBase<TCols, TPk> & {
+    readonly mode: "coalescing";
+    readonly revColumn: keyof TCols & string;
+    readonly attemptedRevColumn?: (keyof TCols & string) | undefined;
+  },
+): QueueTableDescriptor<TCols, TPk, "coalescing">;
+export function defineQueue<
+  const TCols extends OutputShapeSpec,
+  const TPk extends readonly (keyof TCols & string)[],
+>(
+  spec: QueueTableSpecBase<TCols, TPk> & {
+    readonly mode?: "standard" | undefined;
+    readonly revColumn?: undefined;
+    readonly attemptedRevColumn?: undefined;
+  },
+): QueueTableDescriptor<TCols, TPk, "standard">;
+export function defineQueue<
+  const TCols extends OutputShapeSpec,
+  const TPk extends readonly (keyof TCols & string)[],
+  TMode extends QueueMode = QueueMode,
+>(spec: QueueTableSpec<TCols, TPk>): QueueTableDescriptor<TCols, TPk, TMode>;
+export function defineQueue<
+  const TCols extends OutputShapeSpec,
+  const TPk extends readonly (keyof TCols & string)[],
+>(spec: QueueTableSpec<TCols, TPk>): QueueTableDescriptor<TCols, TPk, QueueMode> {
   const dot = spec.table.indexOf(".");
   let rawSchema: string;
   let rawName: string;
@@ -677,10 +842,8 @@ export function defineQueue<
     }
   }
 
-  const mode = normalizeQueueMode(spec.mode, `${schema}.${name}`, {
-    allowLegacyAppendOnly: false,
-  });
-  let lifecycle: QueueTableDescriptor["lifecycle"];
+  const mode = normalizeQueueMode(spec.mode, `${schema}.${name}`);
+  let lifecycle: QueueDescriptorLifecycle;
   let revCol: string | undefined;
   if (mode === "coalescing") {
     if (spec.revColumn === undefined) {
@@ -708,6 +871,49 @@ export function defineQueue<
     }
     lifecycle = Object.freeze({ kind: "queue", mode: "standard" });
   }
+
+  const statusColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.statusColumn,
+    "statusColumn",
+    schema,
+    name,
+  );
+  const availableAtColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.availableAtColumn,
+    "availableAtColumn",
+    schema,
+    name,
+  );
+  const attemptsColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.attemptsColumn,
+    "attemptsColumn",
+    schema,
+    name,
+  );
+  const deliveredAtColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.deliveredAtColumn,
+    "deliveredAtColumn",
+    schema,
+    name,
+  );
+  const updatedAtColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.updatedAtColumn,
+    "updatedAtColumn",
+    schema,
+    name,
+  );
+  const lastErrorColumn = resolveOptionalDescriptorColumn(
+    columns,
+    spec.lastErrorColumn,
+    "lastErrorColumn",
+    schema,
+    name,
+  );
 
   let leaseEpochColumn: string | undefined;
   if (spec.leaseEpochColumn !== undefined) {
@@ -749,16 +955,47 @@ export function defineQueue<
     );
   }
 
+  let frozenStatuses: QueueStatusConfig | undefined;
+  if (spec.statuses !== undefined) {
+    const pending =
+      spec.statuses.pending !== undefined
+        ? assertNonEmptyQueueStatus(spec.statuses.pending, "statuses.pending")
+        : undefined;
+    const processing =
+      spec.statuses.processing !== undefined
+        ? assertNonEmptyQueueStatus(spec.statuses.processing, "statuses.processing")
+        : undefined;
+    const done =
+      spec.statuses.done !== undefined
+        ? assertNonEmptyQueueStatus(spec.statuses.done, "statuses.done")
+        : undefined;
+    const failed =
+      spec.statuses.failed !== undefined
+        ? assertNonEmptyQueueStatus(spec.statuses.failed, "statuses.failed")
+        : undefined;
+    frozenStatuses = Object.freeze({
+      ...(pending !== undefined ? { pending } : {}),
+      ...(processing !== undefined ? { processing } : {}),
+      ...(done !== undefined ? { done } : {}),
+      ...(failed !== undefined ? { failed } : {}),
+    });
+  }
+
   validateResolvedQueueRoles(`${schema}.${name}`, columns, {
     primaryKey: spec.primaryKey,
-    statusColumn: Object.hasOwn(columns, "status") ? "status" : undefined,
-    availableAtColumn: Object.hasOwn(columns, "available_at") ? "available_at" : undefined,
-    attemptsColumn: Object.hasOwn(columns, "attempts") ? "attempts" : undefined,
+    statusColumn: statusColumn ?? (Object.hasOwn(columns, "status") ? "status" : undefined),
+    availableAtColumn:
+      availableAtColumn ?? (Object.hasOwn(columns, "available_at") ? "available_at" : undefined),
+    attemptsColumn: attemptsColumn ?? (Object.hasOwn(columns, "attempts") ? "attempts" : undefined),
     leaseEpochColumn,
     revColumn: revCol,
     attemptedRevColumn,
-    updatedAtColumn: Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined,
-    deliveredAtColumn: Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined,
+    updatedAtColumn:
+      updatedAtColumn ?? (Object.hasOwn(columns, "updated_at") ? "updated_at" : undefined),
+    deliveredAtColumn:
+      deliveredAtColumn ?? (Object.hasOwn(columns, "delivered_at") ? "delivered_at" : undefined),
+    lastErrorColumn:
+      lastErrorColumn ?? (Object.hasOwn(columns, "last_error") ? "last_error" : undefined),
   });
 
   return Object.freeze({
@@ -767,28 +1004,105 @@ export function defineQueue<
     name,
     primaryKey: Object.freeze([...spec.primaryKey]) as unknown as TPk,
     columns: Object.freeze(columns),
+    ...(statusColumn !== undefined ? { statusColumn } : {}),
+    ...(availableAtColumn !== undefined ? { availableAtColumn } : {}),
+    ...(attemptsColumn !== undefined ? { attemptsColumn } : {}),
     ...(leaseEpochColumn !== undefined ? { leaseEpochColumn } : {}),
     ...(attemptedRevColumn !== undefined ? { attemptedRevColumn } : {}),
+    ...(deliveredAtColumn !== undefined ? { deliveredAtColumn } : {}),
+    ...(updatedAtColumn !== undefined ? { updatedAtColumn } : {}),
+    ...(lastErrorColumn !== undefined ? { lastErrorColumn } : {}),
+    ...(frozenStatuses !== undefined ? { statuses: frozenStatuses } : {}),
     lifecycle,
-  }) as QueueTableDescriptor<TCols, TPk>;
+  }) as QueueTableDescriptor<TCols, TPk, QueueMode>;
+}
+
+type OverlayQueueTableNames<TTables extends Readonly<Record<string, OverlayTableSpec>>> =
+  string extends keyof TTables
+    ? string
+    : {
+        [K in keyof TTables & string]: TTables[K]["lifecycle"] extends {
+          readonly kind: "queue";
+        }
+          ? K
+          : never;
+      }[keyof TTables & string];
+
+type OverlayTableEntryFor<
+  TTables extends Readonly<Record<string, OverlayTableSpec>>,
+  TName extends string,
+> = TName extends keyof TTables
+  ? TTables[TName]
+  : TName extends `${string}.${infer Unqual}`
+    ? Unqual extends keyof TTables
+      ? TTables[Unqual]
+      : never
+    : never;
+
+type OverlayQueueModeFor<
+  TTables extends Readonly<Record<string, OverlayTableSpec>>,
+  TName extends string,
+> =
+  OverlayTableEntryFor<TTables, TName> extends {
+    readonly lifecycle: { readonly kind: "queue"; readonly mode: "coalescing" };
+  }
+    ? "coalescing"
+    : OverlayTableEntryFor<TTables, TName> extends {
+          readonly lifecycle: { readonly kind: "queue" };
+        }
+      ? "standard"
+      : QueueMode;
+
+type OverlayQueuePkFor<
+  TTables extends Readonly<Record<string, OverlayTableSpec>>,
+  TName extends string,
+> =
+  OverlayTableEntryFor<TTables, TName> extends {
+    readonly primaryKey: infer TPk extends readonly string[];
+  }
+    ? TPk
+    : readonly string[];
+
+export interface QueueFromOverlaySpec<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly (keyof TCols & string)[] | undefined =
+    | readonly (keyof TCols & string)[]
+    | undefined,
+> {
+  /** Primary key columns (optional when `overlay.tables[table].primaryKey` is declared). */
+  readonly primaryKey?: TPk;
+  readonly columns: TCols;
+  readonly statusColumn?: (keyof TCols & string) | undefined;
+  readonly availableAtColumn?: (keyof TCols & string) | undefined;
+  readonly attemptsColumn?: (keyof TCols & string) | undefined;
+  readonly deliveredAtColumn?: (keyof TCols & string) | undefined;
+  readonly updatedAtColumn?: (keyof TCols & string) | undefined;
+  readonly lastErrorColumn?: (keyof TCols & string) | undefined;
+  readonly statuses?: QueueStatusConfig | undefined;
 }
 
 /**
  * Derives a graph-free `QueueTableDescriptor` from a `SemanticOverlay` entry,
- * reading schema, table name, queue mode, `revColumn`, and sensitive columns
- * directly from the overlay.
+ * reading schema, table name, primary key (if omitted), queue mode, `revColumn`,
+ * `leaseEpochColumn`, `attemptedRevColumn`, and sensitive columns from the overlay.
  */
 export function queueFromOverlay<
+  TTables extends Readonly<Record<string, OverlayTableSpec>>,
+  const TName extends
+    | OverlayQueueTableNames<TTables>
+    | `${string}.${OverlayQueueTableNames<TTables>}`
+    | (string & {}),
   const TCols extends OutputShapeSpec,
-  const TPk extends readonly string[],
+  const TPk extends readonly (keyof TCols & string)[] | undefined = undefined,
 >(
-  overlay: SemanticOverlay,
-  tableName: string,
-  spec: {
-    readonly primaryKey: TPk;
-    readonly columns: TCols;
-  },
-): QueueTableDescriptor<TCols, TPk> {
+  overlay: SemanticOverlay<TTables>,
+  tableName: TName,
+  spec: QueueFromOverlaySpec<TCols, TPk>,
+): QueueTableDescriptor<
+  TCols,
+  TPk extends readonly (keyof TCols & string)[] ? TPk : OverlayQueuePkFor<TTables, TName>,
+  OverlayQueueModeFor<TTables, TName>
+> {
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const qualifiedKey = resolveOverlayTableKey(tableName, defaultSchema, "queueFromOverlay.table");
   const entry = overlay.tables.get(qualifiedKey);
@@ -805,7 +1119,15 @@ export function queueFromOverlay<
     );
   }
 
-  if (entry.primaryKey !== undefined) {
+  const effectivePrimaryKey = spec.primaryKey ?? entry.primaryKey;
+  if (effectivePrimaryKey === undefined || effectivePrimaryKey.length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_PK",
+      `Queue "${qualifiedKey}" requires primaryKey either in overlay.tables["${qualifiedKey}"].primaryKey or in queueFromOverlay(..., { primaryKey })`,
+    );
+  }
+
+  if (spec.primaryKey !== undefined && entry.primaryKey !== undefined) {
     const overlayPkSet = new Set(entry.primaryKey);
     const specPkSet = new Set(spec.primaryKey);
     const samePkSet =
@@ -815,7 +1137,7 @@ export function queueFromOverlay<
         "PGCANON_QUEUE_PRIMARY_KEY_MISMATCH",
         `Queue "${qualifiedKey}" primaryKey [${spec.primaryKey.join(", ")}] does not match overlay.tables["${qualifiedKey}"].primaryKey [${entry.primaryKey.join(", ")}]`,
         {
-          remediation: `Align queueFromOverlay("${tableName}", { primaryKey: [...] }) with overlay.tables["${qualifiedKey}"].primaryKey so queue completions fence on the full verified table identity.`,
+          remediation: `Align queueFromOverlay("${tableName}", { primaryKey: [...] }) with overlay.tables["${qualifiedKey}"].primaryKey (or omit primaryKey to inherit it from the overlay).`,
         },
       );
     }
@@ -842,28 +1164,41 @@ export function queueFromOverlay<
     attemptedRevColumn: overlayAttemptedRev,
   });
 
-  const descriptor = defineQueue({
+  const sharedSpec = {
     schema,
     table: name,
-    primaryKey: spec.primaryKey,
+    primaryKey: effectivePrimaryKey as readonly (keyof TCols & string)[],
     columns: spec.columns,
-    ...(sensitive !== undefined && sensitive.length > 0 ? { sensitive } : {}),
-    ...(overlayLeaseEpoch !== undefined ? { leaseEpochColumn: overlayLeaseEpoch } : {}),
-    ...(normalizedMode === "coalescing"
-      ? {
-          mode: "coalescing" as const,
-          revColumn: overlayRevColumn as string,
-          ...(typeof overlayAttemptedRev === "string"
-            ? { attemptedRevColumn: overlayAttemptedRev }
-            : {}),
-        }
-      : { mode: "standard" as const }),
-  });
+    ...(sensitive !== undefined && sensitive.length > 0
+      ? { sensitive: sensitive as readonly (keyof TCols & string)[] }
+      : {}),
+    ...(spec.statusColumn !== undefined ? { statusColumn: spec.statusColumn } : {}),
+    ...(spec.availableAtColumn !== undefined ? { availableAtColumn: spec.availableAtColumn } : {}),
+    ...(spec.attemptsColumn !== undefined ? { attemptsColumn: spec.attemptsColumn } : {}),
+    ...(spec.deliveredAtColumn !== undefined ? { deliveredAtColumn: spec.deliveredAtColumn } : {}),
+    ...(spec.updatedAtColumn !== undefined ? { updatedAtColumn: spec.updatedAtColumn } : {}),
+    ...(spec.lastErrorColumn !== undefined ? { lastErrorColumn: spec.lastErrorColumn } : {}),
+    ...(spec.statuses !== undefined ? { statuses: spec.statuses } : {}),
+    ...(overlayLeaseEpoch !== undefined
+      ? { leaseEpochColumn: overlayLeaseEpoch as keyof TCols & string }
+      : {}),
+  };
 
-  // Astra R25 H3: Any prunable queue (standard or coalescing declaring retentionDays
-  // or pruneFunction) can suffer stale-completion ABA if a pruned row's primary key
-  // is later reused and row-local attempts/integer lease counters restart. Require a
-  // non-repeating `uuid` (`pg_catalog.uuidv7()`) leaseEpochColumn.
+  const descriptor =
+    normalizedMode === "coalescing"
+      ? defineQueue({
+          ...sharedSpec,
+          mode: "coalescing",
+          revColumn: overlayRevColumn as keyof TCols & string,
+          ...(typeof overlayAttemptedRev === "string"
+            ? { attemptedRevColumn: overlayAttemptedRev as keyof TCols & string }
+            : {}),
+        })
+      : defineQueue({
+          ...sharedSpec,
+          mode: "standard",
+        });
+
   const isPrunableQueue =
     entry.lifecycle.retentionDays !== undefined || entry.lifecycle.pruneFunction !== undefined;
   if (isPrunableQueue) {
@@ -876,13 +1211,17 @@ export function queueFromOverlay<
         "PGCANON_UNSAFE_PRUNABLE_QUEUE_LEASE",
         `Prunable queue "${qualifiedKey}" (retentionDays/pruneFunction declared) requires a non-repeating uuid (pg_catalog.uuidv7()) leaseEpochColumn; row-local attempts or integer lease_epoch counters reset if pruned keys are reused`,
         {
-          remediation: `Add a uuid lease_epoch column (nullableField(codecs.uuid)) to "${qualifiedKey}" so claimQueueBatch stamps pg_catalog.uuidv7() and completeQueueItem/completeCoalescingItem fence on expectedLeaseEpoch.`,
+          remediation: `Add a uuid lease_epoch column (nullableField(codecs.uuid)) to "${qualifiedKey}" so claimQueueBatch stamps pg_catalog.uuidv7() and completeQueueItem fences on expectedLeaseEpoch.`,
         },
       );
     }
   }
 
-  return descriptor;
+  return descriptor as unknown as QueueTableDescriptor<
+    TCols,
+    TPk extends readonly (keyof TCols & string)[] ? TPk : OverlayQueuePkFor<TTables, TName>,
+    OverlayQueueModeFor<TTables, TName>
+  >;
 }
 
 function canonicalQueueStatusKey(pgType: string, encoded: unknown): string {
@@ -933,6 +1272,7 @@ function resolveStatusBinding(
   statusCol: string,
 ): {
   readonly pgType: string;
+  readonly isSensitive: boolean;
   readonly encode: (val: string) => unknown;
   readonly sqlExpr: (colRef: string) => string;
   readonly decode: (raw: string) => string;
@@ -941,6 +1281,7 @@ function resolveStatusBinding(
   if (colDef === undefined) {
     return {
       pgType: "text",
+      isSensitive: false,
       encode: (v) => v,
       sqlExpr: (c) => `${c}::text`,
       decode: (raw) => raw,
@@ -949,6 +1290,7 @@ function resolveStatusBinding(
   const pgType = assertPgTypeName(colDef.codec.pgType, `queue.${tbl.name}.${statusCol}`);
   return {
     pgType,
+    isSensitive: colDef.isSensitive,
     encode: (v) => colDef.codec.encode(v),
     sqlExpr: (c) => colDef.codec.sqlExpr(c),
     decode: (raw) => String(colDef.codec.decode(raw)),
@@ -1007,37 +1349,28 @@ function assertQueueTable(
   return tbl;
 }
 
-/**
- * Runs ONE queue statement inside an operation-owned `READ COMMITTED READ WRITE`
- * transaction: verified scope entry (system scope via pre-committed audit
- * ticket), `COMMIT` tag verification, and connection poisoning rules (`PGCxx`,
- * fatal timeouts and connection loss always destroy the connection).
- */
-function wrapQueueTraceObserver(
-  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
-): ((event: ReadTraceEvent) => void) | undefined {
-  if (rawOnTrace === undefined) return undefined;
-  return (event: ReadTraceEvent): void => {
-    const maybePromise: unknown = rawOnTrace(event);
-    if (
-      maybePromise !== null &&
-      (typeof maybePromise === "object" || typeof maybePromise === "function") &&
-      typeof (maybePromise as PromiseLike<unknown>).then === "function"
-    ) {
-      (maybePromise as PromiseLike<unknown>).then(undefined, (err: unknown) => {
-        try {
-          const detail = err instanceof Error ? err.message : String(err);
-          process.emitWarning(`Async onTrace observer rejected: ${detail}`, {
-            code: "PGCANON_OBSERVER_ERROR",
-          });
-        } catch {
-          // Never allow observer rejection warnings to mask queue outcomes.
-        }
-      });
-    }
-  };
+async function sleepQueueRetryBackoff(attempt: number): Promise<void> {
+  const capMs = Math.min(MAX_QUEUE_RETRY_BACKOFF_MS, 10 * (attempt + 1));
+  const delayMs = Math.floor(Math.random() * capMs) + 1;
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
+interface QueueExecEnvelopeOptions {
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+/**
+ * Runs ONE queue statement inside an operation-owned `READ COMMITTED READ WRITE`
+ * transaction: verified scope entry (folding optional `lock_timeout` and
+ * `application_name` into 3 envelope RTTs), bounded pre-COMMIT retry on
+ * `40001`/`40P01`/`55P03`/connection-loss releasing the connection before sleep,
+ * `COMMIT` tag verification, and connection poisoning rules (`PGCxx`, fatal
+ * timeouts and connection loss always destroy the connection).
+ */
 async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   driver: PgDriver,
   scope: AnyScope,
@@ -1045,212 +1378,249 @@ async function runQueueStatement<TRow, TOut = PgQueryResult<TRow>>(
   sql: string,
   params: readonly unknown[],
   redactedParams: readonly unknown[],
-  rawOnTrace: ((event: ReadTraceEvent) => unknown) | undefined,
-  decodeBeforeCommit?: (res: PgQueryResult<TRow>) => TOut,
-  onReleaseError?: (error: unknown) => unknown,
+  decodeBeforeCommit: ((res: PgQueryResult<TRow>) => TOut) | undefined,
+  envOptions: QueueExecEnvelopeOptions,
 ): Promise<{ readonly res: TOut; readonly metrics: RoundTripMetrics }> {
-  const onTrace = wrapQueueTraceObserver(rawOnTrace);
+  const maxRetries = envOptions.maxRetries ?? 2;
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_MAX_RETRIES",
+      `Queue operation "${op}" maxRetries must be a non-negative integer, got ${String(maxRetries)}`,
+    );
+  }
+  const lockTimeoutMs = envOptions.lockTimeoutMs;
+  if (lockTimeoutMs !== undefined && (!Number.isInteger(lockTimeoutMs) || lockTimeoutMs <= 0)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_LOCK_TIMEOUT",
+      `Queue operation "${op}" lockTimeoutMs must be a positive integer, got ${String(lockTimeoutMs)}`,
+    );
+  }
+  const applicationName = envOptions.applicationName;
+  const onTrace = wrapTraceObserver(envOptions.onTrace);
+  const onReleaseError = envOptions.onReleaseError;
+
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
+  let systemTicket: SystemAuditTicket | undefined;
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
   };
-  let conn: PgLeasedConnection | undefined;
-  const lease = new TxLeaseController();
+  const RETRY_ATTEMPT = Symbol("pgcanon.queueRetry");
 
-  try {
-    conn = await driver.connect();
-    const plan = await prepareScopedTransaction(conn, scope, op, {
-      readOnly: false,
-      onEnvelopeQuery: onEnvelope,
-      onTrace,
-    });
-    onEnvelope();
-    lease.markBeginDispatched();
-    await conn.query(`${opComment(op)} BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
-    lease.markBeginConfirmed();
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let conn: PgLeasedConnection | undefined;
+    const lease = new TxLeaseController();
 
-    onEnvelope();
-    const entry = await enterScopeOnConn(conn, scope, op, onTrace, plan.ticket);
-    if (entry === null) {
-      throw new PgCanonInvariantError(
-        "PGCANON_SCOPE_ENTRY_FAILED",
-        `Scope entry returned zero rows for queue operation "${op}"`,
-      );
-    }
-
-    bodyRoundTrips += 1;
-    onTrace?.({ operation: op, label: op, sql, redactedParams, phase: "body" });
-    const rawRes = await conn.query<TRow>(sql, params);
-    // Decode and validate returned rows BEFORE committing so codec or nullability
-    // errors roll back the lease cleanly instead of stranding rows in `processing`.
-    const decoded =
-      decodeBeforeCommit !== undefined ? decodeBeforeCommit(rawRes) : (rawRes as unknown as TOut);
-
-    onEnvelope();
-    lease.markCommitDispatched();
-    const commitRes = await conn.query("COMMIT");
-    const commitOutcome = lease.reconcileCommitResult(commitRes.command);
-    if (commitOutcome === "rolled_back") {
-      throw new PgCanonInvariantError(
-        "PGCANON_UNEXPECTED_COMMIT_TAG",
-        `COMMIT for "${op}" answered command tag "ROLLBACK" (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
-      );
-    }
-    if (commitOutcome === "unknown") {
-      throw new PgCanonCommitUnknownError(
-        op,
-        `COMMIT for "${op}" returned missing or inconclusive command tag ${JSON.stringify(commitRes.command ?? null)} (expected "COMMIT"); durable outcome is unknown and the connection was destroyed`,
-        { commandTag: commitRes.command },
-      );
-    }
-    return { res: decoded, metrics: { envelopeRoundTrips, bodyRoundTrips } };
-  } catch (error) {
-    if (isPgCanonCommitUnknownError(error)) {
-      lease.markPoisoned();
-      throw error;
-    }
-    const breach = securityBreachToThrow(error);
-    if (breach !== undefined) {
-      lease.markPoisoned();
-      throw breach;
-    }
-    if (lease.isCommitDispatched) {
-      const classification = classifyDispatchedCommitError(error);
-      if (classification === "commit_unknown") {
-        lease.markPoisoned();
-        throw new PgCanonCommitUnknownError(
-          op,
-          `COMMIT for "${op}" failed after dispatch without a definitive PostgreSQL rollback response; durable outcome is unknown and the connection was destroyed: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-      }
-      if (classification === "aborted_fatal") {
-        lease.markPoisoned();
-      } else {
-        lease.markEnded();
-      }
-    } else if (isConnectionLossError(error)) {
-      lease.markPoisoned();
-    } else if (lease.isOpen && conn !== undefined) {
-      if (isPgDatabaseError(error) && (error.code === "25P03" || error.code === "25P04")) {
-        lease.markPoisoned();
-      } else {
-        const activeConn = conn;
-        await lease.rollbackSafe(async () => {
-          await activeConn.query("ROLLBACK");
+    const attemptOutcome:
+      | { readonly res: TOut; readonly metrics: RoundTripMetrics }
+      | typeof RETRY_ATTEMPT = await (async () => {
+      try {
+        conn = await driver.connect();
+        const plan = await prepareScopedTransaction(conn, scope, op, {
+          readOnly: false,
+          ticket: systemTicket,
+          onEnvelopeQuery: onEnvelope,
+          onTrace,
         });
+        systemTicket = plan.ticket;
+
+        onEnvelope();
+        lease.markBeginDispatched();
+        await conn.query(`${opComment(op)} BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE`);
+        lease.markBeginConfirmed();
+
+        onEnvelope();
+        const entry = await enterScopeOnConn(conn, scope, op, onTrace, plan.ticket, {
+          lockTimeoutMs,
+          applicationName,
+        });
+        if (entry === null) {
+          throw new PgCanonInvariantError(
+            "PGCANON_SCOPE_ENTRY_FAILED",
+            `Scope entry returned zero rows for queue operation "${op}"`,
+          );
+        }
+
+        bodyRoundTrips += 1;
+        onTrace?.({ operation: op, label: op, sql, redactedParams, phase: "body" });
+        const rawRes = await conn.query<TRow>(sql, params);
+        // Decode and validate returned rows BEFORE committing so codec or nullability
+        // errors roll back the lease cleanly instead of stranding rows in `processing`.
+        const decoded =
+          decodeBeforeCommit !== undefined
+            ? decodeBeforeCommit(rawRes)
+            : (rawRes as unknown as TOut);
+
+        onEnvelope();
+        lease.markCommitDispatched();
+        const commitRes = await conn.query("COMMIT");
+        const commitOutcome = lease.reconcileCommitResult(commitRes.command);
+        if (commitOutcome === "rolled_back") {
+          throw new PgCanonInvariantError(
+            "PGCANON_UNEXPECTED_COMMIT_TAG",
+            `COMMIT for "${op}" answered command tag "ROLLBACK" (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
+          );
+        }
+        if (commitOutcome === "unknown") {
+          throw new PgCanonCommitUnknownError(
+            op,
+            `COMMIT for "${op}" returned missing or inconclusive command tag ${JSON.stringify(commitRes.command ?? null)} (expected "COMMIT"); durable outcome is unknown and the connection was destroyed`,
+            { commandTag: commitRes.command },
+          );
+        }
+        return { res: decoded, metrics: { envelopeRoundTrips, bodyRoundTrips } };
+      } catch (error) {
+        if (isPgCanonCommitUnknownError(error)) {
+          lease.markPoisoned();
+          throw error;
+        }
+        const breach = securityBreachToThrow(error);
+        if (breach !== undefined) {
+          lease.markPoisoned();
+          throw breach;
+        }
+        let retryable = false;
+        if (lease.isCommitDispatched) {
+          const classification = classifyDispatchedCommitError(error);
+          if (classification === "commit_unknown") {
+            lease.markPoisoned();
+            throw new PgCanonCommitUnknownError(
+              op,
+              `COMMIT for "${op}" failed after dispatch without a definitive PostgreSQL rollback response; durable outcome is unknown and the connection was destroyed: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          }
+          if (classification === "aborted_fatal") {
+            lease.markPoisoned();
+          } else {
+            lease.markEnded();
+          }
+        } else if (isConnectionLossError(error)) {
+          lease.markPoisoned();
+          retryable = conn !== undefined;
+        } else if (lease.isOpen && conn !== undefined) {
+          if (isPgDatabaseError(error) && FATAL_TIMEOUT_CODES.has(error.code ?? "")) {
+            lease.markPoisoned();
+          } else {
+            const activeConn = conn;
+            await lease.rollbackSafe(async () => {
+              await activeConn.query("ROLLBACK");
+            });
+          }
+          if (
+            isPgDatabaseError(error) &&
+            (error.code === "40001" || error.code === "40P01" || error.code === "55P03")
+          ) {
+            retryable = true;
+          }
+        } else if (lease.phase !== "clean" && lease.phase !== "ended") {
+          lease.markPoisoned();
+        }
+        if (retryable && attempt < maxRetries) {
+          return RETRY_ATTEMPT;
+        }
+        if (
+          op.startsWith("queue.claim.") &&
+          isPgDatabaseError(error) &&
+          error.code === "42501" &&
+          classifyInsufficientPrivilege(error) === "misconfig"
+        ) {
+          const isTablePerm = /\bpermission denied for (?:table|relation)\b/i.test(error.message);
+          throw new PgCanonInvariantError(
+            "PGCANON_PRIVILEGE_MISCONFIG",
+            isTablePerm
+              ? `Queue claim "${op}" failed with PostgreSQL 42501 (${error.message}); claimQueueBatch binds system columns (tableoid, ctid) and requires table-level SELECT plus UPDATE on mutable delivery columns`
+              : `Queue claim "${op}" failed with PostgreSQL 42501 privilege misconfiguration: ${error.message}`,
+            {
+              cause: error,
+              remediation: isTablePerm
+                ? "Grant table-level SELECT (not column-only SELECT) plus UPDATE on mutable delivery columns to the queue worker role."
+                : "Verify table, column, and function EXECUTE grants for the queue worker role.",
+            },
+          );
+        }
+        throw error;
+      } finally {
+        safeReleaseConnection(conn, lease.shouldDestroy(), onReleaseError);
       }
-    } else if (lease.phase !== "clean" && lease.phase !== "ended") {
-      lease.markPoisoned();
+    })();
+
+    if (attemptOutcome !== RETRY_ATTEMPT) {
+      return attemptOutcome;
     }
-    if (
-      op.startsWith("queue.claim.") &&
-      isPgDatabaseError(error) &&
-      error.code === "42501" &&
-      classifyInsufficientPrivilege(error) === "misconfig"
-    ) {
-      const isTablePerm = /\bpermission denied for (?:table|relation)\b/i.test(error.message);
-      throw new PgCanonInvariantError(
-        "PGCANON_PRIVILEGE_MISCONFIG",
-        isTablePerm
-          ? `Queue claim "${op}" failed with PostgreSQL 42501 (${error.message}); claimQueueBatch binds system columns (tableoid, ctid) and requires table-level SELECT plus UPDATE on mutable delivery columns`
-          : `Queue claim "${op}" failed with PostgreSQL 42501 privilege misconfiguration: ${error.message}`,
-        {
-          cause: error,
-          remediation: isTablePerm
-            ? "Grant table-level SELECT (not column-only SELECT) plus UPDATE on mutable delivery columns to the queue worker role."
-            : "Verify table, column, and function EXECUTE grants for the queue worker role.",
-        },
-      );
-    }
-    throw error;
-  } finally {
-    safeReleaseConnection(conn, lease.shouldDestroy(), onReleaseError);
+    await sleepQueueRetryBackoff(attempt);
   }
+
+  throw new PgCanonInvariantError(
+    "PGCANON_QUEUE_RETRY_EXHAUSTED",
+    `Queue operation "${op}" exhausted retries`,
+  );
 }
 
-export interface ClaimQueueOptions {
-  readonly table: string;
-  readonly scope: AnyScope;
-  readonly limit: number;
-  readonly leaseSeconds: number;
-  readonly statusColumn?: string;
-  readonly availableAtColumn?: string;
-  readonly attemptsColumn?: string;
-  /** Monotonic bigint lease-generation column incremented on every claim (auto-detected if `"lease_epoch"` exists). */
-  readonly leaseEpochColumn?: string | undefined;
-  /**
-   * Revision-tracking column for coalescing queues (`attempted_rev` auto-detected when declared).
-   * When present, `claimQueueBatch` resets `attempts = 1` whenever `attempted_rev IS DISTINCT FROM revColumn`
-   * so newly enqueued revisions are never stranded by a prior revision exhausting `maxAttempts`.
-   */
-  readonly attemptedRevColumn?: string | undefined;
-  /**
-   * Explicit opt-out allowing `maxAttempts` on a coalescing queue without `attemptedRevColumn`
-   * (only safe if every enqueue `ON CONFLICT DO UPDATE` atomically resets `attempts = 0`).
-   */
-  readonly unsafeAllowRevisionBlindMaxAttempts?: boolean | undefined;
-  /** Excludes rows whose `attempts` count has reached or exceeded this cap (dead-letter cutoff). */
-  readonly maxAttempts?: bigint | number | undefined;
-  readonly pendingStatus?: string;
-  readonly processingStatus?: string;
-  /** Defaults to `delivered_at` when the table declares it (claimable rows require `IS NULL`). */
-  readonly deliveredAtColumn?: string;
-  readonly selectColumns?: readonly string[];
-  readonly orderByColumns?: readonly string[];
-  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
-  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
-}
-
-export type ClaimDescriptorQueueOptions<
+export interface ClaimQueueBatchOptions<
   TCols extends OutputShapeSpec = OutputShapeSpec,
   TSelect extends readonly (keyof TCols & string)[] | undefined =
     | readonly (keyof TCols & string)[]
     | undefined,
-> = Omit<ClaimQueueOptions, "table" | "selectColumns"> & {
-  readonly table?: string | undefined;
+> {
+  readonly scope: AnyScope;
+  readonly limit: number;
+  readonly leaseSeconds: number;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly attemptedRevColumn?: string | undefined;
+  readonly unsafeAllowRevisionBlindMaxAttempts?: boolean | undefined;
+  readonly maxAttempts?: bigint | number | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly deliveredAtColumn?: string | undefined;
   readonly selectColumns?: TSelect;
-};
-
-export interface ClaimedQueueRow {
-  readonly row: Readonly<Record<string, unknown>>;
+  readonly orderByColumns?: readonly (keyof TCols & string)[] | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
 }
 
-/**
- * Claims up to `limit` claimable queue items using `FOR NO KEY UPDATE SKIP LOCKED`:
- * `pending` rows that are due AND `processing` rows whose lease expired
- * (`available_at <= now()`, i.e. a crashed/stalled worker), excluding delivered
- * rows (`delivered_at IS NULL` when declared). Advances `available_at` by
- * `leaseSeconds`, increments `attempts` (the completion fence), and **commits**
- * the lease before returning so external I/O never holds open transactions.
- */
-export async function claimQueueBatch<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
-  const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk>,
-  options: ClaimDescriptorQueueOptions<TCols, TSelect>,
-): Promise<{
-  readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
-  readonly metrics: RoundTripMetrics;
-}>;
-export async function claimQueueBatch(
-  driver: PgDriver,
-  graph: QueueGraphLike,
-  options: ClaimQueueOptions,
-): Promise<{
-  readonly items: readonly Readonly<Record<string, unknown>>[];
-  readonly metrics: RoundTripMetrics;
-}>;
-export async function claimQueueBatch(
+/** @internal Graph-target claim options retained for `@pgcanon/kernel`. */
+export interface ClaimGraphQueueOptions {
+  readonly table: string;
+  readonly scope: AnyScope;
+  readonly limit: number;
+  readonly leaseSeconds: number;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly attemptedRevColumn?: string | undefined;
+  readonly unsafeAllowRevisionBlindMaxAttempts?: boolean | undefined;
+  readonly maxAttempts?: bigint | number | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly deliveredAtColumn?: string | undefined;
+  readonly selectColumns?: readonly string[] | undefined;
+  readonly orderByColumns?: readonly string[] | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+interface InternalClaimedEntry {
+  readonly row: Readonly<Record<string, unknown>>;
+  readonly claim: QueueClaim;
+}
+
+async function claimQueueBatchInternal(
   driver: PgDriver,
   target: QueueTarget,
-  options: ClaimQueueOptions | ClaimDescriptorQueueOptions,
+  options: Omit<ClaimGraphQueueOptions, "table"> & { readonly table?: string | undefined },
 ): Promise<{
-  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly items: readonly InternalClaimedEntry[];
   readonly metrics: RoundTripMetrics;
 }> {
   const validScope = assertValidScope(options.scope);
@@ -1268,14 +1638,22 @@ export async function claimQueueBatch(
     );
   }
 
-  const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
-  const availCol = assertSqlIdentifier(options.availableAtColumn ?? "available_at", "availCol");
+  const statusCol = assertSqlIdentifier(
+    options.statusColumn ?? tbl.statusColumn ?? "status",
+    "statusCol",
+  );
+  const availCol = assertSqlIdentifier(
+    options.availableAtColumn ?? tbl.availableAtColumn ?? "available_at",
+    "availCol",
+  );
   const attemptsCol =
     options.attemptsColumn !== undefined
       ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
-      : tbl.columns["attempts"] !== undefined
-        ? "attempts"
-        : undefined;
+      : tbl.attemptsColumn !== undefined
+        ? assertSqlIdentifier(tbl.attemptsColumn, "attemptsCol")
+        : tbl.columns["attempts"] !== undefined
+          ? "attempts"
+          : undefined;
   const leaseEpochCol = resolveBoundQueueColumn(
     `${tbl.schema}.${tbl.name}`,
     "leaseEpochColumn",
@@ -1302,9 +1680,11 @@ export async function claimQueueBatch(
   const deliveredAtCol =
     options.deliveredAtColumn !== undefined
       ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
-      : tbl.columns["delivered_at"] !== undefined
-        ? "delivered_at"
-        : undefined;
+      : tbl.deliveredAtColumn !== undefined
+        ? assertSqlIdentifier(tbl.deliveredAtColumn, "deliveredAtCol")
+        : tbl.columns["delivered_at"] !== undefined
+          ? "delivered_at"
+          : undefined;
   const coalescingRevCol =
     tbl.lifecycle.kind === "queue" &&
     tbl.lifecycle.mode === "coalescing" &&
@@ -1349,11 +1729,11 @@ export async function claimQueueBatch(
     deliveredAtColumn: deliveredAtCol,
   });
   const pendingStatus = assertNonEmptyQueueStatus(
-    options.pendingStatus ?? "pending",
+    options.pendingStatus ?? tbl.statuses?.pending ?? "pending",
     "pendingStatus",
   );
   const processingStatus = assertNonEmptyQueueStatus(
-    options.processingStatus ?? "processing",
+    options.processingStatus ?? tbl.statuses?.processing ?? "processing",
     "processingStatus",
   );
   const statusBinding = resolveStatusBinding(tbl, statusCol);
@@ -1427,45 +1807,87 @@ export async function claimQueueBatch(
     deliveredAtCol !== undefined ? quoteDoubleIdent(deliveredAtCol) : undefined;
   const qOrderCols = orderCols.map((c) => quoteDoubleIdent(c));
 
+  const usedAliases = new Set(resolvedSelectCols.map((c) => c.name));
+  const reserveAlias = (base: string): string => {
+    let alias = base;
+    while (usedAliases.has(alias)) {
+      alias += "_";
+    }
+    usedAliases.add(alias);
+    return alias;
+  };
+  const availTypeAlias = reserveAlias("__pgcanon_avail_pg_type");
+  const inhCheckAlias = reserveAlias("__pgcanon_has_inh_children");
+  const leaseColCheckAlias = reserveAlias("__pgcanon_has_phys_lease_epoch");
+
+  // Always fetch internal claim-handle columns (PK + leaseEpoch + attempts + rev)
+  // even when caller's `selectColumns` only projects payload columns.
+  const claimRequiredNames: string[] = [...pkCols];
+  if (leaseEpochCol !== undefined && !claimRequiredNames.includes(leaseEpochCol)) {
+    claimRequiredNames.push(leaseEpochCol);
+  }
+  if (attemptsCol !== undefined && !claimRequiredNames.includes(attemptsCol)) {
+    claimRequiredNames.push(attemptsCol);
+  }
+  if (coalescingRevCol !== undefined && !claimRequiredNames.includes(coalescingRevCol)) {
+    claimRequiredNames.push(coalescingRevCol);
+  }
   const selectedNameSet = new Set(resolvedSelectCols.map((c) => c.name));
-  let availTypeAlias = "__pgcanon_avail_pg_type";
-  while (selectedNameSet.has(availTypeAlias)) {
-    availTypeAlias += "_";
-  }
-  const qAvailTypeAlias = quoteDoubleIdent(availTypeAlias);
-  let inhCheckAlias = "__pgcanon_has_inh_children";
-  while (selectedNameSet.has(inhCheckAlias) || inhCheckAlias === availTypeAlias) {
-    inhCheckAlias += "_";
-  }
-  const qInhCheckAlias = quoteDoubleIdent(inhCheckAlias);
-  let leaseColCheckAlias = "__pgcanon_has_phys_lease_epoch";
-  while (
-    selectedNameSet.has(leaseColCheckAlias) ||
-    leaseColCheckAlias === availTypeAlias ||
-    leaseColCheckAlias === inhCheckAlias
-  ) {
-    leaseColCheckAlias += "_";
-  }
-  const qLeaseColCheckAlias = quoteDoubleIdent(leaseColCheckAlias);
+  const extraClaimCols: readonly {
+    readonly colName: string;
+    readonly alias: string;
+    readonly quotedCol: string;
+    readonly quotedAlias: string;
+    readonly codec: AnyPgCodec;
+    readonly isNullable: boolean;
+  }[] = claimRequiredNames
+    .filter((colName) => !selectedNameSet.has(colName))
+    .map((colName, idx) => {
+      const colDef = Object.hasOwn(tbl.columns, colName) ? tbl.columns[colName] : undefined;
+      if (colDef === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_COLUMN",
+          `Queue "${tbl.schema}.${tbl.name}" claim column "${colName}" is not declared in columns`,
+        );
+      }
+      const alias = reserveAlias(`__pgcanon_claim_${idx}`);
+      return Object.freeze({
+        colName,
+        alias,
+        quotedCol: quoteDoubleIdent(assertSqlIdentifier(colName, "claimCol")),
+        quotedAlias: quoteDoubleIdent(alias),
+        codec: colDef.codec,
+        isNullable: colDef.isNullable === true,
+      });
+    });
 
   const returningParts = [
-    `(SELECT pg_type FROM _pgcanon_avail_col) AS ${qAvailTypeAlias}`,
-    `(SELECT has_non_partition_children FROM _pgcanon_avail_col) AS ${qInhCheckAlias}`,
+    `(SELECT pg_type FROM _pgcanon_avail_col) AS ${quoteDoubleIdent(availTypeAlias)}`,
+    `(SELECT has_non_partition_children FROM _pgcanon_avail_col) AS ${quoteDoubleIdent(inhCheckAlias)}`,
     ...(leaseEpochCol === undefined
-      ? [`(SELECT has_physical_lease_epoch FROM _pgcanon_avail_col) AS ${qLeaseColCheckAlias}`]
+      ? [
+          `(SELECT has_physical_lease_epoch FROM _pgcanon_avail_col) AS ${quoteDoubleIdent(leaseColCheckAlias)}`,
+        ]
       : []),
     ...resolvedSelectCols.map((col) => `${col.codec.sqlExpr(`t.${col.quoted}`)} AS ${col.quoted}`),
+    ...extraClaimCols.map(
+      (col) => `${col.codec.sqlExpr(`t.${col.quotedCol}`)} AS ${col.quotedAlias}`,
+    ),
   ];
 
   const params = new ParamCollector();
   const pSchemaName = params.add(tbl.schema, "text", false);
   const pTableName = params.add(tbl.name, "text", false);
   const pAvailColName = params.add(availCol, "text", false);
-  const pPending = params.add(encodedStatuses.get("pendingStatus"), statusBinding.pgType, false);
+  const pPending = params.add(
+    encodedStatuses.get("pendingStatus"),
+    statusBinding.pgType,
+    statusBinding.isSensitive,
+  );
   const pProcessing = params.add(
     encodedStatuses.get("processingStatus"),
     statusBinding.pgType,
-    false,
+    statusBinding.isSensitive,
   );
   const pMaxAttempts =
     maxAttemptsBigInt !== undefined && attemptsCol !== undefined
@@ -1565,7 +1987,7 @@ export async function claimQueueBatch(
   const enforceDescriptorNullability = isQueueTableDescriptor(target);
   const { res: items, metrics } = await runQueueStatement<
     Readonly<Record<string, string | null>>,
-    readonly Readonly<Record<string, unknown>>[]
+    readonly InternalClaimedEntry[]
   >(
     driver,
     validScope,
@@ -1573,7 +1995,6 @@ export async function claimQueueBatch(
     sql,
     params.params,
     params.redactedParams,
-    onTrace,
     (res) => {
       if (res.rows.length > limit) {
         throw new PgCanonInvariantError(
@@ -1628,90 +2049,397 @@ export async function claimQueueBatch(
             defineOwnDataProp(decoded, col.name, col.codec.decode(v));
           }
         }
-        return decoded;
+
+        const extraDecoded = new Map<string, unknown>();
+        for (const extra of extraClaimCols) {
+          const v = Object.hasOwn(raw, extra.alias) ? raw[extra.alias] : undefined;
+          if (v === null || v === undefined) {
+            if (!extra.isNullable) {
+              throw new PgCanonInvariantError(
+                "PGCANON_QUEUE_NULL_COLUMN",
+                `Queue claim column "${tbl.schema}.${tbl.name}.${extra.colName}" returned SQL NULL`,
+              );
+            }
+            extraDecoded.set(extra.colName, null);
+          } else {
+            extraDecoded.set(extra.colName, extra.codec.decode(v));
+          }
+        }
+
+        const readClaimCol = (colName: string): unknown =>
+          Object.hasOwn(decoded, colName) ? decoded[colName] : extraDecoded.get(colName);
+
+        const claimKey: Record<string, unknown> = {};
+        for (const pkCol of pkCols) {
+          const pkVal = readClaimCol(pkCol);
+          if (pkVal === null || pkVal === undefined) {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_NULL_COLUMN",
+              `Queue primary key column "${tbl.schema}.${tbl.name}.${pkCol}" returned SQL NULL`,
+            );
+          }
+          defineOwnDataProp(claimKey, pkCol, pkVal);
+        }
+
+        let claimLeaseEpoch: bigint | number | string | undefined;
+        if (leaseEpochCol !== undefined) {
+          const val = readClaimCol(leaseEpochCol);
+          if (typeof val === "bigint" || typeof val === "number" || typeof val === "string") {
+            claimLeaseEpoch = val;
+          } else {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_NULL_COLUMN",
+              `Queue leaseEpochColumn "${tbl.schema}.${tbl.name}.${leaseEpochCol}" returned non-scalar or NULL value after claim`,
+            );
+          }
+        }
+
+        let claimAttempts: bigint | number | undefined;
+        if (attemptsCol !== undefined) {
+          const val = readClaimCol(attemptsCol);
+          if (typeof val === "bigint" || typeof val === "number") {
+            claimAttempts = val;
+          } else {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_NULL_COLUMN",
+              `Queue attemptsColumn "${tbl.schema}.${tbl.name}.${attemptsCol}" returned non-integer or NULL value after claim`,
+            );
+          }
+        }
+
+        let claimRev: bigint | undefined;
+        if (coalescingRevCol !== undefined) {
+          const val = readClaimCol(coalescingRevCol);
+          if (typeof val === "bigint") {
+            claimRev = val;
+          } else if (typeof val === "number" && Number.isSafeInteger(val)) {
+            claimRev = BigInt(val);
+          } else {
+            throw new PgCanonInvariantError(
+              "PGCANON_QUEUE_NULL_COLUMN",
+              `Coalescing queue revColumn "${tbl.schema}.${tbl.name}.${coalescingRevCol}" returned invalid or NULL value after claim`,
+            );
+          }
+        }
+
+        const claim: QueueClaim = Object.freeze({
+          key: Object.freeze(claimKey),
+          ...(claimLeaseEpoch !== undefined ? { leaseEpoch: claimLeaseEpoch } : {}),
+          ...(claimAttempts !== undefined ? { attempts: claimAttempts } : {}),
+          ...(claimRev !== undefined ? { rev: claimRev } : {}),
+        });
+
+        return Object.freeze({ row: decoded, claim });
       });
     },
-    onReleaseError,
+    {
+      maxRetries: options.maxRetries,
+      lockTimeoutMs: options.lockTimeoutMs,
+      applicationName: options.applicationName,
+      onTrace,
+      onReleaseError,
+    },
   );
   return { items, metrics };
 }
 
-export interface CompleteCoalescingOptions {
-  readonly table: string;
-  readonly scope: AnyScope;
-  readonly key: Readonly<Record<string, unknown>>;
-  readonly claimedRev: bigint;
-  readonly statusColumn?: string;
-  readonly availableAtColumn?: string;
-  readonly updatedAtColumn?: string;
-  readonly doneStatus?: string;
-  readonly pendingStatus?: string;
-  /** Precondition status of a leased row (default `'processing'`). */
-  readonly processingStatus?: string | undefined;
-  readonly attemptsColumn?: string | undefined;
-  readonly leaseEpochColumn?: string | undefined;
-  /**
-   * Monotonic lease generation (or non-repeating PG 18 `uuidv7()` UUID claim token when
-   * `leaseEpochColumn` uses `codecs.uuid`) returned by `claimQueueBatch`. Never reset on
-   * completion, preventing stale completions from clobbering later claim cycles (and, with
-   * `uuid`, surviving row pruning + recreation without repeating).
-   */
-  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
-  /**
-   * Optional secondary lease fence on `attempts` (never required on its own for
-   * coalescing queues, which require monotonic `expectedLeaseEpoch` by default
-   * unless `unsafeAllowUnfenced: true` because `attempts` resets to `0`).
-   */
-  readonly expectedAttempts?: bigint | number | undefined;
-  /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
-  readonly unsafeAllowUnfenced?: boolean | undefined;
-  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
-  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+/**
+ * Claims up to `limit` claimable queue items using `FOR NO KEY UPDATE SKIP LOCKED`:
+ * `pending` rows that are due AND `processing` rows whose lease expired
+ * (`available_at <= now()`, i.e. a crashed/stalled worker), excluding delivered
+ * rows (`delivered_at IS NULL` when declared). Advances `available_at` by
+ * `leaseSeconds`, stamps/increments the lease fence, and **commits** the lease
+ * before returning `{ row, claim }` items so external I/O never holds open
+ * transactions.
+ */
+export async function claimQueueBatch<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+  TMode extends QueueMode = QueueMode,
+  const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk, TMode>,
+  options: ClaimQueueBatchOptions<TCols, TSelect>,
+): Promise<{
+  readonly items: readonly ClaimedQueueItem<
+    ClaimedQueueRowOf<TCols, TSelect>,
+    QueueKeyOf<TCols, TPk>,
+    TMode
+  >[];
+  readonly metrics: RoundTripMetrics;
+}> {
+  const result = await claimQueueBatchInternal(driver, queue, options);
+  return result as unknown as {
+    readonly items: readonly ClaimedQueueItem<
+      ClaimedQueueRowOf<TCols, TSelect>,
+      QueueKeyOf<TCols, TPk>,
+      TMode
+    >[];
+    readonly metrics: RoundTripMetrics;
+  };
 }
 
-export type CompleteDescriptorCoalescingOptions<
-  TCols extends OutputShapeSpec = OutputShapeSpec,
-  TPk extends readonly string[] = readonly string[],
-> = Omit<CompleteCoalescingOptions, "table" | "key"> & {
-  readonly table?: string | undefined;
-  readonly key: QueueKeyOf<TCols, TPk>;
-};
+/** @internal Graph-target claim adapter retained for private `@pgcanon/kernel`. */
+export async function claimGraphQueueBatch(
+  driver: PgDriver,
+  graph: QueueGraphLike,
+  options: ClaimGraphQueueOptions,
+): Promise<{
+  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly metrics: RoundTripMetrics;
+}> {
+  const { items, metrics } = await claimQueueBatchInternal(driver, graph, options);
+  return { items: items.map((entry) => entry.row), metrics };
+}
 
 export interface CompleteCoalescingResult {
-  readonly found: boolean;
+  readonly updated: boolean;
   readonly statusAfter?: string;
   readonly revAfter?: bigint;
   readonly requeued: boolean;
   readonly metrics: RoundTripMetrics;
 }
 
-/**
- * Revision-checked CAS completion for coalescing dirty-set outboxes
- * (`lifecycle: { kind: "queue", mode: "coalescing", revColumn }`).
- * Never writes `revColumn`; marks `'done'` strictly when `revColumn = $claimedRev`,
- * otherwise atomically returns status to `'pending'` so concurrent invalidations
- * during CDN/tile rendering are never lost.
- */
-export async function completeCoalescingItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk>,
-  options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
-): Promise<CompleteCoalescingResult>;
-export async function completeCoalescingItem(
-  driver: PgDriver,
-  graph: QueueGraphLike,
-  options: CompleteCoalescingOptions,
-): Promise<CompleteCoalescingResult>;
-export async function completeCoalescingItem(
+export interface CompleteQueueResult {
+  readonly updated: boolean;
+  readonly statusAfter?: string;
+  readonly deliveredAt?: PgInstant | null;
+  readonly updatedAt?: PgInstant | null;
+  readonly metrics: RoundTripMetrics;
+}
+
+export interface CompleteStandardQueueCommonOptions {
+  readonly scope: AnyScope;
+  readonly outcome: "delivered" | "failed" | "retry";
+  readonly retryDelaySeconds?: number | undefined;
+  readonly lastErrorColumn?: string | undefined;
+  readonly lastError?: string | null | undefined;
+  readonly doneStatus?: string | undefined;
+  readonly failedStatus?: string | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly deliveredAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly unsafeAllowUnfenced?: boolean | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+export type CompleteStandardQueueOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> =
+  | (CompleteStandardQueueCommonOptions & {
+      readonly claim: QueueClaim<QueueKeyOf<TCols, TPk>, "standard">;
+      readonly key?: undefined;
+      readonly expectedLeaseEpoch?: undefined;
+      readonly expectedAttempts?: undefined;
+    })
+  | (CompleteStandardQueueCommonOptions & {
+      readonly claim?: undefined;
+      readonly key: QueueKeyOf<TCols, TPk>;
+      readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+      readonly expectedAttempts?: bigint | number | undefined;
+    });
+
+export interface CompleteCoalescingQueueCommonOptions {
+  readonly scope: AnyScope;
+  readonly doneStatus?: string | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly unsafeAllowUnfenced?: boolean | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+export type CompleteCoalescingQueueOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+> =
+  | (CompleteCoalescingQueueCommonOptions & {
+      readonly claim: QueueClaim<QueueKeyOf<TCols, TPk>, "coalescing">;
+      readonly key?: undefined;
+      readonly claimedRev?: undefined;
+      readonly expectedLeaseEpoch?: undefined;
+      readonly expectedAttempts?: undefined;
+    })
+  | (CompleteCoalescingQueueCommonOptions & {
+      readonly claim?: undefined;
+      readonly key: QueueKeyOf<TCols, TPk>;
+      readonly claimedRev: bigint | number;
+      readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+      readonly expectedAttempts?: bigint | number | undefined;
+    });
+
+export type CompleteQueueItemOptions<
+  TCols extends OutputShapeSpec = OutputShapeSpec,
+  TPk extends readonly string[] = readonly string[],
+  TMode extends QueueMode = QueueMode,
+> = TMode extends "coalescing"
+  ? CompleteCoalescingQueueOptions<TCols, TPk>
+  : CompleteStandardQueueOptions<TCols, TPk>;
+
+export type CompleteQueueItemResult<TMode extends QueueMode = QueueMode> =
+  TMode extends "coalescing" ? CompleteCoalescingResult : CompleteQueueResult;
+
+/** @internal Graph-target standard completion options retained for `@pgcanon/kernel`. */
+export interface CompleteGraphQueueOptions {
+  readonly table: string;
+  readonly scope: AnyScope;
+  readonly key: Readonly<Record<string, unknown>>;
+  readonly status?: "delivered" | "failed" | "pending" | (string & {}) | undefined;
+  readonly outcome?: "delivered" | "failed" | "retry" | undefined;
+  readonly doneStatus?: string | undefined;
+  readonly failedStatus?: string | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly deliveredAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+  readonly expectedAttempts?: bigint | number | undefined;
+  readonly unsafeAllowUnfenced?: boolean | undefined;
+  readonly retryDelaySeconds?: number | undefined;
+  readonly lastErrorColumn?: string | undefined;
+  readonly lastError?: string | null | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+/** @internal Graph-target coalescing completion options retained for `@pgcanon/kernel`. */
+export interface CompleteGraphCoalescingOptions {
+  readonly table: string;
+  readonly scope: AnyScope;
+  readonly key: Readonly<Record<string, unknown>>;
+  readonly claimedRev: bigint | number;
+  readonly statusColumn?: string | undefined;
+  readonly availableAtColumn?: string | undefined;
+  readonly updatedAtColumn?: string | undefined;
+  readonly doneStatus?: string | undefined;
+  readonly pendingStatus?: string | undefined;
+  readonly processingStatus?: string | undefined;
+  readonly attemptsColumn?: string | undefined;
+  readonly leaseEpochColumn?: string | undefined;
+  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+  readonly expectedAttempts?: bigint | number | undefined;
+  readonly unsafeAllowUnfenced?: boolean | undefined;
+  readonly maxRetries?: number | undefined;
+  readonly lockTimeoutMs?: number | undefined;
+  readonly applicationName?: string | boolean | undefined;
+  readonly onTrace?: ((event: TraceEvent) => unknown) | undefined;
+  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
+}
+
+/** @internal Graph-target coalescing result preserving legacy `found` for `@pgcanon/kernel`. */
+export interface CompleteGraphCoalescingResult extends CompleteCoalescingResult {
+  readonly found: boolean;
+}
+
+function unpackClaimHandle(
+  options: {
+    readonly claim?: QueueClaim | undefined;
+    readonly key?: Readonly<Record<string, unknown>> | undefined;
+    readonly claimedRev?: bigint | number | undefined;
+    readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+    readonly expectedAttempts?: bigint | number | undefined;
+  },
+  hasLeaseEpochCol: boolean,
+  isCoalescing: boolean,
+): {
+  readonly key: Readonly<Record<string, unknown>>;
+  readonly claimedRev?: bigint | number | undefined;
+  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+  readonly expectedAttempts?: bigint | number | undefined;
+} {
+  if (options.claim === undefined) {
+    if (options.key === undefined || typeof options.key !== "object" || options.key === null) {
+      throw new PgCanonInvariantError(
+        "PGCANON_MISSING_QUEUE_KEY",
+        "completeQueueItem requires either `claim` (from claimQueueBatch) or `key`",
+      );
+    }
+    return {
+      key: options.key,
+      claimedRev: options.claimedRev,
+      expectedLeaseEpoch: options.expectedLeaseEpoch,
+      expectedAttempts: options.expectedAttempts,
+    };
+  }
+
+  if (
+    options.key !== undefined ||
+    options.claimedRev !== undefined ||
+    options.expectedLeaseEpoch !== undefined ||
+    options.expectedAttempts !== undefined
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      "completeQueueItem cannot combine `claim` with manual `key`, `claimedRev`, `expectedLeaseEpoch`, or `expectedAttempts`",
+    );
+  }
+  const claim = options.claim;
+  if (
+    typeof claim !== "object" ||
+    claim === null ||
+    typeof claim.key !== "object" ||
+    claim.key === null
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      "completeQueueItem received an invalid `claim` object",
+    );
+  }
+  if (isCoalescing && claim.rev === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CLAIMED_REV",
+      "Coalescing completeQueueItem requires `claim.rev` (pass the claim returned by claimQueueBatch on this coalescing queue)",
+    );
+  }
+  return {
+    key: claim.key,
+    claimedRev: isCoalescing ? claim.rev : undefined,
+    expectedLeaseEpoch: hasLeaseEpochCol ? claim.leaseEpoch : undefined,
+    expectedAttempts: !hasLeaseEpochCol ? claim.attempts : undefined,
+  };
+}
+
+async function completeCoalescingInternal(
   driver: PgDriver,
   target: QueueTarget,
-  options: CompleteCoalescingOptions | CompleteDescriptorCoalescingOptions,
+  options:
+    | CompleteGraphCoalescingOptions
+    | (CompleteCoalescingQueueOptions & { readonly table?: string | undefined }),
 ): Promise<CompleteCoalescingResult> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(target, options.table, true);
+  if ("outcome" in options && (options as { readonly outcome?: unknown }).outcome !== undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_OPTIONS",
+      `Coalescing queue "${tbl.name}" does not accept \`outcome\`; completion deterministically marks done when rev matches or requeues when newer revisions arrived`,
+    );
+  }
   const revColName =
     tbl.lifecycle.kind === "queue" && "revColumn" in tbl.lifecycle
       ? tbl.lifecycle.revColumn
@@ -1724,23 +2452,31 @@ export async function completeCoalescingItem(
   }
 
   const revCol = assertSqlIdentifier(revColName, "revCol");
-  const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
-  // Resolve scheduling column consistently with claimQueueBatch (`"available_at"` default)
-  // so revision-mismatch requeues always clear the active lease deadline immediately.
-  const availCol = assertSqlIdentifier(options.availableAtColumn ?? "available_at", "availCol");
+  const statusCol = assertSqlIdentifier(
+    options.statusColumn ?? tbl.statusColumn ?? "status",
+    "statusCol",
+  );
+  const availCol = assertSqlIdentifier(
+    options.availableAtColumn ?? tbl.availableAtColumn ?? "available_at",
+    "availCol",
+  );
   const updatedAtCol =
     options.updatedAtColumn !== undefined
       ? assertSqlIdentifier(options.updatedAtColumn, "updatedAtCol")
-      : tbl.columns["updated_at"] !== undefined
-        ? "updated_at"
-        : undefined;
+      : tbl.updatedAtColumn !== undefined
+        ? assertSqlIdentifier(tbl.updatedAtColumn, "updatedAtCol")
+        : tbl.columns["updated_at"] !== undefined
+          ? "updated_at"
+          : undefined;
 
   const attemptsCol =
     options.attemptsColumn !== undefined
       ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
-      : tbl.columns["attempts"] !== undefined
-        ? "attempts"
-        : undefined;
+      : tbl.attemptsColumn !== undefined
+        ? assertSqlIdentifier(tbl.attemptsColumn, "attemptsCol")
+        : tbl.columns["attempts"] !== undefined
+          ? "attempts"
+          : undefined;
   const leaseEpochCol = resolveBoundQueueColumn(
     `${tbl.schema}.${tbl.name}`,
     "leaseEpochColumn",
@@ -1749,12 +2485,23 @@ export async function completeCoalescingItem(
     tbl.columns["lease_epoch"] !== undefined ? "lease_epoch" : undefined,
     "leaseEpochCol",
   );
+  const unpacked = unpackClaimHandle(
+    options as {
+      readonly claim?: QueueClaim | undefined;
+      readonly key?: Readonly<Record<string, unknown>> | undefined;
+      readonly claimedRev?: bigint | number | undefined;
+      readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+      readonly expectedAttempts?: bigint | number | undefined;
+    },
+    leaseEpochCol !== undefined,
+    true,
+  );
   const leaseEpochIsUuid =
     leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   let expectedLeaseEpochParam:
     | { readonly paramValue: string; readonly pgType: "uuid" | "smallint" | "integer" | "bigint" }
     | undefined;
-  if (options.expectedLeaseEpoch !== undefined) {
+  if (unpacked.expectedLeaseEpoch !== undefined) {
     if (leaseEpochCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
@@ -1762,7 +2509,7 @@ export async function completeCoalescingItem(
       );
     }
     expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
-      options.expectedLeaseEpoch,
+      unpacked.expectedLeaseEpoch,
       leaseEpochIsUuid,
       tbl.columns,
       leaseEpochCol,
@@ -1770,18 +2517,18 @@ export async function completeCoalescingItem(
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
-      `completeCoalescingItem on "${tbl.name}" requires expectedLeaseEpoch because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
+      `completeQueueItem on coalescing queue "${tbl.name}" requires expectedLeaseEpoch (or a claim handle from claimQueueBatch) because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
     );
   } else if (leaseEpochCol === undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
-      `completeCoalescingItem on "${tbl.name}" requires a monotonic lease_epoch column (leaseEpochColumn) because attempts resets to 0 on done and can collide across claim cycles (add lease_epoch + pass expectedLeaseEpoch, or pass unsafeAllowUnfenced: true explicitly)`,
+      `completeQueueItem on coalescing queue "${tbl.name}" requires a monotonic lease_epoch column (leaseEpochColumn) because attempts resets to 0 on done and can collide across claim cycles (add lease_epoch + pass claim/expectedLeaseEpoch, or pass unsafeAllowUnfenced: true explicitly)`,
     );
   }
   let expectedAttemptsBigInt: bigint | undefined;
-  if (options.expectedAttempts !== undefined) {
+  if (unpacked.expectedAttempts !== undefined) {
     expectedAttemptsBigInt = normalizeQueueIntegerParam(
-      options.expectedAttempts,
+      unpacked.expectedAttempts,
       "expectedAttempts",
       0n,
       "PGCANON_INVALID_LEASE_FENCE",
@@ -1812,18 +2559,21 @@ export async function completeCoalescingItem(
     updatedAtColumn: updatedAtCol,
   });
 
-  const doneStatus = assertNonEmptyQueueStatus(options.doneStatus ?? "done", "doneStatus");
+  const doneStatus = assertNonEmptyQueueStatus(
+    options.doneStatus ?? tbl.statuses?.done ?? "done",
+    "doneStatus",
+  );
   const pendingStatus = assertNonEmptyQueueStatus(
-    options.pendingStatus ?? "pending",
+    options.pendingStatus ?? tbl.statuses?.pending ?? "pending",
     "pendingStatus",
   );
   const processingStatus = assertNonEmptyQueueStatus(
-    options.processingStatus ?? "processing",
+    options.processingStatus ?? tbl.statuses?.processing ?? "processing",
     "processingStatus",
   );
   const statusBinding = resolveStatusBinding(tbl, statusCol);
   const encodedStatuses = assertDistinctEncodedQueueStatuses(
-    `completeCoalescingItem("${tbl.name}")`,
+    `completeQueueItem("${tbl.name}")`,
     statusBinding,
     [
       ["doneStatus", doneStatus],
@@ -1836,7 +2586,7 @@ export async function completeCoalescingItem(
   const qTable = quoteDoubleIdent(assertSqlIdentifier(tbl.name, "queueTable"));
   const qRevCol = quoteDoubleIdent(revCol);
   const qStatusCol = quoteDoubleIdent(statusCol);
-  const qAvailCol = availCol !== undefined ? quoteDoubleIdent(availCol) : undefined;
+  const qAvailCol = quoteDoubleIdent(availCol);
   const qUpdatedAtCol = updatedAtCol !== undefined ? quoteDoubleIdent(updatedAtCol) : undefined;
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
@@ -1844,31 +2594,38 @@ export async function completeCoalescingItem(
   const onTrace = options.onTrace !== undefined ? options.onTrace.bind(options) : undefined;
   const onReleaseError =
     options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
-  const claimedRev = options.claimedRev;
   const params = new ParamCollector();
-  const pClaimedRev = addClaimedRevParam(params, tbl.columns, revCol, claimedRev);
-  const pDone = params.add(encodedStatuses.get("doneStatus"), statusBinding.pgType, false);
-  const pPending = params.add(encodedStatuses.get("pendingStatus"), statusBinding.pgType, false);
+  const pClaimedRev = addClaimedRevParam(params, tbl.columns, revCol, unpacked.claimedRev);
+  const pDone = params.add(
+    encodedStatuses.get("doneStatus"),
+    statusBinding.pgType,
+    statusBinding.isSensitive,
+  );
+  const pPending = params.add(
+    encodedStatuses.get("pendingStatus"),
+    statusBinding.pgType,
+    statusBinding.isSensitive,
+  );
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
-    const val = Object.hasOwn(options.key, pkCol) ? options.key[pkCol] : undefined;
+    const val = Object.hasOwn(unpacked.key, pkCol) ? unpacked.key[pkCol] : undefined;
     const colDef = Object.hasOwn(tbl.columns, pkCol) ? tbl.columns[pkCol] : undefined;
     if (val === undefined || colDef === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_MISSING_QUEUE_KEY",
-        `completeCoalescingItem requires primary key column "${tbl.name}.${pkCol}"`,
+        `completeQueueItem requires primary key column "${tbl.name}.${pkCol}"`,
       );
     }
     const pKey = params.add(colDef.codec.encode(val), colDef.codec.pgType, colDef.isSensitive);
     whereParts.push(`${quoteDoubleIdent(assertSqlIdentifier(pkCol, "pkKey"))} = ${pKey}`);
   }
   whereParts.push(
-    `${qStatusCol} = ${params.add(encodedStatuses.get("processingStatus"), statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedStatuses.get("processingStatus"), statusBinding.pgType, statusBinding.isSensitive)}`,
   );
   if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, isColumnSensitive(tbl.columns, leaseEpochCol))}`,
     );
   }
   if (
@@ -1881,17 +2638,10 @@ export async function completeCoalescingItem(
     );
   }
 
-  // Reset `attempts` to 0 on BOTH clean completion and revision-mismatch requeue:
-  // a newer revision (`revCol <> claimedRev`) has not yet been attempted, while
-  // monotonic `lease_epoch` remains the ABA fence across every claim/completion.
   const setParts = [
     `${qStatusCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${pDone} ELSE ${pPending} END`,
     ...(qAttemptsCol !== undefined ? [`${qAttemptsCol} = 0`] : []),
-    ...(qAvailCol !== undefined
-      ? [
-          `${qAvailCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${qAvailCol} ELSE pg_catalog.clock_timestamp() END`,
-        ]
-      : []),
+    `${qAvailCol} = CASE WHEN ${qRevCol} = ${pClaimedRev} THEN ${qAvailCol} ELSE pg_catalog.clock_timestamp() END`,
     ...(qUpdatedAtCol !== undefined ? [`${qUpdatedAtCol} = pg_catalog.now()`] : []),
   ];
 
@@ -1907,9 +2657,9 @@ export async function completeCoalescingItem(
   ].join("\n");
 
   type DecodedCoalescing =
-    | { readonly found: false; readonly requeued: false }
+    | { readonly updated: false; readonly requeued: false }
     | {
-        readonly found: true;
+        readonly updated: true;
         readonly statusAfter: string;
         readonly revAfter: bigint;
         readonly requeued: boolean;
@@ -1929,17 +2679,16 @@ export async function completeCoalescingItem(
     sql,
     params.params,
     params.redactedParams,
-    onTrace,
     (raw) => {
       if (raw.rows.length > 1) {
         throw new PgCanonInvariantError(
           "PGCANON_QUEUE_CARDINALITY_VIOLATION",
-          `completeCoalescingItem("${tbl.schema}.${tbl.name}") matched ${raw.rows.length} rows for a single logical key (expected at most 1); rolling back completion`,
+          `completeQueueItem("${tbl.schema}.${tbl.name}") matched ${raw.rows.length} rows for a single logical key (expected at most 1); rolling back completion`,
         );
       }
       const row = raw.rows[0];
       if (row === undefined) {
-        return { found: false, requeued: false };
+        return { updated: false, requeued: false };
       }
       if (
         Object.hasOwn(row, "__pgcanon_has_inh_children") &&
@@ -1969,121 +2718,54 @@ export async function completeCoalescingItem(
           ? row.was_requeued === "t" || row.was_requeued === "true"
           : statusAfter === pendingStatus;
       return {
-        found: true,
+        updated: true,
         statusAfter,
         revAfter,
         requeued,
       };
     },
-    onReleaseError,
+    {
+      maxRetries: options.maxRetries,
+      lockTimeoutMs: options.lockTimeoutMs,
+      applicationName: options.applicationName,
+      onTrace,
+      onReleaseError,
+    },
   );
   return { ...res, metrics };
 }
 
-function assertNonEmptyQueueStatus(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_QUEUE_STATUS",
-      `Queue ${label} must be a non-empty string, got ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
-}
-
-export interface CompleteQueueOptions {
-  readonly table: string;
-  readonly scope: AnyScope;
-  readonly key: Readonly<Record<string, unknown>>;
-  /** Target status name, or logical key (`"delivered"` / `"failed"` / `"pending"`) mapped through `doneStatus`/`failedStatus`/`pendingStatus`. */
-  readonly status?: "delivered" | "failed" | "pending" | (string & {}) | undefined;
-  /** Alternative logical outcome mapped through `doneStatus` / `failedStatus` / `pendingStatus`. */
-  readonly outcome?: "delivered" | "failed" | "retry" | undefined;
-  readonly doneStatus?: string | undefined;
-  readonly failedStatus?: string | undefined;
-  readonly pendingStatus?: string | undefined;
-  readonly statusColumn?: string | undefined;
-  readonly availableAtColumn?: string | undefined;
-  /** Precondition status of a leased row (default `'processing'`). */
-  readonly processingStatus?: string | undefined;
-  /** Defaults to `delivered_at` when declared; stamped `now()` on done/delivered completion. */
-  readonly deliveredAtColumn?: string | undefined;
-  /** Defaults to `updated_at` when declared; stamped `now()` on every completion update. */
-  readonly updatedAtColumn?: string | undefined;
-  readonly attemptsColumn?: string | undefined;
-  readonly leaseEpochColumn?: string | undefined;
-  /** Monotonic lease generation (or PG 18 `uuidv7()` UUID claim token) returned by `claimQueueBatch`. */
-  readonly expectedLeaseEpoch?: bigint | number | string | undefined;
-  /**
-   * Lease fence: the `attempts` value returned by `claimQueueBatch`. Required when
-   * `attempts` is declared and `expectedLeaseEpoch` is not supplied (if `lease_epoch`
-   * is declared, `expectedLeaseEpoch` is required instead), unless `unsafeAllowUnfenced: true`.
-   */
-  readonly expectedAttempts?: bigint | number | undefined;
-  /** Explicit opt-out permitting unfenced completion when no lease fence is supplied. */
-  readonly unsafeAllowUnfenced?: boolean | undefined;
-  readonly retryDelaySeconds?: number | undefined;
-  readonly lastErrorColumn?: string | undefined;
-  readonly lastError?: string | null | undefined;
-  readonly onTrace?: ((event: ReadTraceEvent) => unknown) | undefined;
-  readonly onReleaseError?: ((error: unknown) => unknown) | undefined;
-}
-
-export type CompleteDescriptorQueueOptions<
-  TCols extends OutputShapeSpec = OutputShapeSpec,
-  TPk extends readonly string[] = readonly string[],
-> = Omit<CompleteQueueOptions, "table" | "key"> & {
-  readonly table?: string | undefined;
-  readonly key: QueueKeyOf<TCols, TPk>;
-};
-
-export interface CompleteQueueResult {
-  readonly updated: boolean;
-  readonly statusAfter?: string;
-  readonly deliveredAt?: PgInstant | null;
-  readonly updatedAt?: PgInstant | null;
-  readonly metrics: RoundTripMetrics;
-}
-
-/**
- * Completes or requeues a LEASED queue item after external delivery I/O finishes.
- * Matches only rows still in `processing` (and, with `expectedAttempts`, still
- * holding the caller's lease); returns `updated: false` for stale workers.
- */
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk>,
-  options: CompleteDescriptorQueueOptions<TCols, TPk>,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem(
-  driver: PgDriver,
-  graph: QueueGraphLike,
-  options: CompleteQueueOptions,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem(
+async function completeStandardInternal(
   driver: PgDriver,
   target: QueueTarget,
-  options: CompleteQueueOptions | CompleteDescriptorQueueOptions,
+  options:
+    | CompleteGraphQueueOptions
+    | (CompleteStandardQueueOptions & { readonly table?: string | undefined }),
+  allowLegacyStatusOption: boolean,
 ): Promise<CompleteQueueResult> {
   const validScope = assertValidScope(options.scope);
   const tbl = assertQueueTable(target, options.table, false);
   if (tbl.lifecycle.kind === "queue" && tbl.lifecycle.mode === "coalescing") {
     throw new PgCanonInvariantError(
       "PGCANON_USE_COMPLETE_COALESCING",
-      `Queue table "${tbl.name}" uses mode: "coalescing"; call completeCoalescingItem(...) so revColumn CAS is enforced.`,
+      `Queue table "${tbl.name}" uses mode: "coalescing"; complete with coalescing options (claim or key + claimedRev).`,
     );
   }
 
-  const doneStatus = assertNonEmptyQueueStatus(options.doneStatus ?? "delivered", "doneStatus");
-  const failedStatus = assertNonEmptyQueueStatus(options.failedStatus ?? "failed", "failedStatus");
+  const doneStatus = assertNonEmptyQueueStatus(
+    options.doneStatus ?? tbl.statuses?.done ?? "delivered",
+    "doneStatus",
+  );
+  const failedStatus = assertNonEmptyQueueStatus(
+    options.failedStatus ?? tbl.statuses?.failed ?? "failed",
+    "failedStatus",
+  );
   const pendingStatus = assertNonEmptyQueueStatus(
-    options.pendingStatus ?? "pending",
+    options.pendingStatus ?? tbl.statuses?.pending ?? "pending",
     "pendingStatus",
   );
   const processingStatus = assertNonEmptyQueueStatus(
-    options.processingStatus ?? "processing",
+    options.processingStatus ?? tbl.statuses?.processing ?? "processing",
     "processingStatus",
   );
   if (
@@ -2099,13 +2781,27 @@ export async function completeQueueItem(
       `completeQueueItem("${tbl.name}") requires distinct lifecycle status values (got done=${JSON.stringify(doneStatus)}, failed=${JSON.stringify(failedStatus)}, pending=${JSON.stringify(pendingStatus)}, processing=${JSON.stringify(processingStatus)})`,
     );
   }
+
+  const legacyStatus = allowLegacyStatusOption && "status" in options ? options.status : undefined;
   if (
-    (options.status === undefined && options.outcome === undefined) ||
-    (options.status !== undefined && options.outcome !== undefined)
+    !allowLegacyStatusOption &&
+    "status" in options &&
+    (options as { readonly status?: unknown }).status !== undefined
   ) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_STATUS",
-      "completeQueueItem requires exactly one of `status` or `outcome`",
+      `completeQueueItem on descriptor "${tbl.name}" uses \`outcome: "delivered" | "failed" | "retry"\` (configure custom status strings via defineQueue({ statuses: { done, failed, pending, processing } }) or doneStatus/failedStatus/pendingStatus)`,
+    );
+  }
+  if (
+    (legacyStatus === undefined && options.outcome === undefined) ||
+    (legacyStatus !== undefined && options.outcome !== undefined)
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_QUEUE_STATUS",
+      allowLegacyStatusOption
+        ? "completeQueueItem requires exactly one of `status` or `outcome`"
+        : 'completeQueueItem requires `outcome` ("delivered" | "failed" | "retry")',
     );
   }
   let nextStatus: string;
@@ -2131,7 +2827,7 @@ export async function completeQueueItem(
         );
     }
   } else {
-    const rawStatus = assertNonEmptyQueueStatus(options.status, "status");
+    const rawStatus = assertNonEmptyQueueStatus(legacyStatus, "status");
     nextStatus =
       rawStatus === "delivered"
         ? doneStatus
@@ -2143,33 +2839,42 @@ export async function completeQueueItem(
     isDone = rawStatus === "delivered" || nextStatus === doneStatus;
   }
 
-  const statusCol = assertSqlIdentifier(options.statusColumn ?? "status", "statusCol");
-  // Resolve scheduling column consistently with claimQueueBatch (`"available_at"` default)
-  // whenever retryDelaySeconds is explicitly requested or `"available_at"` is declared.
+  const statusCol = assertSqlIdentifier(
+    options.statusColumn ?? tbl.statusColumn ?? "status",
+    "statusCol",
+  );
   const availCol =
     options.availableAtColumn !== undefined
       ? assertSqlIdentifier(options.availableAtColumn, "availCol")
-      : tbl.columns["available_at"] !== undefined || options.retryDelaySeconds !== undefined
-        ? "available_at"
-        : undefined;
+      : tbl.availableAtColumn !== undefined
+        ? assertSqlIdentifier(tbl.availableAtColumn, "availCol")
+        : tbl.columns["available_at"] !== undefined || options.retryDelaySeconds !== undefined
+          ? "available_at"
+          : undefined;
   const deliveredAtCol =
     options.deliveredAtColumn !== undefined
       ? assertSqlIdentifier(options.deliveredAtColumn, "deliveredAtCol")
-      : tbl.columns["delivered_at"] !== undefined
-        ? "delivered_at"
-        : undefined;
+      : tbl.deliveredAtColumn !== undefined
+        ? assertSqlIdentifier(tbl.deliveredAtColumn, "deliveredAtCol")
+        : tbl.columns["delivered_at"] !== undefined
+          ? "delivered_at"
+          : undefined;
   const updatedAtCol =
     options.updatedAtColumn !== undefined
       ? assertSqlIdentifier(options.updatedAtColumn, "updatedAtCol")
-      : tbl.columns["updated_at"] !== undefined
-        ? "updated_at"
-        : undefined;
+      : tbl.updatedAtColumn !== undefined
+        ? assertSqlIdentifier(tbl.updatedAtColumn, "updatedAtCol")
+        : tbl.columns["updated_at"] !== undefined
+          ? "updated_at"
+          : undefined;
   const attemptsCol =
     options.attemptsColumn !== undefined
       ? assertSqlIdentifier(options.attemptsColumn, "attemptsCol")
-      : tbl.columns["attempts"] !== undefined
-        ? "attempts"
-        : undefined;
+      : tbl.attemptsColumn !== undefined
+        ? assertSqlIdentifier(tbl.attemptsColumn, "attemptsCol")
+        : tbl.columns["attempts"] !== undefined
+          ? "attempts"
+          : undefined;
   const leaseEpochCol = resolveBoundQueueColumn(
     `${tbl.schema}.${tbl.name}`,
     "leaseEpochColumn",
@@ -2178,33 +2883,51 @@ export async function completeQueueItem(
     tbl.columns["lease_epoch"] !== undefined ? "lease_epoch" : undefined,
     "leaseEpochCol",
   );
-  const coalescingRevCol =
-    tbl.lifecycle.kind === "queue" &&
-    tbl.lifecycle.mode === "coalescing" &&
-    "revColumn" in tbl.lifecycle
-      ? tbl.lifecycle.revColumn
-      : undefined;
   const lastErrorCol =
     options.lastErrorColumn !== undefined
       ? assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol")
-      : undefined;
+      : tbl.lastErrorColumn !== undefined
+        ? assertSqlIdentifier(tbl.lastErrorColumn, "lastErrorCol")
+        : options.lastError !== undefined && tbl.columns["last_error"] !== undefined
+          ? "last_error"
+          : undefined;
+  if (options.lastError !== undefined && lastErrorCol === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_UNKNOWN_COLUMN",
+      `completeQueueItem("${tbl.name}") received \`lastError\` but no \`lastErrorColumn\` (or "last_error" column) is declared`,
+      {
+        remediation:
+          'Declare a "last_error" column (or `lastErrorColumn`) on the queue descriptor, or pass `lastErrorColumn` explicitly.',
+      },
+    );
+  }
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
     primaryKey: tbl.primaryKey,
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
     leaseEpochColumn: leaseEpochCol,
-    revColumn: coalescingRevCol,
     deliveredAtColumn: deliveredAtCol,
     updatedAtColumn: updatedAtCol,
     lastErrorColumn: lastErrorCol,
   });
+
+  const unpacked = unpackClaimHandle(
+    options as {
+      readonly claim?: QueueClaim | undefined;
+      readonly key?: Readonly<Record<string, unknown>> | undefined;
+      readonly expectedLeaseEpoch?: bigint | number | string | undefined;
+      readonly expectedAttempts?: bigint | number | undefined;
+    },
+    leaseEpochCol !== undefined,
+    false,
+  );
   const leaseEpochIsUuid =
     leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   let expectedLeaseEpochParam:
     | { readonly paramValue: string; readonly pgType: "uuid" | "smallint" | "integer" | "bigint" }
     | undefined;
-  if (options.expectedLeaseEpoch !== undefined) {
+  if (unpacked.expectedLeaseEpoch !== undefined) {
     if (leaseEpochCol === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_LEASE_FENCE",
@@ -2212,7 +2935,7 @@ export async function completeQueueItem(
       );
     }
     expectedLeaseEpochParam = normalizeExpectedLeaseEpochParam(
-      options.expectedLeaseEpoch,
+      unpacked.expectedLeaseEpoch,
       leaseEpochIsUuid,
       tbl.columns,
       leaseEpochCol,
@@ -2220,13 +2943,13 @@ export async function completeQueueItem(
   } else if (leaseEpochCol !== undefined && options.unsafeAllowUnfenced !== true) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
-      `completeQueueItem on "${tbl.name}" requires expectedLeaseEpoch because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
+      `completeQueueItem on "${tbl.name}" requires expectedLeaseEpoch (or a claim handle from claimQueueBatch) because column "${leaseEpochCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
     );
   }
   let expectedAttemptsBigInt: bigint | undefined;
-  if (options.expectedAttempts !== undefined) {
+  if (unpacked.expectedAttempts !== undefined) {
     expectedAttemptsBigInt = normalizeQueueIntegerParam(
-      options.expectedAttempts,
+      unpacked.expectedAttempts,
       "expectedAttempts",
       0n,
       "PGCANON_INVALID_LEASE_FENCE",
@@ -2244,7 +2967,7 @@ export async function completeQueueItem(
   ) {
     throw new PgCanonInvariantError(
       "PGCANON_MISSING_LEASE_FENCE",
-      `completeQueueItem on "${tbl.name}" requires expectedAttempts because column "${attemptsCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
+      `completeQueueItem on "${tbl.name}" requires expectedAttempts (or a claim handle from claimQueueBatch) because column "${attemptsCol}" is declared (pass unsafeAllowUnfenced: true to opt out)`,
     );
   } else if (
     leaseEpochCol === undefined &&
@@ -2284,10 +3007,6 @@ export async function completeQueueItem(
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
   const statusBinding = resolveStatusBinding(tbl, statusCol);
-  // Strictly encode `processingStatus`, the active target status, and any explicitly supplied
-  // status options; try-encode omitted non-active defaults so lowercasing/custom codecs still
-  // catch collisions against effective defaults (e.g. `doneStatus: "PENDING"` vs omitted
-  // `pendingStatus = "pending"`), while skipping unused defaults outside custom enum domains.
   const activeRoleLabel =
     options.outcome === "delivered"
       ? "doneStatus"
@@ -2295,11 +3014,11 @@ export async function completeQueueItem(
         ? "failedStatus"
         : options.outcome === "retry"
           ? "pendingStatus"
-          : options.status === "delivered"
+          : legacyStatus === "delivered"
             ? "doneStatus"
-            : options.status === "failed"
+            : legacyStatus === "failed"
               ? "failedStatus"
-              : options.status === "pending"
+              : legacyStatus === "pending"
                 ? "pendingStatus"
                 : undefined;
   const strictStatusEntries: [string, string][] = [["processingStatus", processingStatus]];
@@ -2311,9 +3030,21 @@ export async function completeQueueItem(
       optionalDefaultEntries.push([label, raw]);
     }
   };
-  registerRole("doneStatus", doneStatus, options.doneStatus !== undefined);
-  registerRole("failedStatus", failedStatus, options.failedStatus !== undefined);
-  registerRole("pendingStatus", pendingStatus, options.pendingStatus !== undefined);
+  registerRole(
+    "doneStatus",
+    doneStatus,
+    options.doneStatus !== undefined || tbl.statuses?.done !== undefined,
+  );
+  registerRole(
+    "failedStatus",
+    failedStatus,
+    options.failedStatus !== undefined || tbl.statuses?.failed !== undefined,
+  );
+  registerRole(
+    "pendingStatus",
+    pendingStatus,
+    options.pendingStatus !== undefined || tbl.statuses?.pending !== undefined,
+  );
   for (const [label, raw] of optionalDefaultEntries) {
     try {
       statusBinding.encode(raw);
@@ -2343,7 +3074,7 @@ export async function completeQueueItem(
   }
   const params = new ParamCollector();
   const setParts = [
-    `${qStatusCol} = ${params.add(encodedNextStatus, statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedNextStatus, statusBinding.pgType, statusBinding.isSensitive)}`,
   ];
   if (isDone && qDeliveredAtCol !== undefined) {
     setParts.push(`${qDeliveredAtCol} = pg_catalog.now()`);
@@ -2358,13 +3089,15 @@ export async function completeQueueItem(
     );
   }
   if (lastErrorCol !== undefined && lastError !== undefined) {
+    // Always redact lastError in trace events: delivery failure strings frequently
+    // contain downstream response bodies, tokens, PII, or connection strings.
     const errCol = quoteDoubleIdent(lastErrorCol);
-    setParts.push(`${errCol} = ${params.add(lastError, "text", false)}`);
+    setParts.push(`${errCol} = ${params.add(lastError, "text", true)}`);
   }
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
-    const val = Object.hasOwn(options.key, pkCol) ? options.key[pkCol] : undefined;
+    const val = Object.hasOwn(unpacked.key, pkCol) ? unpacked.key[pkCol] : undefined;
     const colDef = Object.hasOwn(tbl.columns, pkCol) ? tbl.columns[pkCol] : undefined;
     if (val === undefined || colDef === undefined) {
       throw new PgCanonInvariantError(
@@ -2377,11 +3110,11 @@ export async function completeQueueItem(
     );
   }
   whereParts.push(
-    `${qStatusCol} = ${params.add(encodedProcessingStatus, statusBinding.pgType, false)}`,
+    `${qStatusCol} = ${params.add(encodedProcessingStatus, statusBinding.pgType, statusBinding.isSensitive)}`,
   );
   if (expectedLeaseEpochParam !== undefined && qLeaseEpochCol !== undefined) {
     whereParts.push(
-      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, false)}`,
+      `${qLeaseEpochCol} = ${params.add(expectedLeaseEpochParam.paramValue, expectedLeaseEpochParam.pgType, isColumnSensitive(tbl.columns, leaseEpochCol))}`,
     );
   }
   if (
@@ -2448,7 +3181,6 @@ export async function completeQueueItem(
     sql,
     params.params,
     params.redactedParams,
-    onTrace,
     (raw) => {
       if (raw.rows.length > 1) {
         throw new PgCanonInvariantError(
@@ -2507,7 +3239,87 @@ export async function completeQueueItem(
           : {}),
       };
     },
-    onReleaseError,
+    {
+      maxRetries: options.maxRetries,
+      lockTimeoutMs: options.lockTimeoutMs,
+      applicationName: options.applicationName,
+      onTrace,
+      onReleaseError,
+    },
   );
   return { ...res, metrics };
+}
+
+/**
+ * Completes or requeues a LEASED queue item after external delivery I/O finishes.
+ * Handles both `"standard"` queues (requiring `outcome: "delivered" | "failed" | "retry"`)
+ * and `"coalescing"` queues (revision-checked CAS on `revColumn`). Pass `claim`
+ * directly from `claimQueueBatch`, or pass manual `key` + fence for cross-process
+ * completion. Returns `updated: false` for stale workers.
+ */
+export async function completeQueueItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk, "coalescing">,
+  options: CompleteCoalescingQueueOptions<TCols, TPk>,
+): Promise<CompleteCoalescingResult>;
+export async function completeQueueItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk, "standard">,
+  options: CompleteStandardQueueOptions<TCols, TPk>,
+): Promise<CompleteQueueResult>;
+export async function completeQueueItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+  TMode extends QueueMode = QueueMode,
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk, TMode>,
+  options: CompleteQueueItemOptions<TCols, TPk, TMode>,
+): Promise<CompleteQueueItemResult<TMode>>;
+export async function completeQueueItem<
+  TCols extends OutputShapeSpec,
+  TPk extends readonly string[],
+>(
+  driver: PgDriver,
+  queue: QueueTableDescriptor<TCols, TPk, QueueMode>,
+  options: CompleteStandardQueueOptions<TCols, TPk> | CompleteCoalescingQueueOptions<TCols, TPk>,
+): Promise<CompleteQueueResult | CompleteCoalescingResult> {
+  if (queue.lifecycle.mode === "coalescing") {
+    return await completeCoalescingInternal(
+      driver,
+      queue,
+      options as CompleteCoalescingQueueOptions<TCols, TPk>,
+    );
+  }
+  return await completeStandardInternal(
+    driver,
+    queue,
+    options as CompleteStandardQueueOptions<TCols, TPk>,
+    false,
+  );
+}
+
+/** @internal Graph-target standard completion adapter retained for private `@pgcanon/kernel`. */
+export async function completeGraphQueueItem(
+  driver: PgDriver,
+  graph: QueueGraphLike,
+  options: CompleteGraphQueueOptions,
+): Promise<CompleteQueueResult> {
+  return await completeStandardInternal(driver, graph, options, true);
+}
+
+/** @internal Graph-target coalescing completion adapter retained for private `@pgcanon/kernel`. */
+export async function completeGraphCoalescingItem(
+  driver: PgDriver,
+  graph: QueueGraphLike,
+  options: CompleteGraphCoalescingOptions,
+): Promise<CompleteGraphCoalescingResult> {
+  const res = await completeCoalescingInternal(driver, graph, options);
+  return { ...res, found: res.updated };
 }

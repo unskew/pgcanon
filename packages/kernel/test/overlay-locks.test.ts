@@ -1,7 +1,7 @@
 /**
  * Core invariant: Unit + live PostgreSQL 18.7 proof for Graph-free overlay lock
  * planning (`planOverlayLockOrder`), pure SQL compilation (`compileOverlayLock`),
- * and composable execution (`acquireLocks`) using only `emitKernelBootstrapSql`,
+ * and composable execution (`acquireLocks`) using only `emitBootstrapSql`,
  * plain SQL tables (`accounts`, `wallets`), `defineOverlay`, `withScope`, and
  * `@pgcanon/kernel/testing` (zero `defineGraph`).
  */
@@ -9,6 +9,7 @@
 import {
   asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   isPgCanonInvariantError,
@@ -21,7 +22,7 @@ import {
   planOverlayLockOrder,
   withScope,
 } from "@pgcanon/tx";
-import { defineOverlay, emitKernelBootstrapSql } from "@pgcanon/verify";
+import { defineOverlay, emitBootstrapSql } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   type ClonedDatabaseHandle,
@@ -380,7 +381,7 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
       kind: "rows",
       table: "items",
       keys: [{ code: "b" }, { code: "a" }],
-      keyCodecs: { code: codecs.enum("a", "b") },
+      keyCodecs: { code: codecs.textEnum("a", "b") },
     });
     expect(varcharCompiled.sql).toContain('ORDER BY t."code" COLLATE "C" ASC');
 
@@ -503,7 +504,7 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
       { kind: "rows", table: "outbox", keys: [{ id: WALLET_A }], keyCodecs: { id: codecs.uuid } },
       {
         overlay: globalSinkOverlay,
-        scope: asSystem("worker").forTenant(TENANT_A, "sink-lock"),
+        scope: asSystem("worker", TENANT_A, "sink-lock"),
         runtime: runtimeForA,
       },
     );
@@ -515,7 +516,7 @@ describe("overlay-locks — pure planner and SQL compiler", () => {
       { kind: "rows", table: "wallets", keys: [{ id: WALLET_A }], keyCodecs: { id: codecs.uuid } },
       {
         overlay: WALLET_OVERLAY,
-        scope: asSystem("job"),
+        scope: asWorker("job"),
         runtime: { actor: "job" },
       },
     );
@@ -660,7 +661,7 @@ describe("overlay-locks — live PostgreSQL 18.7 concurrency proof (no defineGra
 
   beforeAll(async () => {
     const cfg = inject("pgTestConfig");
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       includeSystemTables: false,

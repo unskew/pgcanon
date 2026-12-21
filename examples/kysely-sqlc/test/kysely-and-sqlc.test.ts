@@ -26,19 +26,19 @@ import {
 } from "@pgcanon/pgtest";
 import {
   asShareToken,
-  asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   createTxRunner,
+  defineOverlay,
   defineQueue,
   isPgCanonInvariantError,
   nullableField,
   queueFromOverlay,
 } from "@pgcanon/tx";
 import {
-  defineOverlay,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   introspectCatalogRaw,
@@ -130,7 +130,6 @@ const demoOverlay = defineOverlay({
   },
   lockOrder: [["tenants", "items"]],
   receipts: { table: "public.command_receipts" },
-  ignoreOverlayTables: ["public.system_access_log", "public.command_receipts"],
 });
 
 const DOMAIN_DDL = `
@@ -296,7 +295,7 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
       adminUrl: cfg.adminUrl,
       templateName: `pgc_kysely_sqlc_${process.pid}`,
       migrations: [
-        { name: "0001_bootstrap.sql", sql: emitKernelBootstrapSql({ passwords: PASSWORDS }) },
+        { name: "0001_bootstrap.sql", sql: emitBootstrapSql({ passwords: PASSWORDS }) },
         { name: "0002_domain.sql", sql: DOMAIN_DDL },
         { name: "0003_stubs.sql", sql: stubsSql },
         {
@@ -554,7 +553,7 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
         },
       });
       const claimed = await workerRunner.claimQueueBatch(outboxQueue, {
-        scope: asSystem("demo-worker"),
+        scope: asWorker("demo-worker"),
         limit: 5,
         leaseSeconds: 60,
         selectColumns: ["tenant_id", "id", "topic", "attempts", "delivered_at"],
@@ -564,20 +563,19 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
       expect(job).toBeDefined();
       if (job !== undefined) {
         // Exact compile-time types: string, number, PgInstant | null — zero casts!
-        const jobTenantId: string = job.tenant_id;
-        const jobId: string = job.id;
-        const jobAttempts: number = job.attempts;
-        const jobDeliveredAt: string | null = job.delivered_at;
+        const jobTenantId: string = job.row.tenant_id;
+        const jobId: string = job.row.id;
+        const jobAttempts: number = job.row.attempts;
+        const jobDeliveredAt: string | null = job.row.delivered_at;
         expect(jobTenantId).toBe(TENANT_A);
         expect(jobId).toBe(JOB_1);
         expect(jobAttempts).toBe(1);
         expect(jobDeliveredAt).toBeNull();
 
         const completed = await workerRunner.completeQueueItem(outboxQueue, {
-          scope: asSystem("demo-worker"),
-          key: { tenant_id: jobTenantId, id: jobId },
+          scope: asWorker("demo-worker"),
+          claim: job.claim,
           outcome: "delivered",
-          expectedAttempts: jobAttempts,
         });
         expect(completed.updated).toBe(true);
       }
@@ -604,7 +602,7 @@ describe("Live PG 18.7 Kysely + sqlc-gen-ts + emitOverlayPolicyStubs + createTxR
       let queueNullErr: unknown;
       try {
         await workerRunner.claimQueueBatch(badQueue, {
-          scope: asSystem("demo-worker"),
+          scope: asWorker("demo-worker"),
           limit: 1,
           leaseSeconds: 30,
           selectColumns: ["tenant_id", "id", "last_error"],

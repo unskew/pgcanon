@@ -5,14 +5,7 @@
  * `COMMIT`) and all 4 derived verbs (`apply`, `can`, `canApply`, `preview`).
  */
 
-import type {
-  PgConnection,
-  PgDriver,
-  PgLeasedConnection,
-  ReadFailure,
-  RoundTripMetrics,
-  TransitionFailure,
-} from "@pgcanon/core";
+import type { PgConnection, PgDriver, PgLeasedConnection, RoundTripMetrics } from "@pgcanon/core";
 import {
   type AnyScope,
   assertValidScope,
@@ -21,9 +14,13 @@ import {
   isPgDatabaseError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
-  validateStandardSchema,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  type ReadFailure,
+  safeReleaseConnection,
+  type TransitionFailure,
+  validateStandardSchema,
+} from "@pgcanon/core/internal";
 import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,
@@ -192,7 +189,7 @@ async function evaluateDerivedCanAnchors<
     const boundPlaceholders = new Map<string, string>();
     const predicateSql = inv.readPredicateSql.replace(
       PREDICATE_TOKEN_RE,
-      (match, name: string | undefined) => {
+      (match: string, name: string | undefined) => {
         if (name === undefined) {
           return match;
         }

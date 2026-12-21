@@ -26,7 +26,7 @@
  *   `FOREIGN_PARTITION` in both `exact` and `compatible` modes.
  * - Astra L1: array-valued bulk and merged lock keys bind in O(K) parameters via `unnest(...)::text[]`
  *   reconstruction (32,768 rows = 2 parameters) instead of exceeding PostgreSQL's 65,535 bind limit.
- * - Astra L2: `emitKernelBootstrapSql({ createRoles: false, rotatePasswords: true })` fails closed
+ * - Astra L2: `emitBootstrapSql({ createRoles: false, rotatePasswords: true })` fails closed
  *   with `PGCANON_CONFLICTING_BOOTSTRAP_OPTIONS`.
  */
 
@@ -56,7 +56,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   verifyAgainstReference,
   verifyOverlay,
 } from "@pgcanon/verify";
@@ -88,7 +88,7 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       migrations: [
         {
           name: "0001_bootstrap.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             passwords: {
               migrator: "pgcanon_migrator",
               appWeb: "pgcanon_app_web",
@@ -212,12 +212,9 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
       },
       async () => ({ ok: true }),
     );
-    expect(h1Res.status).toBe("rejected");
-    if (h1Res.status === "rejected") {
-      expect(h1Res.reason.kind).toBe("CommitUnknown");
-      if (h1Res.reason.kind === "CommitUnknown") {
-        expect(h1Res.reason.cause).toBe(invariantErr);
-      }
+    expect(h1Res.status).toBe("commit_unknown");
+    if (h1Res.status === "commit_unknown") {
+      expect(h1Res.cause).toBe(invariantErr);
     }
     expect(connectCount).toBe(2);
 
@@ -538,10 +535,10 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     expect(compiled.sql).toContain("unnest($1::integer[], $2::text[])");
     expect(compiled.sql).toContain('t."tags" = _u."tags"::text[]');
 
-    // 8. Astra L2: emitKernelBootstrapSql rejects rotatePasswords: true with createRoles: false
+    // 8. Astra L2: emitBootstrapSql rejects rotatePasswords: true with createRoles: false
     await expectInvariant(
       () =>
-        emitKernelBootstrapSql({
+        emitBootstrapSql({
           createRoles: false,
           rotatePasswords: true,
           passwords: { migrator: "new_secret_pw" },
@@ -650,31 +647,35 @@ describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
           ('${TENANT_A}', ARRAY[]::text[], 'row-empty');
         RESET ROLE;
       `);
-      const sysScope = asSystem("r9-worker").forTenant(TENANT_A, "array key lock test");
+      const sysScope = asSystem("r9-worker", TENANT_A, "array key lock test");
       const locked = await withScope(
         workerDriver,
         sysScope,
         { operation: "r9.array_key_locks" },
         async (tx) => {
-          const [a, b] = await acquireLocks(tx, [
-            {
-              kind: "rows",
-              table: "public.tag_anchors",
-              keys: [
-                { tenant_id: TENANT_A, tags: ["alpha", "beta"] },
-                { tenant_id: TENANT_A, tags: [] },
-              ],
-              keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
-              returning: { label: codecs.text },
-            },
-            {
-              kind: "rows",
-              table: "public.tag_anchors",
-              keys: [{ tenant_id: TENANT_A, tags: ["gamma"] }],
-              keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
-              returning: { label: codecs.text },
-            },
-          ] as const);
+          const [a, b] = await acquireLocks(
+            tx,
+            [
+              {
+                kind: "rows",
+                table: "public.tag_anchors",
+                keys: [
+                  { tenant_id: TENANT_A, tags: ["alpha", "beta"] },
+                  { tenant_id: TENANT_A, tags: [] },
+                ],
+                keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
+                returning: { label: codecs.text },
+              },
+              {
+                kind: "rows",
+                table: "public.tag_anchors",
+                keys: [{ tenant_id: TENANT_A, tags: ["gamma"] }],
+                keyCodecs: { tenant_id: codecs.uuid, tags: codecs.textArray },
+                returning: { label: codecs.text },
+              },
+            ] as const,
+            null,
+          );
           return { a: a.rows, b: b.rows };
         },
       );

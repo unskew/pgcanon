@@ -209,21 +209,22 @@ importers:
 
   examples/drizzle-starter:
     dependencies:
-      '@pgcanon/pgtest':
-        specifier: workspace:*
-        version: link:../../packages/pgtest
       '@pgcanon/tx':
         specifier: workspace:*
         version: link:../../packages/tx
-      '@pgcanon/verify':
-        specifier: workspace:*
-        version: link:../../packages/verify
       drizzle-orm:
         specifier: ^0.45.1
         version: 0.45.4(@types/pg@8.23.1)(kysely@0.28.21)(pg@8.23.1)
       pg:
         specifier: ^8.15.0
         version: 8.23.1
+    devDependencies:
+      '@pgcanon/pgtest':
+        specifier: workspace:*
+        version: link:../../packages/pgtest
+      '@pgcanon/verify':
+        specifier: workspace:*
+        version: link:../../packages/verify
 
   examples/kysely-sqlc:
     dependencies:

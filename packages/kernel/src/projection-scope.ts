@@ -7,7 +7,8 @@
  */
 
 import type { AnyScope } from "@pgcanon/core";
-import { assertNever, codecs, PgCanonInvariantError } from "@pgcanon/core";
+import { codecs, PgCanonInvariantError } from "@pgcanon/core";
+import { assertNever } from "@pgcanon/core/internal";
 import type { AnyExprNode, ColumnExprNode } from "./ast.js";
 import { expr, makeTableRefs } from "./expr.js";
 import { assertQualifiedFunctionName, assertSqlIdentifier } from "./format-sql.js";

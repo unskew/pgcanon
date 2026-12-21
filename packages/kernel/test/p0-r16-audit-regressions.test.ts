@@ -46,10 +46,10 @@ import { planOverlayLockOrder, queueFromOverlay, withScope } from "@pgcanon/tx";
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
-  verifyKernelRuntimeContract,
   verifyOverlay,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
@@ -63,7 +63,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -73,7 +73,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
         migrator: "pgcanon_migrator",
       },
     });
-    const sysTablesSql = emitKernelBootstrapSql({
+    const sysTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,
       managePublicSchema: false,
@@ -235,7 +235,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
       }
       expect(diffCatalogSnapshots(await introspectCatalogRaw(liveAdmin), refSnap).ok).toBe(true);
 
-      // --- Astra H1 live: varchar(32) receipt column fails BOTH verifyOverlay and verifyKernelRuntimeContract ---
+      // --- Astra H1 live: varchar(32) receipt column fails BOTH verifyOverlay and verifyRuntimeContract ---
       await liveAdmin.execScript?.(`
         SET ROLE migrator;
         ALTER TABLE public.command_receipts DROP CONSTRAINT command_receipts_fingerprint_hex;
@@ -257,7 +257,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
             e.object === "column:public.command_receipts.command_fingerprint",
         ),
       ).toBe(true);
-      const rtReport = await verifyKernelRuntimeContract(liveAdmin, {
+      const rtReport = await verifyRuntimeContract(liveAdmin, {
         pinRoleSettings: false,
         includeSystemTables: true,
       });
@@ -512,7 +512,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
 
       const l3Res = await withScope(
         deepWrapDriver,
-        asSystem("test-worker").forTenant(TENANT_ID, "r16-l3-deep-40001"),
+        asSystem("test-worker", TENANT_ID, "r16-l3-deep-40001"),
         { operation: "r16_l3_deep_40001", maxRetries: 2 },
         async (tx) => {
           await tx.conn.query("SELECT 1 /* trigger_deep_40001 */");
@@ -532,7 +532,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
       };
       const l5Res = await withScope(
         worker,
-        asSystem("test-worker").forTenant(TENANT_ID, "r16-l5-op-snap"),
+        asSystem("test-worker", TENANT_ID, "r16-l5-op-snap"),
         mutableOpts,
         async (tx) => {
           mutableOpts.operation = "mutated_op_name";

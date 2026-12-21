@@ -107,9 +107,9 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   verifyAgainstReference,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { findPgBouncerBinary, startPgBouncer } from "@pgcanon/pgtest";
@@ -146,7 +146,6 @@ const overlay = defineOverlay({
       scope: { kind: "sink" },
       lifecycle: {
         kind: "queue",
-        claimable: true,
         retentionDays: 7,
         ageColumn: "created_at",
         mutableDeliveryColumns: ["status", "attempts", "available_at"],
@@ -275,7 +274,7 @@ const s = outputShape({
   extra: nullableField(shape.object({ n: codecs.integer })),
 });
 
-const bootstrap = emitKernelBootstrapSql({ passwords: undefined });
+const bootstrap = emitBootstrapSql({ passwords: undefined });
 if (!bootstrap.includes("app.enter_guest")) {
   throw new Error("Expected bootstrap SQL");
 }
@@ -301,7 +300,7 @@ void [
   classifyInsufficientPrivilege,
   toPrivilegeMisconfigError,
   enterScopeOnConn,
-  verifyKernelRuntimeContract,
+  verifyRuntimeContract,
   findPgBouncerBinary,
   startPgBouncer,
 ];
@@ -338,7 +337,7 @@ void [
             `assert.equal(typeof tx.defineQueue, "function");`,
             `assert.equal(typeof verify.verifyAgainstReference, "function");`,
             `assert.equal(typeof verify.defineOverlay, "function");`,
-            `assert.equal(typeof verify.emitKernelBootstrapSql, "function");`,
+            `assert.equal(typeof verify.emitBootstrapSql, "function");`,
             `assert.equal(typeof pgtest.startPgBouncer, "function");`,
             `const tenantId = "01960000-0000-7000-8000-000000000010";`,
             `const userId = "01960000-0000-7000-8000-000000000001";`,
@@ -396,7 +395,8 @@ void [
       legacyStderr = e.stderr ?? "";
     }
     expect(legacyExitCode).toBe(2);
-    expect(legacyStderr).toContain("pgcanon-kernel");
+    expect(legacyStderr).toContain("Unknown command: verify");
+    expect(legacyStderr).not.toContain("pgcanon-kernel");
 
     const kernelHelp = await execFile(kernelBin, ["--help"]);
     expect(kernelHelp.stdout).toContain("scaffold");
@@ -478,9 +478,9 @@ void [
           }
           return out;
         };
-        const currentSrcModules = await collectSourceModules(
-          resolve(REPO_ROOT, "packages", pkg, "src"),
-        );
+        const currentSrcModules = (
+          await collectSourceModules(resolve(REPO_ROOT, "packages", pkg, "src"))
+        ).filter((mod) => !((pkg === "tx" || pkg === "verify") && mod === "internal"));
         const expectedEntries = new Set<string>([
           "package/package.json",
           "package/README.md",
@@ -494,6 +494,11 @@ void [
           [...entries].sort(),
           `@pgcanon/${pkg} tarball must contain exact current src-derived dist/ entries with zero stale files`,
         ).toEqual([...expectedEntries].sort());
+
+        if (pkg === "tx" || pkg === "verify") {
+          expect(entries).not.toContain("package/dist/internal.js");
+          expect(entries).not.toContain("package/dist/internal.d.ts");
+        }
 
         if (pkg === "verify") {
           expect(entries).toContain("package/dist/bin.js");
@@ -523,6 +528,9 @@ void [
         expect(packedManifest.license).toBe("MIT");
         expect(packedManifest.engines?.node).toBe(">=22.12.0");
         expect(packedManifest.exports?.["./package.json"]).toBe("./package.json");
+        if (pkg === "tx" || pkg === "verify") {
+          expect(packedManifest.exports?.["./internal"]).toBeUndefined();
+        }
         expect(JSON.stringify(packedManifest.exports)).not.toContain("pgcanon-source");
         for (const [depName, depRange] of Object.entries(packedManifest.dependencies ?? {})) {
           expect(
@@ -584,7 +592,7 @@ void [
               exactOptionalPropertyTypes: false,
               verbatimModuleSyntax: true,
               skipLibCheck: false,
-              noEmit: true,
+              outDir: "dist",
             },
             include: ["app.ts"],
           },
@@ -593,7 +601,7 @@ void [
         ),
         "utf8",
       );
-      // Exercises all 4 unpacked tarballs + README quickstart shapes + TGuard soundness with skipLibCheck: false!
+      // Exercises all 4 unpacked tarballs + README quickstart shapes + Wave 1 DX APIs with skipLibCheck: false!
       await writeFile(
         join(unpackedConsumerDir, "app.ts"),
         `import type pg from "pg";
@@ -601,10 +609,12 @@ import {
   acquireLocks,
   asSystem,
   asTenant,
+  asWorker,
   claimQueueBatch,
   codecs,
   completeQueueItem,
   createTxRunner,
+  defineOverlay,
   defineQueue,
   fromPgPool,
   nullableField,
@@ -612,7 +622,6 @@ import {
   withScope,
 } from "@pgcanon/tx";
 import {
-  defineOverlay,
   emitOverlayPolicyStubs,
   emitTenantEntrySql,
   verifyAgainstReference,
@@ -620,13 +629,13 @@ import {
 import {
   cloneTemplateDatabase,
   createPgDriver,
-  ensurePg18Cluster,
+  ensurePgCluster,
   getBackendPid,
   inspectActiveLocks,
   prepareTemplateDatabase,
   waitUntilBlockedBy,
   withClonedDatabase,
-  withPg18Cluster,
+  withPgCluster,
   withTemplateDatabase,
   withTwoConnections,
 } from "@pgcanon/pgtest";
@@ -637,7 +646,7 @@ const overlay = defineOverlay({
     wallet_events: { scope: { kind: "tenant" }, lifecycle: { kind: "appendOnly" } },
     webhook_outbox: { scope: { kind: "sink" }, lifecycle: { kind: "queue", mode: "standard" } },
   },
-  lockOrder: [["tenants", "wallets"], ["wallets", "wallet_events"]],
+  lockOrder: [["wallets", "wallet_events"]],
   receipts: { table: "public.command_receipts" },
 });
 
@@ -664,16 +673,18 @@ const q2 = queueFromOverlay(overlay, "webhook_outbox", {
 async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromId: string, toId: string) {
   const driver = fromPgPool(pool);
   const runner = createTxRunner(driver, { overlay, applicationName: true });
-  const res = await runner.withScope<number, "NotAllowed" | "InsufficientFunds">(
+  const res = await runner.withScope(
     asTenant(tenantId, userId),
-    { operation: "unpacked.transfer" },
+    { operation: "unpacked.transfer", guards: ["NotAllowed", "InsufficientFunds"] as const },
     async (tx) => {
+      const _scopedTenant: string = tx.runtime.tenantId;
+      void _scopedTenant;
       if (fromId === toId) {
         return tx.reject("NotAllowed");
       }
       // @ts-expect-error — misspelled guard must fail compile-time check!
       if (fromId === "bad") return tx.reject("MisspelledGuard");
-      const [walletLock] = await runner.acquireLocks(tx, [
+      const [walletLock] = await tx.acquireLocks([
         {
           kind: "rows",
           table: "wallets",
@@ -748,7 +759,12 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
       return rows.rows.length;
     },
   );
-  const workerScope = asSystem("outbox-worker");
+  if (res.status === "commit_unknown") {
+    throw res.cause;
+  }
+  const workerScope = asWorker("outbox-worker");
+  const sysScope = asSystem("audit-job", tenantId, "reconcile");
+  void sysScope;
   const batch = await runner.claimQueueBatch(q1, {
     scope: workerScope,
     limit: 10,
@@ -765,7 +781,7 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
   });
   if (dynBatch.items[0] !== undefined) {
     // @ts-expect-error — dynamic array selectColumns yields Partial row; attempts may be undefined!
-    const _badDyn: number = dynBatch.items[0].attempts;
+    const _badDyn: number = dynBatch.items[0].row.attempts;
     void _badDyn;
   }
   // Astra M-08: union-valued fixed-length tuple [unionKey] as const MUST infer Partial (not required attempts)!
@@ -778,25 +794,24 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
   });
   if (unionTupleBatch.items[0] !== undefined) {
     // @ts-expect-error — union-valued tuple position yields Partial row; attempts may be undefined!
-    const _badUnionTuple: number = unionTupleBatch.items[0].attempts;
+    const _badUnionTuple: number = unionTupleBatch.items[0].row.attempts;
     void _badUnionTuple;
   }
-  for (const item of batch.items) {
-    const _delivered: string | null = item.delivered_at;
+  for (const { row, claim } of batch.items) {
+    const _delivered: string | null = row.delivered_at;
     void _delivered;
     await runner.completeQueueItem(q2, {
       scope: workerScope,
-      key: { tenant_id: item.tenant_id, id: item.id },
+      claim,
       outcome: "delivered",
-      expectedAttempts: item.attempts,
     });
     if (false) {
+      // @ts-expect-error — wrong primary key field must fail compile-time check!
       await runner.completeQueueItem(q2, {
         scope: workerScope,
-        // @ts-expect-error — wrong primary key field must fail compile-time check!
-        key: { wrong_key: item.id },
+        key: { wrong_key: row.id },
         outcome: "delivered",
-        expectedAttempts: item.attempts,
+        expectedAttempts: row.attempts,
       });
     }
   }
@@ -805,6 +820,9 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
 
 const entrySql = emitTenantEntrySql({ tenantsTable: "public.tenants", membersTable: "public.tenant_members" });
 const stubSql = emitOverlayPolicyStubs(overlay);
+if (!entrySql.includes("enter_tenant_user") || !stubSql.includes("wallets")) {
+  throw new Error("Unexpected SQL output from unpacked @pgcanon/verify");
+}
 void [
   runExample,
   entrySql,
@@ -814,18 +832,19 @@ void [
   claimQueueBatch,
   completeQueueItem,
   verifyAgainstReference,
-  ensurePg18Cluster,
+  ensurePgCluster,
   prepareTemplateDatabase,
   cloneTemplateDatabase,
   createPgDriver,
   getBackendPid,
   inspectActiveLocks,
   waitUntilBlockedBy,
-  withPg18Cluster,
+  withPgCluster,
   withTemplateDatabase,
   withClonedDatabase,
   withTwoConnections,
 ];
+console.log("UNPACKED_APP_RUNTIME_OK");
 `,
         "utf8",
       );
@@ -883,7 +902,7 @@ void runDrizzle;
       );
 
       try {
-        await execFile(TSC_BIN, ["-p", join(unpackedConsumerDir, "tsconfig.json"), "--noEmit"], {
+        await execFile(TSC_BIN, ["-p", join(unpackedConsumerDir, "tsconfig.json")], {
           cwd: unpackedConsumerDir,
         });
       } catch (err) {
@@ -896,6 +915,12 @@ void runDrizzle;
           `unpacked tarball consumer tsc (skipLibCheck: false) failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message}`,
         );
       }
+
+      // Execute the compiled consumer app.js to prove top-level overlay/queue/SQL declarations run cleanly!
+      const appRun = await execFile(process.execPath, [join(unpackedConsumerDir, "dist/app.js")], {
+        cwd: unpackedConsumerDir,
+      });
+      expect(appRun.stdout).toContain("UNPACKED_APP_RUNTIME_OK");
 
       try {
         await execFile(

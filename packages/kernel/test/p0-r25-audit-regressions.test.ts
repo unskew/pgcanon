@@ -20,7 +20,7 @@
  *   mode catches schemas that fail live PostgreSQL `COPY`.
  * - Astra M4: `outputShape` / `shape.object` preserve own enumerable `"__proto__"` fields
  *   across `fields`, `toWire`, `fromWire`, and `decodeRow` without prototype leakage.
- * - Astra M5 & L1: `emitKernelBootstrapSql` and `emitTenantEntrySql` accept mixed-case
+ * - Astra M5 & L1: `emitBootstrapSql` and `emitTenantEntrySql` accept mixed-case
  *   qualified tables (`"Business"."Users"`) and qualify PL/pgSQL parameter references so
  *   custom columns named `p_user_id` / `p_tenant_id` execute cleanly without `42702`.
  */
@@ -33,6 +33,7 @@ import {
   asSystem,
   asTenant,
   asUser,
+  asWorker,
   codecs,
   createPgDriver,
   isCommitOutcomeUnknownError,
@@ -53,7 +54,6 @@ import {
 } from "@pgcanon/pgtest";
 import {
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   createTxRunner,
   defineQueue,
@@ -64,7 +64,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
@@ -184,7 +184,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       migrations: [
         {
           name: "0001_bootstrap_base.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             includeSystemTables: false,
             passwords: {
               migrator: "pgcanon_migrator",
@@ -343,7 +343,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
         },
         {
           name: "0003_bootstrap_system_tables_mixed_case.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             tenantsTable: "Business.Tenants",
             actorsTable: "Business.Actors",
             includeSystemTables: true,
@@ -390,7 +390,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
     const plainMock = makeCommitFailDriver(plain40001);
     const plainRes = await withScope(
       plainMock.driver,
-      asSystem("r25-worker").forTenant(TENANT_ID, "r25_h2_plain"),
+      asSystem("r25-worker", TENANT_ID, "r25_h2_plain"),
       { operation: "r25.h2_plain_40001", maxRetries: 0 },
       async () => "ok",
     );
@@ -404,14 +404,11 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       const mock = makeCommitFailDriver(err);
       const res = await withScope(
         mock.driver,
-        asSystem("r25-worker").forTenant(TENANT_ID, "r25_h2"),
+        asSystem("r25-worker", TENANT_ID, "r25_h2"),
         { operation: "r25.h2_unkeyed", maxRetries: 3 },
         async () => "ok",
       );
-      expect(res.status).toBe("rejected");
-      if (res.status === "rejected") {
-        expect(res.reason.kind).toBe("CommitUnknown");
-      }
+      expect(res.status).toBe("commit_unknown");
       // Must NEVER retry an unkeyed operation after ambiguous COMMIT!
       expect(mock.beginCount()).toBe(1);
       expect(mock.destroyed[mock.destroyed.length - 1]).toBe(true);
@@ -431,7 +428,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       const qMock = makeCommitFailDriver(err);
       await expect(
         completeQueueItem(qMock.driver, qDesc, {
-          scope: asSystem("r25-worker").forTenant(TENANT_ID, "r25_h2_q"),
+          scope: asSystem("r25-worker", TENANT_ID, "r25_h2_q"),
           key: { tenant_id: TENANT_ID, id: JOB_ID },
           outcome: "delivered",
           expectedLeaseEpoch: JOB_ID,
@@ -468,7 +465,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
     };
     await expect(
       claimQueueBatch(unusedDriver, dualLeaseQueue, {
-        scope: asSystem("r25-m1"),
+        scope: asWorker("r25-m1"),
         limit: 1,
         leaseSeconds: 30,
         leaseEpochColumn: "alt_lease_epoch",
@@ -478,7 +475,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
     );
     await expect(
       completeQueueItem(unusedDriver, dualLeaseQueue, {
-        scope: asSystem("r25-m1"),
+        scope: asWorker("r25-m1"),
         key: { tenant_id: TENANT_ID, id: JOB_ID },
         outcome: "delivered",
         leaseEpochColumn: "alt_lease_epoch",
@@ -505,8 +502,8 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       },
     });
     await expect(
-      completeCoalescingItem(unusedDriver, coalDualLease, {
-        scope: asSystem("r25-m1"),
+      completeQueueItem(unusedDriver, coalDualLease, {
+        scope: asWorker("r25-m1"),
         key: { tenant_id: TENANT_ID, id: JOB_ID },
         claimedRev: 1n,
         leaseEpochColumn: "alt_lease_epoch",
@@ -813,7 +810,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
       ).toBe(true);
 
       // Live PG 18.7 deterministic standard-queue prune+recreate ABA proof:
-      const sysScope = asSystem("r25-std-worker").forTenant(TENANT_ID, "r25_std_aba");
+      const sysScope = asSystem("r25-std-worker", TENANT_ID, "r25_std_aba");
       await admin.query(
         `INSERT INTO public.std_uuid_q (tenant_id, id, payload, status, attempts, available_at)
          VALUES ($1::uuid, $2::uuid, 'job-v1', 'pending', 0, pg_catalog.now() - interval '5 seconds')`,
@@ -825,9 +822,9 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
         leaseSeconds: 60,
       });
       expect(claimA.items).toHaveLength(1);
-      const leaseA = claimA.items[0]?.lease_epoch;
+      const leaseA = claimA.items[0]?.row.lease_epoch;
       expect(typeof leaseA).toBe("string");
-      expect(claimA.items[0]?.attempts).toBe(1);
+      expect(claimA.items[0]?.row.attempts).toBe(1);
 
       // Simulate lease expiry -> Worker B reclaims & delivers -> row is PRUNED -> SAME key reinserted & claimed!
       await admin.query(
@@ -839,7 +836,7 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
         limit: 1,
         leaseSeconds: 60,
       });
-      const leaseB = claimB.items[0]?.lease_epoch;
+      const leaseB = claimB.items[0]?.row.lease_epoch;
       expect(typeof leaseB).toBe("string");
       expect(leaseB).not.toBe(leaseA);
       const doneB = await completeQueueItem(worker, stdUuidQueue, {
@@ -865,8 +862,8 @@ describe("P0 Round 25 pre-publish audit regressions (live PG 18.7)", () => {
         limit: 1,
         leaseSeconds: 60,
       });
-      const leaseC = claimC.items[0]?.lease_epoch;
-      expect(claimC.items[0]?.attempts).toBe(1);
+      const leaseC = claimC.items[0]?.row.lease_epoch;
+      expect(claimC.items[0]?.row.attempts).toBe(1);
       expect(leaseC).not.toBe(leaseA);
 
       // Worker A's delayed completion carries BOTH attempts = 1 AND stale leaseA -> MUST NOT touch job-v2!

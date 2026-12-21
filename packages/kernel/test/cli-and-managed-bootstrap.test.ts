@@ -11,7 +11,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PgCanonInvariantError } from "@pgcanon/core";
-import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "@pgcanon/verify";
+import { emitBootstrapSql, verifyRuntimeContract } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { emitCatalogGuards } from "../src/emit-guards.js";
@@ -323,31 +323,30 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     expect(dupRefRes.code).toBe(0);
     expect(dupRefRes.stdout).toContain("COMMENT ON TABLE public.gamma");
 
-    // Unsupported --schema explains that runtime kernel targets "app" while --table-schema is configurable.
+    // Dead single-value --schema flag was removed in Wave 1 and now fails closed as an unknown option.
     const badSchemaRes = await execCli(["bootstrap", "--schema", "custom"]);
     expect(badSchemaRes.code).toBe(2);
-    expect(badSchemaRes.stderr).toContain('"app"');
-    expect(badSchemaRes.stderr).toContain("--table-schema");
+    expect(badSchemaRes.stderr).toContain("--schema");
 
     // --rotate-passwords without password env vars fails closed (exit code 2).
-    const rotateNoEnv = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"]);
+    const rotateNoEnv = await execCli(["bootstrap", "--rotate-passwords"]);
     expect(rotateNoEnv.code).toBe(2);
     expect(rotateNoEnv.stderr).toContain("PGCANON_MIGRATOR_PASSWORD");
     expect(rotateNoEnv.stderr).toContain("PGCANON_APP_WEB_PASSWORD");
     expect(rotateNoEnv.stderr).toContain("PGCANON_APP_WORKER_PASSWORD");
 
-    // emitKernelBootstrapSql({ rotatePasswords: true }) without passwords throws loudly.
+    // emitBootstrapSql({ rotatePasswords: true }) without passwords throws loudly.
     let rotateErr: unknown;
     try {
-      emitKernelBootstrapSql({ rotatePasswords: true });
+      emitBootstrapSql({ rotatePasswords: true });
     } catch (err) {
       rotateErr = err;
     }
     expect(rotateErr).toBeInstanceOf(PgCanonInvariantError);
     expect((rotateErr as PgCanonInvariantError).code).toBe("PGCANON_ROTATE_REQUIRES_PASSWORDS");
 
-    // --schema app with only PGCANON_APP_WEB_PASSWORD rotates only app_web.
-    const rotateRes = await execCli(["bootstrap", "--schema", "app", "--rotate-passwords"], {
+    // --rotate-passwords with only PGCANON_APP_WEB_PASSWORD rotates only app_web.
+    const rotateRes = await execCli(["bootstrap", "--rotate-passwords"], {
       env: { PGCANON_APP_WEB_PASSWORD: "EnvOnlyRotatedPw!9" },
     });
     expect(rotateRes.code).toBe(0);
@@ -358,11 +357,11 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     expect(rotateRes.stdout).not.toMatch(/ALTER ROLE app_worker WITH LOGIN NOBYPASSRLS PASSWORD '/);
 
     // Env password values are redacted from stderr errors.
-    const envLeakProbe = await execCli(["bootstrap", "--schema", "custom"], {
-      env: { PGCANON_APP_WEB_PASSWORD: "custom" },
+    const envLeakProbe = await execCli(["bootstrap", "--table-schema", "123badpw"], {
+      env: { PGCANON_APP_WEB_PASSWORD: "123badpw" },
     });
     expect(envLeakProbe.code).toBe(2);
-    expect(envLeakProbe.stderr).not.toContain('"custom"');
+    expect(envLeakProbe.stderr).not.toContain("123badpw");
     expect(envLeakProbe.stderr).toContain("***");
 
     // Default bootstrap omits PASSWORD on both CREATE ROLE and the existing-role ELSE branch.
@@ -480,7 +479,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     );
     expect(ownerBefore.rows[0]?.owner).not.toBe("migrator");
 
-    const sql = emitKernelBootstrapSql({
+    const sql = emitBootstrapSql({
       tableSchema: "app",
       managePublicSchema: false,
       createRoles: false,
@@ -498,8 +497,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     );
     expect(ownerAfter.rows[0]?.owner).toBe(ownerBefore.rows[0]?.owner);
 
-    const contract = await verifyKernelRuntimeContract(managedAdmin, {
-      schema: "app",
+    const contract = await verifyRuntimeContract(managedAdmin, {
       tableSchema: "app",
     });
     expect(contract.diagnostics).toEqual([]);
@@ -511,7 +509,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     const conn = await managedAdmin.connect();
     try {
       await conn.query("BEGIN");
-      const noBypassSql = emitKernelBootstrapSql({
+      const noBypassSql = emitBootstrapSql({
         tableSchema: "app",
         managePublicSchema: false,
         createRoles: true,
@@ -539,7 +537,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       const beforeHash = beforeHashes.get("app_web");
       expect(beforeHash).toBeTruthy();
 
-      const preserveSql = emitKernelBootstrapSql({
+      const preserveSql = emitBootstrapSql({
         tableSchema: "app",
         managePublicSchema: false,
         createRoles: true,
@@ -554,7 +552,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
       ).rows[0]?.rolpassword;
       expect(preservedHash).toBe(beforeHash);
 
-      const rotateSql = emitKernelBootstrapSql({
+      const rotateSql = emitBootstrapSql({
         tableSchema: "app",
         managePublicSchema: false,
         createRoles: true,
@@ -654,10 +652,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     const tenantId = "01960000-0000-7000-8000-000000000901";
     const noteId = "01960000-0000-7000-8000-000000000902";
     try {
-      const scope = asSystem("managed-receipt-test").forTenant(
-        tenantId,
-        "verify app.command_receipts",
-      );
+      const scope = asSystem("managed-receipt-test", tenantId, "verify app.command_receipts");
       const first = await apply(worker, createNote, scope, {
         tenantId,
         id: noteId,

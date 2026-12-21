@@ -7,7 +7,8 @@
  */
 
 import type { AnyScope } from "@pgcanon/core";
-import { assertNever, PgCanonInvariantError } from "@pgcanon/core";
+import { PgCanonInvariantError } from "@pgcanon/core";
+import { assertNever } from "@pgcanon/core/internal";
 import type { AnyExprNode } from "./ast.js";
 import {
   assertDiscriminatingWhere,

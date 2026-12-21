@@ -307,17 +307,68 @@ export interface TwoConnectionsContext {
   track<TResult>(promise: Promise<TResult>): Promise<TResult>;
 }
 
+export interface WithTwoConnectionsOptions {
+  /** Maximum milliseconds to wait for each connection lease (default `10_000`). */
+  readonly acquireTimeoutMs?: number | undefined;
+  /** Unified teardown deadline covering rollback and tracked query settlement (default `3_000`). */
+  readonly teardownTimeoutMs?: number | undefined;
+}
+
+const ACQUIRE_TIMEOUT = Symbol("pgcanon.acquireTimeout");
+
+async function connectBounded(driver: PgDriver, timeoutMs: number): Promise<PgLeasedConnection> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const connectPromise = driver.connect();
+  // If checkout completes after timeout, release it immediately so the pool slot never leaks.
+  connectPromise.then(
+    (lateConn) => {
+      if (timedOut) {
+        safeReleaseConnection(lateConn, false);
+      }
+    },
+    () => {},
+  );
+  try {
+    const winner = await Promise.race([
+      connectPromise,
+      new Promise<typeof ACQUIRE_TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(ACQUIRE_TIMEOUT), Math.max(1, timeoutMs));
+      }),
+    ]);
+    if (winner === ACQUIRE_TIMEOUT) {
+      timedOut = true;
+      throw new PgCanonInvariantError(
+        "PGCANON_CONCURRENCY_ACQUIRE_TIMEOUT",
+        `withTwoConnections timed out after ${timeoutMs}ms acquiring a connection from the pool`,
+        {
+          remediation:
+            "Configure the test PgDriver with max >= 3 (2 racing connections plus observer headroom).",
+        },
+      );
+    }
+    return winner;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /**
  * Leases two direct PostgreSQL connections (`c1`, `c2`) with their backend PIDs
- * (`pid1`, `pid2`) for deterministic concurrency testing, automatically rolling back
- * open transactions, settling tracked racing queries, and destroying poisoned
- * connections in `finally`.
+ * (`pid1`, `pid2`) for deterministic concurrency testing, bounding connection
+ * acquisition and enforcing one unified teardown deadline across rollback and
+ * tracked racing query settlement so stuck locks or undersized pools never hang.
  */
 export async function withTwoConnections<T>(
   driver: PgDriver,
   fn: (ctx: TwoConnectionsContext) => Promise<T>,
+  options?: WithTwoConnectionsOptions,
 ): Promise<T> {
-  const c1 = await driver.connect();
+  const acquireTimeoutMs = options?.acquireTimeoutMs ?? 10_000;
+  const teardownTimeoutMs = options?.teardownTimeoutMs ?? 3_000;
+  const c1 = await connectBounded(driver, acquireTimeoutMs);
   let c2: PgLeasedConnection | undefined;
   let c1Destroy = false;
   let c2Destroy = false;
@@ -334,70 +385,82 @@ export async function withTwoConnections<T>(
   };
 
   try {
-    c2 = await driver.connect();
+    c2 = await connectBounded(driver, acquireTimeoutMs);
     const [pid1, pid2] = await Promise.all([getBackendPid(c1), getBackendPid(c2)]);
     return await fn({ c1, c2, pid1, pid2, track });
   } catch (err) {
     hadError = true;
     throw err;
   } finally {
-    const cleanupConn = async (conn: PgLeasedConnection): Promise<boolean> => {
-      const status = conn.txStatus?.();
-      if (status === "I" && !hadError) {
-        return false;
-      }
-      if (status === "T" || status === "E") {
-        try {
-          await conn.query("ROLLBACK");
-          return conn.txStatus?.() !== "I";
-        } catch {
-          return true;
+    const runBoundedCleanup = async (): Promise<void> => {
+      if (trackedPending.size > 0) {
+        c1Destroy = true;
+        c2Destroy = true;
+        const rollbacks: Promise<unknown>[] = [];
+        const s1 = c1.txStatus?.();
+        if (s1 === "T" || s1 === "E") {
+          rollbacks.push(c1.query("ROLLBACK").catch(() => {}));
         }
-      }
-      if (hadError && status === undefined) {
-        try {
-          await conn.query("ROLLBACK");
-          return true;
-        } catch {
-          return true;
+        const s2 = c2?.txStatus?.();
+        if (c2 !== undefined && (s2 === "T" || s2 === "E")) {
+          rollbacks.push(c2.query("ROLLBACK").catch(() => {}));
         }
+        await Promise.all(rollbacks);
+        await Promise.allSettled([...trackedPending]);
+        return;
       }
-      return status !== "I";
-    };
 
-    if (trackedPending.size > 0) {
-      // A tracked racing query is still unsettled (typically blocked on c1 or c2).
-      // Roll back whichever connection is idle-in-transaction so the blocked waiter unblocks,
-      // and destroy both connections on release so no stale state leaks into the pool.
-      c1Destroy = true;
-      c2Destroy = true;
-      const rollbacks: Promise<unknown>[] = [];
-      const s1 = c1.txStatus?.();
-      if (s1 === "T" || s1 === "E") {
-        rollbacks.push(c1.query("ROLLBACK").catch(() => {}));
-      }
-      const s2 = c2?.txStatus?.();
-      if (c2 !== undefined && (s2 === "T" || s2 === "E")) {
-        rollbacks.push(c2.query("ROLLBACK").catch(() => {}));
-      }
-      await Promise.all(rollbacks);
-      let settleTimer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          Promise.allSettled([...trackedPending]),
-          new Promise<void>((resolve) => {
-            settleTimer = setTimeout(resolve, 2_000);
-          }),
-        ]);
-      } finally {
-        if (settleTimer !== undefined) {
-          clearTimeout(settleTimer);
+      const cleanupConn = async (conn: PgLeasedConnection): Promise<boolean> => {
+        const status = conn.txStatus?.();
+        if (status === "I" && !hadError) {
+          return false;
         }
-      }
-    } else {
+        if (status === "T" || status === "E") {
+          try {
+            await conn.query("ROLLBACK");
+            return conn.txStatus?.() !== "I";
+          } catch {
+            return true;
+          }
+        }
+        if (hadError && status === undefined) {
+          try {
+            await conn.query("ROLLBACK");
+            return true;
+          } catch {
+            return true;
+          }
+        }
+        return status !== "I";
+      };
+
       c1Destroy = await cleanupConn(c1);
       if (c2 !== undefined) {
         c2Destroy = await cleanupConn(c2);
+      }
+    };
+
+    const CLEANUP_TIMEOUT = Symbol("pgcanon.cleanupTimeout");
+    let teardownTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const cleanupWork = runBoundedCleanup();
+      cleanupWork.catch(() => {});
+      const outcome = await Promise.race([
+        cleanupWork,
+        new Promise<typeof CLEANUP_TIMEOUT>((resolve) => {
+          teardownTimer = setTimeout(
+            () => resolve(CLEANUP_TIMEOUT),
+            Math.max(1, teardownTimeoutMs),
+          );
+        }),
+      ]);
+      if (outcome === CLEANUP_TIMEOUT) {
+        c1Destroy = true;
+        c2Destroy = true;
+      }
+    } finally {
+      if (teardownTimer !== undefined) {
+        clearTimeout(teardownTimer);
       }
     }
 

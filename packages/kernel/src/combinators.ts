@@ -4,8 +4,9 @@
  * dry-run execution (`dryRunDecide`) for unit tests and optimistic UI previews.
  */
 
-import type { AnyScope, PgInstant, ValidationIssue } from "@pgcanon/core";
+import type { AnyScope, PgInstant } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
+import type { ValidationIssue } from "@pgcanon/core/internal";
 import { mintUuidV7 } from "@pgcanon/tx";
 import type { AnyExprNode, ColumnExprNode, ExprNode } from "./ast.js";
 import { expr } from "./expr.js";

@@ -32,7 +32,7 @@
  */
 
 import {
-  asSystem,
+  asWorker,
   codecs,
   createPgDriver,
   defineCodec,
@@ -47,7 +47,7 @@ import {
 import { planMigrationStatements } from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
-  ensurePg18Cluster,
+  ensurePgCluster,
   inspectActiveLocks,
   type PgClusterHandle,
   waitUntilBlockedBy,
@@ -58,7 +58,6 @@ import {
 import {
   acquireLocks,
   claimQueueBatch,
-  completeCoalescingItem,
   completeQueueItem,
   defineQueue,
   queueFromOverlay,
@@ -66,7 +65,7 @@ import {
 } from "@pgcanon/tx";
 import {
   defineOverlay,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
@@ -103,7 +102,7 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
   let cluster: PgClusterHandle;
 
   beforeAll(async () => {
-    cluster = await ensurePg18Cluster();
+    cluster = await ensurePgCluster();
   });
 
   afterAll(async () => {
@@ -173,7 +172,7 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     });
     await expect(
       completeQueueItem(closedDriver, lowerQueue, {
-        scope: asSystem("r27-m1"),
+        scope: asWorker("r27-m1"),
         key: { id: JOB_ID },
         outcome: "delivered",
         doneStatus: "PENDING",
@@ -200,8 +199,8 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
       },
     });
     await expect(
-      completeCoalescingItem(closedDriver, coalQueue, {
-        scope: asSystem("r27-m3"),
+      completeQueueItem(closedDriver, coalQueue, {
+        scope: asWorker("r27-m3"),
         key: { id: JOB_ID },
         claimedRev: 9007199254740996 as unknown as bigint,
         expectedLeaseEpoch: JOB_ID,
@@ -210,8 +209,8 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
       (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_CLAIMED_REV",
     );
     await expect(
-      completeCoalescingItem(closedDriver, coalQueue, {
-        scope: asSystem("r27-m3"),
+      completeQueueItem(closedDriver, coalQueue, {
+        scope: asWorker("r27-m3"),
         key: { id: JOB_ID },
         claimedRev: 9_223_372_036_854_775_808n,
         expectedLeaseEpoch: JOB_ID,
@@ -277,7 +276,7 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
 
     const res = await withScope(
       fakeDriver,
-      asSystem("r27-retry"),
+      asWorker("r27-retry"),
       { operation: "r27.retry_release", maxRetries: 1 },
       async (tx) => {
         // Verify on attempt 2 that attempt 1 had already released its lease before backoff sleep!
@@ -299,7 +298,7 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     const templateName = `pgc_r27_tpl_${dbSuffix}`;
     const cloneName = `pgc_r27_run_${dbSuffix}`;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       includeSystemTables: false,
       passwords: {
         migrator: "mig_r27_pw",
@@ -316,31 +315,14 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
         connectRoles: ["app_web", "app_worker", "migrator"],
       },
       async (template) => {
-        await withClonedDatabase(template, cloneName, async ({ clone, driver: admin }) => {
-          // 1. DX Win 1: withTwoConnections normal lock race + error-path clean teardown!
-          await admin.query("CREATE TABLE public.lock_demo (id integer PRIMARY KEY)");
-          await admin.query("INSERT INTO public.lock_demo (id) VALUES (1)");
-          await withTwoConnections(admin, async ({ c1, c2, pid1, pid2, track }) => {
-            await c1.query("BEGIN");
-            await c1.query("SELECT 1 FROM public.lock_demo WHERE id = 1 FOR NO KEY UPDATE");
-            const racer = track(
-              c2.query("SELECT 1 FROM public.lock_demo WHERE id = 1 FOR NO KEY UPDATE"),
-            );
-            await waitUntilBlockedBy({
-              observer: admin,
-              blockedPid: pid2,
-              expectedBlockerPid: pid1,
-              racingPromise: racer,
-            });
-            const locks = await inspectActiveLocks(admin, [pid1, pid2]);
-            expect(locks.length).toBeGreaterThan(0);
-            await c1.query("COMMIT");
-            await racer;
-          });
-
-          // Error path inside withTwoConnections must rollback c1, settle tracked c2 racer, and preserve original error!
-          await expect(
-            withTwoConnections(admin, async ({ c1, c2, pid1, pid2, track }) => {
+        await withClonedDatabase(
+          template,
+          { name: cloneName },
+          async ({ clone, driver: admin }) => {
+            // 1. DX Win 1: withTwoConnections normal lock race + error-path clean teardown!
+            await admin.query("CREATE TABLE public.lock_demo (id integer PRIMARY KEY)");
+            await admin.query("INSERT INTO public.lock_demo (id) VALUES (1)");
+            await withTwoConnections(admin, async ({ c1, c2, pid1, pid2, track }) => {
               await c1.query("BEGIN");
               await c1.query("SELECT 1 FROM public.lock_demo WHERE id = 1 FOR NO KEY UPDATE");
               const racer = track(
@@ -352,33 +334,53 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
                 expectedBlockerPid: pid1,
                 racingPromise: racer,
               });
-              throw new Error("deliberate-r27-test-failure");
-            }),
-          ).rejects.toThrow("deliberate-r27-test-failure");
-          // Pool remains healthy immediately after error teardown.
-          const afterErr = await admin.query<{ readonly ok: string }>("SELECT 1::text AS ok");
-          expect(afterErr.rows[0]?.ok).toBe("1");
+              const locks = await inspectActiveLocks(admin, [pid1, pid2]);
+              expect(locks.length).toBeGreaterThan(0);
+              await c1.query("COMMIT");
+              await racer;
+            });
 
-          // 2. Astra M2: REINDEX (CONCURRENTLY $$false$$) & REINDEX (TABLESPACE concurrently) stay atomic
-          await admin.query("CREATE INDEX idx_lock_demo_id ON public.lock_demo (id)");
-          const dollarReindexSql = `
+            // Error path inside withTwoConnections must rollback c1, settle tracked c2 racer, and preserve original error!
+            await expect(
+              withTwoConnections(admin, async ({ c1, c2, pid1, pid2, track }) => {
+                await c1.query("BEGIN");
+                await c1.query("SELECT 1 FROM public.lock_demo WHERE id = 1 FOR NO KEY UPDATE");
+                const racer = track(
+                  c2.query("SELECT 1 FROM public.lock_demo WHERE id = 1 FOR NO KEY UPDATE"),
+                );
+                await waitUntilBlockedBy({
+                  observer: admin,
+                  blockedPid: pid2,
+                  expectedBlockerPid: pid1,
+                  racingPromise: racer,
+                });
+                throw new Error("deliberate-r27-test-failure");
+              }),
+            ).rejects.toThrow("deliberate-r27-test-failure");
+            // Pool remains healthy immediately after error teardown.
+            const afterErr = await admin.query<{ readonly ok: string }>("SELECT 1::text AS ok");
+            expect(afterErr.rows[0]?.ok).toBe("1");
+
+            // 2. Astra M2: REINDEX (CONCURRENTLY $$false$$) & REINDEX (TABLESPACE concurrently) stay atomic
+            await admin.query("CREATE INDEX idx_lock_demo_id ON public.lock_demo (id)");
+            const dollarReindexSql = `
             SET LOCAL lock_timeout = '5s';
             REINDEX (CONCURRENTLY $$false$$) INDEX public.idx_lock_demo_id;
           `;
-          expect(planMigrationStatements(dollarReindexSql).hasUnconditionalNonTx).toBe(false);
-          await executeSqlMigrationStep(admin, {
-            name: "r27_dollar_reindex.sql",
-            sql: dollarReindexSql,
-          });
-          expect(
-            planMigrationStatements(
-              "REINDEX (TABLESPACE concurrently) INDEX public.idx_lock_demo_id;",
-            ).hasUnconditionalNonTx,
-          ).toBe(false);
+            expect(planMigrationStatements(dollarReindexSql).hasUnconditionalNonTx).toBe(false);
+            await executeSqlMigrationStep(admin, {
+              name: "r27_dollar_reindex.sql",
+              sql: dollarReindexSql,
+            });
+            expect(
+              planMigrationStatements(
+                "REINDEX (TABLESPACE concurrently) INDEX public.idx_lock_demo_id;",
+              ).hasUnconditionalNonTx,
+            ).toBe(false);
 
-          // 3. Schema for Astra H1 (ON DELETE SET DEFAULT + confdelsetcols), Win 3 (BROAD_QUEUE_UPDATE_GRANT),
-          //    Opus L1 (P0001 'Connection terminated: ...'), and Astra L1 ("constructor" column merge)
-          await admin.query(`
+            // 3. Schema for Astra H1 (ON DELETE SET DEFAULT + confdelsetcols), Win 3 (BROAD_QUEUE_UPDATE_GRANT),
+            //    Opus L1 (P0001 'Connection terminated: ...'), and Astra L1 ("constructor" column merge)
+            await admin.query(`
             SET ROLE migrator;
             CREATE TABLE public.parents (id uuid PRIMARY KEY);
             CREATE TABLE public.def_pk_no_uuid_q (
@@ -499,255 +501,263 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
             RESET ROLE;
           `);
 
-          const snap = await introspectCatalogRaw(admin);
-          const subsetFk = snap.constraints.find((c) => c.name === "fk_subset_nonpk");
-          expect(subsetFk?.deleteAction).toBe("d");
-          expect(subsetFk?.deleteSetColumns).toEqual(["ref_parent"]);
+            const snap = await introspectCatalogRaw(admin);
+            const subsetFk = snap.constraints.find((c) => c.name === "fk_subset_nonpk");
+            expect(subsetFk?.deleteAction).toBe("d");
+            expect(subsetFk?.deleteSetColumns).toEqual(["ref_parent"]);
 
-          const ov = defineOverlay({
-            tables: {
-              "public.def_pk_no_uuid_q": {
-                scope: { kind: "sink" },
-                primaryKey: ["parent_id", "id"],
-                lifecycle: {
-                  kind: "queue",
-                  mode: "standard",
-                  mutableDeliveryColumns: ["status", "attempts", "available_at"],
+            const ov = defineOverlay({
+              tables: {
+                "public.def_pk_no_uuid_q": {
+                  scope: { kind: "sink" },
+                  primaryKey: ["parent_id", "id"],
+                  lifecycle: {
+                    kind: "queue",
+                    mode: "standard",
+                    mutableDeliveryColumns: ["status", "attempts", "available_at"],
+                  },
+                },
+                "public.def_pk_uuid_q": {
+                  scope: { kind: "sink" },
+                  primaryKey: ["parent_id", "id"],
+                  lifecycle: {
+                    kind: "queue",
+                    mode: "standard",
+                    leaseEpochColumn: "lease_epoch",
+                    mutableDeliveryColumns: [
+                      "status",
+                      "attempts",
+                      "lease_epoch",
+                      "available_at",
+                      "delivered_at",
+                    ],
+                  },
+                },
+                "public.def_subset_nonpk_q": {
+                  scope: { kind: "sink" },
+                  primaryKey: ["id"],
+                  lifecycle: {
+                    kind: "queue",
+                    mode: "standard",
+                    mutableDeliveryColumns: ["status", "attempts", "available_at"],
+                  },
+                },
+                "public.broad_update_q": {
+                  scope: { kind: "sink" },
+                  primaryKey: ["id"],
+                  lifecycle: {
+                    kind: "queue",
+                    mode: "standard",
+                    mutableDeliveryColumns: ["status", "attempts", "available_at"],
+                  },
+                },
+                "public.imm_set_default": {
+                  scope: { kind: "sink" },
+                  lifecycle: { kind: "appendOnly" },
                 },
               },
-              "public.def_pk_uuid_q": {
-                scope: { kind: "sink" },
-                primaryKey: ["parent_id", "id"],
-                lifecycle: {
-                  kind: "queue",
-                  mode: "standard",
-                  leaseEpochColumn: "lease_epoch",
-                  mutableDeliveryColumns: [
-                    "status",
-                    "attempts",
-                    "lease_epoch",
-                    "available_at",
-                    "delivered_at",
-                  ],
-                },
-              },
-              "public.def_subset_nonpk_q": {
-                scope: { kind: "sink" },
-                primaryKey: ["id"],
-                lifecycle: {
-                  kind: "queue",
-                  mode: "standard",
-                  mutableDeliveryColumns: ["status", "attempts", "available_at"],
-                },
-              },
-              "public.broad_update_q": {
-                scope: { kind: "sink" },
-                primaryKey: ["id"],
-                lifecycle: {
-                  kind: "queue",
-                  mode: "standard",
-                  mutableDeliveryColumns: ["status", "attempts", "available_at"],
-                },
-              },
-              "public.imm_set_default": {
-                scope: { kind: "sink" },
-                lifecycle: { kind: "appendOnly" },
-              },
-            },
-            ignoreTables: [
-              "public.parents",
-              "public.lock_demo",
-              "public.conn_msg_t",
-              "public.proto_cols",
-            ],
-          });
-          const report = verifyOverlay(snap, ov);
-
-          // Astra H1: ON DELETE SET DEFAULT overlapping PK without uuid lease -> error!
-          expect(
-            report.errors.some(
-              (e) =>
-                e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.def_pk_no_uuid_q",
-            ),
-          ).toBe(true);
-          // With explicit uuid lease -> passes cleanly!
-          expect(
-            report.errors.some(
-              (e) => e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.def_pk_uuid_q",
-            ),
-          ).toBe(false);
-          // PG 15+ ON DELETE SET DEFAULT (ref_parent) targeting non-PK col -> NO false positive!
-          expect(
-            report.errors.some(
-              (e) =>
-                e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.def_subset_nonpk_q",
-            ),
-          ).toBe(false);
-          // DX Win 3: table-level UPDATE on unpruned standard queue -> warning, NOT error!
-          expect(
-            report.errors.some(
-              (e) =>
-                e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.broad_update_q",
-            ),
-          ).toBe(false);
-          expect(
-            report.warnings.some(
-              (w) =>
-                w.code === "BROAD_QUEUE_UPDATE_GRANT" && w.object === "table:public.broad_update_q",
-            ),
-          ).toBe(true);
-          // Append-only ON DELETE SET DEFAULT -> APPEND_ONLY_CASCADE_FK error!
-          expect(
-            report.errors.some(
-              (e) =>
-                e.code === "APPEND_ONLY_CASCADE_FK" &&
-                e.object.startsWith("constraint:public.imm_set_default."),
-            ),
-          ).toBe(true);
-
-          const worker = createPgDriver({
-            connectionString: clone.urlFor("app_worker", "wrk_r27_pw"),
-            max: 4,
-          });
-          try {
-            // Astra H1 live 5-step ON DELETE SET DEFAULT schedule defeated by uuidv7() lease_epoch!
-            await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid), ($2::uuid)", [
-              PARENT_DEFAULT,
-              PARENT_A,
-            ]);
-            await admin.query(
-              `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
-               VALUES ($1::uuid, $2::uuid, 'job-orig', 'pending', pg_catalog.now() - interval '5 seconds')`,
-              [PARENT_A, JOB_ID],
-            );
-            const defQueue = queueFromOverlay(ov, "public.def_pk_uuid_q", {
-              primaryKey: ["parent_id", "id"],
-              columns: {
-                parent_id: codecs.uuid,
-                id: codecs.uuid,
-                payload: codecs.text,
-                status: codecs.text,
-                attempts: codecs.integer,
-                lease_epoch: nullableField(codecs.uuid),
-                available_at: codecs.timestamptz,
-                delivered_at: nullableField(codecs.timestamptz),
-              },
+              ignoreTables: [
+                "public.parents",
+                "public.lock_demo",
+                "public.conn_msg_t",
+                "public.proto_cols",
+              ],
             });
-            const claimA = await claimQueueBatch(worker, defQueue, {
-              scope: asSystem("r27-h1-a"),
-              limit: 1,
-              leaseSeconds: 60,
-            });
-            const leaseA = claimA.items[0]?.lease_epoch as string;
-            expect(claimA.items[0]?.attempts).toBe(1);
+            const report = verifyOverlay(snap, ov);
 
-            // Step 2: Delete parent A -> ON DELETE SET DEFAULT moves claimed row to (PARENT_DEFAULT, JOB_ID)
-            await admin.query("DELETE FROM public.parents WHERE id = $1::uuid", [PARENT_A]);
-            // Step 3: Recreate parent A and insert a replacement job at (PARENT_A, JOB_ID)
-            await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid)", [PARENT_A]);
-            await admin.query(
-              `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
-               VALUES ($1::uuid, $2::uuid, 'job-replacement', 'pending', pg_catalog.now() - interval '5 seconds')`,
-              [PARENT_A, JOB_ID],
-            );
-            // Step 4: Worker B claims replacement job (attempts = 1, distinct uuidv7 lease_epoch!)
-            const claimB = await claimQueueBatch(worker, defQueue, {
-              scope: asSystem("r27-h1-b"),
-              limit: 1,
-              leaseSeconds: 60,
-            });
-            const leaseB = claimB.items[0]?.lease_epoch as string;
-            expect(leaseB).not.toBe(leaseA);
-            // Step 5: Stale Worker A completion MUST NOT mark replacement job delivered!
-            const staleRes = await completeQueueItem(worker, defQueue, {
-              scope: asSystem("r27-h1-a"),
-              key: { parent_id: PARENT_A, id: JOB_ID },
-              outcome: "delivered",
-              expectedLeaseEpoch: leaseA,
-              expectedAttempts: 1,
-            });
-            expect(staleRes.updated).toBe(false);
-
-            // Opus L1 live PG 18.7: mid-tx RAISE EXCEPTION 'Connection terminated: ...' runs 1 attempt & surfaces P0001!
-            let midTxAttempts = 0;
-            let midTxErr: unknown;
-            try {
-              await withScope(
-                worker,
-                asSystem("r27-opus-l1"),
-                { operation: "r27.opus_l1_mid", maxRetries: 2 },
-                async (tx) => {
-                  midTxAttempts += 1;
-                  await tx.query(
-                    "DO $$ BEGIN RAISE EXCEPTION 'Connection terminated: subscriber 7 has no active line'; END $$",
-                  );
-                },
-              );
-            } catch (err) {
-              midTxErr = err;
-            }
-            expect(midTxAttempts).toBe(1);
-            expect(isPgDatabaseError(midTxErr) && midTxErr.code === "P0001").toBe(true);
-            expect(isConnectionLossError(midTxErr)).toBe(false);
-
-            // Opus L1 live PG 18.7: deferred COMMIT trigger raising P0001 'Connection terminated: ...' surfaces P0001 (NOT CommitUnknown)!
-            let commitErr: unknown;
-            try {
-              await withScope(
-                worker,
-                asSystem("r27-opus-l1"),
-                { operation: "r27.opus_l1_commit", maxRetries: 0 },
-                async (tx) => {
-                  await tx.query("INSERT INTO public.conn_msg_t (id) VALUES (1)");
-                },
-              );
-            } catch (err) {
-              commitErr = err;
-            }
-            expect(isPgDatabaseError(commitErr) && commitErr.code === "P0001").toBe(true);
-            expect(isConnectionLossError(commitErr)).toBe(false);
-            // Synthetic unverified 5-char custom driver code "DBERR" with PG disconnect text STILL classifies as connection loss!
+            // Astra H1: ON DELETE SET DEFAULT overlapping PK without uuid lease -> error!
             expect(
-              isConnectionLossError(
-                Object.assign(new Error("Connection terminated unexpectedly"), { code: "DBERR" }),
+              report.errors.some(
+                (e) =>
+                  e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.def_pk_no_uuid_q",
+              ),
+            ).toBe(true);
+            // With explicit uuid lease -> passes cleanly!
+            expect(
+              report.errors.some(
+                (e) =>
+                  e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.def_pk_uuid_q",
+              ),
+            ).toBe(false);
+            // PG 15+ ON DELETE SET DEFAULT (ref_parent) targeting non-PK col -> NO false positive!
+            expect(
+              report.errors.some(
+                (e) =>
+                  e.code === "UNSAFE_QUEUE_PRUNING" &&
+                  e.object === "table:public.def_subset_nonpk_q",
+              ),
+            ).toBe(false);
+            // DX Win 3: table-level UPDATE on unpruned standard queue -> warning, NOT error!
+            expect(
+              report.errors.some(
+                (e) =>
+                  e.code === "UNSAFE_QUEUE_PRUNING" && e.object === "table:public.broad_update_q",
+              ),
+            ).toBe(false);
+            expect(
+              report.warnings.some(
+                (w) =>
+                  w.code === "BROAD_QUEUE_UPDATE_GRANT" &&
+                  w.object === "table:public.broad_update_q",
+              ),
+            ).toBe(true);
+            // Append-only ON DELETE SET DEFAULT -> APPEND_ONLY_CASCADE_FK error!
+            expect(
+              report.errors.some(
+                (e) =>
+                  e.code === "APPEND_ONLY_CASCADE_FK" &&
+                  e.object.startsWith("constraint:public.imm_set_default."),
               ),
             ).toBe(true);
 
-            // Astra L1 live PG 18.7: merged acquireLocks on columns named "constructor" and "toString"
-            await admin.query(
-              `INSERT INTO public.proto_cols (id, "constructor", "toString") VALUES (1, 'ctor-val', 'str-val')`,
-            );
-            const lockRes = await withScope(
-              worker,
-              asSystem("r27-l1"),
-              { operation: "r27.proto_cols_merge" },
-              async (tx) =>
-                acquireLocks(tx, [
-                  {
-                    kind: "rows",
-                    table: "public.proto_cols",
-                    keys: [{ id: 1 }],
-                    keyCodecs: { id: codecs.integer },
-                    returning: { constructor: codecs.text, toString: codecs.text },
+            const worker = createPgDriver({
+              connectionString: clone.urlFor("app_worker", "wrk_r27_pw"),
+              max: 4,
+            });
+            try {
+              // Astra H1 live 5-step ON DELETE SET DEFAULT schedule defeated by uuidv7() lease_epoch!
+              await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid), ($2::uuid)", [
+                PARENT_DEFAULT,
+                PARENT_A,
+              ]);
+              await admin.query(
+                `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
+               VALUES ($1::uuid, $2::uuid, 'job-orig', 'pending', pg_catalog.now() - interval '5 seconds')`,
+                [PARENT_A, JOB_ID],
+              );
+              const defQueue = queueFromOverlay(ov, "public.def_pk_uuid_q", {
+                primaryKey: ["parent_id", "id"],
+                columns: {
+                  parent_id: codecs.uuid,
+                  id: codecs.uuid,
+                  payload: codecs.text,
+                  status: codecs.text,
+                  attempts: codecs.integer,
+                  lease_epoch: nullableField(codecs.uuid),
+                  available_at: codecs.timestamptz,
+                  delivered_at: nullableField(codecs.timestamptz),
+                },
+              });
+              const claimA = await claimQueueBatch(worker, defQueue, {
+                scope: asWorker("r27-h1-a"),
+                limit: 1,
+                leaseSeconds: 60,
+              });
+              const leaseA = claimA.items[0]?.row.lease_epoch as string;
+              expect(claimA.items[0]?.row.attempts).toBe(1);
+
+              // Step 2: Delete parent A -> ON DELETE SET DEFAULT moves claimed row to (PARENT_DEFAULT, JOB_ID)
+              await admin.query("DELETE FROM public.parents WHERE id = $1::uuid", [PARENT_A]);
+              // Step 3: Recreate parent A and insert a replacement job at (PARENT_A, JOB_ID)
+              await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid)", [PARENT_A]);
+              await admin.query(
+                `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
+               VALUES ($1::uuid, $2::uuid, 'job-replacement', 'pending', pg_catalog.now() - interval '5 seconds')`,
+                [PARENT_A, JOB_ID],
+              );
+              // Step 4: Worker B claims replacement job (attempts = 1, distinct uuidv7 lease_epoch!)
+              const claimB = await claimQueueBatch(worker, defQueue, {
+                scope: asWorker("r27-h1-b"),
+                limit: 1,
+                leaseSeconds: 60,
+              });
+              const leaseB = claimB.items[0]?.row.lease_epoch as string;
+              expect(leaseB).not.toBe(leaseA);
+              // Step 5: Stale Worker A completion MUST NOT mark replacement job delivered!
+              const staleRes = await completeQueueItem(worker, defQueue, {
+                scope: asWorker("r27-h1-a"),
+                key: { parent_id: PARENT_A, id: JOB_ID },
+                outcome: "delivered",
+                expectedLeaseEpoch: leaseA,
+                expectedAttempts: 1,
+              });
+              expect(staleRes.updated).toBe(false);
+
+              // Opus L1 live PG 18.7: mid-tx RAISE EXCEPTION 'Connection terminated: ...' runs 1 attempt & surfaces P0001!
+              let midTxAttempts = 0;
+              let midTxErr: unknown;
+              try {
+                await withScope(
+                  worker,
+                  asWorker("r27-opus-l1"),
+                  { operation: "r27.opus_l1_mid", maxRetries: 2 },
+                  async (tx) => {
+                    midTxAttempts += 1;
+                    await tx.query(
+                      "DO $$ BEGIN RAISE EXCEPTION 'Connection terminated: subscriber 7 has no active line'; END $$",
+                    );
                   },
-                  {
-                    kind: "rows",
-                    table: "public.proto_cols",
-                    keys: [{ id: 1 }],
-                    keyCodecs: { id: codecs.integer },
-                    returning: { constructor: codecs.text, toString: codecs.text },
+                );
+              } catch (err) {
+                midTxErr = err;
+              }
+              expect(midTxAttempts).toBe(1);
+              expect(isPgDatabaseError(midTxErr) && midTxErr.code === "P0001").toBe(true);
+              expect(isConnectionLossError(midTxErr)).toBe(false);
+
+              // Opus L1 live PG 18.7: deferred COMMIT trigger raising P0001 'Connection terminated: ...' surfaces P0001 (NOT CommitUnknown)!
+              let commitErr: unknown;
+              try {
+                await withScope(
+                  worker,
+                  asWorker("r27-opus-l1"),
+                  { operation: "r27.opus_l1_commit", maxRetries: 0 },
+                  async (tx) => {
+                    await tx.query("INSERT INTO public.conn_msg_t (id) VALUES (1)");
                   },
-                ]),
-            );
-            expect(lockRes.status).toBe("applied");
-            if (lockRes.status === "applied") {
-              expect(lockRes.value[0].rows[0]?.constructor).toBe("ctor-val");
-              expect(lockRes.value[1].rows[0]?.toString).toBe("str-val");
+                );
+              } catch (err) {
+                commitErr = err;
+              }
+              expect(isPgDatabaseError(commitErr) && commitErr.code === "P0001").toBe(true);
+              expect(isConnectionLossError(commitErr)).toBe(false);
+              // Synthetic unverified 5-char custom driver code "DBERR" with PG disconnect text STILL classifies as connection loss!
+              expect(
+                isConnectionLossError(
+                  Object.assign(new Error("Connection terminated unexpectedly"), { code: "DBERR" }),
+                ),
+              ).toBe(true);
+
+              // Astra L1 live PG 18.7: merged acquireLocks on columns named "constructor" and "toString"
+              await admin.query(
+                `INSERT INTO public.proto_cols (id, "constructor", "toString") VALUES (1, 'ctor-val', 'str-val')`,
+              );
+              const lockRes = await withScope(
+                worker,
+                asWorker("r27-l1"),
+                { operation: "r27.proto_cols_merge" },
+                async (tx) =>
+                  acquireLocks(
+                    tx,
+                    [
+                      {
+                        kind: "rows",
+                        table: "public.proto_cols",
+                        keys: [{ id: 1 }],
+                        keyCodecs: { id: codecs.integer },
+                        returning: { constructor: codecs.text, toString: codecs.text },
+                      },
+                      {
+                        kind: "rows",
+                        table: "public.proto_cols",
+                        keys: [{ id: 1 }],
+                        keyCodecs: { id: codecs.integer },
+                        returning: { constructor: codecs.text, toString: codecs.text },
+                      },
+                    ],
+                    null,
+                  ),
+              );
+              expect(lockRes.status).toBe("applied");
+              if (lockRes.status === "applied") {
+                expect(lockRes.value[0].rows[0]?.constructor).toBe("ctor-val");
+                expect(lockRes.value[1].rows[0]?.toString).toBe("str-val");
+              }
+            } finally {
+              await worker.close();
             }
-          } finally {
-            await worker.close();
-          }
-        });
+          },
+        );
       },
     );
   });

@@ -374,7 +374,7 @@ function countAgg(options?: {
     fn: "count",
     target: options?.expr ?? null,
     distinct: options?.distinct === true,
-    codec: codecs.count,
+    codec: codecs.bigint,
     nullable: false,
   };
 }
@@ -595,7 +595,7 @@ function sumAgg(
   any
 > {
   const codec =
-    options !== undefined ? assertValidCodec(options.codec, "expr.sum") : codecs.sumBigInt;
+    options !== undefined ? assertValidCodec(options.codec, "expr.sum") : codecs.sumNumeric;
   return {
     kind: "agg",
     fn: "sum",

@@ -1,8 +1,8 @@
 /**
  * Core invariant: Second-domain live PostgreSQL 18.7 proof with zero Anti-Todo
  * SQL or table names. Boots a fresh template database exclusively from
- * `emitKernelBootstrapSql()` plus a compact 5-table multiplayer world migration,
- * proving `verifyKernelRuntimeContract`, exact `verifySchema`, `asGuest` /
+ * `emitBootstrapSql()` plus a compact 5-table multiplayer world migration,
+ * proving `verifyRuntimeContract`, exact `verifySchema`, `asGuest` /
  * `asActor` with `web_scope_proven()`, `companionOf` secret isolation,
  * composite-PK `batched` `unnest` vs `lateral` parity, `definerOnly` +
  * `definerTransition`, `lockPeers` + `lockOrder` DAG, `states.freezePayload`,
@@ -10,13 +10,13 @@
  * `app.rotate_scope_secrets()`.
  */
 
-import { emitKernelBootstrapSql, verifyKernelRuntimeContract } from "@pgcanon/verify";
+import { emitBootstrapSql, verifyRuntimeContract } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   apply,
   asActor,
   asGuest,
-  asSystem,
+  asWorker,
   claimQueueBatch,
   codecs,
   col,
@@ -194,7 +194,7 @@ const worldTables = {
     checks: [{ name: "region_dirty_outbox_status_check" }],
   }),
 
-  // Kernel-provisioned tables created by emitKernelBootstrapSql().
+  // Kernel-provisioned tables created by emitBootstrapSql().
   system_access_log: defineTable("system_access_log", {
     scope: { kind: "tenant" },
     lifecycle: {
@@ -666,7 +666,7 @@ const worldGraph = defineGraph(worldTables)
       roles: ["retention_owner"],
       using: "created_at < pg_catalog.now() - interval '30 days' AND status = 'done'",
     },
-    // Policies for kernel-provisioned system tables (must match emitKernelBootstrapSql verbatim).
+    // Policies for kernel-provisioned system tables (must match emitBootstrapSql verbatim).
     {
       table: "system_access_log",
       name: "system_access_log_worker_select",
@@ -1119,7 +1119,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
       migrations: [
         {
           name: "0001_kernel_bootstrap.sql",
-          sql: emitKernelBootstrapSql(),
+          sql: emitBootstrapSql(),
           runAs: "admin",
         },
         {
@@ -1183,8 +1183,8 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     if (template !== undefined) await template.drop().catch(() => {});
   });
 
-  it("passes verifyKernelRuntimeContract and exact verifySchema with zero diagnostics", async () => {
-    const contract = await verifyKernelRuntimeContract(admin);
+  it("passes verifyRuntimeContract and exact verifySchema with zero diagnostics", async () => {
+    const contract = await verifyRuntimeContract(admin);
     expect(contract.diagnostics).toEqual([]);
     expect(contract.ok).toBe(true);
 
@@ -1376,7 +1376,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
   it("claims coalescing dirty_rev queues, preserves concurrent re-dirtying, and reclaims expired leases", async () => {
     const claimed = await claimQueueBatch(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       limit: 10,
       leaseSeconds: 60,
     });
@@ -1400,7 +1400,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     await expect(
       completeCoalescingItem(worker, worldGraph, {
         table: "region_dirty_outbox",
-        scope: asSystem("tile-worker"),
+        scope: asWorker("tile-worker"),
         key: { rx: 0, ry: 0 },
         claimedRev: 1n,
       }),
@@ -1410,7 +1410,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
 
     const requeued = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
@@ -1424,7 +1424,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
 
     const completed = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       key: { rx: 1, ry: 0 },
       claimedRev: 1n,
       expectedLeaseEpoch: 1n,
@@ -1445,7 +1445,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     );
     const reclaimed = await claimQueueBatch(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       limit: 10,
       leaseSeconds: 60,
     });
@@ -1461,7 +1461,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     // Stale expired worker (lease_epoch = 1) cannot clobber active worker's processing lease (lease_epoch = 2)!
     const staleClobber = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("stale-worker"),
+      scope: asWorker("stale-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
       expectedLeaseEpoch: 1n,
@@ -1479,7 +1479,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
     // Active worker (lease_epoch = 2) completes cleanly, and a subsequent duplicate completion finds 0 rows.
     const activeDone = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
       expectedLeaseEpoch: 2n,
@@ -1493,7 +1493,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
 
     const duplicateDone = await completeCoalescingItem(worker, worldGraph, {
       table: "region_dirty_outbox",
-      scope: asSystem("tile-worker"),
+      scope: asWorker("tile-worker"),
       key: { rx: 0, ry: 0 },
       claimedRev: 2n,
       expectedLeaseEpoch: 2n,
@@ -1502,7 +1502,7 @@ describe("Second-Domain Live Proof — Multiplayer World (PG 18.7, Zero Anti-Tod
   });
 
   it("rejects completeQueueItem on coalescing queues and resets attempts on done so re-dirtying never dead-letters under maxAttempts", async () => {
-    const workerScope = asSystem("tile-worker");
+    const workerScope = asWorker("tile-worker");
 
     await expect(
       completeQueueItem(worker, worldGraph, {

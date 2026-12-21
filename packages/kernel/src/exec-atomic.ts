@@ -18,9 +18,8 @@ import {
   type PgCodec,
   type PgDriver,
   type PgLeasedConnection,
-  validateStandardSchema,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import { safeReleaseConnection, validateStandardSchema } from "@pgcanon/core/internal";
 import type { SystemAuditTicket } from "@pgcanon/tx";
 import {
   applyLocalApplicationName,

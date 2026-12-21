@@ -717,25 +717,15 @@ export function validateQueueColumnRoleDisjointness(
  * Pure shared exhaustive queue delivery-mode validator used identically by
  * `defineOverlay`, `verifyOverlay`, `defineQueue`, and `queueFromOverlay`.
  *
- * Accepts `"standard"` (default), `"coalescing"`, and (unless disabled) the
- * documented legacy `"appendOnly"` alias normalized to `"standard"`. Rejects
- * every unknown or misspelled mode with `PGCANON_INVALID_QUEUE_SPEC`.
+ * Accepts `"standard"` (default) and `"coalescing"`. Rejects every unknown or
+ * misspelled mode with `PGCANON_INVALID_QUEUE_SPEC`.
  */
-export function normalizeQueueMode(
-  mode: unknown,
-  tableLabel: string,
-  options?: { readonly allowLegacyAppendOnly?: boolean },
-): "standard" | "coalescing" {
+export function normalizeQueueMode(mode: unknown, tableLabel: string): "standard" | "coalescing" {
   if (mode === undefined || mode === "standard") return "standard";
   if (mode === "coalescing") return "coalescing";
-  if (mode === "appendOnly" && options?.allowLegacyAppendOnly !== false) return "standard";
-  const allowed =
-    options?.allowLegacyAppendOnly === false
-      ? '"standard" or "coalescing"'
-      : '"standard", "coalescing", or legacy "appendOnly"';
   throw new PgCanonInvariantError(
     "PGCANON_INVALID_QUEUE_SPEC",
-    `Queue "${tableLabel}" has invalid mode: ${JSON.stringify(mode)} (expected ${allowed})`,
+    `Queue "${tableLabel}" has invalid mode: ${JSON.stringify(mode)} (expected "standard" or "coalescing")`,
   );
 }
 
@@ -752,11 +742,10 @@ export function validateQueueLifecycleFieldCompatibility(
     readonly attemptedRevColumn?: unknown;
   },
   options?: {
-    readonly allowLegacyAppendOnly?: boolean;
     readonly fieldErrorCode?: string;
   },
 ): "standard" | "coalescing" {
-  const normalizedMode = normalizeQueueMode(lifecycle.mode, tableLabel, options);
+  const normalizedMode = normalizeQueueMode(lifecycle.mode, tableLabel);
   const code = options?.fieldErrorCode ?? "PGCANON_INVALID_QUEUE_SPEC";
   if (normalizedMode === "coalescing") {
     if (typeof lifecycle.revColumn !== "string" || lifecycle.revColumn.trim() === "") {

@@ -48,7 +48,7 @@ import type {
   SealedExportBatchValue,
 } from "../port.js";
 
-const statusCodec = codecs.enum("draft", "sent", "approved");
+const statusCodec = codecs.textEnum("draft", "sent", "approved");
 
 const supersededCreditParamsSchema: StandardSchemaV1<{
   readonly proposalId: string;
@@ -1037,7 +1037,7 @@ export async function runW3Transition(
   const scope =
     rawScope.kind === "tenant"
       ? asTenant(rawScope.tenantId, rawScope.userId)
-      : asSystem(rawScope.actor).forTenant(rawScope.tenantId, rawScope.reason);
+      : asSystem(rawScope.actor, rawScope.tenantId, rawScope.reason);
   return await apply(driver, postLedgerTransactionTransition, scope, payload, opts);
 }
 

@@ -26,7 +26,7 @@
  * - Opus L1 + Design #1: foreign tables (`relkind = 'f'`) and live-only local tables attached via
  *   `INHERITS` to a verified table (even from an ignored schema) fail closed with
  *   `FOREIGN_INHERITANCE_CHILD` / `INCOMPATIBLE_EXTRA_INHERITANCE_CHILD`.
- * - Astra L1: `ensurePg18Cluster` installs process exit/signal cleanup hooks before dispatching
+ * - Astra L1: `ensurePgCluster` installs process exit/signal cleanup hooks before dispatching
  *   `pg_ctl start`.
  */
 
@@ -53,7 +53,7 @@ import { defineQueue, planOverlayLockOrder, queueFromOverlay, withScope } from "
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyAgainstReference,
@@ -86,7 +86,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
       migrations: [
         {
           name: "0001_bootstrap_no_sys.sql",
-          sql: emitKernelBootstrapSql({
+          sql: emitBootstrapSql({
             includeSystemTables: false,
             passwords: {
               migrator: "pgcanon_migrator",
@@ -194,7 +194,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         {
           name: "0003_system_and_entry.sql",
           sql: [
-            emitKernelBootstrapSql({
+            emitBootstrapSql({
               createRoles: false,
               pinRoleSettings: false,
               managePublicSchema: false,
@@ -253,7 +253,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         events: { scope: { kind: "tenant" } },
         jobs: {
           scope: { kind: "tenant" },
-          lifecycle: { kind: "queue", mode: "appendOnly", claimable: true },
+          lifecycle: { kind: "queue", mode: "standard" },
         },
       },
       invariants: [
@@ -365,7 +365,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         ["billing.events", { scope: { kind: "tenant" as const } }],
       ]),
       ignoreTables: new Set<string>(),
-      ignoreOverlayTables: new Set<string>(),
+      unclassifiedTables: new Set<string>(),
       ignoreSchemas: new Set<string>(),
     };
     await expectInvariant(
@@ -470,7 +470,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         ],
       ]),
       ignoreTables: new Set<string>(),
-      ignoreOverlayTables: new Set<string>(),
+      unclassifiedTables: new Set<string>(),
       ignoreSchemas: new Set<string>(),
     };
     await expectInvariant(
@@ -665,14 +665,11 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         },
       );
 
-      expect(res.status).toBe("rejected");
-      if (res.status === "rejected") {
-        expect(res.reason.kind).toBe("CommitUnknown");
-        if (res.reason.kind === "CommitUnknown") {
-          expect(isPgCanonInvariantError(res.reason.cause)).toBe(true);
-          if (isPgCanonInvariantError(res.reason.cause)) {
-            expect(res.reason.cause.code).toBe("PGC01");
-          }
+      expect(res.status).toBe("commit_unknown");
+      if (res.status === "commit_unknown") {
+        expect(isPgCanonInvariantError(res.cause)).toBe(true);
+        if (isPgCanonInvariantError(res.cause)) {
+          expect(res.cause.code).toBe("PGC01");
         }
       }
       // Both the dropped-COMMIT connection AND the PGC01-breached retry connection MUST be destroyed
@@ -1003,7 +1000,7 @@ describe("Round 10 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
     }
   });
 
-  it("Astra L1 (structural): ensurePg18Cluster installs exit and signal cleanup hooks before dispatching pg_ctl start", async () => {
+  it("Astra L1 (structural): ensurePgCluster installs exit and signal cleanup hooks before dispatching pg_ctl start", async () => {
     const clusterSrc = await readFile(
       resolve(process.cwd(), "packages/pgtest/src/cluster.ts"),
       "utf8",

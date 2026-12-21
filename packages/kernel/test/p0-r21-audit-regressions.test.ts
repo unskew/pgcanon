@@ -36,8 +36,8 @@
 
 import {
   type AnyPgCodec,
-  asSystem,
   asTenant,
+  asWorker,
   codecs,
   createPgDriver,
   defineCodec,
@@ -68,7 +68,7 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitKernelBootstrapSql,
+  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
@@ -86,7 +86,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitKernelBootstrapSql({
+    const bootstrapSql = emitBootstrapSql({
       createRoles: true,
       pinRoleSettings: false,
       includeSystemTables: false,
@@ -589,16 +589,13 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
     for (const code of ["08006", "08007"]) {
       const res = await withScope(
         makeWrappedCommitErrDriver(code),
-        asSystem("w-r21"),
+        asWorker("w-r21"),
         { operation: `r21.wrapped_${code}`, maxRetries: 0 },
         async () => "ok",
       );
-      expect(res.status).toBe("rejected");
-      if (res.status === "rejected") {
-        expect(res.reason.kind).toBe("CommitUnknown");
-        if (res.reason.kind === "CommitUnknown") {
-          expect(isPgCanonInvariantError(res.reason.cause)).toBe(true);
-        }
+      expect(res.status).toBe("commit_unknown");
+      if (res.status === "commit_unknown") {
+        expect(isPgCanonInvariantError(res.cause)).toBe(true);
       }
 
       const q = defineQueue({
@@ -608,7 +605,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
       });
       await expect(
         claimQueueBatch(makeWrappedCommitErrDriver(code), q, {
-          scope: asSystem("w-r21"),
+          scope: asWorker("w-r21"),
           limit: 1,
           leaseSeconds: 10,
         }),
@@ -624,7 +621,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
     await expect(
       withScope(
         makeWrappedCommitErrDriver("23503"),
-        asSystem("w-r21"),
+        asWorker("w-r21"),
         { operation: "r21.wrapped_23503", maxRetries: 0 },
         async () => "ok",
       ),

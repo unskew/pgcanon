@@ -17,12 +17,16 @@ import {
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
-  rewritePgConnectionString,
+  type SqlMigrationStep,
   type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
-import { BOOTSTRAP_SECRET_TABLES, resolveReceiptStoreSpec } from "@pgcanon/core/internal";
-import { type VerifyKernelContractOptions, verifyKernelRuntimeContract } from "./bootstrap-sql.js";
+import {
+  BOOTSTRAP_SECRET_TABLES,
+  resolveReceiptStoreSpec,
+  rewritePgConnectionString,
+} from "@pgcanon/core/internal";
+import { type VerifyRuntimeContractOptions, verifyRuntimeContract } from "./bootstrap-sql.js";
 import {
   type CatalogDiffOptions,
   type CatalogDiffReport,
@@ -32,24 +36,15 @@ import { assertPg18Server, introspectCatalogRaw } from "./catalog-introspect-raw
 import { assertVerifyMode, type CatalogSnapshot } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 
-export interface ReferenceMigrationStep {
-  readonly name: string;
-  readonly sql: string;
-  readonly runAs?: "admin" | "migrator" | undefined;
-  /**
-   * Optional explicit migration execution mode (default `"auto"`).
-   * - `"transactional"`: executes the script as a single Simple Query call.
-   * - `"statement-by-statement"`: splits top-level statements and runs each individually.
-   */
-  readonly executionMode?: "auto" | "transactional" | "statement-by-statement" | undefined;
-}
+/** Alias of `@pgcanon/core`'s `SqlMigrationStep` for ordered reference migrations. */
+export type ReferenceMigrationStep = SqlMigrationStep;
 
 export type ReferenceSource =
   | { readonly kind: "driver"; readonly driver: PgDriver | PgConnection }
   | {
       readonly kind: "migrations";
       readonly adminUrl: string;
-      readonly migrations: readonly ReferenceMigrationStep[];
+      readonly migrations: readonly SqlMigrationStep[];
       readonly migratorPassword?: string | undefined;
       readonly connectRoles?: readonly string[] | undefined;
     };
@@ -57,7 +52,7 @@ export type ReferenceSource =
 export type VerifyRuntimeContractOption =
   | boolean
   | "auto"
-  | (VerifyKernelContractOptions & {
+  | (VerifyRuntimeContractOptions & {
       /** `"always"` (default for options objects) or `"auto"` (run only when `app._scope_secret` exists). */
       readonly when?: "always" | "auto" | undefined;
     });
@@ -69,10 +64,10 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   /** Allows replaying migrations onto the same (or unverified) PG cluster as `live` (emits a security warning). */
   readonly allowSameCluster?: boolean | undefined;
   /**
-   * When `true` (or an options object with `when !== "auto"`), verifies the live
-   * kernel bootstrap runtime contract (`verifyKernelRuntimeContract`). When `"auto"`
-   * (or an options object with `when: "auto"`), runs only if `app._scope_secret`
-   * exists in the live snapshot.
+   * Controls live runtime bootstrap contract verification (`verifyRuntimeContract`).
+   * Defaults to `"auto"` (runs whenever `app._scope_secret` exists in the live snapshot,
+   * matching `pgcanon diff`). Pass `true` to require bootstrap, `false` to skip, or an
+   * options object.
    */
   readonly checkRuntimeContract?: VerifyRuntimeContractOption | undefined;
   /**
@@ -85,6 +80,8 @@ export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
 export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
   readonly catalogDiagnostics: readonly VerifyDiagnostic[];
   readonly overlayDiagnostics: readonly VerifyDiagnostic[];
+  /** True when `verifyRuntimeContract` ran against the live database during this check. */
+  readonly runtimeContractChecked: boolean;
 }
 
 const VALID_PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -642,15 +639,16 @@ export async function verifyAgainstReference(
     : overlay?.spec.runtimeRoles !== undefined
       ? [...overlay.spec.runtimeRoles]
       : undefined;
-  const allowNonRepeatableSnapshot = options?.allowNonRepeatableSnapshot === true;
+  const allowNonRepeatableSnapshotOpt = options?.allowNonRepeatableSnapshot;
+  const allowNonRepeatableSnapshot = allowNonRepeatableSnapshotOpt === true;
   const optIgnoreSchemas = options?.ignoreSchemas !== undefined ? [...options.ignoreSchemas] : [];
   const optIgnoreTables = options?.ignoreTables !== undefined ? [...options.ignoreTables] : [];
   const optProtectedTables =
     options?.protectedTables !== undefined ? [...options.protectedTables] : [];
   const optAllowedRoleMembers =
     options?.allowedRoleMembers !== undefined ? [...options.allowedRoleMembers] : [];
-  const rawContractOpt = options?.checkRuntimeContract;
-  const contractOpt: VerifyRuntimeContractOption | undefined =
+  const rawContractOpt = options?.checkRuntimeContract ?? "auto";
+  const contractOpt: VerifyRuntimeContractOption =
     typeof rawContractOpt === "object" && rawContractOpt !== null
       ? {
           ...rawContractOpt,
@@ -676,11 +674,8 @@ export async function verifyAgainstReference(
     ...(allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : {}),
   };
 
-  // Upfront PG 18+ preflight on live before creating any ephemeral reference DB or replaying migrations.
-  await assertPg18Server(liveDriverOrConn);
-
   let clusterWarning: "same" | "unknown" | undefined;
-  const refSnap =
+  const { refSnap, liveSnap } =
     refSnapshot.kind === "driver"
       ? await (async () => {
           if (liveDriverOrConn === refSnapshot.driver) {
@@ -693,7 +688,10 @@ export async function verifyAgainstReference(
               },
             );
           }
-          await assertPg18Server(refSnapshot.driver);
+          await Promise.all([
+            assertPg18Server(liveDriverOrConn),
+            assertPg18Server(refSnapshot.driver),
+          ]);
           const [liveCluster, refCluster] = await Promise.all([
             readClusterIdentity(liveDriverOrConn),
             readClusterIdentity(refSnapshot.driver),
@@ -728,21 +726,31 @@ export async function verifyAgainstReference(
             }
             clusterWarning = "unknown";
           }
-          return introspectCatalogRaw(refSnapshot.driver, introspectOpts);
+          const [refSnapshotResult, liveSnapshotResult] = await Promise.all([
+            introspectCatalogRaw(refSnapshot.driver, introspectOpts),
+            introspectCatalogRaw(liveDriverOrConn, introspectOpts),
+          ]);
+          return { refSnap: refSnapshotResult, liveSnap: liveSnapshotResult };
         })()
       : await (async () => {
+          // Upfront PG 18+ preflight on live before creating any ephemeral reference DB.
+          await assertPg18Server(liveDriverOrConn);
           const liveCluster = await readClusterIdentity(liveDriverOrConn);
           const result = await withEphemeralReferenceDb(
             refSnapshot,
             liveCluster,
             allowSameCluster,
-            (refDriver) => introspectCatalogRaw(refDriver, introspectOpts),
+            async (refDriver) => {
+              const [refSnapshotResult, liveSnapshotResult] = await Promise.all([
+                introspectCatalogRaw(refDriver, introspectOpts),
+                introspectCatalogRaw(liveDriverOrConn, introspectOpts),
+              ]);
+              return { refSnap: refSnapshotResult, liveSnap: liveSnapshotResult };
+            },
           );
           clusterWarning = result.clusterWarning;
           return result.value;
         })();
-
-  const liveSnap = await introspectCatalogRaw(liveDriverOrConn, introspectOpts);
 
   // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
   const mergedIgnoreSchemas = [
@@ -966,8 +974,8 @@ export async function verifyAgainstReference(
       ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
     ];
     const effectiveAllowNonRepeatable =
-      contractOpts.allowNonRepeatableSnapshot ?? options?.allowNonRepeatableSnapshot;
-    const contractReport = await verifyKernelRuntimeContract(liveDriverOrConn, {
+      contractOpts.allowNonRepeatableSnapshot ?? allowNonRepeatableSnapshotOpt;
+    const contractReport = await verifyRuntimeContract(liveDriverOrConn, {
       ...contractOpts,
       tableSchema: derivedTableSchema,
       includeSystemTables: derivedIncludeSystemTables,
@@ -993,5 +1001,6 @@ export async function verifyAgainstReference(
     warnings,
     catalogDiagnostics,
     overlayDiagnostics,
+    runtimeContractChecked: shouldRunContract,
   };
 }
