@@ -1039,15 +1039,21 @@ export async function executeSqlMigrationStep(
   driver: PgDriver,
   step: SqlMigrationExecutionStep,
 ): Promise<void> {
+  // Snapshot caller-owned step fields synchronously before the first `await` so
+  // mutating the step object mid-execution cannot alter SQL or execution mode.
+  const stepName = step.name;
+  const stepSql = step.sql;
+  const executionMode = step.executionMode;
+
   // Reject two-phase prepared transaction control (`PREPARE TRANSACTION`, `COMMIT PREPARED`,
   // `ROLLBACK PREPARED`) upfront across EVERY execution mode — including verbatim
-  // `"transactional"` mode — using a top-level scanner that never rejects valid SQL or
-  // splits/rewrites the verbatim script, and never interferes with concurrent sessions'
-  // prepared transactions on shared clusters.
-  if (containsPreparedTxControl(step.sql)) {
+  // `"transactional"` mode — using a top-level scanner that preserves verbatim
+  // scripts without splitting/rewriting, and never interferes with concurrent
+  // sessions' prepared transactions on shared clusters.
+  if (containsPreparedTxControl(stepSql)) {
     throw new PgCanonInvariantError(
       "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      `Migration "${step.name}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
+      `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
       {
         remediation:
           "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
@@ -1056,12 +1062,11 @@ export async function executeSqlMigrationStep(
   }
   // In explicit `"transactional"` mode, never split or rewrite the SQL — pass
   // the script verbatim to PostgreSQL's Simple Query Protocol.
-  const plan =
-    step.executionMode === "transactional" ? undefined : planMigrationStatements(step.sql);
+  const plan = executionMode === "transactional" ? undefined : planMigrationStatements(stepSql);
   if (plan?.hasPreparedTxControl === true) {
     throw new PgCanonInvariantError(
       "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      `Migration "${step.name}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
+      `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
       {
         remediation:
           "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
@@ -1071,7 +1076,7 @@ export async function executeSqlMigrationStep(
   const conn = await driver.connect();
   try {
     let splitStatements = false;
-    if (step.executionMode === "statement-by-statement") {
+    if (executionMode === "statement-by-statement") {
       splitStatements = true;
     } else if (plan !== undefined) {
       if (plan.hasNonTxDirective) {
@@ -1140,7 +1145,7 @@ export async function executeSqlMigrationStep(
             const txNote = inExplicitTx ? " (the active explicit transaction was rolled back)" : "";
             throw new PgCanonInvariantError(
               "PGCANON_MIGRATION_PARTIALLY_APPLIED",
-              `Migration "${step.name}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              `Migration "${stepName}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
               { cause: stmtErr },
             );
           }
@@ -1175,7 +1180,7 @@ export async function executeSqlMigrationStep(
       }
     } else {
       try {
-        await conn.query(step.sql);
+        await conn.query(stepSql);
       } catch (err) {
         if (isPgDatabaseError(err) && err.code === "25001" && !err.hint) {
           try {
@@ -1213,7 +1218,7 @@ export async function executeSqlMigrationStep(
       await conn.query("ROLLBACK").catch(() => {});
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
-        `Migration "${step.name}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
+        `Migration "${stepName}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
       );
     }
   } catch (err) {

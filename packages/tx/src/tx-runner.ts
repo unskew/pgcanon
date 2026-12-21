@@ -108,11 +108,121 @@ export interface TxRunner {
   ): Promise<CompleteCoalescingResult>;
 }
 
-function omitUndefinedProps<T extends object>(source: T): Partial<T> {
+// Compile-time exhaustive key maps ensure `createTxRunner` reads every supported
+// option via direct property access (preserving inherited prototype getters and
+// methods on class instances, unlike `Object.entries()`). Adding a new option to
+// `WithScopeOptions` or queue options without updating these maps fails compilation.
+const WITH_SCOPE_OPTION_KEY_MAP: Record<keyof WithScopeOptions<unknown, string>, true> = {
+  operation: true,
+  allowedScopes: true,
+  isolation: true,
+  accessMode: true,
+  requiredRoles: true,
+  maxRetries: true,
+  lockTimeoutMs: true,
+  applicationName: true,
+  preview: true,
+  onConstraint: true,
+  idempotency: true,
+  output: true,
+  receipts: true,
+  onTrace: true,
+  onReleaseError: true,
+};
+const WITH_SCOPE_OPTION_KEYS = Object.keys(
+  WITH_SCOPE_OPTION_KEY_MAP,
+) as readonly (keyof WithScopeOptions<unknown, string>)[];
+const WITH_SCOPE_BOUND_METHODS = new Set<string>(["idempotency", "onTrace", "onReleaseError"]);
+
+const CLAIM_QUEUE_OPTION_KEY_MAP: Record<keyof ClaimDescriptorQueueOptions, true> = {
+  table: true,
+  scope: true,
+  limit: true,
+  leaseSeconds: true,
+  statusColumn: true,
+  availableAtColumn: true,
+  attemptsColumn: true,
+  leaseEpochColumn: true,
+  attemptedRevColumn: true,
+  unsafeAllowRevisionBlindMaxAttempts: true,
+  maxAttempts: true,
+  pendingStatus: true,
+  processingStatus: true,
+  deliveredAtColumn: true,
+  selectColumns: true,
+  orderByColumns: true,
+  onTrace: true,
+  onReleaseError: true,
+};
+const CLAIM_QUEUE_OPTION_KEYS = Object.keys(
+  CLAIM_QUEUE_OPTION_KEY_MAP,
+) as readonly (keyof ClaimDescriptorQueueOptions)[];
+
+const COMPLETE_QUEUE_OPTION_KEY_MAP: Record<keyof CompleteDescriptorQueueOptions, true> = {
+  table: true,
+  scope: true,
+  key: true,
+  status: true,
+  outcome: true,
+  doneStatus: true,
+  failedStatus: true,
+  pendingStatus: true,
+  statusColumn: true,
+  availableAtColumn: true,
+  processingStatus: true,
+  deliveredAtColumn: true,
+  updatedAtColumn: true,
+  attemptsColumn: true,
+  leaseEpochColumn: true,
+  expectedLeaseEpoch: true,
+  expectedAttempts: true,
+  unsafeAllowUnfenced: true,
+  retryDelaySeconds: true,
+  lastErrorColumn: true,
+  lastError: true,
+  onTrace: true,
+  onReleaseError: true,
+};
+const COMPLETE_QUEUE_OPTION_KEYS = Object.keys(
+  COMPLETE_QUEUE_OPTION_KEY_MAP,
+) as readonly (keyof CompleteDescriptorQueueOptions)[];
+
+const COMPLETE_COALESCING_OPTION_KEY_MAP: Record<keyof CompleteDescriptorCoalescingOptions, true> =
+  {
+    table: true,
+    scope: true,
+    key: true,
+    claimedRev: true,
+    statusColumn: true,
+    availableAtColumn: true,
+    updatedAtColumn: true,
+    doneStatus: true,
+    pendingStatus: true,
+    processingStatus: true,
+    attemptsColumn: true,
+    leaseEpochColumn: true,
+    expectedLeaseEpoch: true,
+    expectedAttempts: true,
+    unsafeAllowUnfenced: true,
+    onTrace: true,
+    onReleaseError: true,
+  };
+const COMPLETE_COALESCING_OPTION_KEYS = Object.keys(
+  COMPLETE_COALESCING_OPTION_KEY_MAP,
+) as readonly (keyof CompleteDescriptorCoalescingOptions)[];
+
+const QUEUE_BOUND_METHODS = new Set<string>(["onTrace", "onReleaseError"]);
+
+function snapshotDefinedOptions<T extends object>(
+  source: T,
+  keys: readonly (keyof T & string)[],
+  boundMethods: ReadonlySet<string>,
+): Partial<T> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
+  for (const key of keys) {
+    const value = source[key];
     if (value !== undefined) {
-      out[key] = value;
+      out[key] = boundMethods.has(key) && typeof value === "function" ? value.bind(source) : value;
     }
   }
   return out as Partial<T>;
@@ -133,8 +243,10 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
   const defaultMaxRetries = defaults?.maxRetries;
   const defaultLockTimeoutMs = defaults?.lockTimeoutMs;
   const defaultApplicationName = defaults?.applicationName;
-  const defaultOnTrace = defaults?.onTrace;
-  const defaultOnReleaseError = defaults?.onReleaseError;
+  const defaultOnTrace =
+    defaults?.onTrace !== undefined ? defaults.onTrace.bind(defaults) : undefined;
+  const defaultOnReleaseError =
+    defaults?.onReleaseError !== undefined ? defaults.onReleaseError.bind(defaults) : undefined;
 
   return Object.freeze({
     driver,
@@ -145,7 +257,11 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       options: WithScopeOptions<TValue, TConstraint>,
       body: (tx: ScopedTxContext<TGuard>) => Promise<TValue>,
     ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
-      const definedOptions = omitUndefinedProps(options);
+      const definedOptions = snapshotDefinedOptions(
+        options,
+        WITH_SCOPE_OPTION_KEYS as readonly (keyof WithScopeOptions<TValue, TConstraint> & string)[],
+        WITH_SCOPE_BOUND_METHODS,
+      );
       const merged = {
         ...(defaultIsolation !== undefined ? { isolation: defaultIsolation } : {}),
         ...(defaultMaxRetries !== undefined ? { maxRetries: defaultMaxRetries } : {}),
@@ -180,10 +296,16 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       readonly items: readonly ClaimedQueueRowOf<TCols, TSelect>[];
       readonly metrics: RoundTripMetrics;
     }> {
+      const definedOptions = snapshotDefinedOptions(
+        options,
+        CLAIM_QUEUE_OPTION_KEYS as readonly (keyof ClaimDescriptorQueueOptions<TCols, TSelect> &
+          string)[],
+        QUEUE_BOUND_METHODS,
+      );
       const merged = {
         ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
         ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...omitUndefinedProps(options),
+        ...definedOptions,
       } as ClaimDescriptorQueueOptions<TCols, TSelect>;
       return claimQueueBatch(driver, queue, merged);
     },
@@ -192,10 +314,16 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       queue: QueueTableDescriptor<TCols, TPk>,
       options: CompleteDescriptorQueueOptions<TCols, TPk>,
     ): Promise<CompleteQueueResult> {
+      const definedOptions = snapshotDefinedOptions(
+        options,
+        COMPLETE_QUEUE_OPTION_KEYS as readonly (keyof CompleteDescriptorQueueOptions<TCols, TPk> &
+          string)[],
+        QUEUE_BOUND_METHODS,
+      );
       const merged = {
         ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
         ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...omitUndefinedProps(options),
+        ...definedOptions,
       } as CompleteDescriptorQueueOptions<TCols, TPk>;
       return completeQueueItem(driver, queue, merged);
     },
@@ -204,10 +332,19 @@ export function createTxRunner(driver: PgDriver, defaults?: TxRunnerDefaults): T
       queue: QueueTableDescriptor<TCols, TPk>,
       options: CompleteDescriptorCoalescingOptions<TCols, TPk>,
     ): Promise<CompleteCoalescingResult> {
+      const definedOptions = snapshotDefinedOptions(
+        options,
+        COMPLETE_COALESCING_OPTION_KEYS as readonly (keyof CompleteDescriptorCoalescingOptions<
+          TCols,
+          TPk
+        > &
+          string)[],
+        QUEUE_BOUND_METHODS,
+      );
       const merged = {
         ...(defaultOnTrace !== undefined ? { onTrace: defaultOnTrace } : {}),
         ...(defaultOnReleaseError !== undefined ? { onReleaseError: defaultOnReleaseError } : {}),
-        ...omitUndefinedProps(options),
+        ...definedOptions,
       } as CompleteDescriptorCoalescingOptions<TCols, TPk>;
       return completeCoalescingItem(driver, queue, merged);
     },

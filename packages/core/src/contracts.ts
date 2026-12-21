@@ -658,6 +658,7 @@ export function validateOverlayLockOrder(
 }
 
 export interface QueueColumnRoles {
+  readonly primaryKey?: readonly string[] | undefined;
   readonly statusColumn?: string | undefined;
   readonly availableAtColumn?: string | undefined;
   readonly attemptsColumn?: string | undefined;
@@ -671,13 +672,16 @@ export interface QueueColumnRoles {
 
 /**
  * Pure shared validator ensuring every declared queue state/lease/revision column
- * role resolves to a distinct column name. Shared identically by `defineOverlay`,
- * `verifyOverlay`, `defineQueue`, `queueFromOverlay`, and queue runtime operations.
+ * role resolves to a distinct column name and never overlaps with the queue's
+ * primary-key identity columns (which must remain immutable across claim/complete).
+ * Shared identically by `defineOverlay`, `verifyOverlay`, `defineQueue`,
+ * `queueFromOverlay`, and queue runtime operations.
  */
 export function validateQueueColumnRoleDisjointness(
   tableLabel: string,
   roles: QueueColumnRoles,
 ): void {
+  const pkSet = new Set<string>(roles.primaryKey ?? []);
   const seen = new Map<string, string>();
   const roleEntries: ReadonlyArray<readonly [string, string | undefined]> = [
     ["statusColumn", roles.statusColumn],
@@ -692,6 +696,12 @@ export function validateQueueColumnRoleDisjointness(
   ];
   for (const [role, col] of roleEntries) {
     if (col === undefined) continue;
+    if (pkSet.has(col)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_QUEUE_SPEC",
+        `Queue "${tableLabel}" column "${col}" cannot be both a primaryKey identity column and mutated lifecycle role ${role}`,
+      );
+    }
     const prevRole = seen.get(col);
     if (prevRole !== undefined) {
       throw new PgCanonInvariantError(

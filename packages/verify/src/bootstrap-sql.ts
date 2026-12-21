@@ -111,7 +111,6 @@ export interface VerifyKernelContractReport {
   readonly diagnostics: readonly VerifyDiagnostic[];
 }
 
-const QUALIFIED_TABLE_RE = /^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/;
 const SYSTEM_PIN_CLASS_ID = 1885823793; // 0x70676331 ('pgc1')
 const WEB_PIN_CLASS_ID = 1885823794; // 0x70676332 ('pgc2')
 
@@ -279,13 +278,16 @@ function sqlLit(value: string): string {
 }
 
 function assertQualifiedTable(value: string, label: string): string {
-  if (!QUALIFIED_TABLE_RE.test(value)) {
+  const dot = value.indexOf(".");
+  if (dot <= 0 || dot === value.length - 1 || value.indexOf(".", dot + 1) !== -1) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_IDENT",
-      `Expected schema-qualified lowercase identifier for ${label}, got ${JSON.stringify(value)}`,
+      `Expected schema-qualified identifier ("schema.table") for ${label}, got ${JSON.stringify(value)}`,
     );
   }
-  return value;
+  const schema = assertSqlIdentifier(value.slice(0, dot), `${label}.schema`);
+  const table = assertSqlIdentifier(value.slice(dot + 1), `${label}.table`);
+  return `${schema}.${table}`;
 }
 
 function roleEnsureSql(
@@ -1611,7 +1613,7 @@ function emitEntryFunctionsSql(
   const actorExistsCheck =
     qActorsTable !== undefined
       ? [
-          `  IF NOT EXISTS (SELECT 1 FROM ${qActorsTable} a WHERE a.id = p_actor_id) THEN`,
+          `  IF NOT EXISTS (SELECT 1 FROM ${qActorsTable} a WHERE a.id = enter_actor.p_actor_id) THEN`,
           "    RAISE EXCEPTION 'Actor not found' USING ERRCODE = 'P0002';",
           "  END IF;",
         ].join("\n")
@@ -1620,8 +1622,8 @@ function emitEntryFunctionsSql(
   const qTenantsTable = tenantsTable !== undefined ? sqlQualifiedTable(tenantsTable) : undefined;
   const tenantExistsCheck =
     qTenantsTable !== undefined
-      ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${qTenantsTable} t WHERE t.id = p_tenant_id) THEN`
-      : "  IF p_tenant_id IS NULL THEN";
+      ? `  IF issue_system_audit.p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${qTenantsTable} t WHERE t.id = issue_system_audit.p_tenant_id) THEN`
+      : "  IF issue_system_audit.p_tenant_id IS NULL THEN";
 
   const qts = sqlSchemaIdent(ts);
   const issueBody = includeSystemTables
@@ -2203,15 +2205,15 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           `  IF ${s}.web_scope_pinned() OR ${s}.system_scope_pinned() OR ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' THEN`,
           "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
           "  END IF;",
-          "  IF p_user_id IS NULL THEN",
+          "  IF enter_user.p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'User id must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
-          `  IF NOT EXISTS (SELECT 1 FROM ${qUsers} u WHERE u.${userIdColSql} = p_user_id) THEN`,
+          `  IF NOT EXISTS (SELECT 1 FROM ${qUsers} u WHERE u.${userIdColSql} = enter_user.p_user_id) THEN`,
           "    RAISE EXCEPTION 'User not found' USING ERRCODE = 'P0002';",
           "  END IF;",
           `  PERFORM pg_catalog.pg_advisory_xact_lock_shared(${WEB_PIN_CLASS_ID}, pg_catalog.pg_backend_pid());`,
           "  PERFORM pg_catalog.set_config('app.scope_kind', 'user', true);",
-          "  PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.user_id', enter_user.p_user_id::text, true);",
           "  PERFORM pg_catalog.set_config('app.tenant_id', '', true);",
           "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
           "  PERFORM pg_catalog.set_config('app.actor_role', '', true);",
@@ -2222,7 +2224,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           "  PERFORM pg_catalog.set_config('app.system_tx_proof', '', true);",
           `  PERFORM pg_catalog.set_config('app.web_scope_proof', ${s}._web_scope_mac(), true);`,
           "  RETURN QUERY",
-          `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp()), p_user_id;`,
+          `  SELECT ${s}.canonical_instant(pg_catalog.transaction_timestamp()), enter_user.p_user_id;`,
           "END;",
           "$$;",
         ].join("\n"),
@@ -2266,24 +2268,24 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
           `  IF ${s}.web_scope_pinned() OR ${s}.system_scope_pinned() OR ${s}.web_scope_proven() OR ${s}.scope_kind() = 'system' THEN`,
           "    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';",
           "  END IF;",
-          "  IF p_tenant_id IS NULL OR p_user_id IS NULL THEN",
+          "  IF enter_tenant_user.p_tenant_id IS NULL OR enter_tenant_user.p_user_id IS NULL THEN",
           "    RAISE EXCEPTION 'Tenant and user ids must be non-null' USING ERRCODE = '22023';",
           "  END IF;",
           `  SELECT tm.${memberRoleColSql}`,
           "    INTO v_role",
           `    FROM ${qMembers} tm`,
-          `   WHERE tm.${memberTenantColSql} = p_tenant_id`,
-          `     AND tm.${memberUserColSql} = p_user_id;`,
+          `   WHERE tm.${memberTenantColSql} = enter_tenant_user.p_tenant_id`,
+          `     AND tm.${memberUserColSql} = enter_tenant_user.p_user_id;`,
           "  IF NOT FOUND THEN",
           "    RAISE EXCEPTION 'Tenant not found' USING ERRCODE = 'P0002';",
           "  END IF;",
-          "  IF p_required_roles IS NOT NULL AND NOT coalesce(v_role = ANY(p_required_roles), false) THEN",
+          "  IF enter_tenant_user.p_required_roles IS NOT NULL AND NOT coalesce(v_role = ANY(enter_tenant_user.p_required_roles), false) THEN",
           "    RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';",
           "  END IF;",
           `  PERFORM pg_catalog.pg_advisory_xact_lock_shared(${WEB_PIN_CLASS_ID}, pg_catalog.pg_backend_pid());`,
           "  PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);",
-          "  PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);",
-          "  PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.tenant_id', enter_tenant_user.p_tenant_id::text, true);",
+          "  PERFORM pg_catalog.set_config('app.user_id', enter_tenant_user.p_user_id::text, true);",
           "  PERFORM pg_catalog.set_config('app.actor_role', v_role, true);",
           "  PERFORM pg_catalog.set_config('app.actor_id', '', true);",
           "  PERFORM pg_catalog.set_config('app.invite_id', '', true);",

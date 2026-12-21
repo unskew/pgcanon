@@ -307,6 +307,7 @@ export async function processOutboxBatch(
       scope: workerScope,
       key: { tenant_id: row.tenant_id, id: row.id },
       outcome,
+      ...(row.lease_epoch !== null ? { expectedLeaseEpoch: row.lease_epoch } : {}),
       expectedAttempts: row.attempts,
     });
     processed.push({

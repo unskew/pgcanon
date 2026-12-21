@@ -256,6 +256,34 @@ export function isConnectionLossError(error: unknown): boolean {
   return PG_CONNECTION_LOSS_MESSAGES.some((m) => msg === m || msg.startsWith(m));
 }
 
+/**
+ * Walks the entire `.cause` chain (cycle-safe) and returns `true` if ANY error
+ * in the chain represents connection loss OR an unknown-outcome PostgreSQL
+ * SQLSTATE (`08xxx` including PgBouncer `08P01`, `40003` `statement_completion_unknown`,
+ * or `57P01`/`57P02`/`57P03`). Ensures wrapper errors carrying an outer SQLSTATE
+ * (e.g. `40001` or `DBERR`) around an inner `40003` or socket failure can never
+ * mask an ambiguous `COMMIT` as a definitive rollback.
+ */
+export function isCommitOutcomeUnknownError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = error;
+  while (cur !== undefined && cur !== null && !seen.has(cur)) {
+    seen.add(cur);
+    if (isConnectionLossError(cur)) {
+      return true;
+    }
+    if (isPgDatabaseError(cur) && isCommitOutcomeUnknownSqlState(cur.code)) {
+      return true;
+    }
+    if (typeof cur === "object" && "cause" in cur) {
+      cur = (cur as { readonly cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 export function assertNever(value: never, context = "Unexpected union variant"): never {
   throw new PgCanonInvariantError("PGCANON_ASSERT_NEVER", `${context}: ${JSON.stringify(value)}`);
 }

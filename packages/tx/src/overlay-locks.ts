@@ -1390,7 +1390,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         const decodedRows = res.rows.map((rawRow) => {
           const decoded: Record<string, unknown> = {};
           for (const [col, codec] of returnEntries) {
-            const rawVal = rawRow[col];
+            const rawVal = Object.hasOwn(rawRow, col) ? rawRow[col] : undefined;
             if (rawVal === undefined) {
               throw new PgCanonInvariantError(
                 "PGCANON_MISSING_LOCK_COLUMN",
@@ -1407,9 +1407,19 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
                   },
                 );
               }
-              decoded[col] = null;
+              Object.defineProperty(decoded, col, {
+                value: null,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
             } else {
-              decoded[col] = codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal));
+              Object.defineProperty(decoded, col, {
+                value: codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal)),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
             }
           }
           return decoded;
@@ -1446,7 +1456,7 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
         const memberNullable = member.compiled.returnNullable ?? {};
         const projected: Record<string, unknown> = {};
         for (const [col, codec] of memberReturnEntries) {
-          const rawVal = rawRow[col];
+          const rawVal = Object.hasOwn(rawRow, col) ? rawRow[col] : undefined;
           if (rawVal === undefined) {
             throw new PgCanonInvariantError(
               "PGCANON_MISSING_LOCK_COLUMN",
@@ -1463,7 +1473,12 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
                 },
               );
             }
-            projected[col] = null;
+            Object.defineProperty(projected, col, {
+              value: null,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
           } else {
             if (!rowDecoded.has(col)) {
               rowDecoded.set(
@@ -1471,7 +1486,12 @@ export async function acquireLocks<const TLocks extends readonly OverlayLockRequ
                 codec.decode(typeof rawVal === "string" ? rawVal : String(rawVal)),
               );
             }
-            projected[col] = rowDecoded.get(col);
+            Object.defineProperty(projected, col, {
+              value: rowDecoded.get(col),
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
           }
         }
         bucket.push(projected);

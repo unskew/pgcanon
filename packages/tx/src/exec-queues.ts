@@ -308,10 +308,47 @@ function normalizeExpectedLeaseEpochParam(
   );
 }
 
+function defineOwnDataProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function resolveBoundQueueColumn(
+  tableLabel: string,
+  roleName: string,
+  descriptorCol: string | undefined,
+  callCol: string | undefined,
+  implicitCol: string | undefined,
+  identLabel: string,
+): string | undefined {
+  const normalizedDesc =
+    descriptorCol !== undefined ? assertSqlIdentifier(descriptorCol, identLabel) : undefined;
+  const normalizedCall =
+    callCol !== undefined ? assertSqlIdentifier(callCol, identLabel) : undefined;
+  if (normalizedDesc !== undefined) {
+    if (normalizedCall !== undefined && normalizedCall !== normalizedDesc) {
+      throw new PgCanonInvariantError(
+        "PGCANON_QUEUE_OPTION_CONFLICT",
+        `Queue "${tableLabel}" descriptor binds ${roleName} to "${normalizedDesc}", conflicting with per-call override "${normalizedCall}"`,
+        {
+          remediation: `Omit per-call ${roleName} (or pass "${normalizedDesc}") so all workers consistently fence on the descriptor's column.`,
+        },
+      );
+    }
+    return normalizedDesc;
+  }
+  return normalizedCall ?? implicitCol;
+}
+
 function validateResolvedQueueRoles(
   tableLabel: string,
   columns: Readonly<Record<string, QueueColumnDef>>,
   roles: {
+    readonly primaryKey?: readonly string[] | undefined;
     readonly statusColumn?: string | undefined;
     readonly availableAtColumn?: string | undefined;
     readonly attemptsColumn?: string | undefined;
@@ -524,11 +561,15 @@ export function defineQueue<
   for (const [colName, field] of columnEntries) {
     assertSqlIdentifier(colName, "queue.column");
     const { codec, nullable } = unwrapQueueColumnField(field, `queue.${schema}.${name}.${colName}`);
-    columns[colName] = Object.freeze({
-      codec,
-      isNullable: nullable,
-      isSensitive: sensitiveSet.has(colName),
-    });
+    defineOwnDataProp(
+      columns,
+      colName,
+      Object.freeze({
+        codec,
+        isNullable: nullable,
+        isSensitive: sensitiveSet.has(colName),
+      }),
+    );
   }
 
   const seenPk = new Set<string>();
@@ -622,6 +663,7 @@ export function defineQueue<
   }
 
   validateResolvedQueueRoles(`${schema}.${name}`, columns, {
+    primaryKey: spec.primaryKey,
     statusColumn: Object.hasOwn(columns, "status") ? "status" : undefined,
     availableAtColumn: Object.hasOwn(columns, "available_at") ? "available_at" : undefined,
     attemptsColumn: Object.hasOwn(columns, "attempts") ? "attempts" : undefined,
@@ -713,7 +755,7 @@ export function queueFromOverlay<
     attemptedRevColumn: overlayAttemptedRev,
   });
 
-  return defineQueue({
+  const descriptor = defineQueue({
     schema,
     table: name,
     primaryKey: spec.primaryKey,
@@ -730,6 +772,30 @@ export function queueFromOverlay<
         }
       : { mode: "standard" as const }),
   });
+
+  // Astra R25 H3: Any prunable queue (standard or coalescing declaring retentionDays
+  // or pruneFunction) can suffer stale-completion ABA if a pruned row's primary key
+  // is later reused and row-local attempts/integer lease counters restart. Require a
+  // non-repeating `uuid` (`pg_catalog.uuidv7()`) leaseEpochColumn.
+  const isPrunableQueue =
+    entry.lifecycle.retentionDays !== undefined || entry.lifecycle.pruneFunction !== undefined;
+  if (isPrunableQueue) {
+    const resolvedLeaseCol = descriptor.leaseEpochColumn;
+    const hasUuidLease =
+      resolvedLeaseCol !== undefined &&
+      isUuidLeaseEpochColumn(descriptor.columns, resolvedLeaseCol);
+    if (!hasUuidLease) {
+      throw new PgCanonInvariantError(
+        "PGCANON_UNSAFE_PRUNABLE_QUEUE_LEASE",
+        `Prunable queue "${qualifiedKey}" (retentionDays/pruneFunction declared) requires a non-repeating uuid (pg_catalog.uuidv7()) leaseEpochColumn; row-local attempts or integer lease_epoch counters reset if pruned keys are reused`,
+        {
+          remediation: `Add a uuid lease_epoch column (nullableField(codecs.uuid)) to "${qualifiedKey}" so claimQueueBatch stamps pg_catalog.uuidv7() and completeQueueItem/completeCoalescingItem fence on expectedLeaseEpoch.`,
+        },
+      );
+    }
+  }
+
+  return descriptor;
 }
 
 function resolveStatusBinding(
@@ -1080,14 +1146,14 @@ export async function claimQueueBatch(
       : tbl.columns["attempts"] !== undefined
         ? "attempts"
         : undefined;
-  const leaseEpochCol =
-    options.leaseEpochColumn !== undefined
-      ? assertSqlIdentifier(options.leaseEpochColumn, "leaseEpochCol")
-      : tbl.leaseEpochColumn !== undefined
-        ? assertSqlIdentifier(tbl.leaseEpochColumn, "leaseEpochCol")
-        : tbl.columns["lease_epoch"] !== undefined
-          ? "lease_epoch"
-          : undefined;
+  const leaseEpochCol = resolveBoundQueueColumn(
+    `${tbl.schema}.${tbl.name}`,
+    "leaseEpochColumn",
+    tbl.leaseEpochColumn,
+    options.leaseEpochColumn,
+    tbl.columns["lease_epoch"] !== undefined ? "lease_epoch" : undefined,
+    "leaseEpochCol",
+  );
   let maxAttemptsBigInt: bigint | undefined;
   if (options.maxAttempts !== undefined) {
     maxAttemptsBigInt = normalizeQueueIntegerParam(
@@ -1115,14 +1181,16 @@ export async function claimQueueBatch(
     "revColumn" in tbl.lifecycle
       ? tbl.lifecycle.revColumn
       : undefined;
-  const attemptedRevCol =
-    options.attemptedRevColumn !== undefined
-      ? assertSqlIdentifier(options.attemptedRevColumn, "attemptedRevCol")
-      : tbl.attemptedRevColumn !== undefined
-        ? assertSqlIdentifier(tbl.attemptedRevColumn, "attemptedRevCol")
-        : coalescingRevCol !== undefined && tbl.columns["attempted_rev"] !== undefined
-          ? "attempted_rev"
-          : undefined;
+  const attemptedRevCol = resolveBoundQueueColumn(
+    `${tbl.schema}.${tbl.name}`,
+    "attemptedRevColumn",
+    tbl.attemptedRevColumn,
+    options.attemptedRevColumn,
+    coalescingRevCol !== undefined && tbl.columns["attempted_rev"] !== undefined
+      ? "attempted_rev"
+      : undefined,
+    "attemptedRevCol",
+  );
   if (attemptedRevCol !== undefined && coalescingRevCol === undefined) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_SPEC",
@@ -1141,6 +1209,7 @@ export async function claimQueueBatch(
     );
   }
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    primaryKey: tbl.primaryKey,
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
@@ -1173,8 +1242,9 @@ export async function claimQueueBatch(
   const orderCols = (options.orderByColumns ?? [availCol, ...pkCols]).map((c) =>
     assertSqlIdentifier(c, "orderCol"),
   );
-  const onTrace = options.onTrace;
-  const onReleaseError = options.onReleaseError;
+  const onTrace = options.onTrace !== undefined ? options.onTrace.bind(options) : undefined;
+  const onReleaseError =
+    options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   if (options.selectColumns !== undefined && options.selectColumns.length === 0) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_OPTIONS",
@@ -1378,7 +1448,7 @@ export async function claimQueueBatch(
         }
         const decoded: Record<string, unknown> = {};
         for (const col of resolvedSelectCols) {
-          const v = raw[col.name];
+          const v = Object.hasOwn(raw, col.name) ? raw[col.name] : undefined;
           if (v === null || v === undefined) {
             if (enforceDescriptorNullability && !col.isNullable) {
               throw new PgCanonInvariantError(
@@ -1389,9 +1459,9 @@ export async function claimQueueBatch(
                 },
               );
             }
-            decoded[col.name] = null;
+            defineOwnDataProp(decoded, col.name, null);
           } else {
-            decoded[col.name] = col.codec.decode(v);
+            defineOwnDataProp(decoded, col.name, col.codec.decode(v));
           }
         }
         return decoded;
@@ -1507,14 +1577,14 @@ export async function completeCoalescingItem(
       : tbl.columns["attempts"] !== undefined
         ? "attempts"
         : undefined;
-  const leaseEpochCol =
-    options.leaseEpochColumn !== undefined
-      ? assertSqlIdentifier(options.leaseEpochColumn, "leaseEpochCol")
-      : tbl.leaseEpochColumn !== undefined
-        ? assertSqlIdentifier(tbl.leaseEpochColumn, "leaseEpochCol")
-        : tbl.columns["lease_epoch"] !== undefined
-          ? "lease_epoch"
-          : undefined;
+  const leaseEpochCol = resolveBoundQueueColumn(
+    `${tbl.schema}.${tbl.name}`,
+    "leaseEpochColumn",
+    tbl.leaseEpochColumn,
+    options.leaseEpochColumn,
+    tbl.columns["lease_epoch"] !== undefined ? "lease_epoch" : undefined,
+    "leaseEpochCol",
+  );
   const leaseEpochIsUuid =
     leaseEpochCol !== undefined && isUuidLeaseEpochColumn(tbl.columns, leaseEpochCol);
   let expectedLeaseEpochParam:
@@ -1566,6 +1636,7 @@ export async function completeCoalescingItem(
         : undefined;
 
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    primaryKey: tbl.primaryKey,
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
@@ -1604,8 +1675,9 @@ export async function completeCoalescingItem(
   const qAttemptsCol = attemptsCol !== undefined ? quoteDoubleIdent(attemptsCol) : undefined;
   const qLeaseEpochCol = leaseEpochCol !== undefined ? quoteDoubleIdent(leaseEpochCol) : undefined;
 
-  const onTrace = options.onTrace;
-  const onReleaseError = options.onReleaseError;
+  const onTrace = options.onTrace !== undefined ? options.onTrace.bind(options) : undefined;
+  const onReleaseError =
+    options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   const claimedRev = options.claimedRev;
   const statusBinding = resolveStatusBinding(tbl, statusCol);
   const params = new ParamCollector();
@@ -1615,8 +1687,8 @@ export async function completeCoalescingItem(
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
-    const val = options.key[pkCol];
-    const colDef = tbl.columns[pkCol];
+    const val = Object.hasOwn(options.key, pkCol) ? options.key[pkCol] : undefined;
+    const colDef = Object.hasOwn(tbl.columns, pkCol) ? tbl.columns[pkCol] : undefined;
     if (val === undefined || colDef === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_MISSING_QUEUE_KEY",
@@ -1933,14 +2005,14 @@ export async function completeQueueItem(
       : tbl.columns["attempts"] !== undefined
         ? "attempts"
         : undefined;
-  const leaseEpochCol =
-    options.leaseEpochColumn !== undefined
-      ? assertSqlIdentifier(options.leaseEpochColumn, "leaseEpochCol")
-      : tbl.leaseEpochColumn !== undefined
-        ? assertSqlIdentifier(tbl.leaseEpochColumn, "leaseEpochCol")
-        : tbl.columns["lease_epoch"] !== undefined
-          ? "lease_epoch"
-          : undefined;
+  const leaseEpochCol = resolveBoundQueueColumn(
+    `${tbl.schema}.${tbl.name}`,
+    "leaseEpochColumn",
+    tbl.leaseEpochColumn,
+    options.leaseEpochColumn,
+    tbl.columns["lease_epoch"] !== undefined ? "lease_epoch" : undefined,
+    "leaseEpochCol",
+  );
   const coalescingRevCol =
     tbl.lifecycle.kind === "queue" &&
     tbl.lifecycle.mode === "coalescing" &&
@@ -1952,6 +2024,7 @@ export async function completeQueueItem(
       ? assertSqlIdentifier(options.lastErrorColumn, "lastErrorCol")
       : undefined;
   validateResolvedQueueRoles(`${tbl.schema}.${tbl.name}`, tbl.columns, {
+    primaryKey: tbl.primaryKey,
     statusColumn: statusCol,
     availableAtColumn: availCol,
     attemptsColumn: attemptsCol,
@@ -2018,8 +2091,9 @@ export async function completeQueueItem(
   }
   const retryDelaySeconds = options.retryDelaySeconds;
   const lastError = options.lastError;
-  const onTrace = options.onTrace;
-  const onReleaseError = options.onReleaseError;
+  const onTrace = options.onTrace !== undefined ? options.onTrace.bind(options) : undefined;
+  const onReleaseError =
+    options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   if (
     retryDelaySeconds !== undefined &&
     (!Number.isFinite(retryDelaySeconds) ||
@@ -2066,8 +2140,8 @@ export async function completeQueueItem(
 
   const whereParts: string[] = [];
   for (const pkCol of tbl.primaryKey) {
-    const val = options.key[pkCol];
-    const colDef = tbl.columns[pkCol];
+    const val = Object.hasOwn(options.key, pkCol) ? options.key[pkCol] : undefined;
+    const colDef = Object.hasOwn(tbl.columns, pkCol) ? tbl.columns[pkCol] : undefined;
     if (val === undefined || colDef === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_MISSING_QUEUE_KEY",

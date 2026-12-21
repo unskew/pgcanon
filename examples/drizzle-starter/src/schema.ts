@@ -102,6 +102,7 @@ export const webhookOutbox = pgTable(
     payloadJson: jsonb("payload_json").notNull(),
     status: text("status").notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
+    leaseEpoch: uuid("lease_epoch"),
     availableAt: timestamp("available_at", { withTimezone: true, mode: "string" })
       .notNull()
       .default(sql`pg_catalog.now()`),

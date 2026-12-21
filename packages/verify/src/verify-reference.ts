@@ -603,15 +603,78 @@ export async function verifyAgainstReference(
   reference: ReferenceSource,
   options?: VerifyAgainstReferenceOptions,
 ): Promise<VerifyAgainstReferenceReport> {
+  // Snapshot ALL caller-owned reference and option fields synchronously before the
+  // first `await` so mutating a shared options/reference object mid-flight cannot
+  // alter verification mode, ignore lists, overlay, or migration steps.
+  const refSnapshot: ReferenceSource =
+    reference.kind === "driver"
+      ? { kind: "driver", driver: reference.driver }
+      : {
+          kind: "migrations",
+          adminUrl: reference.adminUrl,
+          migrations: Object.freeze(
+            reference.migrations.map((m) =>
+              Object.freeze({
+                name: m.name,
+                sql: m.sql,
+                ...(m.runAs !== undefined ? { runAs: m.runAs } : {}),
+                ...(m.executionMode !== undefined ? { executionMode: m.executionMode } : {}),
+              }),
+            ),
+          ),
+          ...(reference.migratorPassword !== undefined
+            ? { migratorPassword: reference.migratorPassword }
+            : {}),
+          ...(reference.connectRoles !== undefined
+            ? { connectRoles: Object.freeze([...reference.connectRoles]) }
+            : {}),
+        };
+  const overlay = options?.overlay;
   const mode: VerifyMode = assertVerifyMode(options?.mode, "exact");
   const allowSameCluster = options?.allowSameCluster ?? false;
-  const defaultSchema = options?.defaultSchema ?? options?.overlay?.spec.defaultSchema ?? "public";
-  const trackedRoles = options?.trackedRoles ?? options?.overlay?.spec.trackedRoles;
-  const runtimeRoles = options?.runtimeRoles ?? options?.overlay?.spec.runtimeRoles;
+  const defaultSchema = options?.defaultSchema ?? overlay?.spec.defaultSchema ?? "public";
+  const trackedRoles = options?.trackedRoles
+    ? [...options.trackedRoles]
+    : overlay?.spec.trackedRoles !== undefined
+      ? [...overlay.spec.trackedRoles]
+      : undefined;
+  const runtimeRoles = options?.runtimeRoles
+    ? [...options.runtimeRoles]
+    : overlay?.spec.runtimeRoles !== undefined
+      ? [...overlay.spec.runtimeRoles]
+      : undefined;
+  const allowNonRepeatableSnapshot = options?.allowNonRepeatableSnapshot === true;
+  const optIgnoreSchemas = options?.ignoreSchemas !== undefined ? [...options.ignoreSchemas] : [];
+  const optIgnoreTables = options?.ignoreTables !== undefined ? [...options.ignoreTables] : [];
+  const optProtectedTables =
+    options?.protectedTables !== undefined ? [...options.protectedTables] : [];
+  const optAllowedRoleMembers =
+    options?.allowedRoleMembers !== undefined ? [...options.allowedRoleMembers] : [];
+  const rawContractOpt = options?.checkRuntimeContract;
+  const contractOpt: VerifyRuntimeContractOption | undefined =
+    typeof rawContractOpt === "object" && rawContractOpt !== null
+      ? {
+          ...rawContractOpt,
+          ...(rawContractOpt.allowedRoleMembers !== undefined
+            ? { allowedRoleMembers: [...rawContractOpt.allowedRoleMembers] }
+            : {}),
+        }
+      : rawContractOpt;
+  const diffBaseOptions: CatalogDiffOptions = {
+    mode,
+    ...(options?.ignoreOwners !== undefined ? { ignoreOwners: options.ignoreOwners } : {}),
+    ...(options?.checkFunctionBodies !== undefined
+      ? { checkFunctionBodies: options.checkFunctionBodies }
+      : {}),
+    ...(options?.checkComments !== undefined ? { checkComments: options.checkComments } : {}),
+    ...(options?.checkRoleSettings !== undefined
+      ? { checkRoleSettings: options.checkRoleSettings }
+      : {}),
+  };
   const introspectOpts = {
     ...(trackedRoles !== undefined ? { trackedRoles } : {}),
     ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
-    ...(options?.allowNonRepeatableSnapshot === true ? { allowNonRepeatableSnapshot: true } : {}),
+    ...(allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : {}),
   };
 
   // Upfront PG 18+ preflight on live before creating any ephemeral reference DB or replaying migrations.
@@ -619,9 +682,9 @@ export async function verifyAgainstReference(
 
   let clusterWarning: "same" | "unknown" | undefined;
   const refSnap =
-    reference.kind === "driver"
+    refSnapshot.kind === "driver"
       ? await (async () => {
-          if (liveDriverOrConn === reference.driver) {
+          if (liveDriverOrConn === refSnapshot.driver) {
             throw new PgCanonInvariantError(
               "PGCANON_SAME_DATABASE_REFERENCE",
               "Refusing to diff a database driver/connection against itself; comparing a database to itself always reports zero drift.",
@@ -631,10 +694,10 @@ export async function verifyAgainstReference(
               },
             );
           }
-          await assertPg18Server(reference.driver);
+          await assertPg18Server(refSnapshot.driver);
           const [liveCluster, refCluster] = await Promise.all([
             readClusterIdentity(liveDriverOrConn),
-            readClusterIdentity(reference.driver),
+            readClusterIdentity(refSnapshot.driver),
           ]);
           const clusterCmp = compareClusters(liveCluster, refCluster);
           const sameDbName =
@@ -666,12 +729,12 @@ export async function verifyAgainstReference(
             }
             clusterWarning = "unknown";
           }
-          return introspectCatalogRaw(reference.driver, introspectOpts);
+          return introspectCatalogRaw(refSnapshot.driver, introspectOpts);
         })()
       : await (async () => {
           const liveCluster = await readClusterIdentity(liveDriverOrConn);
           const result = await withEphemeralReferenceDb(
-            reference,
+            refSnapshot,
             liveCluster,
             allowSameCluster,
             (refDriver) => introspectCatalogRaw(refDriver, introspectOpts),
@@ -684,7 +747,7 @@ export async function verifyAgainstReference(
 
   // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
   const mergedIgnoreSchemas = [
-    ...new Set([...(options?.ignoreSchemas ?? []), ...(options?.overlay?.ignoreSchemas ?? [])]),
+    ...new Set([...optIgnoreSchemas, ...(overlay?.ignoreSchemas ?? [])]),
   ].filter((s) => s !== "app");
 
   // Build one unified protected-table set combining bootstrap secrets, caller-supplied
@@ -697,14 +760,14 @@ export async function verifyAgainstReference(
     refSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret");
   const protectedTables = new Set<string>([
     ...BOOTSTRAP_SECRET_TABLES,
-    ...(options?.protectedTables ?? []).map(normalizeIgnore),
+    ...optProtectedTables.map(normalizeIgnore),
   ]);
-  if (options?.overlay !== undefined) {
-    for (const tableKey of options.overlay.tables.keys()) {
+  if (overlay !== undefined) {
+    for (const tableKey of overlay.tables.keys()) {
       protectedTables.add(tableKey);
     }
-    if (options.overlay.spec.receipts !== undefined) {
-      protectedTables.add(resolveReceiptStoreSpec(options.overlay.spec.receipts).table);
+    if (overlay.spec.receipts !== undefined) {
+      protectedTables.add(resolveReceiptStoreSpec(overlay.spec.receipts).table);
     }
   }
   const refKernelSysSchemas = findKernelSystemTableSchemas(refSnap);
@@ -712,11 +775,9 @@ export async function verifyAgainstReference(
   const refHasKernelPruners = hasKernelSystemPrunerFunctions(refSnap);
   const liveHasKernelPruners = hasKernelSystemPrunerFunctions(liveSnap);
   const explicitContractObj =
-    typeof options?.checkRuntimeContract === "object" && options.checkRuntimeContract !== null
-      ? options.checkRuntimeContract
-      : undefined;
-  const overlayReceiptSchema = options?.overlay?.spec.receipts?.table?.includes(".")
-    ? options.overlay.spec.receipts.table.split(".")[0]
+    typeof contractOpt === "object" && contractOpt !== null ? contractOpt : undefined;
+  const overlayReceiptSchema = overlay?.spec.receipts?.table?.includes(".")
+    ? overlay.spec.receipts.table.split(".")[0]
     : undefined;
 
   // Always protect kernel-shaped system tables whenever bootstrap secrets exist,
@@ -749,25 +810,19 @@ export async function verifyAgainstReference(
     }
   }
   const mergedCatalogIgnoreTables = [
-    ...new Set([
-      ...(options?.ignoreTables ?? []).map(normalizeIgnore),
-      ...(options?.overlay?.ignoreTables ?? []),
-    ]),
+    ...new Set([...optIgnoreTables.map(normalizeIgnore), ...(overlay?.ignoreTables ?? [])]),
   ].filter((t) => !protectedTables.has(t));
 
-  const mergedOverlayIgnoreTables = (options?.ignoreTables ?? [])
+  const mergedOverlayIgnoreTables = optIgnoreTables
     .map(normalizeIgnore)
     .filter((t) => !protectedTables.has(t));
 
   const mergedAllowedRoleMembers = [
-    ...new Set([
-      ...(options?.allowedRoleMembers ?? []),
-      ...(options?.overlay?.spec.allowedRoleMembers ?? []),
-    ]),
+    ...new Set([...optAllowedRoleMembers, ...(overlay?.spec.allowedRoleMembers ?? [])]),
   ];
 
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
-    ...options,
+    ...diffBaseOptions,
     defaultSchema,
     ignoreSchemas: mergedIgnoreSchemas,
     ignoreTables: mergedCatalogIgnoreTables,
@@ -777,8 +832,8 @@ export async function verifyAgainstReference(
       : {}),
   });
   const overlayReport =
-    options?.overlay !== undefined
-      ? verifyOverlay(liveSnap, options.overlay, {
+    overlay !== undefined
+      ? verifyOverlay(liveSnap, overlay, {
           mode,
           ignoreSchemas: mergedIgnoreSchemas,
           ignoreTables: mergedOverlayIgnoreTables,
@@ -793,7 +848,7 @@ export async function verifyAgainstReference(
       code: "SAME_CLUSTER_REFERENCE",
       object: "cluster:system_identifier",
       message:
-        reference.kind === "driver"
+        refSnapshot.kind === "driver"
           ? "Reference database resides on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift"
           : "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
       remediationSql:
@@ -806,7 +861,7 @@ export async function verifyAgainstReference(
       code: "UNVERIFIED_CLUSTER_ISOLATION",
       object: "cluster:system_identifier",
       message:
-        reference.kind === "driver"
+        refSnapshot.kind === "driver"
           ? "Reference database cluster identity could not be verified against the live cluster (pg_control_system() unavailable); cluster-wide drift detection cannot be confirmed"
           : "Reference migrations ran with allowSameCluster=true while cluster identity probes were unavailable; isolation between live and reference clusters was not verified",
       remediationSql:
@@ -830,7 +885,6 @@ export async function verifyAgainstReference(
   const liveHasBootstrapSecrets = liveSnap.tables.some(
     (t) => t.schema === "app" && t.name === "_scope_secret",
   );
-  const contractOpt = options?.checkRuntimeContract;
   const contractWhen =
     typeof contractOpt === "object" && contractOpt !== null
       ? (contractOpt.when ?? "always")

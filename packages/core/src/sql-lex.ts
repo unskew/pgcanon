@@ -971,9 +971,11 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
 /**
  * Scans `sql` at top-level semicolon boundaries (paren depth 0, outside quotes,
  * comments, and dollar-quoted bodies — without requiring `BEGIN ATOMIC` balance
- * so verbatim `"transactional"` scripts like `SELECT begin atomic` are never
- * rejected) and returns `true` if any top-level statement starts with two-phase
- * transaction control (`PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`).
+ * so verbatim `"transactional"` scripts like `SELECT begin atomic` are preserved)
+ * and returns `true` if any top-level statement begins with two-phase transaction
+ * control keywords (`PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`).
+ * Conservatively fails closed on `PREPARE TRANSACTION ...` (including any prepared
+ * statement literally named `transaction`).
  */
 export function containsPreparedTxControl(sql: string): boolean {
   if (!/\b(?:prepare|prepared)\b/i.test(sql)) {

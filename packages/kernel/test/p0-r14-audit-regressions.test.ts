@@ -611,7 +611,6 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
           attempts: codecs.integer,
           lease_epoch: codecs.bigint,
           dirty_rev: codecs.bigint,
-          attempted_rev: codecs.bigint,
           narrow_rev: codecs.smallint,
         },
       });

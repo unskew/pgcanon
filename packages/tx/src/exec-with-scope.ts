@@ -929,12 +929,16 @@ export async function withScope<
           fromWire: rawOutputCodec.fromWire.bind(rawOutputCodec),
         })
       : undefined;
-  const idempotencyFn = options.idempotency;
+  const idempotencyFn =
+    options.idempotency !== undefined ? options.idempotency.bind(options) : undefined;
   const requiredRoles =
     options.requiredRoles !== undefined ? [...options.requiredRoles] : undefined;
   const applicationName = options.applicationName;
-  const onTrace = wrapTraceObserver(options.onTrace);
-  const onReleaseError = options.onReleaseError;
+  const onTrace = wrapTraceObserver(
+    options.onTrace !== undefined ? options.onTrace.bind(options) : undefined,
+  );
+  const onReleaseError =
+    options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined;
   const onConstraint: Readonly<Record<string, TConstraint>> | undefined =
     options.onConstraint !== undefined ? Object.freeze({ ...options.onConstraint }) : undefined;
 
@@ -1362,6 +1366,13 @@ export async function withScope<
         findInCauseChain(error, (e) =>
           isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
         ) === true;
+      const commitOutcomeUnknownOnConn =
+        connectionLost ||
+        findInCauseChain(error, (e) =>
+          isFromThisConn(e) && isPgDatabaseError(e) && isCommitOutcomeUnknownSqlState(e.code)
+            ? true
+            : undefined,
+        ) === true;
       const pgError = findInCauseChain(error, (e) =>
         isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
       );
@@ -1384,10 +1395,7 @@ export async function withScope<
         if (wasCommitDispatched && dispatchedCommitClass === "commit_unknown") {
           lease.markPoisoned();
           commitUncertain = true;
-          const retryableCommitUnknown =
-            connectionLost ||
-            (pgError !== undefined && isCommitOutcomeUnknownSqlState(pgError.code));
-          if (retryableCommitUnknown && isKeyedIdempotent && attempt < maxRetries) {
+          if (commitOutcomeUnknownOnConn && isKeyedIdempotent && attempt < maxRetries) {
             await sleepRetryBackoff(attempt);
             continue;
           }

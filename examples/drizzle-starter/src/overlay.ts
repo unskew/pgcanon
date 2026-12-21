@@ -46,6 +46,7 @@ export const billingOverlay = defineOverlay({
         mutableDeliveryColumns: [
           "status",
           "attempts",
+          "lease_epoch",
           "available_at",
           "delivered_at",
           "updated_at",
@@ -109,6 +110,7 @@ export const webhookOutboxQueue = queueFromOverlay(billingOverlay, "webhook_outb
     payload_json: codecs.jsonb,
     status: codecs.text,
     attempts: codecs.integer,
+    lease_epoch: nullableField(codecs.uuid),
     available_at: codecs.timestamptz,
     delivered_at: nullableField(codecs.timestamptz),
     updated_at: codecs.timestamptz,

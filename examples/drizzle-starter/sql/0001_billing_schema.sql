@@ -72,6 +72,7 @@ CREATE TABLE public.webhook_outbox (
     CONSTRAINT webhook_outbox_status_check CHECK (status IN ('pending', 'processing', 'delivered', 'failed')),
   attempts integer NOT NULL DEFAULT 0
     CONSTRAINT webhook_outbox_attempts_nonnegative CHECK (attempts >= 0),
+  lease_epoch uuid,
   available_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
   delivered_at timestamptz,
   updated_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
@@ -114,7 +115,7 @@ GRANT SELECT ON TABLE public.wallet_events TO app_worker;
 GRANT INSERT (tenant_id, topic, payload_json) ON TABLE public.webhook_outbox TO app_web;
 GRANT SELECT,
       INSERT,
-      UPDATE (status, attempts, available_at, delivered_at, updated_at)
+      UPDATE (status, attempts, lease_epoch, available_at, delivered_at, updated_at)
   ON TABLE public.webhook_outbox TO app_worker;
 
 -- ---------------------------------------------------------------------------

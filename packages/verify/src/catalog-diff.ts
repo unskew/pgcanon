@@ -1358,10 +1358,21 @@ function extractVarcharMaxChars(col: CatalogColumnInfo): number | undefined {
   return undefined;
 }
 
-function varlenaInlineOffset(offset: number, payloadBytes: number): number {
-  // PostgreSQL `heap_form_tuple` packs varlena payloads <= 126 bytes into a
-  // 1-byte unaligned short header (`VARATT_CAN_MAKE_SHORT`); larger payloads
-  // require a 4-byte aligned varlena header.
+function varlenaInlineOffset(
+  offset: number,
+  payloadBytes: number,
+  col?: CatalogColumnInfo,
+): number {
+  // PostgreSQL `INSERT` packs short varlena payloads (<= 126 bytes) into a 1-byte
+  // unaligned header (`VARATT_CAN_MAKE_SHORT`), EXCEPT `COPY` (and `pg_restore`)
+  // writes 4-byte aligned varlena headers for `STORAGE PLAIN` columns even when
+  // `payloadBytes <= 126` (measured live via pageinspect on PG 18.7). Model the
+  // conservative 4-byte aligned worst case for `STORAGE PLAIN` so compatible mode
+  // never approves additive columns that break `COPY` / `pg_restore`.
+  if (col?.storage === "p") {
+    const align = Math.max(4, resolveColumnAlignmentBytes(col));
+    return alignUpBytes(offset, align) + payloadBytes + 4;
+  }
   if (payloadBytes <= 126) {
     return offset + payloadBytes + 1;
   }
@@ -1637,7 +1648,7 @@ function estimateSingleInsertShapeInlineBytes(
       isMatched &&
       col.name === plainPayloadOverride.colName
     ) {
-      offset = varlenaInlineOffset(offset, plainPayloadOverride.payloadBytes);
+      offset = varlenaInlineOffset(offset, plainPayloadOverride.payloadBytes, col);
       continue;
     }
 
@@ -1664,7 +1675,7 @@ function estimateSingleInsertShapeInlineBytes(
           shapeMode === "allMatchedPostToast"
             ? bpcharPad * 4
             : fixedVarlenaPayload;
-        offset = varlenaInlineOffset(offset, payload);
+        offset = varlenaInlineOffset(offset, payload, col);
       } else {
         offset = postToastVarlenaInlineOffset(offset, col, fixedVarlenaPayload);
       }
@@ -1678,7 +1689,7 @@ function estimateSingleInsertShapeInlineBytes(
           const varcharMax = extractVarcharMaxChars(col);
           if (varcharMax !== undefined) {
             // Bounded `varchar(n)` with `STORAGE PLAIN` (UTF-8 worst-case: 4 bytes/char).
-            offset = varlenaInlineOffset(offset, varcharMax * 4);
+            offset = varlenaInlineOffset(offset, varcharMax * 4, col);
           } else {
             offset = postToastVarlenaInlineOffset(offset, col);
           }
@@ -1688,8 +1699,9 @@ function estimateSingleInsertShapeInlineBytes(
           offset = postToastVarlenaInlineOffset(offset, col);
         }
       } else {
-        // Minimal valid value for matched varlena column without default is a 1-byte short header.
-        offset += 1;
+        // Minimal valid value for matched varlena column without default:
+        // 4-byte aligned header under COPY for STORAGE PLAIN, 1-byte short header otherwise.
+        offset = varlenaInlineOffset(offset, 0, col);
       }
       continue;
     }
@@ -1706,7 +1718,7 @@ function estimateSingleInsertShapeInlineBytes(
       : undefined;
     if (col.storage === "p") {
       if (litBytes !== undefined) {
-        offset = varlenaInlineOffset(offset, litBytes);
+        offset = varlenaInlineOffset(offset, litBytes, col);
       } else {
         // Unknown-size `STORAGE PLAIN` default cannot be TOASTed; fail closed.
         offset += maxHeapTupleBytes + 1;
@@ -1949,31 +1961,34 @@ function hasSafeExtraIdentitySequence(col: CatalogColumnInfo): boolean {
         span >= MIN_SAFE_IDENTITY_REMAINING && span / cache >= MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS
       );
     }
-    let remaining: bigint;
-    if (seq.lastValue !== undefined && seq.lastValue !== null) {
-      const last = BigInt(seq.lastValue);
-      if (seq.isCalled === false) {
-        remaining =
-          inc > 0n
-            ? last > max
-              ? 0n
-              : (max - last) / inc + 1n
-            : last < min
-              ? 0n
-              : (last - min) / -inc + 1n;
-      } else {
-        remaining =
-          inc > 0n
-            ? last >= max
-              ? 0n
-              : (max - last) / inc
-            : last <= min
-              ? 0n
-              : (last - min) / -inc;
-      }
-    } else {
-      remaining = inc > 0n ? (max - start) / inc + 1n : (start - min) / -inc + 1n;
+    // Fail closed when live sequence capacity evidence (`lastValue` / `isCalled`) is
+    // absent on a non-cycling extra identity sequence (partial/cached snapshots cannot
+    // prove remaining headroom by falling back to `start`).
+    if (
+      seq.lastValue === undefined ||
+      seq.lastValue === null ||
+      seq.isCalled === undefined ||
+      seq.isCalled === null
+    ) {
+      return false;
     }
+    const last = BigInt(seq.lastValue);
+    const remaining =
+      seq.isCalled === false
+        ? inc > 0n
+          ? last > max
+            ? 0n
+            : (max - last) / inc + 1n
+          : last < min
+            ? 0n
+            : (last - min) / -inc + 1n
+        : inc > 0n
+          ? last >= max
+            ? 0n
+            : (max - last) / inc
+          : last <= min
+            ? 0n
+            : (last - min) / -inc;
     return (
       remaining >= MIN_SAFE_IDENTITY_REMAINING &&
       remaining / cache >= MIN_SAFE_IDENTITY_CACHE_ALLOCATIONS
@@ -2548,7 +2563,7 @@ function compareColumns(
               : hasUnsafeDomain
                 ? `Extra column ${colDisplay} uses domain type ${col.pgType} with domain-level DEFAULT or constraints evaluated on INSERTs and may break existing writes`
                 : isIdentity && !hasSafeIdentity
-                  ? `Extra IDENTITY column ${colDisplay} has missing, unlogged, or low-capacity identity sequence configuration (${formatIdentitySequenceSummary(col.identitySequence)}) that may exhaust on existing INSERTs`
+                  ? `Extra IDENTITY column ${colDisplay} has missing, unreadable, unlogged, or low-capacity identity sequence state/configuration (${formatIdentitySequenceSummary(col.identitySequence)}) that may exhaust on existing INSERTs`
                   : hasUnsafeNullableDefault
                     ? `Extra column ${colDisplay} has an unverified DEFAULT expression (${JSON.stringify(col.defaultExpr ?? null)}) evaluated on INSERTs and may break existing writes`
                     : `Extra column ${colDisplay} is NOT NULL without a provably non-null DEFAULT or high-capacity IDENTITY (defaultExpr=${JSON.stringify(col.defaultExpr ?? null)}) and may break existing INSERTs`
@@ -2617,7 +2632,11 @@ function compareColumns(
     const refCols = refColsByTable.get(tk) ?? [];
     const refColSet = new Set(refCols.map((c) => c.name));
     const hasExtraCols = tCols.some((c) => !refColSet.has(c.name));
-    if (!hasExtraCols) continue;
+    const livePhysicalSlots = Math.max(tCols.length, liveAttCountByRel.get(tk) ?? 0);
+    const refPhysicalSlots = Math.max(refCols.length, refAttCountByRel.get(tk) ?? 0);
+    const hasDroppedSlots = livePhysicalSlots > tCols.length;
+    const hasExpandedPhysicalSlots = livePhysicalSlots > refPhysicalSlots;
+    if (!hasExtraCols && !hasExpandedPhysicalSlots) continue;
     const firstCol = tCols[0];
     if (firstCol === undefined) continue;
     const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
@@ -2635,6 +2654,16 @@ function compareColumns(
           safeExtraColumns.delete(tupleKey(c.schema, c.table, c.name));
         }
       }
+      const slotCause =
+        hasExtraCols && hasDroppedSlots
+          ? "additive and dropped physical column slots"
+          : hasExtraCols
+            ? "additive columns"
+            : "dropped physical column slots";
+      const remediationSql =
+        !hasExtraCols && hasDroppedSlots
+          ? `-- Rebuild ${qt} (e.g. VACUUM FULL / table rewrite) to reclaim dropped physical column slots so inline tuple width stays within PostgreSQL's heap page limit`
+          : `-- Drop or split additive default-populated columns (and/or rebuild ${qt} if dropped column slots expanded the null bitmap) so inline tuple width stays within PostgreSQL's heap page limit`;
       out.push({
         severity: "error",
         category: "integrity",
@@ -2643,9 +2672,9 @@ function compareColumns(
         message:
           widthCheck.lostPlainHeadroomBytes !== undefined &&
           widthCheck.minInlineBytes <= maxHeapTupleBytes
-            ? `Table ${tkDisplay} additive columns reduce inline headroom by ${widthCheck.lostPlainHeadroomBytes} bytes on a table with a STORAGE PLAIN column and can break previously valid large-row INSERTs`
-            : `Table ${tkDisplay} additive columns produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${Math.max(tCols.length, liveAttCountByRel.get(tk) ?? 0)} physical column slots (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs`,
-        remediationSql: `-- Drop or split additive default-populated columns on ${qt} so inline tuple width stays within PostgreSQL's heap page limit`,
+            ? `Table ${tkDisplay} ${slotCause} reduce inline headroom by ${widthCheck.lostPlainHeadroomBytes} bytes on a table with a STORAGE PLAIN column and can break previously valid large-row INSERTs/COPY`
+            : `Table ${tkDisplay} ${slotCause} produce up to ${widthCheck.minInlineBytes} inline heap bytes across ${livePhysicalSlots} physical column slots (exceeding PostgreSQL's ${maxHeapTupleBytes}-byte heap tuple / ${MAX_PG_TUPLE_COLUMNS}-column limit) and can break existing INSERTs/COPY`,
+        remediationSql,
       });
     }
   }

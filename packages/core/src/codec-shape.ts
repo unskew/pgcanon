@@ -139,6 +139,19 @@ interface ValidatedShapeEntry {
  * own properties, and getter/setter accessors) and returns both the immutable
  * runtime field list and a frozen snapshot of the accepted spec map.
  */
+function defineOwnDataProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function readOwnProp(record: Readonly<Record<string, unknown>>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function extractValidatedShapeSpec<TSpec extends OutputShapeSpec>(
   fields: TSpec,
   caller: string,
@@ -178,7 +191,7 @@ function extractValidatedShapeSpec<TSpec extends OutputShapeSpec>(
     }
     const spec = desc.value as OutputShapeField;
     entries.push(Object.freeze({ key, ...unwrapField(spec) }));
-    snapshot[key] = spec;
+    defineOwnDataProp(snapshot, key, spec);
   }
   return {
     entries: Object.freeze(entries),
@@ -230,7 +243,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     }
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
-      const v = value[key];
+      const v = readOwnProp(value, key);
       if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -238,9 +251,9 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
             `Non-nullable nested field "${key}" received null/undefined`,
           );
         }
-        out[key] = null;
+        defineOwnDataProp(out, key, null);
       } else {
-        out[key] = encodeNonNullWire(codec, v, `nested field "${key}"`);
+        defineOwnDataProp(out, key, encodeNonNullWire(codec, v, `nested field "${key}"`));
       }
     }
     return out as OutputWireOf<TSpec>;
@@ -255,7 +268,7 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
     }
     const out: Record<string, unknown> = {};
     for (const { key, codec, nullable } of entries) {
-      const v = raw[key];
+      const v = readOwnProp(raw, key);
       if (v === undefined || (v === null && !allowsJsonNull(codec))) {
         if (!nullable) {
           throw new PgCanonInvariantError(
@@ -263,9 +276,9 @@ function createObjectShapeCodec<const TSpec extends OutputShapeSpec>(
             `Missing required nested field "${key}"`,
           );
         }
-        out[key] = null;
+        defineOwnDataProp(out, key, null);
       } else {
-        out[key] = codec.fromWire(v);
+        defineOwnDataProp(out, key, codec.fromWire(v));
       }
     }
     return out as OutputValueOf<TSpec>;
@@ -375,7 +388,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const rec = value as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const v = rec[key];
+        const v = readOwnProp(rec, key);
         if (v === undefined || (v === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
@@ -383,9 +396,9 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
               `Non-nullable output field "${key}" received null/undefined`,
             );
           }
-          out[key] = null;
+          defineOwnDataProp(out, key, null);
         } else {
-          out[key] = encodeNonNullWire(codec, v, `output field "${key}"`);
+          defineOwnDataProp(out, key, encodeNonNullWire(codec, v, `output field "${key}"`));
         }
       }
       return out as OutputWireOf<TSpec>;
@@ -401,7 +414,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
       const rec = wire as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const w = rec[key];
+        const w = readOwnProp(rec, key);
         if (w === undefined || (w === null && !allowsJsonNull(codec))) {
           if (!nullable) {
             throw new PgCanonInvariantError(
@@ -409,9 +422,9 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
               `Missing required wire field "${key}" in receipt replay`,
             );
           }
-          out[key] = null;
+          defineOwnDataProp(out, key, null);
         } else {
-          out[key] = codec.fromWire(w);
+          defineOwnDataProp(out, key, codec.fromWire(w));
         }
       }
       return out as OutputValueOf<TSpec>;
@@ -420,7 +433,7 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
     decodeRow(row: Readonly<Record<string, string | null>>): OutputValueOf<TSpec> {
       const out: Record<string, unknown> = {};
       for (const { key, codec, nullable } of entries) {
-        const raw = row[key];
+        const raw = readOwnProp(row, key) as string | null | undefined;
         if (raw === null || raw === undefined) {
           if (!nullable) {
             throw new PgCanonInvariantError(
@@ -428,9 +441,9 @@ export function outputShape<const TSpec extends OutputShapeSpec>(
               `Non-nullable output column "${key}" returned NULL from PostgreSQL`,
             );
           }
-          out[key] = null;
+          defineOwnDataProp(out, key, null);
         } else {
-          out[key] = codec.decode(raw);
+          defineOwnDataProp(out, key, codec.decode(raw));
         }
       }
       return out as OutputValueOf<TSpec>;

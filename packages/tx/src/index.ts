@@ -89,6 +89,8 @@ export {
   createPgDriver,
   defineCodec,
   fromPgPool,
+  isCommitOutcomeUnknownError,
+  isCommitOutcomeUnknownSqlState,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   isPgCodec,

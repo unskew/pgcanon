@@ -79,6 +79,9 @@ await withScope(
 
 // Bare `asSystem(actor)` targets `sink`/`system`-classified cross-tenant queues;
 // for `tenant`-classified queues, use `asSystem("outbox-worker").forTenant(tenantId, reason)`.
+// Prunable queues (declaring retentionDays/pruneFunction or allowing DELETE/CASCADE)
+// require a `uuid` `lease_epoch` column stamped via PG 18 `pg_catalog.uuidv7()` on claim
+// so deleted-and-recreated keys cannot collide with stale completions.
 const workerScope = asSystem("outbox-worker");
 const { items } = await claimQueueBatch(workerDriver, outbox, {
   scope: workerScope,
@@ -90,6 +93,8 @@ for (const item of items) {
     scope: workerScope,
     key: { tenant_id: item.tenant_id, id: item.id },
     outcome: "delivered",
+    // Pass `expectedLeaseEpoch: item.lease_epoch` whenever `lease_epoch` is declared
+    // (required on prunable queues); non-pruned queues without `lease_epoch` fence on `expectedAttempts`.
     expectedAttempts: item.attempts,
   });
 }

@@ -586,6 +586,8 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
     expect(firstItem?.["topic"]).toBe("billing.wallet.transferred");
     const claimedAttempts = Number(firstItem?.["attempts"] ?? 0);
     expect(claimedAttempts).toBe(1);
+    const claimedLeaseEpoch = firstItem?.["lease_epoch"];
+    expect(typeof claimedLeaseEpoch).toBe("string");
 
     const staleComplete = await completeQueueItem(h.worker, webhookOutboxQueue, {
       scope: workerScope,
@@ -594,6 +596,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
         id: String(firstItem?.["id"] ?? ""),
       },
       outcome: "delivered",
+      expectedLeaseEpoch: "01950000-0000-7000-8000-000000000000",
       expectedAttempts: claimedAttempts - 1,
     });
     expect(staleComplete.updated).toBe(false);
@@ -606,6 +609,7 @@ describe("examples/drizzle-starter (Graph-free @pgcanon/tx + @pgcanon/verify + @
         id: String(firstItem?.["id"] ?? ""),
       },
       outcome: "retry",
+      expectedLeaseEpoch: String(claimedLeaseEpoch ?? ""),
       expectedAttempts: claimedAttempts,
       retryDelaySeconds: 0,
     });

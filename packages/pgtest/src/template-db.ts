@@ -308,16 +308,32 @@ function createIdempotentDropper(
 export async function prepareTemplateDatabase(
   options: PrepareTemplateOptions,
 ): Promise<TemplateDatabaseHandle> {
+  // Snapshot ALL caller-owned configuration synchronously before the first `await`
+  // so reusing or mutating a shared options object across concurrent invocations
+  // can never flip `replaceExisting`, swap `adminUrl`, or alter migration steps mid-flight.
+  const adminUrl = options.adminUrl;
   const templateName = assertPgIdentifier(options.templateName, "templateName");
   const coordinationDatabase = assertPgIdentifier(
     options.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
     "coordinationDatabase",
   );
-  const connectRoles = (options.connectRoles ?? []).map((r) =>
-    assertPgIdentifier(r, "connectRole"),
+  const connectRoles = Object.freeze(
+    (options.connectRoles ?? []).map((r) => assertPgIdentifier(r, "connectRole")),
+  );
+  const replaceExisting = options.replaceExisting === true;
+  const migratorPassword = options.migratorPassword;
+  const migrations: readonly SqlMigrationStep[] = Object.freeze(
+    options.migrations.map((step) =>
+      Object.freeze({
+        name: step.name,
+        sql: step.sql,
+        ...(step.runAs !== undefined ? { runAs: step.runAs } : {}),
+        ...(step.executionMode !== undefined ? { executionMode: step.executionMode } : {}),
+      }),
+    ),
   );
 
-  await verifyPg18Server(options.adminUrl);
+  await verifyPg18Server(adminUrl);
 
   let templateOid: string | undefined;
 
@@ -325,7 +341,7 @@ export async function prepareTemplateDatabase(
   // migration, ACL, and connection-termination flow so concurrent `replaceExisting`
   // callers cannot replace the database mid-migration.
   await withDbLifecycleLock(
-    options.adminUrl,
+    adminUrl,
     templateName,
     async (lockConn) => {
       let created = false;
@@ -335,7 +351,7 @@ export async function prepareTemplateDatabase(
           [templateName],
         );
         if (existing.rows.length > 0) {
-          if (options.replaceExisting !== true) {
+          if (!replaceExisting) {
             throw new PgCanonInvariantError(
               "PGCANON_TEMPLATE_EXISTS",
               `Refusing to drop pre-existing database "${templateName}". Use a unique templateName or pass replaceExisting: true explicitly on disposable clusters.`,
@@ -358,17 +374,15 @@ export async function prepareTemplateDatabase(
         }
         templateOid = capturedOid;
 
-        for (const step of options.migrations) {
+        for (const step of migrations) {
           const runAs = step.runAs ?? "admin";
           const stepUrl =
             runAs === "admin"
-              ? buildConnectionUrl(options.adminUrl, { database: templateName })
-              : buildConnectionUrl(options.adminUrl, {
+              ? buildConnectionUrl(adminUrl, { database: templateName })
+              : buildConnectionUrl(adminUrl, {
                   database: templateName,
                   user: "migrator",
-                  ...(options.migratorPassword !== undefined
-                    ? { password: options.migratorPassword }
-                    : {}),
+                  ...(migratorPassword !== undefined ? { password: migratorPassword } : {}),
                 });
           const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
           try {
@@ -412,7 +426,7 @@ export async function prepareTemplateDatabase(
         // not require an explicit superuser-only CHECKPOINT command.
         if (connectRoles.length > 0) {
           const templateAdminDriver = createPgDriver({
-            connectionString: buildConnectionUrl(options.adminUrl, { database: templateName }),
+            connectionString: buildConnectionUrl(adminUrl, { database: templateName }),
             max: 1,
           });
           try {
@@ -470,19 +484,14 @@ export async function prepareTemplateDatabase(
     );
   }
 
-  return {
-    adminUrl: options.adminUrl,
+  return Object.freeze({
+    adminUrl,
     templateName,
     templateOid,
     connectRoles,
     coordinationDatabase,
-    drop: createIdempotentDropper(
-      options.adminUrl,
-      templateName,
-      templateOid,
-      coordinationDatabase,
-    ),
-  };
+    drop: createIdempotentDropper(adminUrl, templateName, templateOid, coordinationDatabase),
+  });
 }
 
 export async function cloneTemplateDatabase(
@@ -495,17 +504,20 @@ export async function cloneTemplateDatabase(
   },
   dbName: string,
 ): Promise<ClonedDatabaseHandle> {
+  // Snapshot all caller-owned template fields synchronously before the first `await`.
+  const adminUrl = template.adminUrl;
   const safeClone = assertPgIdentifier(dbName, "cloneDbName");
   const safeTemplate = assertPgIdentifier(template.templateName, "templateName");
+  const expectedTemplateOid = template.templateOid;
   const coordinationDatabase = assertPgIdentifier(
     template.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
     "coordinationDatabase",
   );
-  const connectRoles = (template.connectRoles ?? []).map((r) =>
-    assertPgIdentifier(r, "connectRole"),
+  const connectRoles = Object.freeze(
+    (template.connectRoles ?? []).map((r) => assertPgIdentifier(r, "connectRole")),
   );
 
-  await verifyPg18Server(template.adminUrl);
+  await verifyPg18Server(adminUrl);
 
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneOid: string | undefined;
@@ -514,20 +526,20 @@ export async function cloneTemplateDatabase(
   // cluster coordination database so the template cannot be replaced between OID check,
   // FILE_COPY cloning, and pg_database.datacl replication.
   await withDbLifecycleLocks(
-    template.adminUrl,
+    adminUrl,
     [safeTemplate, safeClone],
     async (conn) => {
       let cloneCreated = false;
       try {
-        if (template.templateOid !== undefined) {
+        if (expectedTemplateOid !== undefined) {
           const tplCheck = await conn.query<{ readonly oid: string }>(
             "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
             [safeTemplate],
           );
-          if (tplCheck.rows[0]?.oid !== template.templateOid) {
+          if (tplCheck.rows[0]?.oid !== expectedTemplateOid) {
             throw new PgCanonInvariantError(
               "PGCANON_TEMPLATE_REPLACED",
-              `Template database "${safeTemplate}" was dropped or replaced (expected OID ${template.templateOid}, found ${tplCheck.rows[0]?.oid ?? "missing"})`,
+              `Template database "${safeTemplate}" was dropped or replaced (expected OID ${expectedTemplateOid}, found ${tplCheck.rows[0]?.oid ?? "missing"})`,
             );
           }
         }
@@ -777,17 +789,17 @@ export async function cloneTemplateDatabase(
     );
   }
 
-  return {
+  return Object.freeze({
     dbName: safeClone,
     fileCopyMethod,
     urlFor(role: string, password?: string): string {
       return buildConnectionUrl(
-        template.adminUrl,
+        adminUrl,
         password === undefined
           ? { database: safeClone, user: role }
           : { database: safeClone, user: role, password },
       );
     },
-    drop: createIdempotentDropper(template.adminUrl, safeClone, cloneOid, coordinationDatabase),
-  };
+    drop: createIdempotentDropper(adminUrl, safeClone, cloneOid, coordinationDatabase),
+  });
 }

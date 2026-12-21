@@ -95,6 +95,7 @@ export type { InsufficientPrivilegeKind, PgDatabaseError } from "./errors.js";
 export {
   assertNever,
   classifyInsufficientPrivilege,
+  isCommitOutcomeUnknownError,
   isCommitOutcomeUnknownSqlState,
   isConnectionLossError,
   isPgCanonCommitUnknownError,

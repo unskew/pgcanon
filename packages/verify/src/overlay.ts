@@ -309,7 +309,11 @@ function assertOverlayQualifiedIdent(value: string, label: string): string {
   return value;
 }
 
-function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle | undefined): void {
+function validateOverlayLifecycle(
+  key: string,
+  lifecycle: OverlayTableLifecycle | undefined,
+  primaryKey?: readonly string[] | undefined,
+): void {
   if (lifecycle === undefined) return;
   switch (lifecycle.kind) {
     case "mutable":
@@ -393,6 +397,7 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
         assertOverlayIdent(col, `tables[${key}].lifecycle.mutableDeliveryColumns`);
       }
       validateQueueColumnRoleDisjointness(key, {
+        primaryKey,
         revColumn: normalizedMode === "coalescing" ? lifecycle.revColumn : undefined,
         attemptedRevColumn:
           normalizedMode === "coalescing" ? lifecycle.attemptedRevColumn : undefined,
@@ -625,7 +630,7 @@ export function defineOverlay(rawSpec: SemanticOverlaySpec): SemanticOverlay {
         );
       }
     }
-    validateOverlayLifecycle(key, tblSpec.lifecycle);
+    validateOverlayLifecycle(key, tblSpec.lifecycle, tblSpec.primaryKey);
     if (tblSpec.primaryKey !== undefined) {
       if (!Array.isArray(tblSpec.primaryKey) || tblSpec.primaryKey.length === 0) {
         throw new PgCanonInvariantError(
@@ -1904,7 +1909,10 @@ export function verifyOverlay(
           normalizedQueueMode = "standard";
         }
       }
+      const livePkCols = cons.find((c) => c.type === "p")?.columns ?? [];
+      const queueIdentityCols = [...new Set([...(tblSpec.primaryKey ?? []), ...livePkCols])];
       const resolvedQueueRoles = {
+        primaryKey: queueIdentityCols,
         statusColumn: tableCols?.has("status") ? "status" : undefined,
         availableAtColumn: tableCols?.has("available_at") ? "available_at" : undefined,
         attemptsColumn: tableCols?.has("attempts") ? "attempts" : undefined,
@@ -2021,13 +2029,14 @@ export function verifyOverlay(
           });
         }
       }
-      // Astra R24 H2: Row-local integer `lease_epoch` counters reset to 0 if a completed
-      // coalescing row is pruned (`DELETE`) and later recreated for the same entity key,
-      // allowing a delayed stale completion to clobber new work. Coalescing queues MUST
+      // Astra R24 H2 & R25 H3: Row-local `attempts` and integer `lease_epoch` counters
+      // reset when a completed queue row is pruned (`DELETE`) and later recreated for the
+      // same primary key, allowing a delayed stale completion to clobber or falsely deliver
+      // newly enqueued work. EVERY prunable/deletable queue (coalescing OR standard) MUST
       // either use a non-repeating `uuid` (`pg_catalog.uuidv7()`) `leaseEpochColumn` OR
       // retain rows permanently (zero retention/pruning, zero non-owner DELETE grants,
       // and zero `ON DELETE CASCADE` FKs).
-      if (normalizedQueueMode === "coalescing") {
+      {
         const leaseColInfo =
           resolvedQueueRoles.leaseEpochColumn !== undefined
             ? tableCols?.get(resolvedQueueRoles.leaseEpochColumn)
@@ -2059,13 +2068,16 @@ export function verifyOverlay(
                 `has ON DELETE CASCADE FK(s) [${cascadeFks.map((c) => c.name).join(", ")}]`,
               );
             }
+            const isCoalescing = normalizedQueueMode === "coalescing";
             diagnostics.push({
               severity: "error",
               category: "integrity",
-              code: "UNSAFE_COALESCING_QUEUE_PRUNING",
+              code: isCoalescing ? "UNSAFE_COALESCING_QUEUE_PRUNING" : "UNSAFE_QUEUE_PRUNING",
               object: `table:${key}`,
-              message: `Coalescing queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`,
-              remediationSql: `-- Either change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) OR keep coalescing rows permanently (remove retentionDays/pruneFunction, REVOKE DELETE, and avoid ON DELETE CASCADE)`,
+              message: isCoalescing
+                ? `Coalescing queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows resets row-local integer lease_epoch counters and lets stale completions clobber newly enqueued work`
+                : `Queue ${key} ${reasons.join("; ")} without a non-repeating uuid (uuidv7()) leaseEpochColumn: pruning and recreating rows with a reused key resets row-local attempts/integer lease counters and lets stale completions mark newly enqueued work delivered`,
+              remediationSql: `-- Either add/change ${qt}.lease_epoch to uuid (stamped via pg_catalog.uuidv7() on claim) OR keep queue rows permanently (remove retentionDays/pruneFunction, REVOKE DELETE, and avoid ON DELETE CASCADE)`,
             });
           }
         }

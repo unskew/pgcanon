@@ -136,7 +136,6 @@ const queueOverlay = defineOverlay({
       lifecycle: {
         kind: "queue",
         claimable: true,
-        retentionDays: 14,
         ageColumn: "updated_at",
         mutableDeliveryColumns: [
           "status",
@@ -146,7 +145,6 @@ const queueOverlay = defineOverlay({
           "updated_at",
           "last_error",
         ],
-        pruneFunction: "app.prune_email_outbox",
       },
     },
     "jobs.tile_dirty_outbox": {
@@ -156,7 +154,6 @@ const queueOverlay = defineOverlay({
         claimable: true,
         mode: "coalescing",
         revColumn: "dirty_rev",
-        retentionDays: 30,
         ageColumn: "created_at",
         mutableDeliveryColumns: [
           "status",
@@ -166,7 +163,6 @@ const queueOverlay = defineOverlay({
           "available_at",
           "updated_at",
         ],
-        pruneFunction: "app.prune_tile_dirty_outbox",
       },
     },
     non_queue_table: {
