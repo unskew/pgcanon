@@ -129,42 +129,63 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
   let settledEarly = false;
   let earlyError: unknown;
   let earlyResult: unknown;
+  const EARLY_SETTLED = Symbol("pgcanon/racing-settled-early");
 
-  // Observe racingPromise without creating unhandled rejections.
-  options.racingPromise.then(
+  // Observe racingPromise without creating unhandled rejections, and expose a
+  // notification promise so a pending observer query wakes immediately on early settlement.
+  const settledPromise: Promise<typeof EARLY_SETTLED> = options.racingPromise.then(
     (value) => {
       settledEarly = true;
       earlyResult = value;
+      return EARLY_SETTLED;
     },
     (error) => {
       settledEarly = true;
       earlyError = error;
+      return EARLY_SETTLED;
     },
   );
 
+  const throwDidNotBlock = (): never => {
+    throw new PgCanonInvariantError(
+      "PGCANON_DID_NOT_BLOCK",
+      earlyError !== undefined
+        ? `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it failed early: ${earlyError instanceof Error ? earlyError.message : String(earlyError)}`
+        : `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it completed early with: ${JSON.stringify(earlyResult)}`,
+      { cause: earlyError },
+    );
+  };
+
   while (Date.now() < deadline) {
     if (settledEarly) {
-      throw new PgCanonInvariantError(
-        "PGCANON_DID_NOT_BLOCK",
-        earlyError !== undefined
-          ? `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it failed early: ${earlyError instanceof Error ? earlyError.message : String(earlyError)}`
-          : `Expected pid ${options.blockedPid} to block on ${expectedDesc}, but it completed early with: ${JSON.stringify(earlyResult)}`,
-        { cause: earlyError },
-      );
+      throwDidNotBlock();
     }
 
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
 
-    const res = await queryWithRemainingTimeout(
-      options.observer.query<{ readonly blockers: string }>(
-        "SELECT pg_blocking_pids($1::int)::text AS blockers",
-        [options.blockedPid],
-      ),
-      remainingMs,
+    const queryPromise = options.observer.query<{ readonly blockers: string }>(
+      "SELECT pg_blocking_pids($1::int)::text AS blockers",
+      [options.blockedPid],
     );
+    // Prevent unhandled rejection if settledPromise/timeout wins before queryPromise rejects.
+    queryPromise.catch(() => {});
+
+    const res = await Promise.race([
+      queryWithRemainingTimeout(queryPromise, remainingMs),
+      settledPromise,
+    ]);
+    if (res === EARLY_SETTLED) {
+      return throwDidNotBlock();
+    }
     if (res === OBSERVER_TIMEOUT) {
+      if (settledEarly) {
+        return throwDidNotBlock();
+      }
       break;
+    }
+    if (settledEarly) {
+      return throwDidNotBlock();
     }
     const blockers = parseIntArray(res.rows[0]?.blockers ?? "{}");
     if (expectedPids.some((pid) => blockers.includes(pid))) {
@@ -173,8 +194,18 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
 
     const sleepMs = Math.min(10, Math.max(0, deadline - Date.now()));
     if (sleepMs > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+      const slept = await Promise.race([
+        new Promise<void>((resolve) => setTimeout(resolve, sleepMs)),
+        settledPromise,
+      ]);
+      if (slept === EARLY_SETTLED || settledEarly) {
+        throwDidNotBlock();
+      }
     }
+  }
+
+  if (settledEarly) {
+    throwDidNotBlock();
   }
 
   throw new PgCanonInvariantError(

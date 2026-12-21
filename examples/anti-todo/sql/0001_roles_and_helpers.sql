@@ -429,6 +429,26 @@ AS $$
      AND p_kind IN ('issue', 'tx');
 $$;
 
+-- 5.4b Un-releasable transaction-scoped web-entry pin detector (classid 0x70676332 'pgc2').
+-- WARNING: Re-entry detector ONLY — NEVER use web_scope_pinned() as an RLS security proof.
+CREATE OR REPLACE FUNCTION app.web_scope_pinned()
+RETURNS boolean
+LANGUAGE sql
+VOLATILE
+SET search_path = pg_catalog, app, pg_temp
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_locks lk
+     WHERE lk.locktype = 'advisory'
+       AND lk.pid = pg_catalog.pg_backend_pid()
+       AND lk.classid = 1885823794::oid
+       AND lk.objid = pg_catalog.pg_backend_pid()::oid
+       AND lk.objsubid = 2
+       AND lk.granted
+  );
+$$;
+
 -- 5.5 Web-scope proof verifier used by every app_web AS RESTRICTIVE ceiling
 --     (STABLE SECURITY DEFINER; read-only, so it works inside BEGIN ... READ ONLY).
 CREATE OR REPLACE FUNCTION app.web_scope_proven()
@@ -439,7 +459,8 @@ SECURITY DEFINER
 SET search_path = pg_catalog, app, pg_temp
 AS $$
   SELECT coalesce(
-    app.scope_kind() IN ('user', 'tenant', 'invite', 'share')
+    app.web_scope_pinned()
+    AND app.scope_kind() IN ('user', 'tenant', 'invite', 'share')
     AND nullif(pg_catalog.current_setting('app.web_scope_proof', true), '') = app._web_scope_mac(),
     false
   );
@@ -457,7 +478,9 @@ ALTER FUNCTION app.web_scope_proven() OWNER TO invariant_owner;
 ALTER FUNCTION app._system_audit_mac(text, uuid, uuid, text) OWNER TO audit_writer;
 
 REVOKE ALL ON FUNCTION app._web_scope_mac() FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.web_scope_pinned() FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.web_scope_proven() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.web_scope_pinned() TO app_worker, audit_writer, invariant_owner;
 REVOKE ALL ON FUNCTION app._system_audit_mac(text, uuid, uuid, text) FROM PUBLIC;
 
 -- Digest helpers stay owner-only (zero runtime EXECUTE); only the verifier is exposed.

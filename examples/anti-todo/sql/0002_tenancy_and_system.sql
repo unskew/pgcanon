@@ -628,6 +628,10 @@ AS $$
 DECLARE
   v_user record;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+
   SELECT u.id, u.email
     INTO v_user
     FROM public.users u
@@ -637,6 +641,7 @@ BEGIN
     RAISE EXCEPTION 'User not found' USING ERRCODE = 'P0002';
   END IF;
 
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'user', true);
   PERFORM pg_catalog.set_config('app.user_id', v_user.id::text, true);
   PERFORM pg_catalog.set_config('app.tenant_id', '', true);
@@ -668,6 +673,10 @@ AS $$
 DECLARE
   v_role text;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+
   SELECT tm.role
     INTO v_role
     FROM public.tenant_members tm
@@ -685,6 +694,7 @@ BEGIN
     RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';
   END IF;
 
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);
   PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);
@@ -716,6 +726,10 @@ DECLARE
   v_inv record;
   v_match_count integer;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+
   SELECT u.email
     INTO v_user_email
     FROM public.users u
@@ -749,6 +763,7 @@ BEGIN
     RAISE EXCEPTION 'Invitation belongs to a different email address' USING ERRCODE = '42501';
   END IF;
 
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'invite', true);
   PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);
   PERFORM pg_catalog.set_config('app.invite_id', v_inv.id::text, true);
@@ -777,8 +792,8 @@ BEGIN
     RAISE EXCEPTION 'Worker actor must be non-empty' USING ERRCODE = '22023';
   END IF;
 
-  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
-    RAISE EXCEPTION 'Tenant system scope already entered in this transaction'
+  IF app.scope_kind() = 'system' OR app.system_scope_pinned() OR app.web_scope_pinned() THEN
+    RAISE EXCEPTION 'Scope already entered in this transaction'
       USING ERRCODE = 'PGC01';
   END IF;
 
@@ -861,8 +876,8 @@ DECLARE
   v_actor text := pg_catalog.btrim(p_actor);
   v_xid xid8;
 BEGIN
-  IF app.scope_kind() = 'system' OR app.system_scope_pinned() THEN
-    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to a system tenant scope'
+  IF app.scope_kind() = 'system' OR app.system_scope_pinned() OR app.web_scope_pinned() THEN
+    RAISE EXCEPTION 'TENANT_ALREADY_ENTERED: transaction already pinned to a verified scope'
       USING ERRCODE = 'PGC01';
   END IF;
 
@@ -1702,7 +1717,7 @@ GRANT EXECUTE ON FUNCTION app.create_tenant(text, uuid) TO app_web;
 
 GRANT EXECUTE ON FUNCTION app.system_entry_proven() TO app_worker, audit_writer;
 GRANT EXECUTE ON FUNCTION app.enter_worker(text) TO app_worker;
-GRANT EXECUTE ON FUNCTION app.system_scope_pinned() TO app_worker, audit_writer;
+GRANT EXECUTE ON FUNCTION app.system_scope_pinned() TO app_worker, audit_writer, invariant_owner;
 GRANT EXECUTE ON FUNCTION app.issue_system_audit(uuid, text, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.attach_system_audit(uuid, text, uuid, text) TO app_worker;
 GRANT EXECUTE ON FUNCTION app.prune_webhook_events(integer) TO app_worker;

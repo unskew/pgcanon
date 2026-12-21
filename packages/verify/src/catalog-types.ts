@@ -30,6 +30,8 @@ export interface CatalogTableInfo {
   readonly isPartitioned: boolean;
   /** Deparsed partition key (`pg_get_partkeydef(c.oid)`) for partitioned parents, or null. */
   readonly partitionKey?: string | null | undefined;
+  /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
+  readonly persistence?: "p" | "u" | undefined;
 }
 
 export interface CatalogPartitionInfo {
@@ -44,6 +46,8 @@ export interface CatalogPartitionInfo {
   readonly hasPublicColumnGrants?: boolean | undefined;
   /** Deparsed partition bound (`pg_get_expr(c.relpartbound, c.oid)`), or null. */
   readonly partitionBound?: string | null | undefined;
+  /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
+  readonly persistence?: "p" | "u" | undefined;
 }
 
 export interface CatalogViewInfo {
@@ -54,6 +58,8 @@ export interface CatalogViewInfo {
   readonly definition?: string | undefined;
   readonly hasPublicGrants?: boolean | undefined;
   readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
+  /** Runtime roles holding INSERT, UPDATE, or DELETE privileges on this view. */
+  readonly writeByRole?: Readonly<Record<string, boolean>> | undefined;
 }
 
 export interface CatalogMatviewInfo {
@@ -151,6 +157,16 @@ export interface CatalogTriggerInfo {
   readonly definition?: string | undefined;
 }
 
+export interface CatalogRuleInfo {
+  readonly schema: string;
+  readonly table: string;
+  readonly name: string;
+  readonly event: string;
+  readonly instead: boolean;
+  readonly enabled: string;
+  readonly definition: string;
+}
+
 export interface CatalogRoleInfo {
   readonly name: string;
   readonly login: boolean;
@@ -231,6 +247,8 @@ export interface CatalogSnapshot {
   readonly constraints: readonly CatalogConstraintInfo[];
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
+  /** Non-`_RETURN` rewrite rules on tables/partitions (`pg_catalog.pg_rewrite`). */
+  readonly rules?: readonly CatalogRuleInfo[] | undefined;
   readonly roles: readonly CatalogRoleInfo[];
   readonly runtimeMemberships: readonly CatalogRoleMembershipInfo[];
   readonly trackedMemberships?: readonly CatalogRoleMembershipInfo[] | undefined;

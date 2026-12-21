@@ -140,8 +140,19 @@ function validateOverlayLifecycle(key: string, lifecycle: OverlayTableLifecycle 
       }
       return;
     case "queue":
-      if (lifecycle.revColumn !== undefined) {
+      if (lifecycle.mode === "coalescing") {
+        if (typeof lifecycle.revColumn !== "string" || lifecycle.revColumn.trim() === "") {
+          throw new PgCanonInvariantError(
+            "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+            `Table "${key}" coalescing queue lifecycle requires a non-empty revColumn`,
+          );
+        }
         assertOverlayIdent(lifecycle.revColumn, `tables[${key}].lifecycle.revColumn`);
+      } else if (lifecycle.revColumn !== undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_OVERLAY_INVALID_LIFECYCLE",
+          `Table "${key}" non-coalescing queue lifecycle cannot specify revColumn`,
+        );
       }
       if (lifecycle.leaseEpochColumn !== undefined) {
         assertOverlayIdent(lifecycle.leaseEpochColumn, `tables[${key}].lifecycle.leaseEpochColumn`);
@@ -377,6 +388,7 @@ function checkInvariantTrigger(
   tableKey: string,
   triggersByTable: ReadonlyMap<string, readonly CatalogTriggerInfo[]>,
   out: VerifyDiagnostic[],
+  requireDeferred = false,
 ): void {
   const trig = (triggersByTable.get(tableKey) ?? []).find((t) => t.name === triggerName);
   const qt = qTableKey(tableKey);
@@ -407,6 +419,18 @@ function checkInvariantTrigger(
       object: `trigger:${tableKey}.${triggerName}`,
       message: `Invariant trigger "${triggerName}" on ${tableKey} has a neutered WHEN (false) predicate`,
       remediationSql: `-- Recreate trigger ${qtrg} on ${qt} without WHEN (false)`,
+    });
+  } else if (
+    requireDeferred &&
+    (!trig.isConstraintTrigger || !trig.deferrable || !trig.initDeferred)
+  ) {
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "SET_INVARIANT_NOT_DEFERRED",
+      object: `trigger:${tableKey}.${triggerName}`,
+      message: `Deferred set-invariant trigger "${triggerName}" on ${tableKey} must be a DEFERRABLE INITIALLY DEFERRED CONSTRAINT TRIGGER (isConstraint=${trig.isConstraintTrigger}, deferrable=${trig.deferrable}, initDeferred=${trig.initDeferred})`,
+      remediationSql: `-- Recreate ${qtrg} on ${qt} as CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED`,
     });
   }
 }
@@ -701,15 +725,43 @@ export function verifyOverlay(
     let checkedPermissive = false;
     let checkedRestrictive = false;
 
+    for (const role of snapshot.runtimeRoles) {
+      const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+      const anyColPriv = snapshot.privileges.anyColumnPrivs[key]?.[role];
+      const forbidden: string[] = [];
+      if (tblPriv?.["TRUNCATE"] === true) forbidden.push("TRUNCATE");
+      if (tblPriv?.["TRIGGER"] === true) forbidden.push("TRIGGER");
+      if (tblPriv?.["REFERENCES"] === true || anyColPriv?.["REFERENCES"] === true) {
+        forbidden.push("REFERENCES");
+      }
+      if (forbidden.length > 0) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "FORBIDDEN_RUNTIME_PRIVILEGE",
+          object: `table:${key}:${role}`,
+          message: `Runtime role "${role}" holds RLS-bypassing privilege(s) [${forbidden.join(", ")}] on ${key}`,
+          remediationSql: `REVOKE ${forbidden.join(", ")} ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+        });
+      }
+    }
+
     for (const pol of pols) {
-      if (!pol.permissive && pol.referencedFunctions?.includes("app.system_scope_pinned")) {
+      const unsafePin = pol.referencedFunctions?.find(
+        (fn) => fn === "app.system_scope_pinned" || fn === "app.web_scope_pinned",
+      );
+      if (!pol.permissive && unsafePin !== undefined) {
+        const replacement =
+          unsafePin === "app.web_scope_pinned"
+            ? "app.web_scope_proven()"
+            : "app.system_entry_proven()";
         diagnostics.push({
           severity: "error",
           category: "security",
           code: "UNSAFE_POLICY_PROOF_FUNCTION",
           object: `policy:${key}.${pol.name}`,
-          message: `Restrictive policy "${pol.name}" on ${key} references app.system_scope_pinned(), which is a self-acquirable advisory-lock re-entry detector and NOT an unforgeable security proof`,
-          remediationSql: `-- Replace app.system_scope_pinned() with (SELECT app.system_entry_proven()) in policy ${quoteIdent(pol.name)} on ${qt}`,
+          message: `Restrictive policy "${pol.name}" on ${key} references ${unsafePin}(), which is a self-acquirable advisory-lock re-entry detector and NOT an unforgeable security proof`,
+          remediationSql: `-- Replace ${unsafePin}() with (SELECT ${replacement}) in policy ${quoteIdent(pol.name)} on ${qt}`,
         });
       }
     }
@@ -1293,7 +1345,13 @@ export function verifyOverlay(
         }
       }
       if (inv.triggerName.length > 0) {
-        checkInvariantTrigger(inv.triggerName, tableKey, triggersByTable, diagnostics);
+        checkInvariantTrigger(
+          inv.triggerName,
+          tableKey,
+          triggersByTable,
+          diagnostics,
+          inv.deferred,
+        );
       }
     }
   }

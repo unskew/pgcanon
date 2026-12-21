@@ -14,6 +14,7 @@ import {
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
   type CatalogPolicyInfo,
+  type CatalogRuleInfo,
   type CatalogSchemaInfo,
   type CatalogTableInfo,
   type CatalogTriggerInfo,
@@ -36,6 +37,7 @@ export interface CatalogObjectsPart {
   readonly constraints: readonly CatalogConstraintInfo[];
   readonly indexes: readonly CatalogIndexInfo[];
   readonly triggers: readonly CatalogTriggerInfo[];
+  readonly rules: readonly CatalogRuleInfo[];
 }
 
 /** SQL predicate over a `pg_namespace` alias selecting user (non-system) schemas. */
@@ -152,6 +154,7 @@ export async function introspectSchemaObjects(
     readonly comment: string | null;
     readonly relkind: string;
     readonly partition_key: string | null;
+    readonly persistence: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -162,7 +165,8 @@ export async function introspectSchemaObjects(
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
             c.relkind::text AS relkind,
-            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key
+            CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
+            c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -186,6 +190,7 @@ export async function introspectSchemaObjects(
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
     readonly partition_bound: string | null;
+    readonly persistence: string;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -205,7 +210,8 @@ export async function introspectSchemaObjects(
             ) AS direct_grants,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
-            pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound
+            pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
+            c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
@@ -228,6 +234,7 @@ export async function introspectSchemaObjects(
     readonly definition: string;
     readonly has_public_grants: string;
     readonly select_roles: string | null;
+    readonly write_roles: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -240,7 +247,13 @@ export async function introspectSchemaObjects(
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_table_privilege(rr, c.oid, 'SELECT')
                   OR pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')
-            ) AS select_roles
+            ) AS select_roles,
+            (
+              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
+                FROM unnest($1::text[]) AS rr
+               WHERE pg_catalog.has_table_privilege(rr, c.oid, 'INSERT,UPDATE,DELETE')
+                  OR pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT,UPDATE')
+            ) AS write_roles
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -440,7 +453,6 @@ export async function introspectSchemaObjects(
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
-        AND NOT c.relispartition
       ORDER BY n.nspname, c.relname, con.conname`,
   );
 
@@ -488,8 +500,8 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_am am ON am.oid = ic.relam
        JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
       WHERE ${userNs}
+        AND tc.relkind IN ('r', 'p')
         AND tc.relpersistence <> 't'
-        AND NOT tc.relispartition
       ORDER BY n.nspname, tc.relname, ic.relname`,
   );
 
@@ -531,6 +543,33 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, t.tgname`,
   );
 
+  // 9. Non-_RETURN rewrite rules on tables and child partitions (rules execute with table-owner rights)
+  const rulesRes = await conn.query<{
+    readonly nspname: string;
+    readonly tablename: string;
+    readonly rulename: string;
+    readonly ev_type: string;
+    readonly is_instead: string;
+    readonly ev_enabled: string;
+    readonly ruledef: string;
+  }>(
+    `SELECT n.nspname,
+            c.relname AS tablename,
+            rw.rulename,
+            rw.ev_type::text AS ev_type,
+            rw.is_instead::text AS is_instead,
+            rw.ev_enabled::text AS ev_enabled,
+            pg_catalog.pg_get_ruledef(rw.oid, true) AS ruledef
+       FROM pg_catalog.pg_rewrite rw
+       JOIN pg_catalog.pg_class c ON c.oid = rw.ev_class
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE ${userNs}
+        AND c.relkind IN ('r', 'p')
+        AND c.relpersistence <> 't'
+        AND rw.rulename <> '_RETURN'
+      ORDER BY n.nspname, c.relname, rw.rulename`,
+  );
+
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
     schemaDetails: schemasRes.rows.map((s) => ({
@@ -551,6 +590,7 @@ export async function introspectSchemaObjects(
       comment: t.comment,
       isPartitioned: t.relkind === "p",
       partitionKey: t.partition_key,
+      persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,
@@ -563,6 +603,7 @@ export async function introspectSchemaObjects(
       hasPublicGrants: parsePgBool(p.has_public_grants),
       hasPublicColumnGrants: parsePgBool(p.has_public_col_grants),
       partitionBound: p.partition_bound,
+      persistence: p.persistence === "u" ? ("u" as const) : ("p" as const),
     })),
     views: viewsRes.rows.map((v) => ({
       schema: v.nspname,
@@ -572,6 +613,7 @@ export async function introspectSchemaObjects(
       definition: v.definition,
       hasPublicGrants: parsePgBool(v.has_public_grants),
       selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
+      writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
     })),
     matviews: matviewsRes.rows.map((m) => ({
       schema: m.nspname,
@@ -654,5 +696,14 @@ export async function introspectSchemaObjects(
         definition: t.tgdef,
       };
     }),
+    rules: rulesRes.rows.map((rw) => ({
+      schema: rw.nspname,
+      table: rw.tablename,
+      name: rw.rulename,
+      event: rw.ev_type,
+      instead: parsePgBool(rw.is_instead),
+      enabled: rw.ev_enabled,
+      definition: rw.ruledef,
+    })),
   };
 }

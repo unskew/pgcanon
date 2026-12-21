@@ -384,6 +384,10 @@ AS $$
 DECLARE
   v_role text;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+
   SELECT tm.role
     INTO v_role
     FROM public.tenant_members tm
@@ -398,6 +402,7 @@ BEGIN
     RAISE EXCEPTION 'Role % does not satisfy required roles', v_role USING ERRCODE = '42501';
   END IF;
 
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'tenant', true);
   PERFORM pg_catalog.set_config('app.tenant_id', p_tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.user_id', p_user_id::text, true);

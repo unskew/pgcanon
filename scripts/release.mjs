@@ -106,6 +106,11 @@ if (targetVersion !== undefined && !SEMVER_RE.test(targetVersion)) {
   process.exit(2);
 }
 
+if (values["allow-dirty"] && (values.commit || values.tag)) {
+  console.error("Error: --allow-dirty cannot be combined with --commit or --tag.");
+  process.exit(2);
+}
+
 if (!values["allow-dirty"]) {
   const status = capture("git", ["status", "--porcelain"]);
   if (status.length > 0) {

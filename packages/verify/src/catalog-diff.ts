@@ -327,6 +327,21 @@ function compareTables(
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
+    if (
+      live.persistence !== undefined &&
+      ref.persistence !== undefined &&
+      live.persistence !== ref.persistence
+    ) {
+      const targetVerb = ref.persistence === "u" ? "UNLOGGED" : "LOGGED";
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "TABLE_PERSISTENCE_DRIFT",
+        object: `table:${key}`,
+        message: `Table ${key} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
+        remediationSql: `ALTER TABLE ${qt} SET ${targetVerb};`,
+      });
+    }
     if (live.isPartitioned !== ref.isPartitioned) {
       out.push({
         severity: "error",
@@ -439,6 +454,21 @@ function comparePartitions(
       });
     }
     if (
+      live.persistence !== undefined &&
+      ref.persistence !== undefined &&
+      live.persistence !== ref.persistence
+    ) {
+      const targetVerb = ref.persistence === "u" ? "UNLOGGED" : "LOGGED";
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_PERSISTENCE_DRIFT",
+        object: `partition:${key}`,
+        message: `Partition ${key} persistence drifted (live=${live.persistence === "u" ? "UNLOGGED" : "LOGGED"}, reference=${targetVerb})`,
+        remediationSql: `ALTER TABLE ${qt} SET ${targetVerb};`,
+      });
+    }
+    if (
       live.partitionBound !== undefined &&
       ref.partitionBound !== undefined &&
       live.partitionBound !== ref.partitionBound
@@ -526,18 +556,37 @@ function compareColumns(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
+  mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
-): void {
+): ReadonlySet<string> {
   const liveMap = new Map<string, (typeof live.columns)[number]>();
+  const liveOrderByTable = new Map<string, string[]>();
   for (const c of live.columns) {
     const tk = qualifiedName(c.schema, c.table);
-    if (matchedTables.has(tk)) liveMap.set(`${tk}.${c.name}`, c);
+    if (matchedTables.has(tk)) {
+      liveMap.set(`${tk}.${c.name}`, c);
+      let list = liveOrderByTable.get(tk);
+      if (list === undefined) {
+        list = [];
+        liveOrderByTable.set(tk, list);
+      }
+      list.push(c.name);
+    }
   }
   const refMap = new Map<string, (typeof ref.columns)[number]>();
+  const refOrderByTable = new Map<string, string[]>();
   for (const c of ref.columns) {
     const tk = qualifiedName(c.schema, c.table);
-    if (matchedTables.has(tk)) refMap.set(`${tk}.${c.name}`, c);
+    if (matchedTables.has(tk)) {
+      refMap.set(`${tk}.${c.name}`, c);
+      let list = refOrderByTable.get(tk);
+      if (list === undefined) {
+        list = [];
+        refOrderByTable.set(tk, list);
+      }
+      list.push(c.name);
+    }
   }
 
   for (const [key, r] of refMap) {
@@ -649,10 +698,14 @@ function compareColumns(
     }
   }
 
+  const safeExtraColumns = new Set<string>();
   for (const [key, col] of liveMap) {
     if (!refMap.has(key)) {
       const writeBreaking =
         col.notNull && !col.hasDefault && !col.generated && (col.identity ?? "") === "";
+      if (!writeBreaking) {
+        safeExtraColumns.add(key);
+      }
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
@@ -667,32 +720,59 @@ function compareColumns(
       });
     }
   }
+
+  if (mode === "exact") {
+    for (const tk of [...matchedTables].sort()) {
+      const refOrder = refOrderByTable.get(tk) ?? [];
+      const liveOrder = liveOrderByTable.get(tk) ?? [];
+      if (
+        refOrder.length === liveOrder.length &&
+        refOrder.length > 1 &&
+        sameStringSet(liveOrder, refOrder) &&
+        !sameStringArray(liveOrder, refOrder)
+      ) {
+        out.push({
+          severity: "error",
+          category: "integrity",
+          code: "COLUMN_ORDER_DRIFT",
+          object: `table:${tk}`,
+          message: `Table ${tk} visible column order drifted (live=[${liveOrder.join(", ")}], reference=[${refOrder.join(", ")}])`,
+          remediationSql: `-- Align physical column order of ${tk} with reference migrations`,
+        });
+      }
+    }
+  }
+
+  return safeExtraColumns;
 }
 
 function compareConstraints(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
-  matchedTables: ReadonlySet<string>,
+  matchedRelations: ReadonlySet<string>,
+  safeExtraColumns: ReadonlySet<string>,
+  mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
   const liveMap = new Map<string, CatalogConstraintInfo>();
   for (const c of live.constraints) {
     const tk = qualifiedName(c.schema, c.table);
-    if (matchedTables.has(tk)) liveMap.set(`${tk}.${c.name}`, c);
+    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${c.name}`, c);
   }
   const refMap = new Map<string, CatalogConstraintInfo>();
   for (const c of ref.constraints) {
     const tk = qualifiedName(c.schema, c.table);
-    if (matchedTables.has(tk)) refMap.set(`${tk}.${c.name}`, c);
+    if (matchedRelations.has(tk)) refMap.set(`${tk}.${c.name}`, c);
   }
 
   for (const [key, l] of liveMap) {
     const qt = qTable(l.schema, l.table);
     const qcon = quoteIdent(l.name);
+    const inRef = refMap.has(key);
     if (!l.enforced) {
       out.push({
-        severity: "error",
+        severity: inRef || mode === "exact" ? "error" : extraSeverity,
         category: "security",
         code: "CONSTRAINT_NOT_ENFORCED",
         object: `constraint:${key}`,
@@ -702,7 +782,7 @@ function compareConstraints(
     }
     if (!l.validated) {
       out.push({
-        severity: "error",
+        severity: inRef || mode === "exact" ? "error" : extraSeverity,
         category: "integrity",
         code: "CONSTRAINT_NOT_VALID",
         object: `constraint:${key}`,
@@ -752,7 +832,17 @@ function compareConstraints(
   for (const [key, l] of liveMap) {
     if (!refMap.has(key)) {
       const qt = qTable(l.schema, l.table);
-      const writeBreaking = l.enforced;
+      const tk = qualifiedName(l.schema, l.table);
+      // In PG 18, `ADD COLUMN c ... NOT NULL DEFAULT ...` creates a first-class `contype = 'n'`
+      // constraint. Tolerate that constraint in `compatible` mode when its target column is a
+      // safe additive extra column (has a DEFAULT, identity, or generated expression).
+      const isSafeExtraColNotNull =
+        mode === "compatible" &&
+        l.type === "n" &&
+        l.columns.length === 1 &&
+        l.columns[0] !== undefined &&
+        safeExtraColumns.has(`${tk}.${l.columns[0]}`);
+      const writeBreaking = l.enforced && !isSafeExtraColNotNull;
       out.push({
         severity: writeBreaking ? "error" : extraSeverity,
         category: "integrity",
@@ -1283,13 +1373,33 @@ function compareViewsAndMatviews(
         }
       }
     }
+    if (l.writeByRole !== undefined && r.writeByRole !== undefined) {
+      const roles = new Set([...Object.keys(l.writeByRole), ...Object.keys(r.writeByRole)]);
+      for (const role of [...roles].sort()) {
+        const liveHas = l.writeByRole[role] === true;
+        const refHas = r.writeByRole[role] === true;
+        if (liveHas !== refHas) {
+          out.push({
+            severity: "error",
+            category: "security",
+            code: "VIEW_WRITE_PRIVILEGE_DRIFT",
+            object: `view:${key}:${role}`,
+            message: `View ${key} write privilege (INSERT/UPDATE/DELETE) for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
+            remediationSql: refHas
+              ? `-- Align view write grants on ${qv} for ${quoteIdent(role)} with reference migrations`
+              : `REVOKE INSERT, UPDATE, DELETE ON ${qv} FROM ${quoteIdent(role)};`,
+          });
+        }
+      }
+    }
   }
   for (const [key, v] of liveViews) {
     if (!refViews.has(key)) {
       const hasSecurityInvoker = v.reloptions.some(
         (o) => o.toLowerCase() === "security_invoker=true",
       );
-      const securityBearing = !hasSecurityInvoker || v.hasPublicGrants === true;
+      const hasRuntimeWrite = Object.values(v.writeByRole ?? {}).some(Boolean);
+      const securityBearing = !hasSecurityInvoker || v.hasPublicGrants === true || hasRuntimeWrite;
       const qv = qTable(v.schema, v.name);
       out.push({
         severity: securityBearing ? "error" : extraSeverity,
@@ -1297,7 +1407,7 @@ function compareViewsAndMatviews(
         code: "EXTRA_VIEW",
         object: `view:${key}`,
         message: securityBearing
-          ? `Extra view ${key} lacks security_invoker=true or grants PUBLIC access`
+          ? `Extra view ${key} lacks security_invoker=true, grants PUBLIC access, or grants runtime write privileges`
           : `Extra view ${key} exists in live database but not in reference catalog`,
         remediationSql: `DROP VIEW ${qv};`,
       });
@@ -1411,12 +1521,92 @@ function compareViewsAndMatviews(
   }
 }
 
+const CASE_INSENSITIVE_PG_SETTINGS = new Set([
+  "timezone",
+  "datestyle",
+  "intervalstyle",
+  "bytea_output",
+  "standard_conforming_strings",
+  "default_transaction_isolation",
+  "default_transaction_read_only",
+  "log_min_messages",
+  "client_min_messages",
+  "lock_timeout",
+  "statement_timeout",
+  "transaction_timeout",
+  "idle_in_transaction_session_timeout",
+]);
+
 function normalizeRoleSettings(settings: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(settings)) {
-    out[k.toLowerCase()] = v.toLowerCase();
+    const lk = k.toLowerCase();
+    out[lk] = CASE_INSENSITIVE_PG_SETTINGS.has(lk) ? v.toLowerCase() : v;
   }
   return out;
+}
+
+function compareRules(
+  live: CatalogSnapshot,
+  ref: CatalogSnapshot,
+  matchedRelations: ReadonlySet<string>,
+  out: VerifyDiagnostic[],
+): void {
+  if (live.rules === undefined && ref.rules === undefined) return;
+  const liveMap = new Map<string, NonNullable<CatalogSnapshot["rules"]>[number]>();
+  for (const rw of live.rules ?? []) {
+    const tk = qualifiedName(rw.schema, rw.table);
+    if (matchedRelations.has(tk)) liveMap.set(`${tk}.${rw.name}`, rw);
+  }
+  const refMap = new Map<string, NonNullable<CatalogSnapshot["rules"]>[number]>();
+  for (const rw of ref.rules ?? []) {
+    const tk = qualifiedName(rw.schema, rw.table);
+    if (matchedRelations.has(tk)) refMap.set(`${tk}.${rw.name}`, rw);
+  }
+
+  for (const [key, r] of refMap) {
+    const l = liveMap.get(key);
+    const qt = qTable(r.schema, r.table);
+    if (l === undefined) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "MISSING_RULE",
+        object: `rule:${key}`,
+        message: `Rewrite rule ${key} exists in reference catalog but is missing in live database`,
+        remediationSql: `-- Restore rule ${quoteIdent(r.name)} on ${qt}: ${r.definition}`,
+      });
+      continue;
+    }
+    if (
+      l.event !== r.event ||
+      l.instead !== r.instead ||
+      l.enabled !== r.enabled ||
+      l.definition !== r.definition
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "RULE_DRIFT",
+        object: `rule:${key}`,
+        message: `Rewrite rule ${key} drifted from reference (live enabled=${l.enabled}, reference enabled=${r.enabled})`,
+        remediationSql: `-- Align rule ${quoteIdent(r.name)} on ${qt} with reference migrations`,
+      });
+    }
+  }
+
+  for (const [key, l] of liveMap) {
+    if (!refMap.has(key)) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "EXTRA_RULE",
+        object: `rule:${key}`,
+        message: `Unexpected rewrite rule ${key} exists in live database (rules execute with table-owner privileges)`,
+        remediationSql: `DROP RULE ${quoteIdent(l.name)} ON ${qTable(l.schema, l.table)};`,
+      });
+    }
+  }
 }
 
 function compareRolesAndAcls(
@@ -1508,8 +1698,8 @@ function compareRolesAndAcls(
           message: `Database setting "${k}" drifted (live=${JSON.stringify(ldb[k] ?? null)}, reference=${JSON.stringify(rdb[k] ?? null)})`,
           remediationSql:
             rdb[k] !== undefined
-              ? `ALTER DATABASE current_database() SET ${quoteIdent(k)} = ${sqlStringLiteral(rdb[k])};`
-              : `ALTER DATABASE current_database() RESET ${quoteIdent(k)};`,
+              ? `-- Run against target DB: ALTER DATABASE "<database_name>" SET ${quoteIdent(k)} = ${sqlStringLiteral(rdb[k])};`
+              : `-- Run against target DB: ALTER DATABASE "<database_name>" RESET ${quoteIdent(k)};`,
         });
       }
     }
@@ -1856,10 +2046,26 @@ export function diffCatalogSnapshots(
   );
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
 
-  compareColumns(live, reference, matched, extraSeverity, diagnostics);
-  compareConstraints(live, reference, matched, extraSeverity, diagnostics);
-  compareIndexes(live, reference, matched, extraSeverity, diagnostics);
+  const safeExtraColumns = compareColumns(
+    live,
+    reference,
+    matched,
+    mode,
+    extraSeverity,
+    diagnostics,
+  );
+  compareConstraints(
+    live,
+    reference,
+    matchedRelations,
+    safeExtraColumns,
+    mode,
+    extraSeverity,
+    diagnostics,
+  );
+  compareIndexes(live, reference, matchedRelations, extraSeverity, diagnostics);
   compareTriggers(live, reference, matchedRelations, extraSeverity, diagnostics);
+  compareRules(live, reference, matchedRelations, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
   compareFunctions(
     live,

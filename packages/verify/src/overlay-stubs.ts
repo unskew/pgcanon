@@ -378,7 +378,7 @@ export function emitOverlayPolicyStubs(
     lines.push(`-- ---------------------------------------------------------------------------`);
     lines.push(`ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY;`);
     lines.push(`ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY;`);
-    lines.push(`REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`);
+    lines.push(`REVOKE ALL ON TABLE ${qt} FROM PUBLIC, app_web, app_worker;`);
 
     if (spec.companionOf !== undefined) {
       // Companion secret table: never grant runtime app_web access by default.
@@ -949,20 +949,39 @@ export function emitOverlayPolicyStubs(
       }
 
       case "world": {
+        const readPolicy = spec.scope.readPolicy ?? "public";
         lines.push(`GRANT SELECT ON TABLE ${qt} TO app_web;`);
         emitQueueWorkerGrants(lines, qt, spec);
-        emitPolicy(
-          lines,
-          policyRegistry,
-          key,
-          qt,
-          name,
-          "web_select",
-          "PERMISSIVE",
-          "SELECT",
-          "app_web",
-          "true",
-        );
+        if (readPolicy === "custom") {
+          lines.push(
+            `-- TODO: world table ${key} declares readPolicy: "custom" — replace USING (false) with your domain visibility predicate.`,
+          );
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_select",
+            "PERMISSIVE",
+            "SELECT",
+            "app_web",
+            "false",
+          );
+        } else {
+          emitPolicy(
+            lines,
+            policyRegistry,
+            key,
+            qt,
+            name,
+            "web_select",
+            "PERMISSIVE",
+            "SELECT",
+            "app_web",
+            "true",
+          );
+        }
         emitPolicy(
           lines,
           policyRegistry,

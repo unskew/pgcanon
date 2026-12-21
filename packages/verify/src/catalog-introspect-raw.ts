@@ -37,6 +37,7 @@ export type {
   CatalogPrivilegeMatrix,
   CatalogRoleInfo,
   CatalogRoleMembershipInfo,
+  CatalogRuleInfo,
   CatalogSchemaInfo,
   CatalogSnapshot,
   CatalogTableInfo,
@@ -323,6 +324,7 @@ export async function runIntrospectionOnConn(
     readonly any_col_select: string;
     readonly any_col_insert: string;
     readonly any_col_update: string;
+    readonly any_col_references: string;
     readonly sel_cols: string | null;
     readonly ins_cols: string | null;
     readonly upd_cols: string | null;
@@ -340,6 +342,7 @@ export async function runIntrospectionOnConn(
             pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')::text AS any_col_select,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT')::text AS any_col_insert,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'UPDATE')::text AS any_col_update,
+            pg_catalog.has_any_column_privilege(rr, c.oid, 'REFERENCES')::text AS any_col_references,
             (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
                FROM pg_catalog.pg_attribute a
               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -384,6 +387,7 @@ export async function runIntrospectionOnConn(
       SELECT: parsePgBool(row.any_col_select),
       INSERT: parsePgBool(row.any_col_insert),
       UPDATE: parsePgBool(row.any_col_update),
+      REFERENCES: parsePgBool(row.any_col_references),
     };
     const cMap = columnPrivs[key] ?? {};
     columnPrivs[key] = cMap;
@@ -459,7 +463,8 @@ export async function withCatalogSession<T>(
   clientOrPool: PgDriver | PgConnection,
   fn: (conn: PgConnection) => Promise<T>,
 ): Promise<T> {
-  const begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
+  // REPEATABLE READ READ ONLY gives every catalog query a single coherent committed snapshot.
+  const begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
   if (isPgDriver(clientOrPool)) {
     const conn: PgLeasedConnection = await clientOrPool.connect();
     let destroy = true;

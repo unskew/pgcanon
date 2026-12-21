@@ -68,9 +68,35 @@ export interface ClonedDatabaseHandle {
   drop(): Promise<void>;
 }
 
-async function terminateDatabaseConnections(adminUrl: string, dbName: string): Promise<void> {
+async function readDatabaseOid(adminUrl: string, dbName: string): Promise<string | undefined> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
   try {
+    const res = await driver.query<{ readonly oid: string }>(
+      "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+      [dbName],
+    );
+    return res.rows[0]?.oid;
+  } finally {
+    await driver.close();
+  }
+}
+
+async function terminateDatabaseConnections(
+  adminUrl: string,
+  dbName: string,
+  expectedOid?: string,
+): Promise<boolean> {
+  const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
+  try {
+    if (expectedOid !== undefined) {
+      const check = await driver.query<{ readonly oid: string }>(
+        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+        [dbName],
+      );
+      if (check.rows[0]?.oid !== expectedOid) {
+        return false;
+      }
+    }
     await driver.query(
       `SELECT pg_terminate_backend(pid)
          FROM pg_stat_activity
@@ -78,20 +104,58 @@ async function terminateDatabaseConnections(adminUrl: string, dbName: string): P
           AND pid <> pg_backend_pid()`,
       [dbName],
     );
+    return true;
   } finally {
     await driver.close();
   }
 }
 
-async function dropDatabaseForce(adminUrl: string, dbName: string): Promise<void> {
+async function dropDatabaseForce(
+  adminUrl: string,
+  dbName: string,
+  expectedOid?: string,
+): Promise<void> {
   const safeName = assertPgIdentifier(dbName, "database");
-  await terminateDatabaseConnections(adminUrl, safeName);
+  const stillMatches = await terminateDatabaseConnections(adminUrl, safeName, expectedOid);
+  if (!stillMatches) return;
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
   try {
+    if (expectedOid !== undefined) {
+      const check = await driver.query<{ readonly oid: string }>(
+        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+        [safeName],
+      );
+      if (check.rows[0]?.oid !== expectedOid) {
+        return;
+      }
+    }
     await driver.query(`DROP DATABASE IF EXISTS "${safeName}" WITH (FORCE)`);
   } finally {
     await driver.close();
   }
+}
+
+const CLONE_FALLBACK_SQLSTATES = new Set(["0A000", "22023", "58P01", "58030"]);
+
+function createIdempotentDropper(
+  adminUrl: string,
+  dbName: string,
+  expectedOid: string | undefined,
+): () => Promise<void> {
+  let dropped = false;
+  let inFlight: Promise<void> | undefined;
+  return async (): Promise<void> => {
+    if (dropped) return;
+    if (inFlight !== undefined) return inFlight;
+    inFlight = dropDatabaseForce(adminUrl, dbName, expectedOid)
+      .then(() => {
+        dropped = true;
+      })
+      .finally(() => {
+        inFlight = undefined;
+      });
+    return inFlight;
+  };
 }
 
 export async function prepareTemplateDatabase(
@@ -106,6 +170,7 @@ export async function prepareTemplateDatabase(
 
   const adminDriver = createPgDriver({ connectionString: options.adminUrl, max: 1 });
   let created = false;
+  let templateOid: string | undefined;
   try {
     const existing = await adminDriver.query<{ readonly exists: string }>(
       "SELECT 1::text AS exists FROM pg_catalog.pg_database WHERE datname = $1::text",
@@ -122,6 +187,11 @@ export async function prepareTemplateDatabase(
     }
     await adminDriver.query(`CREATE DATABASE "${templateName}"`);
     created = true;
+    const oidRes = await adminDriver.query<{ readonly oid: string }>(
+      "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+      [templateName],
+    );
+    templateOid = oidRes.rows[0]?.oid;
   } finally {
     await adminDriver.close();
   }
@@ -215,9 +285,7 @@ export async function prepareTemplateDatabase(
     adminUrl: options.adminUrl,
     templateName,
     connectRoles,
-    async drop(): Promise<void> {
-      await dropDatabaseForce(options.adminUrl, templateName);
-    },
+    drop: createIdempotentDropper(options.adminUrl, templateName, templateOid),
   };
 }
 
@@ -240,6 +308,7 @@ export async function cloneTemplateDatabase(
   const driver = createPgDriver({ connectionString: template.adminUrl, max: 1 });
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneCreated = false;
+  let cloneOid: string | undefined;
 
   try {
     const conn = await driver.connect();
@@ -253,8 +322,8 @@ export async function cloneTemplateDatabase(
         cloneCreated = true;
         fileCopyMethod = "clone";
       } catch (error) {
-        // Fallback to FILE_COPY with copy method only if the filesystem rejects reflinks.
-        if (isPgDatabaseError(error) && error.code === "0A000") {
+        // Fallback to FILE_COPY with copy method if build or filesystem rejects reflinks.
+        if (isPgDatabaseError(error) && CLONE_FALLBACK_SQLSTATES.has(error.code ?? "")) {
           await conn.query("SET file_copy_method = 'copy'");
           await conn.query(
             `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
@@ -265,6 +334,12 @@ export async function cloneTemplateDatabase(
           throw error;
         }
       }
+
+      const oidRes = await conn.query<{ readonly oid: string }>(
+        "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
+        [safeClone],
+      );
+      cloneOid = oidRes.rows[0]?.oid;
 
       // Database-level ACLs are per-database and must be enforced on every clone when declared.
       if (connectRoles.length > 0) {
@@ -279,7 +354,8 @@ export async function cloneTemplateDatabase(
     await driver.close().catch(() => {});
     if (cloneCreated) {
       try {
-        await dropDatabaseForce(template.adminUrl, safeClone);
+        const oidForDrop = cloneOid ?? (await readDatabaseOid(template.adminUrl, safeClone));
+        await dropDatabaseForce(template.adminUrl, safeClone, oidForDrop);
       } catch (cleanupErr) {
         throw new PgCanonInvariantError(
           "PGCANON_CLONE_CLEANUP_FAILED",
@@ -304,8 +380,6 @@ export async function cloneTemplateDatabase(
           : { database: safeClone, user: role, password },
       );
     },
-    async drop(): Promise<void> {
-      await dropDatabaseForce(template.adminUrl, safeClone);
-    },
+    drop: createIdempotentDropper(template.adminUrl, safeClone, cloneOid),
   };
 }

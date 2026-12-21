@@ -75,11 +75,49 @@ async function reserveLoopbackPort(): Promise<number> {
   });
 }
 
-function escapeIniString(value: string): string {
+const INI_SAFE_TOKEN_RE = /^[A-Za-z0-9._:/-]+$/;
+const CONTROL_CHAR_RE = /[\r\n\0]/;
+
+function assertIniToken(value: string, label: string): string {
+  if (value.length === 0 || !INI_SAFE_TOKEN_RE.test(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PGBOUNCER_OPTION",
+      `Invalid PgBouncer ${label} value: ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function escapeIniString(value: string, label: string): string {
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PGBOUNCER_OPTION",
+      `PgBouncer ${label} cannot contain control/newline characters`,
+    );
+  }
   return value.replaceAll('"', '""');
 }
 
 export async function startPgBouncer(options: StartPgBouncerOptions): Promise<PgBouncerHandle> {
+  const safeDatabase = assertIniToken(options.database, "database");
+  const safeTargetHost = assertIniToken(options.targetHost, "targetHost");
+  if (
+    !Number.isInteger(options.targetPort) ||
+    options.targetPort < 1 ||
+    options.targetPort > 65535
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PGBOUNCER_OPTION",
+      `Invalid PgBouncer targetPort: ${String(options.targetPort)}`,
+    );
+  }
+  const userlist = options.users
+    .map(
+      (u) =>
+        `"${escapeIniString(u.username, "username")}" "${escapeIniString(u.password, "password")}"`,
+    )
+    .join("\n");
+
   const bin = findPgBouncerBinary();
   if (bin === undefined) {
     throw new PgCanonInvariantError(
@@ -94,13 +132,9 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
   const iniPath = join(workDir, "pgbouncer.ini");
   const logPath = join(workDir, "pgbouncer.log");
 
-  const userlist = options.users
-    .map((u) => `"${escapeIniString(u.username)}" "${escapeIniString(u.password)}"`)
-    .join("\n");
-
   const ini = [
     "[databases]",
-    `${options.database} = host=${options.targetHost} port=${options.targetPort} dbname=${options.database}`,
+    `${safeDatabase} = host=${safeTargetHost} port=${options.targetPort} dbname=${safeDatabase}`,
     "",
     "[pgbouncer]",
     "listen_addr = 127.0.0.1",

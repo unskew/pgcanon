@@ -91,6 +91,7 @@ export type {
   CatalogPrivilegeMatrix,
   CatalogRoleInfo,
   CatalogRoleMembershipInfo,
+  CatalogRuleInfo,
   CatalogSchemaInfo,
   CatalogSnapshot,
   CatalogTableInfo,

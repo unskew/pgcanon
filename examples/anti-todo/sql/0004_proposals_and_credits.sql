@@ -506,6 +506,10 @@ DECLARE
   v_match_count integer;
   v_prop record;
 BEGIN
+  IF app.web_scope_pinned() OR app.system_scope_pinned() OR app.web_scope_proven() OR app.scope_kind() = 'system' THEN
+    RAISE EXCEPTION 'SCOPE_ALREADY_ENTERED: transaction already pinned to a verified scope' USING ERRCODE = 'PGC01';
+  END IF;
+
   IF p_token IS NULL OR pg_catalog.btrim(p_token) = '' THEN
     RAISE EXCEPTION 'Proposal share link not found' USING ERRCODE = 'P0002';
   END IF;
@@ -526,6 +530,7 @@ BEGIN
     FROM public.proposals p
    WHERE p.share_token_hash = v_token_hash;
 
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(1885823794, pg_catalog.pg_backend_pid());
   PERFORM pg_catalog.set_config('app.scope_kind', 'share', true);
   PERFORM pg_catalog.set_config('app.tenant_id', v_prop.tenant_id::text, true);
   PERFORM pg_catalog.set_config('app.share_resource_id', v_prop.id::text, true);

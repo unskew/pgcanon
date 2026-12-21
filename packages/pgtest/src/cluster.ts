@@ -161,7 +161,25 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
   const dataDir = await mkdtemp(join(tmpdir(), "pgcanon-pg18-"));
   const logFile = join(dataDir, "postgres.log");
   const port = await reserveEphemeralPort();
-  let started = false;
+  let startAttempted = false;
+
+  const ensureServerStopped = async (): Promise<void> => {
+    try {
+      await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"]);
+      return;
+    } catch (stopErr) {
+      // pg_ctl status exits with code 3 when no postmaster is running (already stopped).
+      try {
+        await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "status"]);
+      } catch (statusErr) {
+        const exitCode = (statusErr as { readonly code?: unknown }).code;
+        if (exitCode === 3) {
+          return;
+        }
+      }
+      throw stopErr;
+    }
+  };
 
   try {
     await execFile(pgBin(binDir, "initdb"), [
@@ -192,13 +210,16 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
 
     await writeFile(join(dataDir, "postgresql.auto.conf"), confOverrides, "utf8");
 
+    // Mark startup dispatched BEFORE pg_ctl -w start so a wait timeout still
+    // terminates any background postmaster before removing dataDir.
+    startAttempted = true;
     await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
-    started = true;
 
     const adminUrl = `postgres://postgres@127.0.0.1:${port}/postgres`;
     const info = await verifyPg18Server(adminUrl);
 
     let stopped = false;
+    let inFlightStop: Promise<void> | undefined;
     return {
       adminUrl,
       serverVersion: info.serverVersion,
@@ -209,21 +230,25 @@ export async function ensurePg18Cluster(): Promise<PgClusterHandle> {
         if (stopped) {
           return;
         }
-        stopped = true;
-        try {
-          await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"]);
-        } catch {
-          // Best-effort shutdown if already exited.
+        if (inFlightStop !== undefined) {
+          return inFlightStop;
         }
-        await rm(dataDir, { recursive: true, force: true });
+        inFlightStop = (async () => {
+          await ensureServerStopped();
+          await rm(dataDir, { recursive: true, force: true });
+          stopped = true;
+        })().finally(() => {
+          inFlightStop = undefined;
+        });
+        return inFlightStop;
       },
     };
   } catch (error) {
     const cleanupErrors: string[] = [];
-    let stopSucceeded = !started;
-    if (started) {
+    let stopSucceeded = !startAttempted;
+    if (startAttempted) {
       try {
-        await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-m", "immediate", "-w", "stop"]);
+        await ensureServerStopped();
         stopSucceeded = true;
       } catch (stopErr) {
         cleanupErrors.push(
