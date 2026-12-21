@@ -17,6 +17,7 @@ import {
   type PgConnection,
   type PgDriver,
   requiresNonTransactionalExecution,
+  resolveReceiptStoreSpec,
   rewritePgConnectionString,
   splitTopLevelSqlStatements,
   type VerifyDiagnostic,
@@ -188,6 +189,7 @@ interface ClusterIdentity {
   readonly systemIdentifier?: string | undefined;
   readonly serverAddr?: string | null | undefined;
   readonly serverPort?: string | null | undefined;
+  readonly dbName?: string | undefined;
 }
 
 function isPgDriver(clientOrPool: PgDriver | PgConnection): clientOrPool is PgDriver {
@@ -257,15 +259,20 @@ async function readClusterIdentity(
   const endpointRow = await runIsolatedQuery<{
     readonly addr: string | null;
     readonly port: string | null;
+    readonly db_name: string | null;
   }>(
     driverOrConn,
-    "SELECT pg_catalog.inet_server_addr()::text AS addr, pg_catalog.inet_server_port()::text AS port",
+    "SELECT pg_catalog.inet_server_addr()::text AS addr, pg_catalog.inet_server_port()::text AS port, pg_catalog.current_database()::text AS db_name",
   );
   return {
     systemIdentifier:
       typeof sysRow?.id === "string" && sysRow.id.length > 0 ? sysRow.id : undefined,
     serverAddr: endpointRow?.addr,
     serverPort: endpointRow?.port,
+    dbName:
+      typeof endpointRow?.db_name === "string" && endpointRow.db_name.length > 0
+        ? endpointRow.db_name
+        : undefined,
   };
 }
 
@@ -511,6 +518,20 @@ export async function verifyAgainstReference(
             readClusterIdentity(reference.driver),
           ]);
           if (compareClusters(liveCluster, refCluster) === "same") {
+            if (
+              liveCluster.dbName !== undefined &&
+              refCluster.dbName !== undefined &&
+              liveCluster.dbName === refCluster.dbName
+            ) {
+              throw new PgCanonInvariantError(
+                "PGCANON_SAME_DATABASE_REFERENCE",
+                `Refusing to diff database "${liveCluster.dbName}" against itself on the same PostgreSQL cluster; comparing a database to itself always reports zero drift.`,
+                {
+                  remediation:
+                    "Point --ref-url at a separate freshly migrated reference database (ideally on an isolated PostgreSQL 18 cluster).",
+                },
+              );
+            }
             clusterWarning = "same";
           }
           return introspectCatalogRaw(reference.driver, introspectOpts);
@@ -534,7 +555,22 @@ export async function verifyAgainstReference(
     ...new Set([...(options?.ignoreSchemas ?? []), ...(options?.overlay?.ignoreSchemas ?? [])]),
   ].filter((s) => s !== "app");
 
-  // Never allow CLI or overlay ignoreTables to silence catalog diffing on bootstrap secret tables!
+  // Never allow CLI or overlay ignoreTables to silence catalog diffing on bootstrap secret tables,
+  // declared receipt tables, or kernel system tables (`command_receipts` / `system_access_log`).
+  const hasBootstrapSecrets =
+    liveSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret") ||
+    refSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret");
+  const protectedTables = new Set<string>(BOOTSTRAP_SECRET_TABLES);
+  if (options?.overlay?.spec.receipts !== undefined) {
+    protectedTables.add(resolveReceiptStoreSpec(options.overlay.spec.receipts).table);
+  }
+  if (hasBootstrapSecrets) {
+    for (const tbl of [...refSnap.tables, ...liveSnap.tables]) {
+      if (tbl.name === "command_receipts" || tbl.name === "system_access_log") {
+        protectedTables.add(`${tbl.schema}.${tbl.name}`);
+      }
+    }
+  }
   const normalizeIgnore = (raw: string): string =>
     raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
   const mergedCatalogIgnoreTables = [
@@ -542,20 +578,24 @@ export async function verifyAgainstReference(
       ...(options?.ignoreTables ?? []).map(normalizeIgnore),
       ...(options?.overlay?.ignoreTables ?? []),
     ]),
-  ].filter((t) => !BOOTSTRAP_SECRET_TABLES.has(t));
+  ].filter((t) => !protectedTables.has(t));
+
+  const mergedOverlayIgnoreTables = (options?.ignoreTables ?? [])
+    .map(normalizeIgnore)
+    .filter((t) => !protectedTables.has(t));
 
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...options,
     defaultSchema,
-    ...(mergedIgnoreSchemas.length > 0 ? { ignoreSchemas: mergedIgnoreSchemas } : {}),
-    ...(mergedCatalogIgnoreTables.length > 0 ? { ignoreTables: mergedCatalogIgnoreTables } : {}),
+    ignoreSchemas: mergedIgnoreSchemas,
+    ignoreTables: mergedCatalogIgnoreTables,
   });
   const overlayReport =
     options?.overlay !== undefined
       ? verifyOverlay(liveSnap, options.overlay, {
           mode,
-          ...(mergedIgnoreSchemas.length > 0 ? { ignoreSchemas: mergedIgnoreSchemas } : {}),
-          ...(options?.ignoreTables !== undefined ? { ignoreTables: options.ignoreTables } : {}),
+          ignoreSchemas: mergedIgnoreSchemas,
+          ignoreTables: mergedOverlayIgnoreTables,
         })
       : undefined;
 
@@ -567,7 +607,9 @@ export async function verifyAgainstReference(
       code: "SAME_CLUSTER_REFERENCE",
       object: "cluster:system_identifier",
       message:
-        "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
+        reference.kind === "driver"
+          ? "Reference database resides on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift"
+          : "Reference migrations ran on the same PostgreSQL cluster as the live database; cluster-wide catalogs (pg_roles, pg_auth_members, cluster pg_db_role_setting, pg_parameter_acl) are shared and cannot detect cluster-wide drift",
       remediationSql:
         "-- Run pgcanon diff against a separate ephemeral PostgreSQL 18 cluster in CI/production verification",
     });
@@ -597,14 +639,14 @@ export async function verifyAgainstReference(
     });
   }
 
-  const hasBootstrapSecrets = liveSnap.tables.some(
+  const liveHasBootstrapSecrets = liveSnap.tables.some(
     (t) => t.schema === "app" && t.name === "_scope_secret",
   );
   const contractOpt = options?.checkRuntimeContract;
   const shouldRunContract =
     contractOpt === true ||
     (typeof contractOpt === "object" && contractOpt !== null) ||
-    (contractOpt === "auto" && hasBootstrapSecrets);
+    (contractOpt === "auto" && liveHasBootstrapSecrets);
   if (shouldRunContract) {
     const explicitContract =
       typeof contractOpt === "object" && contractOpt !== null ? contractOpt : {};

@@ -60,7 +60,10 @@ const TABLE_PRIVS = [
   "TRUNCATE",
   "REFERENCES",
   "TRIGGER",
+  "MAINTAIN",
 ] as const;
+
+const VIEW_WRITE_PRIVS = new Set<string>(["INSERT", "UPDATE", "DELETE"]);
 
 const COLUMN_PRIVS = ["SELECT", "INSERT", "UPDATE"] as const;
 
@@ -308,6 +311,15 @@ function compareTables(
         message: `Table ${displayKey} has ROW LEVEL SECURITY disabled (reference has RLS enabled)`,
         remediationSql: `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY;`,
       });
+    } else if (!ref.rlsEnabled && live.rlsEnabled) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "UNEXPECTED_RLS_ENABLED",
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} has ROW LEVEL SECURITY enabled (reference has rlsEnabled=false; unexpected RLS causes default-deny query failures)`,
+        remediationSql: `ALTER TABLE ${qt} DISABLE ROW LEVEL SECURITY;`,
+      });
     }
     if (ref.rlsForced && !live.rlsForced) {
       out.push({
@@ -317,6 +329,15 @@ function compareTables(
         object: `table:${displayKey}`,
         message: `Table ${displayKey} is missing FORCE ROW LEVEL SECURITY (reference has rlsForced=true)`,
         remediationSql: `ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY;`,
+      });
+    } else if (!ref.rlsForced && live.rlsForced) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "UNEXPECTED_FORCE_RLS",
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} has FORCE ROW LEVEL SECURITY enabled (reference has rlsForced=false)`,
+        remediationSql: `ALTER TABLE ${qt} NO FORCE ROW LEVEL SECURITY;`,
       });
     }
     if (!ref.hasPublicGrants && live.hasPublicGrants) {
@@ -379,6 +400,20 @@ function compareTables(
         remediationSql: `-- Align PARTITION BY clause of ${qt} with the reference migration`,
       });
     }
+    if (
+      live.inherits !== undefined &&
+      ref.inherits !== undefined &&
+      !sameStringArray(live.inherits, ref.inherits)
+    ) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "TABLE_INHERITANCE_DRIFT",
+        object: `table:${displayKey}`,
+        message: `Table ${displayKey} inheritance parents drifted (live=[${live.inherits.join(", ")}], reference=[${ref.inherits.join(", ")}])`,
+        remediationSql: `-- Align INHERITS parents of ${qt} with reference migrations`,
+      });
+    }
     if (checkComments && live.comment !== ref.comment) {
       out.push({
         severity: extraSeverity,
@@ -434,20 +469,24 @@ function compareTables(
 }
 
 function comparePartitions(
-  livePartitions: readonly CatalogPartitionInfo[],
-  refPartitions: readonly CatalogPartitionInfo[],
+  liveSnap: CatalogSnapshot,
+  refSnap: CatalogSnapshot,
   isIgnored: (schema: string, name: string) => boolean,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
-): string[] {
+): {
+  readonly matched: readonly string[];
+  readonly liveMap: ReadonlyMap<string, CatalogPartitionInfo>;
+  readonly refMap: ReadonlyMap<string, CatalogPartitionInfo>;
+} {
   const matched: string[] = [];
   const liveMap = new Map<string, CatalogPartitionInfo>();
-  for (const p of livePartitions) {
+  for (const p of liveSnap.partitions) {
     if (isIgnored(p.schema, p.name) || isIgnored(p.parentSchema, p.parentName)) continue;
     liveMap.set(tupleKey(p.schema, p.name), p);
   }
   const refMap = new Map<string, CatalogPartitionInfo>();
-  for (const p of refPartitions) {
+  for (const p of refSnap.partitions) {
     if (isIgnored(p.schema, p.name) || isIgnored(p.parentSchema, p.parentName)) continue;
     refMap.set(tupleKey(p.schema, p.name), p);
   }
@@ -547,6 +586,26 @@ function comparePartitions(
         remediationSql: `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY;`,
       });
     }
+    if (!ref.rlsEnabled && live.rlsEnabled) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_UNEXPECTED_RLS_ENABLED",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} has ROW LEVEL SECURITY enabled (reference has rlsEnabled=false)`,
+        remediationSql: `ALTER TABLE ${qt} DISABLE ROW LEVEL SECURITY;`,
+      });
+    }
+    if (!ref.rlsForced && live.rlsForced) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "PARTITION_UNEXPECTED_FORCE_RLS",
+        object: `partition:${displayKey}`,
+        message: `Partition ${displayKey} has FORCE ROW LEVEL SECURITY enabled (reference has rlsForced=false)`,
+        remediationSql: `ALTER TABLE ${qt} NO FORCE ROW LEVEL SECURITY;`,
+      });
+    }
     if (ref.hasPublicGrants !== true && live.hasPublicGrants === true) {
       out.push({
         severity: "error",
@@ -567,17 +626,24 @@ function comparePartitions(
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
-    const refGrants = new Set(ref.directAppGrants);
-    const escalated = live.directAppGrants.filter((g) => !refGrants.has(g));
-    if (escalated.length > 0) {
-      out.push({
-        severity: "error",
-        category: "security",
-        code: "PARTITION_DIRECT_GRANT_ESCALATION",
-        object: `partition:${displayKey}`,
-        message: `Partition ${displayKey} grants direct app privileges not in reference: [${escalated.join(", ")}]`,
-        remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${escalated.map(quoteIdent).join(", ")};`,
-      });
+    const hasPrivMatrix =
+      liveSnap.privileges.tablePrivs[displayKey] !== undefined ||
+      refSnap.privileges.tablePrivs[displayKey] !== undefined ||
+      liveSnap.privileges.columnPrivs[displayKey] !== undefined ||
+      refSnap.privileges.columnPrivs[displayKey] !== undefined;
+    if (!hasPrivMatrix) {
+      const refGrants = new Set(ref.directAppGrants);
+      const escalated = live.directAppGrants.filter((g) => !refGrants.has(g));
+      if (escalated.length > 0) {
+        out.push({
+          severity: "error",
+          category: "security",
+          code: "PARTITION_DIRECT_GRANT_ESCALATION",
+          object: `partition:${displayKey}`,
+          message: `Partition ${displayKey} grants direct app privileges not in reference: [${escalated.join(", ")}]`,
+          remediationSql: `REVOKE ALL ON TABLE ${qt} FROM ${escalated.map(quoteIdent).join(", ")};`,
+        });
+      }
     }
   }
 
@@ -588,7 +654,8 @@ function comparePartitions(
         !part.rlsEnabled ||
         !part.rlsForced ||
         part.directAppGrants.length > 0 ||
-        part.hasPublicGrants === true;
+        part.hasPublicGrants === true ||
+        part.hasPublicColumnGrants === true;
       const qt = qTable(part.schema, part.name);
       out.push({
         severity: unprotected ? "error" : extraSeverity,
@@ -596,7 +663,7 @@ function comparePartitions(
         code: unprotected ? "EXTRA_UNPROTECTED_PARTITION" : "EXTRA_PARTITION",
         object: `partition:${displayKey}`,
         message: unprotected
-          ? `Extra unprotected partition ${displayKey} exists in live database (rlsEnabled=${part.rlsEnabled}, rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(", ")}], hasPublicGrants=${part.hasPublicGrants === true})`
+          ? `Extra unprotected partition ${displayKey} exists in live database (rlsEnabled=${part.rlsEnabled}, rlsForced=${part.rlsForced}, directAppGrants=[${part.directAppGrants.join(", ")}], hasPublicGrants=${part.hasPublicGrants === true}, hasPublicColumnGrants=${part.hasPublicColumnGrants === true})`
           : `Extra partition ${displayKey} exists in live database but not in reference catalog`,
         remediationSql: unprotected
           ? `ALTER TABLE ${qt} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qt} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qt} FROM PUBLIC;`
@@ -605,7 +672,7 @@ function comparePartitions(
     }
   }
 
-  return matched;
+  return { matched, liveMap, refMap };
 }
 
 function compareColumns(
@@ -759,8 +826,15 @@ function compareColumns(
   for (const [cKey, col] of liveMap) {
     if (!refMap.has(cKey)) {
       const colDisplay = `${qualifiedName(col.schema, col.table)}.${col.name}`;
-      const writeBreaking =
-        col.notNull && !col.hasDefault && !col.generated && (col.identity ?? "") === "";
+      // PostgreSQL sets `atthasdef = true` on generated columns too (pg_attrdef holds
+      // the generation expression), and a generation expression can evaluate to NULL
+      // and break existing INSERTs/UPDATEs. Only non-generated, non-null DEFAULT or
+      // IDENTITY columns are provably write-compatible for extra NOT NULL columns.
+      const hasNonNullDefault =
+        col.hasDefault &&
+        !col.generated &&
+        !/^\s*null(?:::[a-z0-9_.\s[\]"]+)?\s*$/i.test(col.defaultExpr ?? "");
+      const writeBreaking = col.notNull && !hasNonNullDefault && (col.identity ?? "") === "";
       if (!writeBreaking) {
         safeExtraColumns.add(cKey);
       }
@@ -770,7 +844,9 @@ function compareColumns(
         code: writeBreaking ? "INCOMPATIBLE_EXTRA_COLUMN" : "EXTRA_COLUMN",
         object: `column:${colDisplay}`,
         message: writeBreaking
-          ? `Extra column ${colDisplay} is NOT NULL with no DEFAULT/identity/generation expression and will break existing INSERTs`
+          ? col.generated
+            ? `Extra generated column ${colDisplay} is NOT NULL and may reject existing INSERTs/UPDATEs when its generation expression evaluates to NULL`
+            : `Extra column ${colDisplay} is NOT NULL with no non-null DEFAULT or IDENTITY and will break existing INSERTs`
           : `Extra column ${colDisplay} exists in live database but not in reference catalog`,
         remediationSql: writeBreaking
           ? `ALTER TABLE ${qTable(col.schema, col.table)} ALTER COLUMN ${quoteIdent(col.name)} DROP NOT NULL; -- or add a DEFAULT / drop column`
@@ -1395,8 +1471,8 @@ function compareFunctions(
         r.definition !== undefined &&
         r.definition !== null
       ) {
-        const liveNorm = l.definition.replaceAll("\r\n", "\n").trim();
-        const refNorm = r.definition.replaceAll("\r\n", "\n").trim();
+        const liveNorm = l.definition.trim();
+        const refNorm = r.definition.trim();
         if (liveNorm !== refNorm) {
           const liveHash = sha256Hex(liveNorm);
           const refHash = sha256Hex(refNorm);
@@ -1454,7 +1530,12 @@ function compareViewsAndMatviews(
   extraSeverity: VerifySeverity,
   ignoreOwners: boolean,
   out: VerifyDiagnostic[],
-): { readonly matchedViews: readonly string[]; readonly matchedMatviews: readonly string[] } {
+): {
+  readonly matchedViews: readonly string[];
+  readonly matchedMatviews: readonly string[];
+  readonly liveViews: ReadonlyMap<string, CatalogViewInfo>;
+  readonly refViews: ReadonlyMap<string, CatalogViewInfo>;
+} {
   const matchedViews: string[] = [];
   const matchedMatviews: string[] = [];
   const liveViews = new Map<string, CatalogViewInfo>();
@@ -1512,6 +1593,29 @@ function compareViewsAndMatviews(
         remediationSql: `-- Align view ${qv} definition with reference migrations`,
       });
     }
+    if (l.columnDefaults !== undefined || r.columnDefaults !== undefined) {
+      const lDefs = l.columnDefaults ?? {};
+      const rDefs = r.columnDefaults ?? {};
+      const cols = new Set([...Object.keys(lDefs), ...Object.keys(rDefs)]);
+      for (const col of [...cols].sort()) {
+        const lDef = lDefs[col] ?? null;
+        const rDef = rDefs[col] ?? null;
+        if (lDef !== rDef) {
+          const qc = quoteIdent(col);
+          out.push({
+            severity: "error",
+            category: "integrity",
+            code: "VIEW_COLUMN_DEFAULT_DRIFT",
+            object: `view:${key}.${col}`,
+            message: `View ${key} column "${col}" DEFAULT drifted (live=${JSON.stringify(lDef)}, reference=${JSON.stringify(rDef)})`,
+            remediationSql:
+              rDef !== null
+                ? `ALTER VIEW ${qv} ALTER COLUMN ${qc} SET DEFAULT ${rDef};`
+                : `ALTER VIEW ${qv} ALTER COLUMN ${qc} DROP DEFAULT;`,
+          });
+        }
+      }
+    }
     if (
       l.hasPublicGrants !== undefined &&
       r.hasPublicGrants !== undefined &&
@@ -1528,41 +1632,52 @@ function compareViewsAndMatviews(
           : `REVOKE ALL ON ${qv} FROM PUBLIC;`,
       });
     }
-    if (l.selectByRole !== undefined && r.selectByRole !== undefined) {
-      const roles = new Set([...Object.keys(l.selectByRole), ...Object.keys(r.selectByRole)]);
-      for (const role of [...roles].sort()) {
-        const liveHas = l.selectByRole[role] === true;
-        const refHas = r.selectByRole[role] === true;
-        if (liveHas !== refHas) {
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "VIEW_PRIVILEGE_DRIFT",
-            object: `view:${key}:${role}`,
-            message: `View ${key} SELECT privilege for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
-            remediationSql: refHas
-              ? `GRANT SELECT ON ${qv} TO ${quoteIdent(role)};`
-              : `REVOKE SELECT ON ${qv} FROM ${quoteIdent(role)};`,
-          });
+    // When full per-operation privilege matrices are present (real PG introspections),
+    // comparePrivileges compares every individual privilege (SELECT/INSERT/UPDATE/DELETE/...)
+    // and per-column grant on views. Keep the coarse selectByRole/writeByRole fallback
+    // for synthetic snapshots that omit privileges.tablePrivs[viewKey].
+    const hasViewPrivMatrix =
+      live.privileges.tablePrivs[key] !== undefined ||
+      ref.privileges.tablePrivs[key] !== undefined ||
+      live.privileges.columnPrivs[key] !== undefined ||
+      ref.privileges.columnPrivs[key] !== undefined;
+    if (!hasViewPrivMatrix) {
+      if (l.selectByRole !== undefined && r.selectByRole !== undefined) {
+        const roles = new Set([...Object.keys(l.selectByRole), ...Object.keys(r.selectByRole)]);
+        for (const role of [...roles].sort()) {
+          const liveHas = l.selectByRole[role] === true;
+          const refHas = r.selectByRole[role] === true;
+          if (liveHas !== refHas) {
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "VIEW_PRIVILEGE_DRIFT",
+              object: `view:${key}:${role}`,
+              message: `View ${key} SELECT privilege for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
+              remediationSql: refHas
+                ? `GRANT SELECT ON ${qv} TO ${quoteIdent(role)};`
+                : `REVOKE SELECT ON ${qv} FROM ${quoteIdent(role)};`,
+            });
+          }
         }
       }
-    }
-    if (l.writeByRole !== undefined && r.writeByRole !== undefined) {
-      const roles = new Set([...Object.keys(l.writeByRole), ...Object.keys(r.writeByRole)]);
-      for (const role of [...roles].sort()) {
-        const liveHas = l.writeByRole[role] === true;
-        const refHas = r.writeByRole[role] === true;
-        if (liveHas !== refHas) {
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "VIEW_WRITE_PRIVILEGE_DRIFT",
-            object: `view:${key}:${role}`,
-            message: `View ${key} write privilege (INSERT/UPDATE/DELETE) for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
-            remediationSql: refHas
-              ? `-- Align view write grants on ${qv} for ${quoteIdent(role)} with reference migrations`
-              : `REVOKE INSERT, UPDATE, DELETE ON ${qv} FROM ${quoteIdent(role)};`,
-          });
+      if (l.writeByRole !== undefined && r.writeByRole !== undefined) {
+        const roles = new Set([...Object.keys(l.writeByRole), ...Object.keys(r.writeByRole)]);
+        for (const role of [...roles].sort()) {
+          const liveHas = l.writeByRole[role] === true;
+          const refHas = r.writeByRole[role] === true;
+          if (liveHas !== refHas) {
+            out.push({
+              severity: "error",
+              category: "security",
+              code: "VIEW_WRITE_PRIVILEGE_DRIFT",
+              object: `view:${key}:${role}`,
+              message: `View ${key} write privilege (INSERT/UPDATE/DELETE) for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
+              remediationSql: refHas
+                ? `-- Align view write grants on ${qv} for ${quoteIdent(role)} with reference migrations`
+                : `REVOKE INSERT, UPDATE, DELETE ON ${qv} FROM ${quoteIdent(role)};`,
+            });
+          }
         }
       }
     }
@@ -1574,7 +1689,17 @@ function compareViewsAndMatviews(
         (o) => o.toLowerCase() === "security_invoker=true",
       );
       const hasRuntimeWrite = Object.values(v.writeByRole ?? {}).some(Boolean);
-      const securityBearing = !hasSecurityInvoker || v.hasPublicGrants === true || hasRuntimeWrite;
+      const viewPrivByRole = live.privileges.tablePrivs[key] ?? {};
+      const hasOtherRuntimePriv = live.runtimeRoles.some((role) => {
+        if (role === v.owner) return false;
+        const flags = viewPrivByRole[role];
+        return (
+          flags !== undefined &&
+          Object.entries(flags).some(([priv, granted]) => priv !== "SELECT" && granted === true)
+        );
+      });
+      const securityBearing =
+        !hasSecurityInvoker || v.hasPublicGrants === true || hasRuntimeWrite || hasOtherRuntimePriv;
       const qv = qTable(v.schema, v.name);
       out.push({
         severity: securityBearing ? "error" : extraSeverity,
@@ -1697,7 +1822,7 @@ function compareViewsAndMatviews(
       });
     }
   }
-  return { matchedViews, matchedMatviews };
+  return { matchedViews, matchedMatviews, liveViews, refViews };
 }
 
 const CASE_INSENSITIVE_PG_SETTINGS = new Set([
@@ -2069,12 +2194,19 @@ function compareRolesAndAcls(
   }
 }
 
+interface PrivilegeRelationTarget {
+  readonly kind: "table" | "partition" | "view";
+  readonly tupleKey: string;
+  readonly schema: string;
+  readonly name: string;
+  readonly refOwner?: string | undefined;
+  readonly liveOwner?: string | undefined;
+}
+
 function comparePrivileges(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
-  matchedTables: ReadonlySet<string>,
-  refTables: ReadonlyMap<string, CatalogTableInfo>,
-  liveTables: ReadonlyMap<string, CatalogTableInfo>,
+  targets: readonly PrivilegeRelationTarget[],
   ignoreSchemas: ReadonlySet<string>,
   mode: VerifyMode,
   out: VerifyDiagnostic[],
@@ -2137,21 +2269,23 @@ function comparePrivileges(
     }
   }
 
-  const sortedMatched = [...matchedTables].sort();
-  for (const tKey of sortedMatched) {
-    const refTbl = refTables.get(tKey);
-    const liveTbl = liveTables.get(tKey);
-    if (refTbl === undefined || liveTbl === undefined) continue;
-    const tk = qualifiedName(refTbl.schema, refTbl.name);
-    const qt = qTable(refTbl.schema, refTbl.name);
+  const sortedTargets = [...targets].sort((a, b) =>
+    a.tupleKey < b.tupleKey ? -1 : a.tupleKey > b.tupleKey ? 1 : 0,
+  );
+  for (const target of sortedTargets) {
+    const tk = qualifiedName(target.schema, target.name);
+    const qt = qTable(target.schema, target.name);
     const refByRole = ref.privileges.tablePrivs[tk] ?? {};
     const liveByRole = live.privileges.tablePrivs[tk] ?? {};
     const liveColByRole = live.privileges.columnPrivs[tk] ?? {};
     const refColByRole = ref.privileges.columnPrivs[tk] ?? {};
-    const refOwner = refTbl.owner;
-    const liveOwner = liveTbl.owner;
-    const refCols = refColsByTable.get(tKey) ?? new Set<string>();
-    const liveCols = liveColsByTable.get(tKey) ?? new Set<string>();
+    const refOwner = target.refOwner;
+    const liveOwner = target.liveOwner;
+    const refCols = refColsByTable.get(target.tupleKey) ?? new Set<string>();
+    const liveCols = liveColsByTable.get(target.tupleKey) ?? new Set<string>();
+    const hasKnownCols = target.kind !== "view" && (refCols.size > 0 || liveCols.size > 0);
+    const objPrefix = target.kind;
+    const sqlTarget = target.kind === "view" ? qt : `TABLE ${qt}`;
 
     const roles = new Set([
       ...Object.keys(refByRole),
@@ -2160,7 +2294,14 @@ function comparePrivileges(
       ...Object.keys(liveColByRole),
     ]);
     for (const role of [...roles].sort()) {
-      if (role === refOwner && role === liveOwner) continue;
+      if (
+        refOwner !== undefined &&
+        liveOwner !== undefined &&
+        role === refOwner &&
+        role === liveOwner
+      ) {
+        continue;
+      }
       const liveFlags = liveByRole[role] ?? {};
       const refFlags = refByRole[role] ?? {};
       const qr = quoteIdent(role);
@@ -2169,22 +2310,38 @@ function comparePrivileges(
         const liveHas = liveFlags[priv] === true;
         const refHas = refFlags[priv] === true;
         if (liveHas && !refHas) {
+          const code =
+            target.kind === "view"
+              ? VIEW_WRITE_PRIVS.has(priv)
+                ? "VIEW_WRITE_PRIVILEGE_DRIFT"
+                : "VIEW_PRIVILEGE_DRIFT"
+              : target.kind === "partition"
+                ? "PARTITION_DIRECT_GRANT_ESCALATION"
+                : "TABLE_PRIVILEGE_ESCALATION";
           out.push({
             severity: "error",
             category: "security",
-            code: "TABLE_PRIVILEGE_ESCALATION",
-            object: `table:${tk}:${role}`,
-            message: `Role "${role}" holds escalated ${priv} privilege on ${tk} not present in reference catalog`,
-            remediationSql: `REVOKE ${priv} ON TABLE ${qt} FROM ${qr};`,
+            code,
+            object: `${objPrefix}:${tk}:${role}`,
+            message: `Role "${role}" holds escalated ${priv} privilege on ${target.kind} ${tk} not present in reference catalog`,
+            remediationSql: `REVOKE ${priv} ON ${sqlTarget} FROM ${qr};`,
           });
         } else if (!liveHas && refHas && liveRoleNames.has(role)) {
+          const code =
+            target.kind === "view"
+              ? VIEW_WRITE_PRIVS.has(priv)
+                ? "VIEW_WRITE_PRIVILEGE_DRIFT"
+                : "VIEW_PRIVILEGE_DRIFT"
+              : target.kind === "partition"
+                ? "MISSING_PARTITION_PRIVILEGE"
+                : "MISSING_TABLE_PRIVILEGE";
           out.push({
             severity: "error",
-            category: "integrity",
-            code: "MISSING_TABLE_PRIVILEGE",
-            object: `table:${tk}:${role}`,
-            message: `Role "${role}" is missing reference ${priv} privilege on ${tk}`,
-            remediationSql: `GRANT ${priv} ON TABLE ${qt} TO ${qr};`,
+            category: target.kind === "view" ? "security" : "integrity",
+            code,
+            object: `${objPrefix}:${tk}:${role}`,
+            message: `Role "${role}" is missing reference ${priv} privilege on ${target.kind} ${tk}`,
+            remediationSql: `GRANT ${priv} ON ${sqlTarget} TO ${qr};`,
           });
         }
       }
@@ -2200,33 +2357,51 @@ function comparePrivileges(
         const refSet = new Set(refColSets?.[priv] ?? []);
         const escalated = [...liveSet].filter((col) => {
           if (refSet.has(col)) return false;
-          if (mode === "compatible" && wholeTableLive && wholeTableRef && !refCols.has(col)) {
+          if (
+            mode === "compatible" &&
+            wholeTableLive &&
+            wholeTableRef &&
+            hasKnownCols &&
+            !refCols.has(col)
+          ) {
             return false;
           }
           return true;
         });
         const missing = liveRoleNames.has(role)
-          ? [...refSet].filter((col) => !liveSet.has(col) && liveCols.has(col))
+          ? [...refSet].filter((col) => !liveSet.has(col) && (!hasKnownCols || liveCols.has(col)))
           : [];
 
         if (escalated.length > 0) {
+          const code =
+            target.kind === "view"
+              ? VIEW_WRITE_PRIVS.has(priv)
+                ? "VIEW_WRITE_PRIVILEGE_DRIFT"
+                : "VIEW_PRIVILEGE_DRIFT"
+              : "COLUMN_PRIVILEGE_ESCALATION";
           out.push({
             severity: "error",
             category: "security",
-            code: "COLUMN_PRIVILEGE_ESCALATION",
+            code,
             object: `column:${tk}.${escalated.join(",")}:${role}`,
-            message: `Role "${role}" holds escalated ${priv} privilege on ${tk} column(s) [${escalated.join(", ")}]`,
-            remediationSql: `REVOKE ${priv} (${escalated.map(quoteIdent).join(", ")}) ON TABLE ${qt} FROM ${qr};`,
+            message: `Role "${role}" holds escalated ${priv} privilege on ${target.kind} ${tk} column(s) [${escalated.join(", ")}]`,
+            remediationSql: `REVOKE ${priv} (${escalated.map(quoteIdent).join(", ")}) ON ${sqlTarget} FROM ${qr};`,
           });
         }
         if (missing.length > 0) {
+          const code =
+            target.kind === "view"
+              ? VIEW_WRITE_PRIVS.has(priv)
+                ? "VIEW_WRITE_PRIVILEGE_DRIFT"
+                : "VIEW_PRIVILEGE_DRIFT"
+              : "MISSING_COLUMN_PRIVILEGE";
           out.push({
             severity: "error",
-            category: "integrity",
-            code: "MISSING_COLUMN_PRIVILEGE",
+            category: target.kind === "view" ? "security" : "integrity",
+            code,
             object: `column:${tk}.${missing.join(",")}:${role}`,
-            message: `Role "${role}" is missing reference ${priv} privilege on ${tk} column(s) [${missing.join(", ")}]`,
-            remediationSql: `GRANT ${priv} (${missing.map(quoteIdent).join(", ")}) ON TABLE ${qt} TO ${qr};`,
+            message: `Role "${role}" is missing reference ${priv} privilege on ${target.kind} ${tk} column(s) [${missing.join(", ")}]`,
+            remediationSql: `GRANT ${priv} (${missing.map(quoteIdent).join(", ")}) ON ${sqlTarget} TO ${qr};`,
           });
         }
       }
@@ -2287,15 +2462,13 @@ export function diffCatalogSnapshots(
       diagnostics,
     ),
   );
-  const matchedPartitions = comparePartitions(
-    live.partitions,
-    reference.partitions,
-    isIgnored,
-    extraSeverity,
-    diagnostics,
-  );
+  const {
+    matched: matchedPartitions,
+    liveMap: livePartitions,
+    refMap: refPartitions,
+  } = comparePartitions(live, reference, isIgnored, extraSeverity, diagnostics);
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
-  const { matchedViews, matchedMatviews } = compareViewsAndMatviews(
+  const { matchedViews, matchedMatviews, liveViews, refViews } = compareViewsAndMatviews(
     live,
     reference,
     isIgnored,
@@ -2337,16 +2510,51 @@ export function diffCatalogSnapshots(
     diagnostics,
   );
   compareRolesAndAcls(live, reference, ignoreSchemas, checkRoleSettings, diagnostics);
-  comparePrivileges(
-    live,
-    reference,
-    matched,
-    refTables,
-    liveTables,
-    ignoreSchemas,
-    mode,
-    diagnostics,
-  );
+
+  const privilegeTargets: PrivilegeRelationTarget[] = [];
+  for (const tKey of matched) {
+    const refTbl = refTables.get(tKey);
+    const liveTbl = liveTables.get(tKey);
+    if (refTbl !== undefined && liveTbl !== undefined) {
+      privilegeTargets.push({
+        kind: "table",
+        tupleKey: tKey,
+        schema: refTbl.schema,
+        name: refTbl.name,
+        refOwner: refTbl.owner,
+        liveOwner: liveTbl.owner,
+      });
+    }
+  }
+  for (const pKey of matchedPartitions) {
+    const refPart = refPartitions.get(pKey);
+    const livePart = livePartitions.get(pKey);
+    if (refPart !== undefined && livePart !== undefined) {
+      privilegeTargets.push({
+        kind: "partition",
+        tupleKey: pKey,
+        schema: refPart.schema,
+        name: refPart.name,
+        refOwner: refPart.owner,
+        liveOwner: livePart.owner,
+      });
+    }
+  }
+  for (const vKey of matchedViews) {
+    const refView = refViews.get(vKey);
+    const liveView = liveViews.get(vKey);
+    if (refView !== undefined && liveView !== undefined) {
+      privilegeTargets.push({
+        kind: "view",
+        tupleKey: vKey,
+        schema: refView.schema,
+        name: refView.name,
+        refOwner: refView.owner,
+        liveOwner: liveView.owner,
+      });
+    }
+  }
+  comparePrivileges(live, reference, privilegeTargets, ignoreSchemas, mode, diagnostics);
 
   return buildDiffReport(mode, diagnostics);
 }

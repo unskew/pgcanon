@@ -224,6 +224,7 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_roles m ON m.oid = am.member
        JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
       WHERE m.rolname = ANY($1::text[])
+         OR r.rolname = ANY($1::text[])
       ORDER BY m.rolname, r.rolname`,
     [existingTracked],
   );
@@ -358,6 +359,7 @@ export async function runIntrospectionOnConn(
     readonly can_truncate: string;
     readonly can_references: string;
     readonly can_trigger: string;
+    readonly can_maintain: string;
     readonly any_col_select: string;
     readonly any_col_insert: string;
     readonly any_col_update: string;
@@ -376,6 +378,7 @@ export async function runIntrospectionOnConn(
             pg_catalog.has_table_privilege(rr, c.oid, 'TRUNCATE')::text AS can_truncate,
             pg_catalog.has_table_privilege(rr, c.oid, 'REFERENCES')::text AS can_references,
             pg_catalog.has_table_privilege(rr, c.oid, 'TRIGGER')::text AS can_trigger,
+            pg_catalog.has_table_privilege(rr, c.oid, 'MAINTAIN')::text AS can_maintain,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')::text AS any_col_select,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT')::text AS any_col_insert,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'UPDATE')::text AS any_col_update,
@@ -396,9 +399,8 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        CROSS JOIN unnest($1::text[]) AS rr
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p')
-        AND c.relpersistence <> 't'
-        AND NOT c.relispartition`,
+        AND c.relkind IN ('r', 'p', 'v')
+        AND c.relpersistence <> 't'`,
     [existingTracked],
   );
 
@@ -417,6 +419,7 @@ export async function runIntrospectionOnConn(
       TRUNCATE: parsePgBool(row.can_truncate),
       REFERENCES: parsePgBool(row.can_references),
       TRIGGER: parsePgBool(row.can_trigger),
+      MAINTAIN: parsePgBool(row.can_maintain),
     };
     const aMap = anyColumnPrivs[key] ?? {};
     anyColumnPrivs[key] = aMap;
@@ -497,6 +500,21 @@ export async function runIntrospectionOnConn(
 // ---------------------------------------------------------------------------
 const SESSION_SAVEPOINT = "pgcanon_catalog_session";
 
+/**
+ * Transaction-local GUC pinning executed at the start of every catalog session
+ * so `pg_get_expr`, `pg_get_viewdef`, `pg_get_constraintdef`, and
+ * `format_type` produce identical canonical deparsed SQL regardless of the
+ * caller's or server's session `TimeZone`, `DateStyle`, `IntervalStyle`,
+ * `bytea_output`, `extra_float_digits`, or `search_path`.
+ */
+export const CATALOG_SESSION_PIN_SQL =
+  "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true), " +
+  "pg_catalog.set_config('TimeZone', 'UTC', true), " +
+  "pg_catalog.set_config('DateStyle', 'ISO, YMD', true), " +
+  "pg_catalog.set_config('IntervalStyle', 'iso_8601', true), " +
+  "pg_catalog.set_config('bytea_output', 'hex', true), " +
+  "pg_catalog.set_config('extra_float_digits', '1', true)";
+
 export async function withCatalogSession<T>(
   clientOrPool: PgDriver | PgConnection,
   fn: (conn: PgConnection) => Promise<T>,
@@ -509,7 +527,7 @@ export async function withCatalogSession<T>(
     let destroy = true;
     try {
       await conn.query(begin);
-      await conn.query("SET LOCAL search_path = pg_catalog");
+      await conn.query(CATALOG_SESSION_PIN_SQL);
       const result = await fn(conn);
       await conn.query("ROLLBACK");
       destroy = false;
@@ -549,7 +567,7 @@ export async function withCatalogSession<T>(
         );
       }
     }
-    await conn.query("SET LOCAL search_path = pg_catalog");
+    await conn.query(CATALOG_SESSION_PIN_SQL);
     result = await fn(conn);
   } catch (err) {
     if (ownTransaction) {

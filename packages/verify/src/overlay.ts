@@ -16,6 +16,7 @@ import {
   type SemanticOverlaySpec,
   type VerifyDiagnostic,
   type VerifyMode,
+  validateOverlayLockOrder,
 } from "@pgcanon/core";
 import type { CatalogDiffReport } from "./catalog-diff.js";
 import {
@@ -342,6 +343,8 @@ export function defineOverlay(spec: SemanticOverlaySpec): SemanticOverlay {
     ignoreSchemas.add(rawSchema);
   }
 
+  validateOverlayLockOrder(spec, tables);
+
   return Object.freeze({
     spec: Object.freeze({ ...spec }),
     tables,
@@ -582,6 +585,20 @@ export function verifyOverlay(
   const defaultSchema = overlay.spec.defaultSchema ?? "public";
   const diagnostics: VerifyDiagnostic[] = [];
 
+  try {
+    validateOverlayLockOrder(overlay.spec, overlay.tables);
+  } catch (err) {
+    diagnostics.push({
+      severity: "error",
+      category: "integrity",
+      code: "INVALID_LOCK_ORDER",
+      object: "overlay:lockOrder",
+      message: err instanceof Error ? err.message : String(err),
+      remediationSql:
+        "-- Remove cyclic or conflicting edges from overlay.lockOrder / counterOnAnchor invariants",
+    });
+  }
+
   const ignoredSchemas = new Set<string>(
     [...(overlay.ignoreSchemas ?? []), ...(options?.ignoreSchemas ?? [])].filter(
       (s) => s !== "app",
@@ -746,6 +763,27 @@ export function verifyOverlay(
         remediationSql: `REVOKE ALL ON TABLE ${qt} FROM PUBLIC; -- and revoke column-level grants from PUBLIC`,
       });
     }
+    for (const role of snapshot.runtimeRoles) {
+      const tblPriv = snapshot.privileges.tablePrivs[key]?.[role];
+      const anyColPriv = snapshot.privileges.anyColumnPrivs[key]?.[role];
+      const forbidden: string[] = [];
+      if (tblPriv?.["TRUNCATE"] === true) forbidden.push("TRUNCATE");
+      if (tblPriv?.["TRIGGER"] === true) forbidden.push("TRIGGER");
+      if (tblPriv?.["MAINTAIN"] === true) forbidden.push("MAINTAIN");
+      if (tblPriv?.["REFERENCES"] === true || anyColPriv?.["REFERENCES"] === true) {
+        forbidden.push("REFERENCES");
+      }
+      if (forbidden.length > 0) {
+        diagnostics.push({
+          severity: "error",
+          category: "security",
+          code: "FORBIDDEN_RUNTIME_PRIVILEGE",
+          object: `partition:${key}:${role}`,
+          message: `Runtime role "${role}" holds RLS-bypassing privilege(s) [${forbidden.join(", ")}] on partition ${key}`,
+          remediationSql: `REVOKE ${forbidden.join(", ")} ON TABLE ${qt} FROM ${quoteIdent(role)};`,
+        });
+      }
+    }
   }
 
   for (const [key, tblSpec] of overlay.tables) {
@@ -776,6 +814,7 @@ export function verifyOverlay(
       const forbidden: string[] = [];
       if (tblPriv?.["TRUNCATE"] === true) forbidden.push("TRUNCATE");
       if (tblPriv?.["TRIGGER"] === true) forbidden.push("TRIGGER");
+      if (tblPriv?.["MAINTAIN"] === true) forbidden.push("MAINTAIN");
       if (tblPriv?.["REFERENCES"] === true || anyColPriv?.["REFERENCES"] === true) {
         forbidden.push("REFERENCES");
       }
@@ -1186,8 +1225,8 @@ export function verifyOverlay(
       roleLabel: string,
       opts?: { readonly requireNotNull?: boolean; readonly requireInteger?: boolean },
     ): void => {
-      if (tableCols === undefined || tableCols.size === 0) return;
-      const colInfo = tableCols.get(colName);
+      if (snapshot.columns.length === 0) return;
+      const colInfo = tableCols?.get(colName);
       if (colInfo === undefined) {
         diagnostics.push({
           severity: "error",

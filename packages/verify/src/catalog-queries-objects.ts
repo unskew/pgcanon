@@ -101,6 +101,20 @@ function roleFlagMap(
   return out;
 }
 
+function parseJsonStringMap(raw: string | null): Readonly<Record<string, string>> {
+  if (raw === null || raw === "") {
+    return {};
+  }
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string") {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function mapGeneratedKind(raw: string): "" | "s" | "v" {
   return raw === "s" || raw === "v" ? raw : "";
 }
@@ -157,6 +171,7 @@ export async function introspectSchemaObjects(
     readonly relkind: string;
     readonly partition_key: string | null;
     readonly persistence: string;
+    readonly inherits: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -168,7 +183,14 @@ export async function introspectSchemaObjects(
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
             c.relkind::text AS relkind,
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
-            c.relpersistence::text AS persistence
+            c.relpersistence::text AS persistence,
+            (
+              SELECT pg_catalog.array_agg(pn.nspname || '.' || p.relname ORDER BY i.inhseqno)::text
+                FROM pg_catalog.pg_inherits i
+                JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
+                JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+               WHERE i.inhrelid = c.oid
+            ) AS inherits
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -185,6 +207,7 @@ export async function introspectSchemaObjects(
   const partitionsRes = await conn.query<{
     readonly nspname: string;
     readonly relname: string;
+    readonly owner: string;
     readonly parent_schema: string;
     readonly parent_name: string;
     readonly rls: string;
@@ -199,6 +222,7 @@ export async function introspectSchemaObjects(
   }>(
     `SELECT n.nspname,
             c.relname,
+            r.rolname AS owner,
             pn.nspname AS parent_schema,
             p.relname AS parent_name,
             c.relrowsecurity::text AS rls,
@@ -207,7 +231,7 @@ export async function introspectSchemaObjects(
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_table_privilege(
-                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
                      )
                   OR pg_catalog.has_any_column_privilege(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
@@ -221,6 +245,7 @@ export async function introspectSchemaObjects(
             c.relpersistence::text AS persistence
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
        JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
@@ -243,6 +268,7 @@ export async function introspectSchemaObjects(
     readonly has_public_grants: string;
     readonly select_roles: string | null;
     readonly write_roles: string | null;
+    readonly column_defaults: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -261,7 +287,21 @@ export async function introspectSchemaObjects(
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_table_privilege(rr, c.oid, 'INSERT,UPDATE,DELETE')
                   OR pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT,UPDATE')
-            ) AS write_roles
+            ) AS write_roles,
+            (
+              SELECT pg_catalog.jsonb_object_agg(
+                       a.attname,
+                       pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+                       ORDER BY a.attnum
+                     )::text
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_attrdef ad
+                  ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+               WHERE a.attrelid = c.oid
+                 AND a.attnum > 0
+                 AND NOT a.attisdropped
+                 AND a.atthasdef
+            ) AS column_defaults
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -631,10 +671,12 @@ export async function introspectSchemaObjects(
       isPartitioned: t.relkind === "p",
       partitionKey: t.partition_key,
       persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
+      inherits: parsePgTextArray(t.inherits),
     })),
     partitions: partitionsRes.rows.map((p) => ({
       schema: p.nspname,
       name: p.relname,
+      owner: p.owner,
       parentSchema: p.parent_schema,
       parentName: p.parent_name,
       rlsEnabled: parsePgBool(p.rls),
@@ -656,6 +698,7 @@ export async function introspectSchemaObjects(
       hasPublicGrants: parsePgBool(v.has_public_grants),
       selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
       writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
+      columnDefaults: parseJsonStringMap(v.column_defaults),
     })),
     matviews: matviewsRes.rows.map((m) => ({
       schema: m.nspname,

@@ -32,11 +32,14 @@ export interface CatalogTableInfo {
   readonly partitionKey?: string | null | undefined;
   /** Relation persistence from `pg_class.relpersistence` (`"p"` permanent/logged, `"u"` unlogged). */
   readonly persistence?: "p" | "u" | undefined;
+  /** Ordinary (non-partition) inheritance parent relations (`schema.table`) ordered by `pg_inherits.inhseqno`. */
+  readonly inherits?: readonly string[] | undefined;
 }
 
 export interface CatalogPartitionInfo {
   readonly schema: string;
   readonly name: string;
+  readonly owner?: string | undefined;
   readonly parentSchema: string;
   readonly parentName: string;
   readonly rlsEnabled: boolean;
@@ -78,6 +81,8 @@ export interface CatalogViewInfo {
   readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
   /** Runtime roles holding INSERT, UPDATE, or DELETE privileges on this view. */
   readonly writeByRole?: Readonly<Record<string, boolean>> | undefined;
+  /** Explicit view-column DEFAULT expressions (`ALTER VIEW ... ALTER COLUMN ... SET DEFAULT ...`). */
+  readonly columnDefaults?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface CatalogMatviewInfo {
@@ -229,7 +234,7 @@ export interface CatalogFunctionInfo {
   readonly definition?: string | null | undefined;
 }
 
-/** Table-level privileges for one role (keys: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER). */
+/** Table-level privileges for one role (keys: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN). */
 export type TablePrivilegeFlags = Readonly<Record<string, boolean>>;
 
 /** Effective per-column privileges (table-level grants imply every column). */

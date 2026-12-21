@@ -117,6 +117,11 @@ function assertCanonicalHelperSchema(schema: string | undefined, label: string):
 }
 
 const LOWER_UNQUOTED_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+const UNQUOTED_KERNEL_SCHEMAS = new Set(["public", "app"]);
+
+function sqlSchemaIdent(ident: string): string {
+  return UNQUOTED_KERNEL_SCHEMAS.has(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
+}
 
 function sqlIdent(ident: string): string {
   return LOWER_UNQUOTED_IDENT_RE.test(ident) ? ident : `"${ident.replaceAll('"', '""')}"`;
@@ -203,7 +208,7 @@ function createPolicyIfNotExistsSql(
     "DO $$",
     "BEGIN",
     `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = ${sqlLit(schema)} AND tablename = ${sqlLit(table)} AND policyname = ${sqlLit(name)}) THEN`,
-    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlIdent(schema)}.${sqlIdent(table)} ${policyBody};`,
+    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlSchemaIdent(schema)}.${sqlIdent(table)} ${policyBody};`,
     "  END IF;",
     "END",
     "$$;",
@@ -616,7 +621,7 @@ function emitSchemaBlockSql(
   if (schema === "public" && !managePublicSchema) {
     return ["-- Skipping public schema ownership/ACL changes (managePublicSchema=false)."];
   }
-  const qs = sqlIdent(schema);
+  const qs = sqlSchemaIdent(schema);
   return [
     schema === "public"
       ? `ALTER SCHEMA public OWNER TO migrator;`
@@ -821,7 +826,7 @@ function randomSecretExpr(): string {
 }
 
 function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boolean): string {
-  const qts = sqlIdent(ts);
+  const qts = sqlSchemaIdent(ts);
   const systemAuditTableCheck = includeSystemTables
     ? [
         "    AND EXISTS (",
@@ -1088,7 +1093,7 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
 }
 
 function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
-  const qts = sqlIdent(ts);
+  const qts = sqlSchemaIdent(ts);
   const tenantFk =
     tenantsTable !== undefined
       ? `\n    CONSTRAINT system_access_log_tenant_fk REFERENCES ${tenantsTable} (id) ON DELETE RESTRICT,`
@@ -1463,7 +1468,7 @@ function emitEntryFunctionsSql(
       ? `  IF p_tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM ${tenantsTable} t WHERE t.id = p_tenant_id) THEN`
       : "  IF p_tenant_id IS NULL THEN";
 
-  const qts = sqlIdent(ts);
+  const qts = sqlSchemaIdent(ts);
   const issueBody = includeSystemTables
     ? [
         `  INSERT INTO ${qts}.system_access_log (tenant_id, xid, actor, reason)`,
@@ -2166,7 +2171,7 @@ export async function verifyKernelRuntimeContract(
   const allowRuntimeTempTables = options?.allowRuntimeTempTables ?? false;
 
   const allowNonRepeatableSnapshot = options?.allowNonRepeatableSnapshot === true;
-  const qts = sqlIdent(ts);
+  const qts = sqlSchemaIdent(ts);
 
   const diagnostics: VerifyDiagnostic[] = [];
   const push = (
@@ -2416,7 +2421,7 @@ export async function verifyKernelRuntimeContract(
                  WHERE rr <> pg_catalog.pg_get_userbyid(c.relowner)
                    AND (
                      pg_catalog.has_table_privilege(
-                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+                       rr, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
                      )
                      OR pg_catalog.has_any_column_privilege(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
@@ -2867,6 +2872,80 @@ export async function verifyKernelRuntimeContract(
                 `table:${ts}.${tbl}`,
                 `Kernel table ${ts}.${tbl} must enforce FORCE RLS with zero PUBLIC grants`,
                 `ALTER TABLE ${qts}.${tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${qts}.${tbl} FORCE ROW LEVEL SECURITY; REVOKE ALL ON TABLE ${qts}.${tbl} FROM PUBLIC;`,
+              );
+            }
+          }
+        }
+
+        const sysPolRes = await conn.query<{
+          readonly relname: string;
+          readonly polname: string;
+          readonly polpermissive: string;
+          readonly polcmd: string;
+          readonly roles: string | null;
+        }>(
+          `SELECT c.relname,
+                p.polname,
+                p.polpermissive::text AS polpermissive,
+                p.polcmd::text AS polcmd,
+                (
+                  SELECT pg_catalog.array_agg(
+                    CASE WHEN r_oid = 0 THEN 'public' ELSE r.rolname END
+                    ORDER BY CASE WHEN r_oid = 0 THEN 'public' ELSE r.rolname END
+                  )::text
+                    FROM unnest(p.polroles) AS r_oid
+                    LEFT JOIN pg_catalog.pg_roles r ON r.oid = r_oid
+                ) AS roles
+           FROM pg_catalog.pg_policy p
+           JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1::text
+            AND c.relname = ANY($2::text[])`,
+          [ts, ["system_access_log", "command_receipts"]],
+        );
+        const polsBySysTbl = new Map<
+          string,
+          {
+            readonly permissive: boolean;
+            readonly cmd: string;
+            readonly roles: readonly string[];
+          }[]
+        >();
+        for (const row of sysPolRes.rows) {
+          const list = polsBySysTbl.get(row.relname) ?? [];
+          list.push({
+            permissive: parsePgBool(row.polpermissive),
+            cmd: row.polcmd,
+            roles: parsePgTextArray(row.roles),
+          });
+          polsBySysTbl.set(row.relname, list);
+        }
+        for (const tbl of ["system_access_log", "command_receipts"] as const) {
+          if (!liveSys.has(tbl)) continue;
+          const tblPols = polsBySysTbl.get(tbl) ?? [];
+          if (!tblPols.some((p) => p.permissive)) {
+            push(
+              "KERNEL_SYSTEM_TABLE_RLS",
+              `table:${ts}.${tbl}`,
+              `Kernel table ${ts}.${tbl} has zero permissive RLS policies`,
+              "-- Re-run emitKernelBootstrapSql() to restore RLS policies",
+            );
+          }
+          const requiredCmds =
+            tbl === "command_receipts" ? (["r", "a"] as const) : (["r", "a", "w", "d"] as const);
+          for (const role of ["app_web", "app_worker"] as const) {
+            const roleRestrictive = tblPols.filter(
+              (p) => !p.permissive && (p.roles.includes(role) || p.roles.includes("public")),
+            );
+            const coversAll =
+              roleRestrictive.some((p) => p.cmd === "*") ||
+              requiredCmds.every((cmd) => roleRestrictive.some((p) => p.cmd === cmd));
+            if (!coversAll) {
+              push(
+                "KERNEL_SYSTEM_TABLE_RLS",
+                `policy:${ts}.${tbl}:${role}`,
+                `Kernel table ${ts}.${tbl} is missing an AS RESTRICTIVE scope ceiling policy covering role "${role}"`,
+                `-- Re-run emitKernelBootstrapSql() to restore AS RESTRICTIVE scope ceiling policy for ${role} on ${qts}.${tbl}`,
               );
             }
           }

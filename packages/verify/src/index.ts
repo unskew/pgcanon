@@ -70,6 +70,7 @@ export type { IntrospectCatalogRawOptions } from "./catalog-introspect-raw.js";
 export {
   assertPg18Connection,
   assertPg18Server,
+  CATALOG_SESSION_PIN_SQL,
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
   introspectCatalogRaw,

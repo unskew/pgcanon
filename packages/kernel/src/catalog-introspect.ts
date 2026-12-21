@@ -16,6 +16,7 @@
 
 import type { PgConnection, PgDriver, PgLeasedConnection } from "@pgcanon/core";
 import {
+  CATALOG_SESSION_PIN_SQL,
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
   type CatalogDefaultAclInfo,
@@ -128,7 +129,7 @@ async function withCatalogSession<T>(
     let destroy = true;
     try {
       await conn.query(begin);
-      await conn.query("SET LOCAL search_path = pg_catalog");
+      await conn.query(CATALOG_SESSION_PIN_SQL);
       const result = await fn(conn);
       await conn.query("ROLLBACK");
       destroy = false;
@@ -152,7 +153,7 @@ async function withCatalogSession<T>(
   }
   let result: T;
   try {
-    await conn.query("SET LOCAL search_path = pg_catalog");
+    await conn.query(CATALOG_SESSION_PIN_SQL);
     result = await fn(conn);
   } catch (err) {
     if (ownTransaction) {
