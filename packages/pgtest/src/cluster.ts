@@ -28,6 +28,15 @@ import {
 
 const execFile = promisify(execFileCallback);
 
+/**
+ * macOS aborts the postmaster ("became multithreaded during startup") when no locale
+ * is set, as in GUI-launched editors and some CI shells. The cluster itself is
+ * created with `--locale=C`, so run its server under the same locale everywhere.
+ */
+function serverProcessEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: "C" };
+}
+
 export interface PgClusterHandle {
   readonly adminUrl: string;
   readonly serverVersion: string;
@@ -220,17 +229,21 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
   try {
     await writeFile(pwFile, `${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });
     try {
-      await execFile(pgBin(binDir, "initdb"), [
-        "-D",
-        dataDir,
-        "-U",
-        "postgres",
-        "--auth=scram-sha-256",
-        `--pwfile=${pwFile}`,
-        "--encoding=UTF8",
-        "--locale=C",
-        "--no-instructions",
-      ]);
+      await execFile(
+        pgBin(binDir, "initdb"),
+        [
+          "-D",
+          dataDir,
+          "-U",
+          "postgres",
+          "--auth=scram-sha-256",
+          `--pwfile=${pwFile}`,
+          "--encoding=UTF8",
+          "--locale=C",
+          "--no-instructions",
+        ],
+        { env: serverProcessEnv() },
+      );
     } finally {
       await unlink(pwFile).catch(() => {});
     }
@@ -332,7 +345,9 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     process.once("SIGTERM", onSigTerm);
     startAttempted = true;
     try {
-      await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"]);
+      await execFile(pgBin(binDir, "pg_ctl"), ["-D", dataDir, "-l", logFile, "-w", "start"], {
+        env: serverProcessEnv(),
+      });
 
       const adminUrl = `postgres://postgres:${adminPassword}@127.0.0.1:${port}/postgres`;
       const info = await verifyPgServer(adminUrl);
