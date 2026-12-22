@@ -6,6 +6,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Some tests run `pg_ctl` directly, which macOS aborts when no locale is set.
+    env: { LC_ALL: "C" },
     include: [
       "packages/*/test/**/*.test.ts",
       "examples/*/test/**/*.test.ts",
