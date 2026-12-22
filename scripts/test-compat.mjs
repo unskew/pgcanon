@@ -17,7 +17,7 @@ import { promisify } from "node:util";
 
 const pg = createRequire(new URL("../packages/core/package.json", import.meta.url))("pg");
 const run = promisify(execFile);
-const docker = async (...args) => (await run("docker", args)).stdout.trim();
+const docker = async (...args) => (await run("docker", args, { timeout: 60_000 })).stdout.trim();
 
 const majors = process.argv.slice(2).filter((a) => a !== "--");
 if (majors.length === 0) majors.push("15", "16", "17", "19");
@@ -29,6 +29,9 @@ if (majors.some((m) => !/^\d{2}$/.test(m))) {
 const servers = [];
 
 async function startServer(major) {
+  const image = `postgres:${major}-alpine`;
+  // A first download may take minutes, so it is the one step without a time limit.
+  await docker("image", "inspect", image).catch(() => run("docker", ["pull", "-q", image]));
   const name = `pgcanon-compat-${major}-${process.pid}`;
   const password = randomBytes(12).toString("hex");
   servers.push({ major, name });
@@ -36,21 +39,29 @@ async function startServer(major) {
   await docker(
     "run", "-d", "--rm", "--name", name,
     "-e", `POSTGRES_PASSWORD=${password}`, "-e", "PGDATA=/pgdata", "--tmpfs", "/pgdata",
-    "-p", "127.0.0.1::5432", `postgres:${major}-alpine`,
+    "-p", "127.0.0.1::5432", image,
     "-c", "max_connections=300", "-c", "fsync=off", "-c", "full_page_writes=off",
   );
   const port = (await docker("port", name, "5432/tcp")).split(":").at(-1);
-  const url = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`;
+  return { major, url: `postgres://postgres:${password}@127.0.0.1:${port}/postgres` };
+}
+
+async function waitUntilReady({ major, url }) {
   // Connect from the host: a check inside the container can pass before the port forward works.
-  for (let attempt = 0; ; attempt++) {
-    const client = new pg.Client({ connectionString: url });
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
     client.on("error", () => {});
     try {
       await client.connect();
       await client.query("SELECT 1");
-      return { major, url };
+      return;
     } catch (error) {
-      if (attempt >= 120) throw error;
+      if (Date.now() > deadline) {
+        throw new Error(`PostgreSQL ${major} did not accept connections within 60 seconds`, {
+          cause: error,
+        });
+      }
       await sleep(500);
     } finally {
       await client.end().catch(() => {});
@@ -100,7 +111,10 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 let ok = false;
 try {
-  const started = await Promise.all(majors.map(startServer));
+  // One at a time: Podman can hang when several containers start at once.
+  const started = [];
+  for (const major of majors) started.push(await startServer(major));
+  await Promise.all(started.map(waitUntilReady));
   const results = await Promise.all(
     started.map((server, i) =>
       runSuite(server, started.length > 1 ? started[(i + 1) % started.length] : undefined),
