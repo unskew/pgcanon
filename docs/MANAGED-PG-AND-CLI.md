@@ -134,8 +134,9 @@ All flags below map directly to `BootstrapOptions` (`emitBootstrapSql`) and `Ver
 | AWS RDS / Aurora | Restricted (`pg_database_owner` / `rds_superuser`) | Master user can create roles, or Terraform/IAM pre-provisions | Available if granted by `rds_superuser`; omit if disallowed | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings` for IaC/IAM; `--no-search-bypass-rls` if restricted) |
 | Google Cloud SQL | Restricted (`cloudsqlsuperuser`) | `cloudsqlsuperuser` or Terraform/IAM | Restricted on some IAM/org policies | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings --no-search-bypass-rls` as needed) |
 | Neon | Restricted / shared default `public` | Console/Terraform or branch admin role | Often restricted depending on role tier | `--table-schema app --no-manage-public --no-search-bypass-rls` |
+| Supabase (15 and 17) | Owned by `pg_database_owner`; its API roles depend on it, so leave it alone | `postgres` can create all roles, including `BYPASSRLS` | Available (`BYPASSRLS`) | `--table-schema app --no-manage-public` ([steps](#supabase)) |
 
-**How far this is tested:** the test suite runs the main flag combinations on local PostgreSQL 15, 16, 17, 18, and 19 servers with matching role restrictions, including a bootstrap admin without `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS`. They have not been run on the hosted services themselves, so try `bootstrap` and `diff` on a staging instance first.
+**How far this is tested:** the test suite runs the main flag combinations on local PostgreSQL 15, 16, 17, 18, and 19 servers with matching role restrictions, including a bootstrap admin without `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS`. The Supabase steps were run on Supabase's own database images (`supabase/postgres` 15.20.0.012 and 17.12.0.012). Nothing has been run on the hosted services themselves, so try `bootstrap` and `diff` on a staging instance first.
 
 **PostgreSQL versions each host offers** (15 and newer, checked 2026-12-21):
 
@@ -148,7 +149,7 @@ All flags below map directly to `BootstrapOptions` (`emitBootstrapSql`) and `Ver
 | [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions) | Yes | Yes | Yes | Yes | Preview |
 | [Supabase](https://github.com/supabase/postgres) | Yes | No | Yes | **No** | No |
 
-The profile table above has no row for Azure or Supabase.
+The profile table above has no row for Azure.
 
 ### What differs before PostgreSQL 18
 
@@ -158,9 +159,26 @@ The reference database must run the same major version as the live one. Otherwis
 |---|---|
 | 17 | Nothing you need to act on. `pgtest` copies template files instead of cloning them, which is slower for large templates. |
 | 16 | No `transaction_timeout`, so nothing limits how long a whole transaction runs. The statement, lock, and idle-in-transaction timeouts still apply. When role settings are checked, `diff` and `verifyRuntimeContract` report the warning `KERNEL_TRANSACTION_TIMEOUT_UNAVAILABLE` without failing. |
-| 15 | As on 16. Also, only a superuser can create a `BYPASSRLS` role, so a managed admin must create the roles first and use `--no-create-roles`, as in the restricted profile above. |
+| 15 | As on 16. Also, only a superuser can create a `BYPASSRLS` role unless the host allows it (Supabase does), so elsewhere a managed admin must create the roles first and use `--no-create-roles`, as in the restricted profile above. |
 
 After upgrading a database to 17 or newer, run the `bootstrap` SQL again to set `transaction_timeout`.
+
+### Supabase
+
+Connect as `postgres`, on a direct or session-mode connection, and keep pgcanon's tables in `app`:
+
+```bash
+pnpm exec pgcanon bootstrap --table-schema app --no-manage-public --no-system-tables --out sql/0001_bootstrap.sql
+```
+
+For the reference, use the `postgres` database of a second Supabase server on the same major version with the same migrations applied, such as a local `supabase start`. A plain PostgreSQL reference reports Supabase's own schemas, extensions, and default grants as drift.
+
+```bash
+pnpm exec pgcanon diff --url "$DATABASE_URL" --ref-url "$LOCAL_SUPABASE_URL" \
+  --allow-member postgres,supabase_etl_admin,supabase_read_only_user
+```
+
+**What `--allow-member` accepts here:** Supabase's `supabase_etl_admin` and `supabase_read_only_user` roles can read every table and bypass row-level security, including pgcanon's two secret tables. You cannot revoke that as `postgres`. Without the flag, `diff` reports `KERNEL_SECRET_TABLE_EXPOSED`, which is accurate. Pass it only if you accept that anyone holding those credentials can read the secrets that prove a transaction's scope.
 
 ### Single-schema `app`-only mode (verified)
 
@@ -172,7 +190,7 @@ If you keep domain tables and kernel objects together in `app` (`--table-schema 
 - **No `BYPASSRLS` for `search_owner` (`--no-search-bypass-rls`):** `search_owner` is created as `NOLOGIN NOBYPASSRLS`. Pass `--no-search-bypass-rls` to `pgcanon diff` (or `expectSearchOwnerBypassRls: false` to `verifyRuntimeContract`).
 - **No `BYPASSRLS` for `migrator`:** Pre-provision `migrator` as `LOGIN NOBYPASSRLS` with `--no-create-roles`, and pass `--no-migrator-bypass-rls` to `pgcanon diff` (or `expectMigratorBypassRls: false` to `verifyRuntimeContract`).
 - **No `ALTER ROLE ... SET` permission (`--no-pin-role-settings`):** Pass `--no-pin-role-settings` to `bootstrap` and `diff` (or `pinRoleSettings: false` to `verifyRuntimeContract`), and enforce `TimeZone = 'UTC'`, `DateStyle = 'ISO, YMD'`, `IntervalStyle = 'iso_8601'`, `bytea_output = 'hex'`, `standard_conforming_strings = on`, `extra_float_digits = 1`, and statement/lock/transaction/idle-in-tx timeouts via your parameter group, IaC role config, or connection startup parameters.
-- **Letting a non-superuser admin create the roles (16+):** The admin needs `CREATEROLE` and `BYPASSRLS` (`migrator` is created with `BYPASSRLS`). PostgreSQL does not let the creator of a role act as it by default, so `bootstrap` grants the admin membership in the six owner roles, never in `app_web` or `app_worker`. Pass `--allow-member <admin_role>` to `pgcanon diff`.
+- **Letting a non-superuser admin create the roles:** The admin needs `CREATEROLE` and `BYPASSRLS` (`migrator` is created with `BYPASSRLS`; on 15 that needs a superuser or a host that allows it). Creating a role does not let the admin act as it, so `bootstrap` grants the admin membership in the six owner roles, never in `app_web` or `app_worker`. Pass `--allow-member <admin_role>` to `pgcanon diff`.
 - **Role membership required by `bootstrap`:** Even as a non-superuser managed-host admin (`--no-create-roles`), the bootstrap admin role needs membership in all 6 owner roles (`migrator`, `invariant_owner`, `audit_writer`, `retention_owner`, `purge_owner`, and `search_owner`) so it can `SET ROLE`, transfer ownership, and execute `ALTER DEFAULT PRIVILEGES FOR ROLE` for each owner role (bootstrap automatically grants/revokes transient `CREATE ON SCHEMA app` around ownership transfer; zero `app_web`/`app_worker` membership, `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS` is required). Pass `--allow-member <admin_role>` to `pgcanon diff` (or `allowedRoleMembers: ["<admin_role>"]` in your `SemanticOverlay` / `verifyRuntimeContract`) so `diff` accepts that explicit admin role's owner-role memberships while still failing closed on any unexpected direct/transitive membership (including `pg_read_all_data` / `pg_write_all_data` holders or indirect admin-role inheritance) and runtime-role memberships. As defense in depth, bootstrap enables non-forced RLS with zero policies on `app._scope_secret` and `app._system_audit_secret` so `pg_read_all_data`/`pg_write_all_data` holders see and modify zero rows while owning roles continue operating normally. Note: standalone `verifyRuntimeContract` is a targeted live-contract check; pair it with Reference-DB `verifyAgainstReference` (`pgcanon diff`) for full exact policy/function/catalog drift verification.
 - **Secret rotation (`app.rotate_scope_secrets()`):** Uses owner-scoped `SECURITY DEFINER` helpers (`app._rotate_web_scope_secret()` owned by `invariant_owner` and `app._rotate_system_audit_secret()` owned by `audit_writer`, granted exclusively to `migrator`) so non-superuser `migrator` can rotate secrets on managed hosts. Run secret rotation during a maintenance window, as active transactions re-evaluate `web_scope_proven()` / `system_entry_proven()` against the newly rotated secret on their next statement.
 

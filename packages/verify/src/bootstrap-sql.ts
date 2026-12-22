@@ -278,17 +278,20 @@ const OWNER_ROLES = [
 ] as const;
 
 /**
- * PostgreSQL 16+ gives a non-superuser only `ADMIN` on roles it creates, not `SET`
- * or `INHERIT`, so let the bootstrap admin act as each owner role. Runs on re-runs
- * too, which repairs roles left behind by an earlier failed attempt.
+ * Creating a role does not let a non-superuser act as it: PostgreSQL 16+ grants the
+ * creator only `ADMIN`, and 15 grants nothing. So let the bootstrap admin act as each
+ * owner role. Runs on re-runs too, which repairs roles left by an earlier failed attempt.
  */
 function ownerMembershipEnsureSql(): string {
   return [
-    // The setting arrived together with per-grant SET/INHERIT options.
-    "  IF current_setting('createrole_self_grant', true) IS NOT NULL",
-    "     AND NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user) THEN",
+    "  IF NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user) THEN",
     `    FOREACH _owner IN ARRAY ARRAY[${OWNER_ROLES.map(sqlLit).join(", ")}]::text[] LOOP`,
-    "      IF NOT (pg_catalog.pg_has_role(_owner, 'SET') AND pg_catalog.pg_has_role(_owner, 'USAGE')) THEN",
+    // This setting arrived together with the per-grant SET/INHERIT options (16).
+    "      IF current_setting('createrole_self_grant', true) IS NULL THEN",
+    "        IF NOT pg_catalog.pg_has_role(_owner, 'MEMBER') THEN",
+    "          EXECUTE pg_catalog.format('GRANT %I TO %I', _owner, current_user);",
+    "        END IF;",
+    "      ELSIF NOT (pg_catalog.pg_has_role(_owner, 'SET') AND pg_catalog.pg_has_role(_owner, 'USAGE')) THEN",
     "        EXECUTE pg_catalog.format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', _owner, current_user);",
     "      END IF;",
     "    END LOOP;",
