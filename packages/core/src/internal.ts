@@ -60,6 +60,7 @@ export {
 } from "./contracts.js";
 export type { PgReplicaRoutingDriver } from "./driver.js";
 export { safeReleaseConnection } from "./driver.js";
+export { dropDatabaseIfExists, terminateDatabaseSessions } from "./drop-database.js";
 export {
   assertNever,
   isCommitOutcomeUnknownSqlState,

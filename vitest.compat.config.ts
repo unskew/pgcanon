@@ -6,7 +6,10 @@ import { defineConfig } from "vitest/config";
  * Excluded: suites that use the PG 18-only private kernel, compare against a second
  * local cluster, or need a pristine cluster of their own.
  */
-const PRISTINE_ONLY = "packages/kernel/test/managed-admin-bootstrap.test.ts";
+const PRISTINE_ONLY = [
+  "packages/kernel/test/managed-admin-bootstrap.test.ts",
+  "packages/kernel/test/non-superuser-cleanup.test.ts",
+];
 const pristine = process.env["PGCANON_TEST_PRISTINE"] !== undefined;
 
 export default defineConfig({
@@ -15,7 +18,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: pristine ? [PRISTINE_ONLY] : [
+    include: pristine ? PRISTINE_ONLY : [
       "packages/kernel/test/pg-compat.test.ts",
       "examples/drizzle-starter/test/**/*.test.ts",
       "examples/kysely-sqlc/test/**/*.test.ts",

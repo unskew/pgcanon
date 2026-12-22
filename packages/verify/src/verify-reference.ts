@@ -2,7 +2,7 @@
  * Core invariant: Thin I/O wrapper verifying a live PostgreSQL 15+ database
  * against either an already-migrated reference connection/pool or an ephemeral
  * reference database freshly created from ordered SQL migrations and always
- * dropped with `WITH (FORCE)` in `finally`. Zero imports from `@pgcanon/pgtest`
+ * dropped even while in use in `finally`. Zero imports from `@pgcanon/pgtest`
  * or `@pgcanon/kernel`.
  *
  * Runs live catalog introspection and live `verifyRuntimeContract` inside ONE
@@ -29,9 +29,11 @@ import {
 import {
   assertSamePgMajor,
   BOOTSTRAP_SECRET_TABLES,
+  dropDatabaseIfExists,
   executeSqlMigrationStep,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
+  terminateDatabaseSessions,
 } from "@pgcanon/core/internal";
 import {
   type CatalogDiffOptions,
@@ -515,17 +517,9 @@ async function withEphemeralReferenceDb<T>(
     primaryError = err;
   } finally {
     if (created) {
-      await adminDriver
-        .query(
-          `SELECT pg_terminate_backend(pid)
-             FROM pg_stat_activity
-            WHERE datname = $1::text
-              AND pid <> pg_backend_pid()`,
-          [dbName],
-        )
-        .catch(() => {});
+      await terminateDatabaseSessions(adminDriver, dbName).catch(() => {});
       try {
-        await adminDriver.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+        await dropDatabaseIfExists(adminDriver, dbName);
       } catch (err) {
         hasCleanupError = true;
         cleanupError = err;

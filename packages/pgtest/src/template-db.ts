@@ -14,11 +14,13 @@ import {
   type SqlMigrationStep,
 } from "@pgcanon/core";
 import {
+  dropDatabaseIfExists,
   executeSqlMigrationStep,
   formatPgGucSetValue,
   quotePgGucName,
   readPgCapabilities,
   safeReleaseConnection,
+  terminateDatabaseSessions,
 } from "@pgcanon/core/internal";
 import { buildConnectionUrl, verifyPgServer } from "./cluster.js";
 
@@ -229,14 +231,8 @@ async function terminateAndDropOnLockedConn(
       return;
     }
   }
-  await conn.query(
-    `SELECT pg_terminate_backend(pid)
-       FROM pg_stat_activity
-      WHERE datname = $1::text
-        AND pid <> pg_backend_pid()`,
-    [safeName],
-  );
-  await conn.query(`DROP DATABASE IF EXISTS "${safeName}" WITH (FORCE)`);
+  await terminateDatabaseSessions(conn, safeName);
+  await dropDatabaseIfExists(conn, safeName);
 }
 
 async function dropDatabaseForce(
@@ -444,13 +440,7 @@ export async function prepareTemplateDatabase(
             `Template database "${templateName}" OID changed unexpectedly during setup (expected ${templateOid}, found ${verifyOidRes.rows[0]?.oid ?? "missing"})`,
           );
         }
-        await lockConn.query(
-          `SELECT pg_terminate_backend(pid)
-           FROM pg_stat_activity
-          WHERE datname = $1::text
-            AND pid <> pg_backend_pid()`,
-          [templateName],
-        );
+        await terminateDatabaseSessions(lockConn, templateName);
       } catch (error) {
         if (created) {
           try {
