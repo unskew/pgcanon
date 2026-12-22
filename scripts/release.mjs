@@ -5,8 +5,8 @@
  * (`@pgcanon/kernel`, `examples/*`, and `rosetta/*` remain private).
  *
  * Usage:
- *   node scripts/release.mjs --check [--allow-dirty] [--skip-tests]
- *   node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests]
+ *   node scripts/release.mjs --check [--allow-dirty] [--skip-tests] [--skip-compat]
+ *   node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
  *
  * Never publishes automatically — always prints the exact `pnpm publish` command
  * after all gates and `publish --dry-run` succeed.
@@ -78,18 +78,20 @@ const { values, positionals } = parseArgs({
     tag: { type: "boolean", default: false },
     "allow-dirty": { type: "boolean", default: false },
     "skip-tests": { type: "boolean", default: false },
+    "skip-compat": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
 });
 
 if (values.help || (!values.check && positionals.length === 0)) {
   console.log(`Usage:
-  node scripts/release.mjs --check [--allow-dirty] [--skip-tests]
-  node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests]
+  node scripts/release.mjs --check [--allow-dirty] [--skip-tests] [--skip-compat]
+  node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
 
 Manages lockstep versions across @pgcanon/{core,pgtest,tx,verify}.
 Never runs \`pnpm publish\` automatically; always verifies manifests, CHANGELOG,
-clean build, typecheck, lint, live PostgreSQL tests, and \`publish --dry-run\` first.`);
+clean build, typecheck, lint, live tests on every supported PostgreSQL
+major (18 locally, the rest in Docker or Podman), and \`publish --dry-run\` first.`);
   process.exit(values.help ? 0 : 2);
 }
 
@@ -251,6 +253,7 @@ try {
   run("pnpm", ["lint"]);
   if (!values["skip-tests"]) {
     run("pnpm", ["test"]);
+    if (!values["skip-compat"]) run("pnpm", ["test:compat"]);
   }
   run("pnpm", ["-r", ...PUBLISH_FILTER_ARGS, "publish", "--dry-run", "--no-git-checks"]);
 } catch (err) {
@@ -292,6 +295,10 @@ if (targetVersion !== undefined && values.commit) {
 if (values["skip-tests"]) {
   console.log(
     `\nRelease v${releaseVersion} partial checks finished (WARNING: live PostgreSQL tests were SKIPPED via --skip-tests).`,
+  );
+} else if (values["skip-compat"]) {
+  console.log(
+    `\nRelease v${releaseVersion} partial checks finished (WARNING: only one PostgreSQL major was tested via --skip-compat).`,
   );
 } else {
   console.log(`\nRelease v${releaseVersion} full verification passed!`);

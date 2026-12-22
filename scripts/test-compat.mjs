@@ -10,10 +10,12 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
+const pg = createRequire(new URL("../packages/core/package.json", import.meta.url))("pg");
 const run = promisify(execFile);
 const docker = async (...args) => (await run("docker", args)).stdout.trim();
 
@@ -38,42 +40,55 @@ async function startServer(major) {
     "-c", "max_connections=300", "-c", "fsync=off", "-c", "full_page_writes=off",
   );
   const port = (await docker("port", name, "5432/tcp")).split(":").at(-1);
-  // The image's init phase listens on the socket only, so probing TCP waits for the real server.
+  const url = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`;
+  // Connect from the host: a check inside the container can pass before the port forward works.
   for (let attempt = 0; ; attempt++) {
+    const client = new pg.Client({ connectionString: url });
+    client.on("error", () => {});
     try {
-      await docker("exec", name, "pg_isready", "-q", "-h", "127.0.0.1");
-      break;
+      await client.connect();
+      await client.query("SELECT 1");
+      return { major, url };
     } catch (error) {
       if (attempt >= 120) throw error;
       await sleep(500);
+    } finally {
+      await client.end().catch(() => {});
     }
   }
-  return { major, url: `postgres://postgres:${password}@127.0.0.1:${port}/postgres` };
 }
 
-function runSuite(server, other) {
-  const maxWorkers = Math.max(1, Math.floor(availableParallelism() / majors.length));
+function runVitest(label, server, args, env) {
   return new Promise((resolve) => {
     const child = spawn(
       "pnpm",
-      ["exec", "vitest", "run", "--config", "vitest.compat.config.ts", `--maxWorkers=${maxWorkers}`],
-      {
-        env: {
-          ...process.env,
-          PGCANON_TEST_ADMIN_URL: server.url,
-          ...(other !== undefined ? { PGCANON_COMPAT_OTHER_MAJOR_URL: other.url } : {}),
-        },
-      },
+      ["exec", "vitest", "run", "--config", "vitest.compat.config.ts", ...args],
+      { env: { ...process.env, PGCANON_TEST_ADMIN_URL: server.url, ...env } },
     );
     let output = "";
     child.stdout.on("data", (chunk) => (output += chunk));
     child.stderr.on("data", (chunk) => (output += chunk));
     child.on("close", (code) => {
-      console.log(`\n===== PostgreSQL ${server.major}: ${code === 0 ? "passed" : "FAILED"} =====`);
+      console.log(`\n===== PostgreSQL ${server.major} ${label}: ${code === 0 ? "passed" : "FAILED"} =====`);
       console.log(output.trim());
       resolve(code === 0);
     });
   });
+}
+
+async function runSuite(server, other) {
+  const maxWorkers = Math.max(1, Math.floor(availableParallelism() / majors.length));
+  // Kernel roles are cluster-wide, so tests that create them run first, on the untouched server.
+  const pristine = await runVitest("(untouched server)", server, [], {
+    PGCANON_TEST_PRISTINE: "1",
+  });
+  const suite = await runVitest(
+    "(suite)",
+    server,
+    [`--maxWorkers=${maxWorkers}`],
+    other !== undefined ? { PGCANON_COMPAT_OTHER_MAJOR_URL: other.url } : {},
+  );
+  return pristine && suite;
 }
 
 async function stopServers() {

@@ -175,10 +175,10 @@ The 18+ floor kept the design focused until the first release. It also excluded 
 
 ### Weaker Guarantees on Older Majors
 - **15 and 16:** the server cannot bound a transaction's total duration. `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` still apply. We did not add a client-side deadline: it could not cover time spent inside the server.
-- **15:** role inheritance is a property of the member, not of each grant, and only a superuser can create a `BYPASSRLS` role.
+- **15:** role inheritance is a property of the member, not of each grant, and only a superuser can create a `BYPASSRLS` role, unless the host allows it.
 
 ### Enforcement / Boundary Rules
-- `pnpm test` runs on 18; `pnpm test:compat` runs the published-package suites on 15, 16, 17, and 19. Both must pass before a release.
+- `pnpm test` runs on 18; `pnpm test:compat` runs the published-package suites on 15, 16, 17, and 19. `pnpm release:check` runs both.
 - Do not add a version check outside `pg-capabilities.ts`, except the bootstrap SQL's own floor check and server-side feature test.
 - Drop a major when the PostgreSQL project stops supporting it (15: November 2027).
 
