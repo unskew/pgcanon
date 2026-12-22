@@ -69,5 +69,5 @@ await withPgCluster(async (cluster) => {
 | Variable                 | Purpose                                                                                                                           |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
 | `PGCANON_TEST_ADMIN_URL` | Use an existing PostgreSQL 15+ cluster instead of booting an ephemeral one.                                                       |
-| `PGCANON_PG_BIN`         | Override the directory containing PostgreSQL `>= 18` `initdb` & `pg_ctl` (fails closed with `PGCANON_PG_BIN_INVALID` if invalid). |
+| `PGCANON_PG_BIN`         | Override the directory containing PostgreSQL `>= 15` `initdb` & `pg_ctl` (fails closed with `PGCANON_PG_BIN_INVALID` if invalid). |
 | `PGCANON_PGBOUNCER_BIN`  | Override the path to the `pgbouncer` executable.                                                                                  |

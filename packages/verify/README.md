@@ -14,17 +14,21 @@ pnpm add -D @pgcanon/verify
 
 ## APIs
 
+- **Single-URL Security & Integrity Audit:** `auditLiveDatabase` (read-only single-transaction snapshot audit requiring no reference DB, overlay, or migrations), `auditCatalogSnapshot` (pure zero-I/O rule engine for `generic` and `supabase` presets covering RLS disabled/unforced/tautology policies, self-updatable sensitive billing/admin columns, `PUBLIC`/`anon` grants, child partition direct exposure, views lacking `security_invoker`, materialized views exposing RLS tables, `SECURITY DEFINER` mutable `search_path`/`PUBLIC` execute, invalid indexes, `NOT VALID` constraints, unlogged tables, and custom `BYPASSRLS` login roles), `formatAuditSarif` (OASIS SARIF 2.1.0)
 - **Reference-DB Catalog Oracle:** `verifyAgainstReference` (runs catalog introspection and `verifyRuntimeContract` inside one coherent `REPEATABLE READ READ ONLY` snapshot when `checkRuntimeContract: "auto" | "always"` or an options object is supplied, rejecting unknown modes before I/O and reporting `runtimeContractChecked`), `diffCatalogSnapshots`, `introspectCatalogRaw`, `assertSupportedPgServer`, `loadSqlMigrationsFromDir`
 - **Compact Semantic Overlay & Starter Stubs:** `defineOverlay` (re-exported from `@pgcanon/core` so runtime apps can import it from `@pgcanon/tx` while keeping `@pgcanon/verify` a pure `devDependency`), `verifyOverlay` (exempts verified bootstrap `command_receipts` and `system_access_log` strictly when `verifyRuntimeContract` succeeds and returns `verifiedSystemTableSchema`, and shares one queue grant resolver with `defineOverlay` and `emitOverlayPolicyStubs`), `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
 - **Bootstrap & Runtime Contract:** `emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract` (`expectSearchOwnerBypassRls`, `expectMigratorBypassRls`, `pinRoleSettings`, `allowRuntimeTempTables`)
 
-Pure modules (`bootstrap-sql.ts`, `catalog-diff.ts`, `catalog-diff-helpers.ts`, `catalog-partitions.ts`, `catalog-privileges.ts`, `catalog-relations.ts`, `catalog-tuple-width.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`, `system-tables.ts`) perform zero I/O and never import `pg`.
+Pure modules (`audit-rules.ts`, `bootstrap-sql.ts`, `catalog-diff.ts`, `catalog-diff-helpers.ts`, `catalog-partitions.ts`, `catalog-privileges.ts`, `catalog-relations.ts`, `catalog-tuple-width.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`, `system-tables.ts`) perform zero I/O and never import `pg`.
 
 ## CLI (`pgcanon`)
 
 Run via `pnpm exec pgcanon`:
 
 ```sh
+# 0. Single-URL security & integrity audit (zero migrations or overlays required)
+pnpm exec pgcanon audit --url "$DATABASE_URL" --preset supabase --format sarif --out pgcanon-audit.sarif
+
 # 1. Emit initial PG 15+ kernel bootstrap SQL (secret-free; defer system tables until public.tenants exists)
 pnpm exec pgcanon bootstrap --no-system-tables --out sql/0001_bootstrap.sql
 
@@ -51,7 +55,7 @@ pnpm exec pgcanon diff \
   --ignore-owners
 ```
 
-Exit codes: `0` ok, `1` verification failed (`diff`), `2` usage/config/module-load/runtime error (emits structured redacted `{ ok: false, exitCode: 2, error }` JSON on stdout when `--json` is set, and prints actionable `remediation` lines on stderr in text mode). Human-readable `pgcanon diff` output always shows `[runtime contract: checked]` or `[runtime contract: skipped]`; override via `--runtime-contract <auto|always|never>`.
+Exit codes: `0` ok, `1` verification or audit failed (`audit`/`diff`), `2` usage/config/module-load/runtime error (emits structured redacted `{ ok: false, exitCode: 2, error }` JSON on stdout when `--json` is set, and prints actionable `remediation` lines on stderr in text mode). Human-readable `pgcanon diff` output always shows `[runtime contract: checked]` or `[runtime contract: skipped]`; override via `--runtime-contract <auto|always|never>`.
 
 ## Bootstrap Scope Functions & Policy Proof Verification (`0.1.0`)
 

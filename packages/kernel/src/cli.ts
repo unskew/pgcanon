@@ -52,6 +52,7 @@ Usage:
   pgcanon-kernel <command> [options]
 
 Commands:
+  audit       Audit a single live PG 15+ DB for RLS, privilege, view, and integrity risks
   bootstrap   Emit idempotent PG 18+ kernel bootstrap SQL
   scaffold    Introspect a live PG 18+ DB and emit starter defineGraph() TS
   verify      Verify a live PG 18+ DB against an exported Graph module
@@ -481,7 +482,7 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
     return EXIT_OK;
   }
 
-  if (first === "diff" || first === "bootstrap" || first === "stubs") {
+  if (first === "audit" || first === "diff" || first === "bootstrap" || first === "stubs") {
     return await runVerifyCli(argv, io);
   }
 

@@ -1,7 +1,8 @@
 /**
  * `@pgcanon/verify` — Standalone, Graph-free PostgreSQL 15+ Reference-DB
- * Catalog Oracle, Compact Semantic Overlay, Starter RLS Stubs, Bootstrap SQL &
- * Runtime Contract Verifier, and `pgcanon` CLI (`diff`, `bootstrap`, `stubs`).
+ * Catalog Oracle, Single-URL Security Auditor, Compact Semantic Overlay,
+ * Starter RLS Stubs, Bootstrap SQL & Runtime Contract Verifier, and
+ * `pgcanon` CLI (`audit`, `diff`, `bootstrap`, `stubs`).
  */
 
 export type {
@@ -50,6 +51,23 @@ export {
   isPgDatabaseError,
   PgCanonInvariantError,
 } from "@pgcanon/core";
+export type { AuditLiveDatabaseOptions } from "./audit.js";
+export { auditLiveDatabase } from "./audit.js";
+export type {
+  AuditCatalogOptions,
+  AuditFailOn,
+  AuditPreset,
+  AuditReport,
+  AuditSummary,
+} from "./audit-rules.js";
+export {
+  auditCatalogSnapshot,
+  DEFAULT_SENSITIVE_COLUMN_PATTERNS,
+  formatAuditSarif,
+  isTautologyPredicate,
+  MANAGED_INFRA_ROLES,
+  SUPABASE_MANAGED_SCHEMAS,
+} from "./audit-rules.js";
 export type {
   BootstrapOptions,
   BootstrapPasswords,

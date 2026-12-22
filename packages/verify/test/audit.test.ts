@@ -1,0 +1,804 @@
+/**
+ * Core invariant: Exhaustive unit, CLI, and live PostgreSQL verification for
+ * single-URL `auditCatalogSnapshot`, `formatAuditSarif`, `auditLiveDatabase`,
+ * and `pgcanon audit` (text/json/sarif, generic/supabase presets, URL redaction,
+ * and fail-closed exit codes 0/1/2).
+ */
+
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPgDriver } from "@pgcanon/core";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { runCli } from "../src/cli.js";
+import {
+  auditCatalogSnapshot,
+  auditLiveDatabase,
+  type CatalogSnapshot,
+  formatAuditSarif,
+  isTautologyPredicate,
+} from "../src/index.js";
+
+declare module "vitest" {
+  export interface ProvidedContext {
+    pgTestConfig: {
+      readonly adminUrl: string;
+      readonly templateName: string;
+      readonly serverVersion: string;
+      readonly serverVersionNum: number;
+    };
+  }
+}
+
+function baseSnapshot(overrides?: Partial<CatalogSnapshot>): CatalogSnapshot {
+  return {
+    serverVersionNum: 170000,
+    currentDatabase: "app_prod",
+    blockSize: 8192,
+    schemas: ["public"],
+    schemaDetails: [
+      {
+        name: "public",
+        owner: "postgres",
+        hasPublicUsage: false,
+        hasPublicCreate: false,
+        usageByRole: { app_web: true },
+      },
+    ],
+    runtimeRoles: ["app_web"],
+    tables: [],
+    partitions: [],
+    views: [],
+    matviews: [],
+    columns: [],
+    policies: [],
+    constraints: [],
+    indexes: [],
+    triggers: [],
+    rules: [],
+    roles: [
+      {
+        name: "postgres",
+        login: true,
+        bypassRls: true,
+        superuser: true,
+        createRole: true,
+        createDb: true,
+        replication: true,
+        settings: {},
+      },
+      {
+        name: "app_web",
+        login: true,
+        bypassRls: false,
+        superuser: false,
+        createRole: false,
+        createDb: false,
+        replication: false,
+        settings: {},
+      },
+    ],
+    runtimeMemberships: [],
+    functions: [],
+    defaultAcls: [],
+    parameterAcls: [],
+    databaseTempPrivs: { publicHasTemp: false, byRole: { app_web: false } },
+    privileges: {
+      schemaCreate: {},
+      tablePrivs: {},
+      columnPrivs: {},
+      anyColumnPrivs: {},
+    },
+    ...overrides,
+  };
+}
+
+async function execVerifyCli(
+  argv: readonly string[],
+  opts?: { readonly env?: Readonly<Record<string, string | undefined>>; readonly cwd?: string },
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  let stdout = "";
+  let stderr = "";
+  const code = await runCli(argv, {
+    stdout: (chunk) => {
+      stdout += chunk;
+    },
+    stderr: (chunk) => {
+      stderr += chunk;
+    },
+    env: opts?.env ?? {},
+    ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+  });
+  return { code, stdout, stderr };
+}
+
+function dbUrlFor(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl);
+  url.pathname = `/${database}`;
+  return url.toString();
+}
+
+describe("auditCatalogSnapshot & formatAuditSarif — pure unit tests", () => {
+  it("recognizes PostgreSQL tautology predicates and ignores scoped predicates", () => {
+    expect(isTautologyPredicate("true")).toBe(true);
+    expect(isTautologyPredicate("((true))")).toBe(true);
+    expect(isTautologyPredicate("(1 = 1)")).toBe(true);
+    expect(isTautologyPredicate("NOT false")).toBe(true);
+    expect(isTautologyPredicate("'t'::boolean")).toBe(true);
+    expect(isTautologyPredicate("(user_id = auth.uid())")).toBe(false);
+    expect(isTautologyPredicate("(true AND (tenant_id = current_tenant_id()))")).toBe(false);
+    expect(isTautologyPredicate(null)).toBe(false);
+  });
+
+  it("passes cleanly on a hardened snapshot with zero errors or warnings", () => {
+    const snap = baseSnapshot({
+      tables: [
+        {
+          schema: "public",
+          name: "profiles",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          hasPublicColumnGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+      ],
+      columns: [
+        {
+          schema: "public",
+          table: "profiles",
+          name: "id",
+          pgType: "uuid",
+          notNull: true,
+          hasDefault: false,
+          generated: false,
+        },
+        {
+          schema: "public",
+          table: "profiles",
+          name: "display_name",
+          pgType: "text",
+          notNull: false,
+          hasDefault: false,
+          generated: false,
+        },
+        {
+          schema: "public",
+          table: "profiles",
+          name: "credits",
+          pgType: "integer",
+          notNull: true,
+          hasDefault: true,
+          generated: false,
+        },
+      ],
+      policies: [
+        {
+          schema: "public",
+          table: "profiles",
+          name: "profiles_self",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["app_web"],
+          qual: "(id = current_user_id())",
+          withCheck: "(id = current_user_id())",
+        },
+      ],
+      views: [
+        {
+          schema: "public",
+          name: "v_profiles",
+          owner: "postgres",
+          reloptions: ["security_invoker=true"],
+          hasPublicGrants: false,
+          selectByRole: { app_web: true },
+        },
+      ],
+      functions: [
+        {
+          schema: "public",
+          name: "safe_helper",
+          identityArgs: "uuid",
+          owner: "postgres",
+          securityDefiner: true,
+          language: "plpgsql",
+          source: "BEGIN RETURN; END;",
+          proconfig: ["search_path=pg_catalog"],
+          publicExecute: false,
+          executeByRole: { app_web: true },
+        },
+      ],
+      privileges: {
+        schemaCreate: {},
+        tablePrivs: {
+          "public.profiles": {
+            app_web: { SELECT: true, INSERT: false, UPDATE: false, DELETE: false },
+          },
+        },
+        columnPrivs: {
+          "public.profiles": {
+            // Column-scoped UPDATE on non-sensitive column ONLY — must NOT trigger self-update finding.
+            app_web: {
+              SELECT: ["id", "display_name", "credits"],
+              INSERT: [],
+              UPDATE: ["display_name"],
+            },
+          },
+        },
+        anyColumnPrivs: {
+          "public.profiles": {
+            app_web: { SELECT: true, INSERT: false, UPDATE: true },
+          },
+        },
+      },
+    });
+
+    const report = auditCatalogSnapshot(snap);
+    expect(report.ok).toBe(true);
+    expect(report.diagnostics).toEqual([]);
+    expect(report.summary).toEqual({
+      schemasAudited: 1,
+      tablesAudited: 1,
+      viewsAudited: 1,
+      matviewsAudited: 0,
+      functionsAudited: 1,
+      rolesInspected: 2,
+      errorCount: 0,
+      warningCount: 0,
+    });
+  });
+
+  it("detects every core security and integrity rule with actionable remediation SQL", () => {
+    const snap = baseSnapshot({
+      schemas: ["public", "auth"],
+      schemaDetails: [
+        {
+          name: "public",
+          owner: "postgres",
+          hasPublicUsage: true,
+          hasPublicCreate: true,
+          usageByRole: { anon: true, authenticated: true },
+        },
+        {
+          name: "auth",
+          owner: "supabase_auth_admin",
+          hasPublicUsage: false,
+          hasPublicCreate: true,
+          usageByRole: {},
+        },
+      ],
+      runtimeRoles: ["anon", "authenticated"],
+      databaseTempPrivs: { publicHasTemp: true, byRole: {} },
+      tables: [
+        {
+          schema: "public",
+          name: "orders",
+          owner: "postgres",
+          rlsEnabled: false,
+          rlsForced: false,
+          hasPublicGrants: true,
+          hasPublicColumnGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "u",
+        },
+        {
+          schema: "public",
+          name: "profiles",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: false,
+          hasPublicGrants: false,
+          hasPublicColumnGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+        {
+          schema: "public",
+          name: "empty_rls",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          hasPublicColumnGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+        {
+          schema: "auth",
+          name: "users",
+          owner: "supabase_auth_admin",
+          rlsEnabled: false,
+          rlsForced: false,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+      ],
+      partitions: [
+        {
+          schema: "public",
+          name: "events_2026",
+          parentSchema: "public",
+          parentName: "events",
+          rlsEnabled: false,
+          rlsForced: false,
+          directAppGrants: ["authenticated"],
+          hasPublicGrants: false,
+        },
+      ],
+      columns: [
+        {
+          schema: "public",
+          table: "profiles",
+          name: "credits",
+          pgType: "integer",
+          notNull: true,
+          hasDefault: true,
+          generated: false,
+        },
+      ],
+      policies: [
+        {
+          schema: "public",
+          table: "profiles",
+          name: "profiles_wide_open_update",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["authenticated"],
+          qual: "true",
+          withCheck: "true",
+        },
+        {
+          schema: "public",
+          table: "profiles",
+          name: "profiles_public_read",
+          permissive: true,
+          command: "SELECT",
+          roles: ["public"],
+          qual: "true",
+          withCheck: null,
+        },
+      ],
+      views: [
+        {
+          schema: "public",
+          name: "v_leaky_profiles",
+          owner: "postgres",
+          reloptions: [],
+          hasPublicGrants: false,
+          selectByRole: { anon: true },
+        },
+      ],
+      matviews: [
+        {
+          schema: "public",
+          name: "mv_profile_totals",
+          owner: "postgres",
+          hasPublicGrants: false,
+          selectByRole: { authenticated: true },
+          referencedTables: ["public.profiles"],
+        },
+      ],
+      functions: [
+        {
+          schema: "public",
+          name: "add_credits",
+          identityArgs: "uuid, integer",
+          owner: "postgres",
+          securityDefiner: true,
+          language: "plpgsql",
+          source: "BEGIN RETURN; END;",
+          proconfig: [],
+          publicExecute: true,
+          executeByRole: { anon: true, authenticated: true },
+        },
+      ],
+      indexes: [
+        {
+          schema: "public",
+          table: "orders",
+          name: "orders_broken_idx",
+          valid: false,
+          ready: true,
+          unique: false,
+          method: "btree",
+          columns: ["id"],
+          predicate: null,
+          definition: "CREATE INDEX orders_broken_idx ON public.orders (id)",
+        },
+      ],
+      constraints: [
+        {
+          schema: "public",
+          table: "orders",
+          name: "orders_positive_total",
+          type: "c",
+          validated: false,
+          enforced: true,
+          deferrable: false,
+          initDeferred: false,
+          deleteAction: " ",
+          columns: [],
+          refSchema: null,
+          refTable: null,
+          refColumns: [],
+          definition: "CHECK (total >= 0) NOT VALID",
+        },
+      ],
+      rules: [
+        {
+          schema: "public",
+          table: "orders",
+          name: "orders_soft_delete",
+          event: "4",
+          instead: true,
+          enabled: "O",
+          definition:
+            "CREATE RULE orders_soft_delete AS ON DELETE TO public.orders DO INSTEAD NOTHING;",
+        },
+      ],
+      roles: [
+        {
+          name: "service_role",
+          login: false,
+          bypassRls: true,
+          superuser: false,
+          createRole: false,
+          createDb: false,
+          replication: false,
+          settings: {},
+        },
+        {
+          name: "custom_app_bypass",
+          login: true,
+          bypassRls: true,
+          superuser: false,
+          createRole: false,
+          createDb: false,
+          replication: false,
+          settings: {},
+        },
+      ],
+      privileges: {
+        schemaCreate: {},
+        tablePrivs: {
+          "public.orders": {
+            anon: { SELECT: true, INSERT: true, UPDATE: false, DELETE: false },
+          },
+          "public.profiles": {
+            authenticated: { SELECT: true, INSERT: false, UPDATE: true, DELETE: false },
+          },
+        },
+        columnPrivs: {
+          "public.profiles": {
+            authenticated: { SELECT: ["credits"], INSERT: [], UPDATE: ["credits"] },
+          },
+        },
+        anyColumnPrivs: {
+          "public.orders": {
+            anon: { SELECT: true, INSERT: true, UPDATE: false },
+          },
+          "public.profiles": {
+            authenticated: { SELECT: true, INSERT: false, UPDATE: true },
+          },
+        },
+      },
+    });
+
+    const report = auditCatalogSnapshot(snap, { preset: "supabase" });
+    expect(report.ok).toBe(false);
+    // `auth` schema is excluded by supabase preset!
+    expect(report.auditedSchemas).toEqual(["public"]);
+
+    const codes = new Set(report.diagnostics.map((d) => d.code));
+    expect(codes).toEqual(
+      new Set([
+        "AUDIT_PUBLIC_SCHEMA_CREATE",
+        "AUDIT_DATABASE_PUBLIC_TEMP",
+        "AUDIT_RLS_DISABLED",
+        "AUDIT_RLS_NOT_FORCED",
+        "AUDIT_RLS_NO_POLICIES",
+        "AUDIT_PUBLIC_TABLE_GRANT",
+        "AUDIT_ANON_WRITE_GRANT",
+        "AUDIT_PERMISSIVE_TRUE_POLICY",
+        "AUDIT_PERMISSIVE_TRUE_SELECT_POLICY",
+        "AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN",
+        "AUDIT_UNLOGGED_TABLE",
+        "AUDIT_PARTITION_DIRECT_EXPOSURE",
+        "AUDIT_VIEW_SECURITY_DEFINER",
+        "AUDIT_MATVIEW_EXPOSES_RLS_TABLE",
+        "AUDIT_SECURITY_DEFINER_MUTABLE_SEARCH_PATH",
+        "AUDIT_SECURITY_DEFINER_PUBLIC_EXECUTE",
+        "AUDIT_INVALID_INDEX",
+        "AUDIT_NOT_VALID_CONSTRAINT",
+        "AUDIT_TABLE_REWRITE_RULE",
+        "AUDIT_NON_SUPERUSER_BYPASSRLS",
+      ]),
+    );
+    // Every diagnostic must provide non-empty remediationSql
+    for (const d of report.diagnostics) {
+      expect(d.remediationSql.trim().length).toBeGreaterThan(0);
+    }
+
+    // SARIF 2.1.0 format validation
+    const sarif = formatAuditSarif(report, "0.1.0") as {
+      readonly version: string;
+      readonly runs: readonly {
+        readonly tool: {
+          readonly driver: { readonly name: string; readonly rules: readonly unknown[] };
+        };
+        readonly results: readonly unknown[];
+      }[];
+    };
+    expect(sarif.version).toBe("2.1.0");
+    expect(sarif.runs[0]?.tool.driver.name).toBe("pgcanon");
+    expect(sarif.runs[0]?.tool.driver.rules.length).toBe(codes.size);
+    expect(sarif.runs[0]?.results.length).toBe(report.diagnostics.length);
+  });
+
+  it("honors failOn: 'warning' and ignoreTables / ignoreSchemas", () => {
+    const snap = baseSnapshot({
+      tables: [
+        {
+          schema: "public",
+          name: "scratch_cache",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: false,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+      ],
+      policies: [
+        {
+          schema: "public",
+          table: "scratch_cache",
+          name: "p1",
+          permissive: true,
+          command: "SELECT",
+          roles: ["app_web"],
+          qual: "(id = 1)",
+          withCheck: null,
+        },
+      ],
+    });
+
+    const defaultReport = auditCatalogSnapshot(snap);
+    expect(defaultReport.ok).toBe(true);
+    expect(defaultReport.warnings.length).toBe(1);
+
+    const strictReport = auditCatalogSnapshot(snap, { failOn: "warning" });
+    expect(strictReport.ok).toBe(false);
+
+    const ignoredReport = auditCatalogSnapshot(snap, {
+      failOn: "warning",
+      ignoreTables: ["public.scratch_cache"],
+    });
+    expect(ignoredReport.ok).toBe(true);
+    expect(ignoredReport.diagnostics).toEqual([]);
+  });
+});
+
+describe("pgcanon audit CLI — pure flag validation & URL redaction", () => {
+  it("prints help with exit 0 and rejects bad flags with exit 2", async () => {
+    const help = await execVerifyCli(["audit", "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Usage: pgcanon audit");
+    expect(help.stderr).toBe("");
+
+    const cases: readonly (readonly string[])[] = [
+      ["audit"],
+      ["audit", "--unknown"],
+      ["audit", "extra-positional", "--url", "postgres://u:p@127.0.0.1:1/db"],
+      ["audit", "--url", "postgres://u:p@127.0.0.1:1/db", "--preset", "bogus"],
+      ["audit", "--url", "postgres://u:p@127.0.0.1:1/db", "--format", "xml"],
+      ["audit", "--url", "postgres://u:p@127.0.0.1:1/db", "--fail-on", "info"],
+      ["audit", "--url", "postgres://u:p@127.0.0.1:1/db", "--json", "--format", "sarif"],
+    ];
+    for (const argv of cases) {
+      const res = await execVerifyCli(argv);
+      expect(res.code, `Expected exit 2 for ${argv.join(" ")}`).toBe(2);
+      expect(res.stderr).toContain("pgcanon audit error:");
+    }
+  });
+
+  it("redacts credentials from connection errors in both text and JSON modes", async () => {
+    const secret = "Sup3rS3cretAuditPw!";
+    const badUrl = `postgres://audituser:${secret}@127.0.0.1:1/nonexistent`;
+    const res = await execVerifyCli(["audit", "--url", badUrl, "--json"]);
+    expect(res.code).toBe(2);
+    expect(res.stdout).not.toContain(secret);
+    expect(res.stderr).not.toContain(secret);
+    const parsed = JSON.parse(res.stdout) as { readonly ok: boolean; readonly exitCode: number };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.exitCode).toBe(2);
+  });
+});
+
+describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end", () => {
+  let tempDir: string;
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "pgcanon-audit-e2e-"));
+  });
+
+  afterAll(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("audits a leaky Supabase-like live DB and passes on a hardened DB via CLI (json + sarif)", async () => {
+    const cfg = inject("pgTestConfig");
+    const leakyDb = `pgc_audit_leaky_${process.pid}`;
+    const cleanDb = `pgc_audit_clean_${process.pid}`;
+    const adminDriver = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+
+    try {
+      await adminDriver.query(`DROP DATABASE IF EXISTS "${leakyDb}" WITH (FORCE)`);
+      await adminDriver.query(`DROP DATABASE IF EXISTS "${cleanDb}" WITH (FORCE)`);
+      await adminDriver.query(`CREATE DATABASE "${leakyDb}"`);
+      await adminDriver.query(`CREATE DATABASE "${cleanDb}"`);
+
+      // Ensure anon & authenticated roles exist in the test cluster (idempotent)
+      await adminDriver.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+            CREATE ROLE anon NOLOGIN;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+            CREATE ROLE authenticated NOLOGIN;
+          END IF;
+        END $$;
+      `);
+
+      // 1. Populate leakyDb with classic real-world security & integrity bugs
+      const leakyUrl = dbUrlFor(cfg.adminUrl, leakyDb);
+      const leakyDriver = createPgDriver({ connectionString: leakyUrl, max: 1 });
+      try {
+        await leakyDriver.query(`
+          CREATE TABLE public.users_leaky (
+            id uuid PRIMARY KEY,
+            email text NOT NULL,
+            total integer NOT NULL DEFAULT 0
+          );
+          ALTER TABLE public.users_leaky
+            ADD CONSTRAINT users_leaky_pos CHECK (total >= 0) NOT VALID;
+          GRANT SELECT, INSERT ON public.users_leaky TO anon;
+
+          CREATE TABLE public.profiles (
+            id uuid PRIMARY KEY,
+            display_name text,
+            credits integer NOT NULL DEFAULT 0
+          );
+          ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+          CREATE POLICY profiles_all_open ON public.profiles
+            FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
+          GRANT SELECT, UPDATE ON public.profiles TO authenticated;
+
+          CREATE VIEW public.v_leaky AS SELECT id, email FROM public.users_leaky;
+          GRANT SELECT ON public.v_leaky TO anon;
+
+          CREATE VIEW public.v_safe WITH (security_invoker = true) AS SELECT id FROM public.profiles;
+          GRANT SELECT ON public.v_safe TO authenticated;
+
+          CREATE FUNCTION public.bump_credits(uid uuid, amt integer)
+          RETURNS void LANGUAGE sql SECURITY DEFINER AS $$
+            UPDATE public.profiles SET credits = credits + amt WHERE id = uid;
+          $$;
+          GRANT EXECUTE ON FUNCTION public.bump_credits(uuid, integer) TO anon;
+
+          CREATE UNLOGGED TABLE public.ephemeral_cache (k text PRIMARY KEY, v text);
+        `);
+
+        // Programmatic API check
+        const directReport = await auditLiveDatabase(leakyDriver, { preset: "supabase" });
+        expect(directReport.ok).toBe(false);
+        const directCodes = new Set(directReport.diagnostics.map((d) => d.code));
+        expect(directCodes.has("AUDIT_RLS_DISABLED")).toBe(true);
+        expect(directCodes.has("AUDIT_ANON_WRITE_GRANT")).toBe(true);
+        expect(directCodes.has("AUDIT_PERMISSIVE_TRUE_POLICY")).toBe(true);
+        expect(directCodes.has("AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN")).toBe(true);
+        expect(directCodes.has("AUDIT_VIEW_SECURITY_DEFINER")).toBe(true);
+        expect(directCodes.has("AUDIT_SECURITY_DEFINER_MUTABLE_SEARCH_PATH")).toBe(true);
+        expect(directCodes.has("AUDIT_SECURITY_DEFINER_PUBLIC_EXECUTE")).toBe(true);
+        expect(directCodes.has("AUDIT_UNLOGGED_TABLE")).toBe(true);
+        expect(directCodes.has("AUDIT_NOT_VALID_CONSTRAINT")).toBe(true);
+        // Safe security_invoker view MUST NOT be flagged
+        expect(
+          directReport.diagnostics.some(
+            (d) => d.code === "AUDIT_VIEW_SECURITY_DEFINER" && d.object === "public.v_safe",
+          ),
+        ).toBe(false);
+
+        // CLI JSON check
+        const jsonRes = await execVerifyCli([
+          "audit",
+          "--url",
+          leakyUrl,
+          "--preset",
+          "supabase",
+          "--json",
+        ]);
+        expect(jsonRes.code).toBe(1);
+        const parsed = JSON.parse(jsonRes.stdout) as {
+          readonly ok: boolean;
+          readonly errorCount: number;
+          readonly diagnostics: readonly { readonly code: string }[];
+        };
+        expect(parsed.ok).toBe(false);
+        expect(parsed.errorCount).toBeGreaterThanOrEqual(6);
+
+        // CLI SARIF --out check
+        const sarifPath = join(tempDir, "audit.sarif");
+        const sarifRes = await execVerifyCli([
+          "audit",
+          "--url",
+          leakyUrl,
+          "--preset",
+          "supabase",
+          "--format",
+          "sarif",
+          "--out",
+          sarifPath,
+        ]);
+        expect(sarifRes.code).toBe(1);
+        const sarifDoc = JSON.parse(await readFile(sarifPath, "utf8")) as {
+          readonly version: string;
+          readonly runs: readonly { readonly results: readonly unknown[] }[];
+        };
+        expect(sarifDoc.version).toBe("2.1.0");
+        expect(sarifDoc.runs[0]?.results.length).toBe(directReport.diagnostics.length);
+      } finally {
+        await leakyDriver.close();
+      }
+
+      // 2. Hardened DB must exit 0 (clean!)
+      const cleanUrl = dbUrlFor(cfg.adminUrl, cleanDb);
+      const cleanDriver = createPgDriver({ connectionString: cleanUrl, max: 1 });
+      try {
+        await cleanDriver.query(`
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          REVOKE TEMPORARY ON DATABASE "${cleanDb}" FROM PUBLIC;
+          CREATE TABLE public.notes (
+            id uuid PRIMARY KEY,
+            owner_id uuid NOT NULL,
+            body text NOT NULL
+          );
+          ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE public.notes FORCE ROW LEVEL SECURITY;
+          CREATE POLICY notes_owner_read ON public.notes
+            FOR SELECT TO authenticated
+            USING (owner_id = current_setting('app.user_id', true)::uuid);
+          GRANT SELECT ON public.notes TO authenticated;
+        `);
+
+        const cleanRes = await execVerifyCli([
+          "audit",
+          "--url",
+          cleanUrl,
+          "--preset",
+          "supabase",
+          "--tracked-roles",
+          "anon,authenticated",
+        ]);
+        expect(cleanRes.code, cleanRes.stdout + cleanRes.stderr).toBe(0);
+        expect(cleanRes.stdout).toContain("pgcanon audit (supabase): OK (0 errors, 0 warnings)");
+      } finally {
+        await cleanDriver.close();
+      }
+    } finally {
+      await adminDriver.query(`DROP DATABASE IF EXISTS "${leakyDb}" WITH (FORCE)`).catch(() => {});
+      await adminDriver.query(`DROP DATABASE IF EXISTS "${cleanDb}" WITH (FORCE)`).catch(() => {});
+      await adminDriver.close();
+    }
+  });
+});

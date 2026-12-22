@@ -26,6 +26,8 @@ import {
   type VerifyMode,
 } from "@pgcanon/core";
 import { DEFAULT_TRACKED_ROLES } from "@pgcanon/core/internal";
+import { auditLiveDatabase } from "./audit.js";
+import { type AuditFailOn, type AuditPreset, formatAuditSarif } from "./audit-rules.js";
 import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
 import {
   assertNoContradictoryRepeatedFlags,
@@ -85,6 +87,7 @@ Usage:
   pgcanon <command> [options]
 
 Commands:
+  audit       Audit a single live PG 15+ DB for RLS, privilege, view, and integrity risks
   diff        Diff a live PG 15+ DB against a reference DB or SQL migrations
   bootstrap   Emit idempotent PG 15+ kernel bootstrap SQL
   stubs       Emit starter RLS, privilege, and trigger SQL stubs from a SemanticOverlay
@@ -94,14 +97,34 @@ Global options:
   -v, --version   Show CLI version
 
 Exit codes:
-  0  Success (or diff passed)
-  1  Verification failed (diff only)
+  0  Success (or diff/audit passed)
+  1  Verification or audit failed (diff/audit only)
   2  Usage, config, module-load, or connection error
 
 Run \`pgcanon <command> --help\` for command-specific options.
 `;
 
 const COMMAND_HELP: Readonly<Record<string, string>> = {
+  audit: `Usage: pgcanon audit --url <DATABASE_URL> [options]
+
+Audits a single live PostgreSQL 15+ database in a single read-only transaction
+(always rolled back) with zero migrations, overlays, or reference DB required.
+
+Options:
+  --url <DATABASE_URL>      Live database URL (or DATABASE_URL env var)
+  --preset <generic|supabase>
+                            Rule preset (default: generic; "supabase" excludes managed schemas and checks PostgREST exposure)
+  --format <text|json|sarif>
+                            Output format (default: text; "sarif" emits OASIS SARIF 2.1.0)
+  --json                    Alias for --format json
+  --fail-on <error|warning> Minimum severity that exits with code 1 (default: error)
+  --ignore-schema <s1,s2>   Comma-separated additional schemas to skip
+  --ignore-table <t1,t2>    Comma-separated tables (table or schema.table) to skip
+  --tracked-roles <r1,r2>   Override inspected pg_roles list (auto-discovers non-system roles by default)
+  --runtime-roles <r1,r2>   Override runtime roles checked for table/column/view/function privileges
+  --out <file>              Write report to file instead of stdout
+  -h, --help                Show this help
+`,
   bootstrap: `Usage: pgcanon bootstrap [options]
 
 Options:
@@ -399,6 +422,137 @@ function parseCsvList(raw: string | undefined): readonly string[] | undefined {
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   return parts.length > 0 ? parts : undefined;
+}
+
+async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<number> {
+  const { values, positionals, tokens } = parseArgs({
+    args: [...args],
+    strict: true,
+    allowNegative: false,
+    allowPositionals: true,
+    tokens: true,
+    options: {
+      url: { type: "string" },
+      preset: { type: "string", default: "generic" },
+      format: { type: "string" },
+      json: { type: "boolean", default: false },
+      "fail-on": { type: "string", default: "error" },
+      "ignore-schema": { type: "string" },
+      "ignore-table": { type: "string" },
+      "tracked-roles": { type: "string" },
+      "runtime-roles": { type: "string" },
+      out: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    io.stdout(COMMAND_HELP["audit"] ?? TOP_HELP);
+    return EXIT_OK;
+  }
+  assertNoContradictoryRepeatedFlags(tokens);
+  rejectPositionals("audit", positionals);
+
+  if (values.preset !== "generic" && values.preset !== "supabase") {
+    throw new Error(
+      `Invalid --preset ${JSON.stringify(values.preset)}; expected "generic" or "supabase".`,
+    );
+  }
+  const preset: AuditPreset = values.preset;
+
+  const rawFailOn = values["fail-on"];
+  if (rawFailOn !== "error" && rawFailOn !== "warning") {
+    throw new Error(
+      `Invalid --fail-on ${JSON.stringify(rawFailOn)}; expected "error" or "warning".`,
+    );
+  }
+  const failOn: AuditFailOn = rawFailOn;
+
+  const rawFormat = values.format;
+  if (
+    rawFormat !== undefined &&
+    rawFormat !== "text" &&
+    rawFormat !== "json" &&
+    rawFormat !== "sarif"
+  ) {
+    throw new Error(
+      `Invalid --format ${JSON.stringify(rawFormat)}; expected "text", "json", or "sarif".`,
+    );
+  }
+  if (values.json && rawFormat !== undefined && rawFormat !== "json") {
+    throw new Error(`Contradictory flags: cannot combine --json with --format ${rawFormat}.`);
+  }
+  const format: "text" | "json" | "sarif" = values.json ? "json" : (rawFormat ?? "text");
+
+  const liveUrl = requireDatabaseUrl(values.url, io.env);
+  const ignoreSchemas = parseCsvList(values["ignore-schema"]);
+  const ignoreTables = parseCsvList(values["ignore-table"]);
+  const trackedRoles = parseCsvList(values["tracked-roles"]);
+  const runtimeRoles = parseCsvList(values["runtime-roles"]);
+
+  const liveDriver = createPgDriver({
+    connectionString: liveUrl,
+    max: 1,
+    applicationName: "pgcanon-cli-audit",
+  });
+  try {
+    const report = await auditLiveDatabase(liveDriver, {
+      preset,
+      failOn,
+      ...(ignoreSchemas !== undefined ? { ignoreSchemas } : {}),
+      ...(ignoreTables !== undefined ? { ignoreTables } : {}),
+      ...(trackedRoles !== undefined ? { trackedRoles } : {}),
+      ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
+    });
+
+    let rendered: string;
+    if (format === "json") {
+      rendered = `${JSON.stringify(
+        {
+          ok: report.ok,
+          preset: report.preset,
+          failOn: report.failOn,
+          serverVersionNum: report.serverVersionNum,
+          database: report.database,
+          auditedSchemas: report.auditedSchemas,
+          inspectedRoles: report.inspectedRoles,
+          summary: report.summary,
+          errorCount: report.errors.length,
+          warningCount: report.warnings.length,
+          diagnostics: report.diagnostics,
+        },
+        null,
+        2,
+      )}\n`;
+    } else if (format === "sarif") {
+      const version = await readCliVersion();
+      rendered = `${JSON.stringify(formatAuditSarif(report, version), null, 2)}\n`;
+    } else if (report.diagnostics.length === 0) {
+      rendered = `pgcanon audit (${report.preset}): OK (0 errors, 0 warnings) [${report.summary.tablesAudited} table(s), ${report.summary.viewsAudited} view(s), ${report.summary.functionsAudited} function(s)]\n`;
+    } else {
+      const status = report.ok ? "OK" : "FAILED";
+      const lines = [
+        `pgcanon audit (${report.preset}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s)) [${report.summary.tablesAudited} table(s), ${report.summary.viewsAudited} view(s), ${report.summary.functionsAudited} function(s)]`,
+      ];
+      for (const d of report.diagnostics) {
+        lines.push(`[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${d.object})`);
+        lines.push(`  ${d.message}`);
+        lines.push(`  remediation: ${d.remediationSql}`);
+      }
+      rendered = `${lines.join("\n")}\n`;
+    }
+
+    await emitOutput(io, rendered, values.out);
+    return report.ok ? EXIT_OK : EXIT_VERIFY_FAILED;
+  } catch (err) {
+    const allUrls = [liveUrl, ...extractAllFlagValues(args, "--url")];
+    return emitCliError(io, "audit", err, {
+      json: format === "json",
+      rawUrl: liveUrl,
+      extraUrls: allUrls,
+    });
+  } finally {
+    await liveDriver.close().catch(() => {});
+  }
 }
 
 async function cmdBootstrap(args: readonly string[], io: ResolvedCliIo): Promise<number> {
@@ -846,6 +1000,8 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
   const rest = argv.slice(1);
   try {
     switch (first) {
+      case "audit":
+        return await cmdAudit(rest, resolved);
       case "bootstrap":
         return await cmdBootstrap(rest, resolved);
       case "diff":
@@ -864,8 +1020,12 @@ export async function runCli(argv: readonly string[], io?: CliIo): Promise<numbe
       resolved.env["PGCANON_ADMIN_URL"],
     ];
     const allUrls = [...rawUrls, ...refUrls, ...adminUrls];
+    const formatValues = extractAllFlagValues(rest, "--format");
+    const wantsJson =
+      (first === "diff" && rest.includes("--json")) ||
+      (first === "audit" && (rest.includes("--json") || formatValues.includes("json")));
     return emitCliError(resolved, first, err, {
-      json: first === "diff" && rest.includes("--json"),
+      json: wantsJson,
       rawUrl: rawUrls[0],
       extraUrls: allUrls,
     });

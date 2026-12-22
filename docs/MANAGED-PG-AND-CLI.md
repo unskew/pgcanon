@@ -1,7 +1,8 @@
 # Managed PostgreSQL & `pgcanon` CLI Guide
 
-The **`pgcanon`** CLI (`@pgcanon/verify`, `packages/verify/dist/bin.js`) is a zero-dependency CLI (implemented with Node `>=22.12.0`'s built-in `node:util` `parseArgs`) supporting three plain-SQL commands:
+The **`pgcanon`** CLI (`@pgcanon/verify`, `packages/verify/dist/bin.js`) is a zero-dependency CLI (implemented with Node `>=22.12.0`'s built-in `node:util` `parseArgs`) supporting four plain-SQL commands:
 
+- **`pgcanon audit`** — Single-URL read-only PostgreSQL 15+ security & integrity audit (zero migrations, overlays, or reference DB required; `generic` and `supabase` presets; `text`, `json`, and OASIS SARIF 2.1.0 output).
 - **`pgcanon diff`** — Reference-DB `pg_catalog` oracle + optional `SemanticOverlay` & runtime contract check (ADR-002).
 - **`pgcanon bootstrap`** — Idempotent, zero-extension PostgreSQL 15+ role/schema/scope/audit bootstrap DDL.
 - **`pgcanon stubs`** — Opt-in transaction-wrapped starter `FORCE RLS`, proof-verified ceiling policy, retention policy, and `appendOnly*` trigger stubs generated from a `SemanticOverlay`.
@@ -17,11 +18,32 @@ The **`pgcanon`** CLI (`@pgcanon/verify`, `packages/verify/dist/bin.js`) is a ze
 Invoke `pgcanon` via a local devDependency (`pnpm exec pgcanon` or `./node_modules/.bin/pgcanon`) — preferred over `npx @pgcanon/verify` when loading `--overlay` modules so your project and CLI share one `@pgcanon/core` instance.
 
 Exit codes:
-- `0` — Success (for `diff`, `report.ok === true`).
-- `1` — Drift or verification failed (`diff` only).
+- `0` — Success (for `audit`/`diff`, `report.ok === true`).
+- `1` — Drift, verification, or audit findings at/above threshold (`audit`/`diff` only).
 - `2` — Usage, config, module-load, file I/O, or database connection error.
 
 Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` userinfo (`://user:pass@`), URL `?password=` params, libpq `password=...` strings, URL password strings (4+ chars), and supplied `PGPASSWORD` / `PGCANON_*_PASSWORD` env var values (4+ chars) are redacted to `***` in CLI error output. Connections are always closed in `finally`.
+
+### `pgcanon audit` *(Single-URL Read-Only Security & Integrity Audit)*
+
+Audits a single live PostgreSQL 15+ database inside one `REPEATABLE READ READ ONLY` transaction (always rolled back) without requiring a reference database, migration directory, or `SemanticOverlay`. Auto-discovers non-system cluster roles and checks RLS coverage (`ENABLE`/`FORCE`, missing policies, permissive `USING (true)` / `WITH CHECK (true)` tautologies), self-updatable sensitive billing/admin columns, `PUBLIC`/`anon` grants, direct child-partition exposure, views missing `security_invoker = true`, materialized views exposing RLS tables, `SECURITY DEFINER` functions with mutable `search_path` or `PUBLIC`/`anon` `EXECUTE`, invalid indexes, `NOT VALID` constraints, unlogged tables, rewrite rules, and custom `BYPASSRLS` login roles.
+
+```bash
+# Generic PostgreSQL 15+ audit (text output)
+pnpm exec pgcanon audit --url "$DATABASE_URL"
+
+# Supabase / PostgREST preset emitting SARIF 2.1.0 for GitHub Code Scanning
+pnpm exec pgcanon audit --url "$DATABASE_URL" --preset supabase --format sarif --out pgcanon-audit.sarif
+```
+
+Flags:
+- `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
+- `--preset <generic|supabase>` — Rule preset (default `generic`; `supabase` excludes Supabase platform schemas and enforces PostgREST `anon`/`authenticated` exposure rules).
+- `--format <text|json|sarif>` — Report format (default `text`; `--json` is an alias for `--format json`).
+- `--fail-on <error|warning>` — Minimum finding severity returning exit code `1` (default `error`).
+- `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Skip additional schemas or tables (`table` or `schema.table`).
+- `--tracked-roles <r1,r2>` / `--runtime-roles <r1,r2>` — Override auto-discovered `pg_roles` / runtime role sets.
+- `--out <file>` — Write report output to a file instead of stdout.
 
 ### `pgcanon diff` *(Primary Verification Architecture, ADR-002)*
 
@@ -50,7 +72,7 @@ pnpm exec pgcanon diff \
 Flags:
 - `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
 - `--ref-url <DATABASE_URL>` — Pre-migrated reference database URL, on the same major version as the live database *(mutually exclusive with `--migrations` + `--admin-url`; recommended for Prisma, Flyway, golang-migrate, or dbmate migration layouts)*.
-- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral reference database from flat ordered `.sql` files before diffing and tear it down in `finally` (accepts URI or libpq `key=value` connection strings and `PGCANON_ADMIN_URL` env var; supports Drizzle Kit `--> statement-breakpoint` markers and splits top-level statements via `lexSqlSegments` when statement-leading non-transactional DDL such as `CREATE/DROP INDEX CONCURRENTLY`, `ALTER TABLE ... DETACH PARTITION CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`, `REINDEX SCHEMA|DATABASE|SYSTEM`, `VACUUM`, or `-- pgcanon: non-transactional` appears; fails closed on unsupported layouts such as `*.down.sql`, Flyway `V<n>__`, nested `migration.sql` directories, or `-- migrate:down` markers). Fails closed (`PGCANON_SAME_CLUSTER_REFERENCE` / `PGCANON_UNVERIFIED_CLUSTER_ISOLATION`) unless both connections report distinct `pg_control_system().system_identifier` values. Both live and reference/admin servers must run PostgreSQL 18+ (`server_version_num >= 180000`) before any `CREATE DATABASE` or migration replay executes.
+- `--migrations <dir>` + `--admin-url <DATABASE_URL>` — Migrate a fresh ephemeral reference database from flat ordered `.sql` files before diffing and tear it down in `finally` (accepts URI or libpq `key=value` connection strings and `PGCANON_ADMIN_URL` env var; supports Drizzle Kit `--> statement-breakpoint` markers and splits top-level statements via `lexSqlSegments` when statement-leading non-transactional DDL such as `CREATE/DROP INDEX CONCURRENTLY`, `ALTER TABLE ... DETACH PARTITION CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`, `REINDEX SCHEMA|DATABASE|SYSTEM`, `VACUUM`, or `-- pgcanon: non-transactional` appears; fails closed on unsupported layouts such as `*.down.sql`, Flyway `V<n>__`, nested `migration.sql` directories, or `-- migrate:down` markers). Fails closed (`PGCANON_SAME_CLUSTER_REFERENCE` / `PGCANON_UNVERIFIED_CLUSTER_ISOLATION`) unless both connections report distinct `pg_control_system().system_identifier` values. Both live and reference/admin servers must run PostgreSQL 15+ (`server_version_num >= 150000`) on the same major version before any `CREATE DATABASE` or migration replay executes.
 - `--allow-same-cluster` — Explicit opt-in ONLY for disposable local/CI clusters where live and reference share a cluster or cluster isolation cannot be verified (emits a `SAME_CLUSTER_REFERENCE` or `UNVERIFIED_CLUSTER_ISOLATION` warning).
 - `--overlay <path>` / `--overlay-export <name>` — Optional path to a compiled `.js`/`.mjs` module (Node `>=22.12.0`) or native TypeScript `.ts` module (Node `>=22.18.0`, or `NODE_OPTIONS=--experimental-strip-types` on `22.12–22.17`) exporting a `SemanticOverlay` (`defineOverlay(...)`).
 - `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Comma-separated unmodeled schemas or tables (e.g. `public._prisma_migrations`) to exclude from catalog diffing (including schema-scoped default ACLs) and overlay unclassified-table checks. Kernel helper schema `app`, bootstrap secret tables (`app._scope_secret` / `app._system_audit_secret`), kernel system/receipt tables (`command_receipts` / `system_access_log`), tables explicitly declared in a `SemanticOverlay`, attached partitions/`INHERITS` children of non-ignored tables, and genuinely new/drifted incoming FKs referencing verified tables (unlike identical reference FKs, which match cleanly) are never hidden.
