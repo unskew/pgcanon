@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency lockstep release helper for the 4 publishable `0.1.x` packages:
+ * Zero-dependency lockstep release helper for the 4 publishable packages:
  * `@pgcanon/core`, `@pgcanon/pgtest`, `@pgcanon/tx`, and `@pgcanon/verify`
  * (`@pgcanon/kernel`, `examples/*`, and `rosetta/*` remain private).
  *
@@ -217,6 +217,15 @@ const headingRe = new RegExp(
 if (!headingRe.test(changelogText)) {
   console.error(
     `Error: CHANGELOG.md does not contain a "## [${releaseVersion}] - YYYY-MM-DD" release heading.`,
+  );
+  process.exit(1);
+}
+
+// A new version ships everything on this commit, so nothing may still be listed as unreleased.
+const unreleased = /^## \[Unreleased\][^\n]*\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m.exec(changelogText)?.[1];
+if (targetVersion !== undefined && unreleased !== undefined && unreleased.trim() !== "") {
+  console.error(
+    `Error: CHANGELOG.md still lists changes under "## [Unreleased]". Move them under "## [${targetVersion}]" first.`,
   );
   process.exit(1);
 }
