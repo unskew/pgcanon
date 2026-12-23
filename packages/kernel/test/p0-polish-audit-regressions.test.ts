@@ -294,7 +294,12 @@ describe("Pre-0.1.0 publishing polish audit regressions (Astra XHigh + Opus XHig
       async query(sql: string) {
         if (sql.includes("server_version_num")) {
           return {
-            rows: [{ server_version: "18.7", server_version_num: "180007" }],
+            rows: [
+              {
+                server_version: cfg.serverVersion,
+                server_version_num: String(cfg.serverVersionNum),
+              },
+            ],
             rowCount: 1,
             command: "SELECT",
           } as never;
