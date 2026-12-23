@@ -6,7 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
-Changes since the `0.1.0` published to npm on 2026-12-21. They were first written into the `0.1.0` entry below, which now again describes what `0.1.0` shipped.
+## [0.2.0] - 2026-12-23
+
+PostgreSQL 15, 16, and 17, a security audit that needs only a connection URL (`pgcanon audit`), savepoints, and clearer outcomes when a connection is lost.
+
+### Upgrading from 0.1.0
+
+1. Update all `@pgcanon/*` packages together. `@pgcanon/core` must be installed only once, or scopes made by one copy are refused by the other.
+2. Run the `pgcanon bootstrap` SQL again, generated with the same options as before. The new packages also work with a `0.1.0` bootstrap, so the order of the two steps does not matter.
+3. Look for `withScope`, `claimQueueBatch`, or `completeQueueItem` calls on a driver inside a `withScope` callback. They fail now: use the callback's `tx`, or pass `independentTransaction: true`.
+4. If you handle `commit_unknown`, expect it less often. An operation whose connection was lost before `COMMIT` is retried, or reported as `ConnectionLost` or `TimedOut`.
+5. Replace renamed names in your code: `assertPg18Server` is `assertSupportedPgServer`, `PGCANON_REFERENCE_MIGRATION_FAILED` is `PGCANON_MIGRATION_FAILED`, and `PGCANON_INVALID_IDENT` is `PGCANON_INVALID_IDENTIFIER`.
 
 ### Breaking
 
