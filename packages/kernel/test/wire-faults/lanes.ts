@@ -163,6 +163,32 @@ export const plainFinalLane: Lane = {
   expectOutcomes: ["applied", "commit_unknown", "rejected:ConnectionLost"],
 };
 
+/**
+ * The body written the way an ORM runs it: an advisory lock through `tx.acquireLocks`, the
+ * marker through `tx.pgClient`, and every query error rethrown inside the ORM's own error
+ * (an untagged wrapper whose `cause` is the driver's error, as Drizzle does). A lost
+ * connection behind the wrapper must still be retried, or reported `ConnectionLost`.
+ */
+export const ormWrappedLane: Lane = {
+  ...markerLane(
+    "orm-wrapped",
+    "web",
+    scopeRun("tenant", { maxRetries: 1 }, async (tx, marker) => {
+      const wrap = (error: unknown): never => {
+        throw new Error("Failed query", { cause: error });
+      };
+      await tx.acquireLocks([{ kind: "advisory", key: `wire:${marker}` }], null).catch(wrap);
+      await tx.pgClient
+        .query("INSERT INTO public.wire_markers (tenant_id, marker) VALUES ($1::uuid, $2::text)", [
+          TENANT,
+          marker,
+        ])
+        .catch(wrap);
+    }),
+  ),
+  expectOutcomes: ["applied", "commit_unknown", "rejected:ConnectionLost"],
+};
+
 const SIDE_APP = "wire-side";
 
 /**
@@ -1304,6 +1330,7 @@ export const coalescingReclaimLane: Lane = {
 export const ALL_LANES: readonly Lane[] = [
   plainLane,
   plainFinalLane,
+  ormWrappedLane,
   sideConnectionLane,
   savepointLane,
   previewLane,
