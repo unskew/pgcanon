@@ -89,14 +89,18 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
  * - for a `COMMIT` statement, a severity other than an untranslated `ERROR` is unknown too
  *   (pg passes on only the translated text, which may hide a `FATAL`), unless its SQLSTATE
  *   is one that `COMMIT` raises only as an `ERROR`. A translated `PANIC` elsewhere, or at a
- *   `COMMIT` inside a script sent as one request, is reported as the server's error.
+ *   `COMMIT` inside a script sent as one request, is reported as the server's error;
+ * - for a `COMMIT` statement, an error on which the driver put no severity is unknown.
  */
 function outcomeUnknown(error: unknown, isCommit: boolean): boolean {
   if (!isPgDatabaseError(error)) return true;
   if (FATAL_TIMEOUT_CODES.has(error.code ?? "")) return false;
   if (!isCommit && error.severity === "ERROR" && typeof error.routine === "string") return false;
   if (isCommitOutcomeUnknownError(error)) return true;
-  return isSessionEndedError(error) || (isCommit && mayHaveEndedBackend(error));
+  return (
+    isSessionEndedError(error) ||
+    (isCommit && (error.severity === undefined || mayHaveEndedBackend(error)))
+  );
 }
 
 async function probeMigrationCatalogContext(

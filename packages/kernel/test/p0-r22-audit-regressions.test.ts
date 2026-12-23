@@ -921,6 +921,13 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
     expect(refused.error).toMatchObject({ code: "PGCANON_MIGRATION_PARTIALLY_APPLIED" });
     expect(String((refused.error as Error).message)).toContain("was rolled back");
 
+    // A driver that drops the severity cannot rule out a PANIC after the commit record.
+    const unlabelled = await run(
+      split,
+      new Map([["COMMIT", () => Object.assign(new Error("could not flush"), { code: "58030" })]]),
+    );
+    expect(isPgCanonCommitUnknownError(unlabelled.error)).toBe(true);
+
     // The idle check reads the driver's ReadyForQuery status: no SAVEPOINT when it is known.
     const idle = await run("CREATE TABLE public.t2 (x int);", new Map());
     expect(idle.error).toBeUndefined();
