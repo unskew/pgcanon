@@ -934,6 +934,9 @@ describe("Round 11 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =
         expect(extReport.ok).toBe(false);
         const codes = new Set(extReport.errors.map((e) => e.code));
         expect(codes.has("EXTRA_EXTENSION_MEMBER")).toBe(true);
+        expect(
+          extReport.errors.filter((e) => e.code === "EXTRA_EXTENSION_MEMBER").map((e) => e.object),
+        ).toContain("extension:plpgsql:function:public.ext_hidden_fn()");
         expect(codes.has("INCOMPATIBLE_EXTRA_INHERITANCE_CHILD")).toBe(true);
         expect(codes.has("EXTRA_UNPROTECTED_PARTITION")).toBe(true);
       }
