@@ -187,6 +187,8 @@ export interface TrialResult {
   readonly violations: readonly string[];
   readonly firedFaults: number;
   readonly messages?: readonly WireMessage[];
+  /** Pooled releases the audit checked, and idle connections the probe asked. */
+  readonly audited: { readonly releasesForReuse: number; readonly probed: number };
 }
 
 export interface WireEnv {
@@ -444,7 +446,6 @@ class ReleaseAudit {
   readonly violations: string[] = [];
   readonly views = new WeakMap<pg.PoolClient, ClientWireView>();
   releasesForReuse = 0;
-  releasesDestroyed = 0;
   /** COMMITs the trial's clients handed to their sockets (pg writes a Query frame for each). */
   commitsSent = 0;
 
@@ -452,15 +453,36 @@ class ReleaseAudit {
 
   attach(pool: pg.Pool): void {
     pool.on("connect", (client) => {
-      const view: ClientWireView = { lastReady: undefined, port: undefined };
       const internals = client as unknown as {
         readonly connection?: {
           readonly stream?: { readonly localPort?: number };
           on(event: string, listener: (msg: { readonly status?: string }) => void): void;
         };
+        getTransactionStatus?(): unknown;
       };
-      view.port = internals.connection?.stream?.localPort;
-      view.lastReady = "I";
+      const view: ClientWireView = {
+        lastReady: undefined,
+        port: internals.connection?.stream?.localPort,
+      };
+      if (internals.connection === undefined || view.port === undefined) {
+        this.violations.push(
+          `the release audit cannot see a pooled client (connection ${internals.connection === undefined ? "missing" : "present"}, local port ${String(view.port)}): pg internals changed`,
+        );
+      }
+      // pg-pool emits "connect" from inside pg's handler for the startup ReadyForQuery, before
+      // pg stores its status, so seed from it one microtask later (before any caller can
+      // release the client). Every later ReadyForQuery updates it through the listener below.
+      queueMicrotask(() => {
+        const status = internals.getTransactionStatus?.();
+        if (view.lastReady !== undefined) return;
+        if (typeof status === "string") {
+          view.lastReady = status;
+        } else {
+          this.violations.push(
+            `the release audit cannot read a pooled client's ReadyForQuery status (${String(status)}): pg internals changed`,
+          );
+        }
+      });
       // pg calls `connection.query(text)` only when it writes a simple Query to the socket,
       // never for a statement still queued or one the driver refused to send.
       const wire = internals.connection as { query?: (text: string) => unknown } | undefined;
@@ -484,10 +506,7 @@ class ReleaseAudit {
       this.views.set(client, view);
     });
     pool.on("release", (err: unknown, client: pg.PoolClient) => {
-      if (err) {
-        this.releasesDestroyed += 1;
-        return;
-      }
+      if (err) return;
       this.releasesForReuse += 1;
       const view = this.views.get(client);
       const internals = client as unknown as {
@@ -499,12 +518,21 @@ class ReleaseAudit {
           `connection returned to the pool with client-side ReadyForQuery status ${String(view?.lastReady)}`,
         );
       }
-      if (internals._activeQuery != null || (internals._queryQueue?.length ?? 0) > 0) {
+      if (!("_activeQuery" in internals) || !Array.isArray(internals._queryQueue)) {
+        this.violations.push(
+          "the release audit cannot see whether a query is in flight: pg internals changed",
+        );
+      } else if (internals._activeQuery != null || internals._queryQueue.length > 0) {
         this.violations.push("connection returned to the pool with a query in flight");
       }
-      if (this.proxy !== undefined && view?.port !== undefined) {
-        const wire: WireConnectionState | undefined = this.proxy.connectionByClientPort(view.port);
-        if (wire !== undefined && (wire.lastReadyStatus !== "I" || wire.unansweredSyncs > 0)) {
+      if (this.proxy !== undefined) {
+        const wire: WireConnectionState | undefined =
+          view?.port === undefined ? undefined : this.proxy.connectionByClientPort(view.port);
+        if (wire === undefined) {
+          this.violations.push(
+            `the proxy has no connection for a released client (local port ${String(view?.port)})`,
+          );
+        } else if (wire.lastReadyStatus !== "I" || wire.unansweredSyncs > 0) {
           this.violations.push(
             `connection returned to the pool while the wire shows status ${String(wire.lastReadyStatus)} with ${wire.unansweredSyncs} unanswered Sync/Query`,
           );
@@ -525,13 +553,19 @@ const PROBE_DEADLINE_MS = 5_000;
 async function probePooledConnections(
   pools: readonly pg.Pool[],
   audit: ReleaseAudit,
-): Promise<string[]> {
+): Promise<{ readonly problems: string[]; readonly probed: number }> {
   const problems: string[] = [];
-  const idle = pools.flatMap(
-    (pool) =>
-      (pool as unknown as { readonly _idle?: ReadonlyArray<{ readonly client: pg.PoolClient }> })
-        ._idle ?? [],
-  );
+  const idle: Array<{ readonly client: pg.PoolClient }> = [];
+  for (const pool of pools) {
+    const entries = (pool as unknown as { readonly _idle?: unknown })._idle;
+    if (!Array.isArray(entries) || entries.length !== pool.idleCount) {
+      problems.push(
+        `the probe cannot list the pool's idle connections (_idle is ${Array.isArray(entries) ? `${entries.length} long, idleCount ${pool.idleCount}` : typeof entries}): pg-pool internals changed`,
+      );
+      continue;
+    }
+    idle.push(...(entries as Array<{ readonly client: pg.PoolClient }>));
+  }
   for (const { client } of idle) {
     const view = audit.views.get(client);
     let timer: NodeJS.Timeout | undefined;
@@ -562,7 +596,7 @@ async function probePooledConnections(
       );
     }
   }
-  return problems;
+  return { problems, probed: idle.length };
 }
 
 async function waitUntilSettled(
@@ -666,7 +700,7 @@ async function describeHang(env: WireEnv, pools: readonly pg.Pool[]): Promise<st
     readonly _ended?: boolean;
     readonly _connected?: boolean;
     readonly _activeQuery?: { readonly text?: string } | null;
-    readonly _queryQueue?: readonly unknown[];
+    readonly _queryQueue?: ReadonlyArray<{ readonly text?: string }>;
   };
   const parts: string[] = [];
   for (const [i, pool] of pools.entries()) {
@@ -677,7 +711,7 @@ async function describeHang(env: WireEnv, pools: readonly pg.Pool[]): Promise<st
     for (const c of clients) {
       const stream = c.connection.stream as import("node:net").Socket;
       parts.push(
-        `  client port=${String(stream.localPort)} destroyed=${String(stream.destroyed)} state=${stream.readyState} connected=${String(c._connected)} queryable=${String(c._queryable)} ending=${String(c._ending)} ended=${String(c._ended)} active=${JSON.stringify(c._activeQuery?.text?.slice(0, 40) ?? null)} queued=${String(c._queryQueue?.length)}`,
+        `  client port=${String(stream.localPort)} destroyed=${String(stream.destroyed)} state=${stream.readyState} connected=${String(c._connected)} queryable=${String(c._queryable)} ending=${String(c._ending)} ended=${String(c._ended)} active=${JSON.stringify(c._activeQuery?.text?.slice(0, 40) ?? null)} queued=${String(c._queryQueue?.length)} next=${JSON.stringify(c._queryQueue?.[0]?.text?.slice(0, 60) ?? null)}`,
       );
     }
   }
@@ -785,7 +819,7 @@ export async function runTrial(
   const messages = env.proxy.messages();
   // Disarm faults first so a probe cannot trip a plan the operation never reached.
   env.proxy.reset([]);
-  const probeProblems = await probePooledConnections(pools, audit);
+  const probe = await probePooledConnections(pools, audit);
   const poolProblems = (await Promise.all(pools.map(endPool))).filter(
     (p): p is string => p !== undefined,
   );
@@ -814,7 +848,7 @@ export async function runTrial(
       `fault on c${failure.connection} could not be applied: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`,
     );
   }
-  violations.push(...probeProblems);
+  violations.push(...probe.problems);
   violations.push(...poolProblems);
   if (settleProblem !== undefined) violations.push(settleProblem);
   violations.push(...(await lane.judge(ctx, reported, { faults, fired, messages })));
@@ -827,6 +861,7 @@ export async function runTrial(
     violations,
     firedFaults: fired.length,
     messages,
+    audited: { releasesForReuse: audit.releasesForReuse, probed: probe.probed },
   };
 }
 
@@ -836,7 +871,22 @@ export async function recordLane(
   lane: Lane,
 ): Promise<{ readonly result: TrialResult; readonly messages: readonly WireMessage[] }> {
   const result = await runTrial(env, lane, [], "record");
-  return { result, messages: result.messages ?? [] };
+  // A fault-free run that released nothing for reuse, or left nothing to probe, would let
+  // every faulted trial pass the release audit and probe without checking anything.
+  const unchecked: string[] = [];
+  if (result.audited.releasesForReuse === 0) {
+    unchecked.push(
+      "the fault-free run released no connection for reuse, so the release audit checked nothing",
+    );
+  }
+  if (result.audited.probed === 0) {
+    unchecked.push("the fault-free run left no idle connection to probe");
+  }
+  const checked =
+    unchecked.length === 0
+      ? result
+      : { ...result, violations: [...result.violations, ...unchecked] };
+  return { result: checked, messages: result.messages ?? [] };
 }
 
 /** `T(detail)` for a recorded frame. */
