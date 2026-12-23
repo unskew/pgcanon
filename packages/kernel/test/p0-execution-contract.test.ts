@@ -840,6 +840,78 @@ describe("Slice A live PG 18 regressions: H1, H3, H4", () => {
     },
   );
 
+  it("a bind parameter mismatch (08P01 at ERROR) before COMMIT runs the body once and is not ConnectionLost (apply, atomic)", async () => {
+    const db = await openAntiTodoClone("bind");
+    activeDb = db;
+    const seeded = await seedProposalAndBatch(db.migrator, db.web);
+    const scope = asTenant(seeded.tenantId, seeded.userId);
+    // PostgreSQL answers a Bind with the wrong number of parameters with 08P01 at ERROR and a
+    // routine; the session stays usable. The patched client sends that instead of the body's
+    // next statement.
+    const pool = new pg.Pool({
+      connectionString: db.clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 2,
+    });
+    pool.on("error", () => {});
+    let mismatchNext = false;
+    const patched = new WeakSet<object>();
+    pool.on("acquire", (client) => {
+      if (patched.has(client)) return;
+      patched.add(client);
+      const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(client, {
+        query: async (...args: unknown[]) => {
+          if (mismatchNext) {
+            mismatchNext = false;
+            return query("SELECT $1::int + $2::int AS n", [1]);
+          }
+          return query(...args);
+        },
+      });
+    });
+    const driver = fromPgPool(pool);
+    try {
+      let runs = 0;
+      const mismatched = sqlTransition(contractGraph, {
+        name: "bind.mismatch",
+        scopes: ["tenant"],
+        touchesTables: ["proposals"],
+        output: okShape,
+        execute: async ({ queryCte }) => {
+          runs += 1;
+          mismatchNext = true;
+          await queryCte(
+            "bind.read",
+            [{ name: "one", readsTables: [], sql: "SELECT 1 AS n", params: [] }],
+            "SELECT n FROM one",
+          );
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+      const isBindMismatch = (e: unknown): boolean =>
+        typeof e === "object" && e !== null && (e as { code?: unknown }).code === "08P01";
+      for (const run of [
+        () => apply(driver, mismatched, scope, {}),
+        () => atomic(driver, scope, [[mismatched as never, {}]]),
+      ]) {
+        runs = 0;
+        const outcome = await run().then(
+          (res: unknown) => res,
+          (error: unknown) => error,
+        );
+        expect(runs).toBe(1);
+        expect(outcome).not.toMatchObject({ reason: { kind: "ConnectionLost" } });
+        expect(
+          isBindMismatch(outcome) ||
+            isBindMismatch((outcome as { cause?: unknown }).cause) ||
+            isBindMismatch((outcome as { reason?: { cause?: unknown } }).reason?.cause),
+        ).toBe(true);
+      }
+    } finally {
+      await pool.end();
+    }
+  });
+
   it("H3: reconcileChildren (three-step & merge) rejects unknown or cross-parent non-null IDs and rolls back deletes", async () => {
     const db = await openAntiTodoClone("h3");
     activeDb = db;
