@@ -46,17 +46,6 @@ import {
   type TemplateDatabaseHandle,
 } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const DEFINER_SP = ["pg_catalog", "app", "pg_temp"] as const;
 const ACTOR_ALICE = "01940000-0000-7000-8000-0000000000a1";
 const UUID_1 = "01940000-0000-7000-8000-000000000101";

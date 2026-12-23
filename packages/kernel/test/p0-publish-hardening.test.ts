@@ -61,17 +61,6 @@ import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
 import { afterAll, describe, expect, inject, it } from "vitest";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const TENANT_1 = "01980000-0000-7000-8000-000000000001";
 const USER_1 = "01980000-0000-7000-8000-000000000011";
 const PASSWORDS = {

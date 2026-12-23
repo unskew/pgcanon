@@ -36,17 +36,6 @@ import {
 } from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 function expectInvariantCode(fn: () => unknown, code: string): void {
   try {
     fn();

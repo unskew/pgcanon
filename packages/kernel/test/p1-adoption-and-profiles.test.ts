@@ -40,17 +40,6 @@ import {
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, describe, expect, inject, it } from "vitest";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 async function execVerifyCli(
   argv: readonly string[],
   cwd?: string,

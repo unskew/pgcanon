@@ -12,17 +12,6 @@ import { formatReport, type SweepOptions, sweepLane } from "./campaign.js";
 import { createWireEnv, describeReported, type WireEnv, type WireRoute } from "./harness.js";
 import { ALL_LANES } from "./lanes.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const FULL = process.env["PGCANON_WIRE_SWEEP"] === "full";
 const LANE_FILTER = process.env["PGCANON_WIRE_LANES"];
 const ROUTE_FILTER = process.env["PGCANON_WIRE_ROUTES"];

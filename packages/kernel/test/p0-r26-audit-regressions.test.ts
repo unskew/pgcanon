@@ -66,17 +66,6 @@ import {
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const TENANT_A = "01960000-0000-7000-8000-0000000000a1";
 const TENANT_B = "01960000-0000-7000-8000-0000000000b2";
 const JOB_ID = "01960000-0000-7000-8000-0000000000d1";

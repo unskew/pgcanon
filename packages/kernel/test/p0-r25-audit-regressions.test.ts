@@ -72,17 +72,6 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
 const execFile = promisify(execFileCb);
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const TENANT_ID = "01950000-0000-7000-8000-0000000000a1";
 const USER_ID = "01950000-0000-7000-8000-0000000000b1";
 const ACTOR_ID = "01950000-0000-7000-8000-0000000000c1";

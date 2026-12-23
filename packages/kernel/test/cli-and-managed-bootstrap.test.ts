@@ -32,17 +32,6 @@ import {
 } from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 interface CapturedCli {
   readonly code: number;
   readonly stdout: string;

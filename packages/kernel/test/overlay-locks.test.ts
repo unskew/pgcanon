@@ -35,17 +35,6 @@ import {
   waitUntilBlockedBy,
 } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const TENANT_A = "01960000-0000-7000-8000-000000000a01";
 const TENANT_B = "01960000-0000-7000-8000-000000000b01";
 const USER_A = "01960000-0000-7000-8000-000000000a11";

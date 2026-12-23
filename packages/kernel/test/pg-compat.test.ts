@@ -25,17 +25,6 @@ import {
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const cfg = inject("pgTestConfig");
 const major = Math.floor(cfg.serverVersionNum / 10_000);
 const otherMajorUrl = process.env["PGCANON_COMPAT_OTHER_MAJOR_URL"];

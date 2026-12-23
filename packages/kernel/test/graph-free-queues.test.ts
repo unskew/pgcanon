@@ -25,17 +25,6 @@ import {
   type TemplateDatabaseHandle,
 } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const MSG_1 = "01940000-0000-7000-8000-000000000101";
 const MSG_2 = "01940000-0000-7000-8000-000000000102";
 const MSG_3 = "01940000-0000-7000-8000-000000000103";

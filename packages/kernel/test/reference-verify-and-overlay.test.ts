@@ -30,17 +30,6 @@ import { introspectCatalogRaw } from "../src/catalog-introspect.js";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const ANTI_TODO_SQL_DIR = resolve("examples/anti-todo/sql");
 
 const antiTodoOverlay = defineOverlay({

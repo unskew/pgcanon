@@ -31,17 +31,6 @@ import {
   type WireMessage,
 } from "../src/testing/index.js";
 
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
-
 const TENANT = "01950000-0000-7000-8000-000000000a01";
 const OWNER = "01950000-0000-7000-8000-000000000a11";
 const scope = asTenant(TENANT, OWNER);
