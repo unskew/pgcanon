@@ -16,13 +16,7 @@ import {
 export type SqlMigrationExecutionStep = Pick<SqlMigrationStep, "name" | "sql" | "executionMode">;
 
 type StatementTxBoundaryKind =
-  | "begin"
-  | "commit"
-  | "commit_and_chain"
-  | "rollback"
-  | "rollback_and_chain"
-  | "prepared_finish"
-  | "other";
+  "begin" | "commit" | "commit_and_chain" | "rollback" | "rollback_and_chain" | "other";
 
 function hasAndChainSuffix(
   tokens: readonly { readonly kind: string; readonly upper: string }[],
@@ -51,14 +45,8 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
   if (w0 === "BEGIN" || (w0 === "START" && w1 === "TRANSACTION")) {
     return "begin";
   }
-  if ((w0 === "COMMIT" || w0 === "ROLLBACK") && w1 === "PREPARED") {
-    return "prepared_finish";
-  }
   if (w0 === "COMMIT" || w0 === "END") {
     return hasAndChainSuffix(tokens) ? "commit_and_chain" : "commit";
-  }
-  if (w0 === "PREPARE" && w1 === "TRANSACTION") {
-    return "commit";
   }
   if (w0 === "ROLLBACK") {
     // `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name` stays inside the active transaction.
@@ -166,8 +154,10 @@ export async function executeSqlMigrationStep(
   const stepSql = step.sql;
   const executionMode = step.executionMode;
 
-  if (containsPreparedTxControl(stepSql)) {
-    throw new PgCanonInvariantError(
+  // Two-phase commit is refused before connecting, so no statement the loop below
+  // classifies can be PREPARE TRANSACTION or COMMIT/ROLLBACK PREPARED.
+  const preparedTxUnsupported = (): PgCanonInvariantError =>
+    new PgCanonInvariantError(
       "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
       `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
       {
@@ -175,18 +165,9 @@ export async function executeSqlMigrationStep(
           "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
       },
     );
-  }
+  if (containsPreparedTxControl(stepSql)) throw preparedTxUnsupported();
   const plan = executionMode === "transactional" ? undefined : planMigrationStatements(stepSql);
-  if (plan?.hasPreparedTxControl === true) {
-    throw new PgCanonInvariantError(
-      "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      `Migration "${stepName}" contains two-phase transaction control (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED), which is unsupported in managed single-phase migrations`,
-      {
-        remediation:
-          "Use standard single-phase SQL transactions (or implicit transaction execution) instead of two-phase prepared transactions in migration files.",
-      },
-    );
-  }
+  if (plan?.hasPreparedTxControl === true) throw preparedTxUnsupported();
   const conn = await driver.connect();
   try {
     let splitStatements = false;
@@ -260,9 +241,7 @@ export async function executeSqlMigrationStep(
           throw stmtErr;
         }
         const serverTxStatus = conn.txStatus?.();
-        if (txKind === "prepared_finish") {
-          committedStatements += 1;
-        } else if (txKind === "commit_and_chain") {
+        if (txKind === "commit_and_chain") {
           if (inExplicitTx) committedStatements += 1;
           inExplicitTx = true;
         } else if (txKind === "rollback_and_chain") {
