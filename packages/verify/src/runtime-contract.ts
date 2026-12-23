@@ -27,6 +27,7 @@ import {
 } from "./bootstrap-sql.js";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
+import { parsePinnedSearchPath, searchesTempLast } from "./search-path.js";
 
 export interface VerifyRuntimeContractOptions {
   readonly tableSchema?: string;
@@ -85,18 +86,13 @@ function parseRoleConfig(raw: string | null): Readonly<Record<string, string>> {
 }
 
 function safeSearchPath(rawConfig: string | null, schema: string): boolean {
-  const entry = parsePgTextArray(rawConfig).find((c) => c.startsWith("search_path="));
-  if (entry === undefined) return false;
-  const parts = entry
-    .slice("search_path=".length)
-    .split(",")
-    .map((p) => p.trim().replaceAll('"', ""))
-    .filter((p) => p.length > 0);
-  if (!parts.includes("pg_catalog")) return false;
-  if (parts[parts.length - 1] !== "pg_temp") return false;
-  if (parts.includes("public") && schema !== "public") return false;
-  if (parts.includes("$user")) return false;
-  return true;
+  const path = parsePinnedSearchPath(parsePgTextArray(rawConfig));
+  return (
+    path?.includes("pg_catalog") === true &&
+    searchesTempLast(path) &&
+    !(path.includes("public") && schema !== "public") &&
+    !path.includes("$user")
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +678,8 @@ export async function verifyRuntimeContractOnConn(
     readonly policy_count: string;
     readonly public_priv: string;
     readonly exposed_roles: string | null;
+    readonly triggers: string | null;
+    readonly rules: string | null;
   }>(
     `SELECT c.relname,
               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
@@ -726,7 +724,17 @@ export async function verifyRuntimeContractOnConn(
                        r.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
                      )
                    )
-              ) AS exposed_roles
+              ) AS exposed_roles,
+              (
+                SELECT pg_catalog.array_agg(t.tgname ORDER BY t.tgname)::text
+                  FROM pg_catalog.pg_trigger t
+                 WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
+              ) AS triggers,
+              (
+                SELECT pg_catalog.array_agg(rw.rulename ORDER BY rw.rulename)::text
+                  FROM pg_catalog.pg_rewrite rw
+                 WHERE rw.ev_class = c.oid
+              ) AS rules
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1::text
@@ -761,6 +769,19 @@ export async function verifyRuntimeContractOnConn(
           `Secret table ${s}.${tbl} violated custody (owner=${row.owner}, public=${pubPriv}, exposedRoles=[${exposedRoles.join(", ")}])`,
           `ALTER TABLE ${s}.${tbl} OWNER TO ${expectedOwner}; REVOKE ALL ON TABLE ${s}.${tbl} FROM PUBLIC${exposedRoles.length > 0 ? `, ${exposedRoles.map(sqlIdent).join(", ")}` : ""};`,
         );
+      }
+      for (const [kind, names] of [
+        ["TRIGGER", parsePgTextArray(row.triggers)],
+        ["RULE", parsePgTextArray(row.rules)],
+      ] as const) {
+        for (const name of names) {
+          push(
+            "KERNEL_SECRET_TABLE_EXPOSED",
+            `table:${s}.${tbl}`,
+            `Secret table ${s}.${tbl} has a ${kind.toLowerCase()} "${name}", which can copy the secret out when it rotates`,
+            `DROP ${kind} ${quoteIdent(name)} ON ${s}.${tbl};`,
+          );
+        }
       }
       if (!rlsEnabled || rlsForced || policyCount !== 0) {
         push(

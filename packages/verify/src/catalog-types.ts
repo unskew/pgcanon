@@ -82,6 +82,8 @@ export interface CatalogPartitionInfo {
   readonly reloptions?: readonly string[] | undefined;
   /** Physical tuple descriptor attribute count (`pg_class.relnatts`, including dropped/virtual column slots). */
   readonly physicalAttCount?: number | undefined;
+  /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
+  readonly nonOwnerGrantees?: readonly string[] | undefined;
 }
 
 export interface CatalogForeignChildInfo {
@@ -153,6 +155,8 @@ export interface CatalogViewInfo {
   readonly writeByRole?: Readonly<Record<string, boolean>> | undefined;
   /** Explicit view-column DEFAULT expressions (`ALTER VIEW ... ALTER COLUMN ... SET DEFAULT ...`). */
   readonly columnDefaults?: Readonly<Record<string, string>> | undefined;
+  /** Relations this view's own query reads directly (tables, views, matviews, foreign tables). */
+  readonly reads?: readonly { readonly schema: string; readonly name: string }[] | undefined;
 }
 
 export interface CatalogMatviewInfo {
@@ -170,6 +174,8 @@ export interface CatalogMatviewInfo {
   readonly reloptions?: readonly string[] | undefined;
   /** Introspected columns (`pg_attribute` on `relkind = 'm'`) used for storage/compression and index boundedness verification. */
   readonly columns?: readonly CatalogColumnInfo[] | undefined;
+  /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
+  readonly nonOwnerGrantees?: readonly string[] | undefined;
 }
 
 export interface CatalogColumnInfo {
@@ -376,6 +382,11 @@ export interface CatalogRoleMembershipInfo {
   readonly adminOption?: boolean | undefined;
   readonly inheritOption?: boolean | undefined;
   readonly setOption?: boolean | undefined;
+  /**
+   * PG 16+: the roles that granted this membership, which `REVOKE ... GRANTED BY` must name.
+   * Grants that only carry ADMIN are left out when another one carries INHERIT or SET.
+   */
+  readonly grantors?: readonly string[] | undefined;
 }
 
 export interface CatalogDefaultAclInfo {
@@ -484,9 +495,52 @@ export function qualifiedName(schema: string, name: string): string {
   return `${schema}.${name}`;
 }
 
-/** Always double-quotes an identifier (safe for keywords like `position`). */
+/** Line breaks, terminal escapes, and invisible or direction-changing characters. */
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+function codePointHex(ch: string, width: number): string {
+  return (ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(width, "0");
+}
+
+/**
+ * Always double-quotes an identifier (safe for keywords like `position`). A name with
+ * unprintable characters is written as a `U&"..."` identifier, so that a line break in it
+ * cannot end a SQL comment that quotes the name.
+ */
 export function quoteIdent(ident: string): string {
-  return `"${ident.replaceAll('"', '""')}"`;
+  const quoted = ident.replaceAll('"', '""');
+  if (ident.search(UNPRINTABLE) === -1) return `"${quoted}"`;
+  const escaped = quoted.replaceAll("\\", "\\\\").replace(UNPRINTABLE, (ch) => {
+    const hex = codePointHex(ch, 4);
+    return hex.length > 4 ? `\\+${hex.padStart(6, "0")}` : `\\${hex}`;
+  });
+  return `U&"${escaped}"`;
+}
+
+/** Re-quotes the quoted names in a server-rendered type list (`oidvectortypes`, `format_type`). */
+export function quoteTypeNames(types: string): string {
+  return types.replace(/"((?:[^"]|"")*)"/g, (_all, name: string) =>
+    quoteIdent(name.replaceAll('""', '"')),
+  );
+}
+
+/** Makes catalog text safe to print on one terminal line: unprintable characters become `\u{...}`. */
+export function displayText(text: string): string {
+  return text.replace(UNPRINTABLE, (ch) => `\\u{${codePointHex(ch, 1)}}`);
+}
+
+const PG_TRUE = /^(?:t|tr|tru|true|y|ye|yes|on|1)$/i;
+
+/** Whether a view's `reloptions` enable `security_invoker`, in any spelling PostgreSQL accepts. */
+export function isSecurityInvokerView(reloptions: readonly string[]): boolean {
+  return reloptions.some((option) => {
+    const eq = option.indexOf("=");
+    return (
+      eq > 0 &&
+      option.slice(0, eq).toLowerCase() === "security_invoker" &&
+      PG_TRUE.test(option.slice(eq + 1).trim())
+    );
+  });
 }
 
 export function parsePgBool(raw: string | boolean): boolean {
@@ -572,11 +626,17 @@ export function assertVerifyMode(mode: unknown, defaultMode?: VerifyMode): Verif
 }
 
 /**
- * Deterministic total ordering for verification diagnostics shared by
- * `diffCatalogSnapshots`, `verifyOverlay`, and `verifyAgainstReference`.
+ * Puts a report's diagnostics in one deterministic order, and keeps a suggestion that is only
+ * a comment on one line: a deparsed definition or default can span lines, and only the first
+ * would stay a comment.
  */
-export function sortVerifyDiagnostics(diags: readonly VerifyDiagnostic[]): VerifyDiagnostic[] {
-  return [...diags].sort((a, b) => {
+export function finishDiagnostics(diags: readonly VerifyDiagnostic[]): VerifyDiagnostic[] {
+  const oneLine = diags.map((d) =>
+    d.remediationSql.startsWith("--") && d.remediationSql.search(UNPRINTABLE) !== -1
+      ? { ...d, remediationSql: displayText(d.remediationSql.replace(/\s+/g, " ")) }
+      : d,
+  );
+  return oneLine.sort((a, b) => {
     if (a.severity !== b.severity) return a.severity === "error" ? -1 : 1;
     if (a.category !== b.category) return a.category < b.category ? -1 : 1;
     if (a.code !== b.code) return a.code < b.code ? -1 : 1;

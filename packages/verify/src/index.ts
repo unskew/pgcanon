@@ -63,11 +63,8 @@ export type {
 export {
   auditCatalogSnapshot,
   DEFAULT_SENSITIVE_COLUMN_PATTERNS,
-  formatAuditSarif,
-  isTautologyPredicate,
-  MANAGED_INFRA_ROLES,
-  SUPABASE_MANAGED_SCHEMAS,
 } from "./audit-rules.js";
+export { formatAuditSarif } from "./audit-sarif.js";
 export type {
   BootstrapOptions,
   BootstrapPasswords,

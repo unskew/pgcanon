@@ -23,12 +23,15 @@ import {
   createPgDriver,
   isPgCanonInvariantError,
   PgCanonInvariantError,
+  type VerifyDiagnostic,
   type VerifyMode,
 } from "@pgcanon/core";
 import { DEFAULT_TRACKED_ROLES } from "@pgcanon/core/internal";
 import { auditLiveDatabase } from "./audit.js";
-import { type AuditFailOn, type AuditPreset, formatAuditSarif } from "./audit-rules.js";
+import type { AuditFailOn, AuditPreset } from "./audit-rules.js";
+import { formatAuditSarif } from "./audit-sarif.js";
 import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
+import { displayText } from "./catalog-types.js";
 import {
   assertNoContradictoryRepeatedFlags,
   extractAllFlagValues,
@@ -119,9 +122,10 @@ Options:
   --json                    Alias for --format json
   --fail-on <error|warning> Minimum severity that exits with code 1 (default: error)
   --ignore-schema <s1,s2>   Comma-separated additional schemas to skip
-  --ignore-table <t1,t2>    Comma-separated tables (table or schema.table) to skip
-  --tracked-roles <r1,r2>   Override inspected pg_roles list (auto-discovers non-system roles by default)
-  --runtime-roles <r1,r2>   Override runtime roles checked for table/column/view/function privileges
+  --ignore-table <t1,t2>    Comma-separated tables or views to skip (schema.name; a bare name means public.name)
+  --tracked-roles <r1,r2>   Roles to read, with every role they can act as (default: every role except pg_*)
+  --runtime-roles <r1,r2>   Roles the application connects as (default: every LOGIN role that is neither a
+                            superuser nor the host's own); each is judged with every role it can act as
   --out <file>              Write report to file instead of stdout
   -h, --help                Show this help
 `,
@@ -424,6 +428,22 @@ function parseCsvList(raw: string | undefined): readonly string[] | undefined {
   return parts.length > 0 ? parts : undefined;
 }
 
+function count(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/** A report's findings as terminal text; suggested SQL keeps its own line breaks and tabs. */
+function diagnosticLines(diagnostics: readonly VerifyDiagnostic[]): readonly string[] {
+  return diagnostics.flatMap((d) => [
+    `[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${displayText(d.object)})`,
+    `  ${displayText(d.message)}`,
+    `  remediation: ${d.remediationSql
+      .split(/([\n\t])/)
+      .map((part, i) => (i % 2 === 1 ? part : displayText(part)))
+      .join("")}`,
+  ]);
+}
+
 async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
     args: [...args],
@@ -526,18 +546,13 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
     } else if (format === "sarif") {
       const version = await readCliVersion();
       rendered = `${JSON.stringify(formatAuditSarif(report, version), null, 2)}\n`;
-    } else if (report.diagnostics.length === 0) {
-      rendered = `pgcanon audit (${report.preset}): OK (0 errors, 0 warnings) [${report.summary.tablesAudited} table(s), ${report.summary.viewsAudited} view(s), ${report.summary.functionsAudited} function(s)]\n`;
     } else {
-      const status = report.ok ? "OK" : "FAILED";
+      const { summary } = report;
       const lines = [
-        `pgcanon audit (${report.preset}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s)) [${report.summary.tablesAudited} table(s), ${report.summary.viewsAudited} view(s), ${report.summary.functionsAudited} function(s)]`,
+        `pgcanon audit (${report.preset}): ${report.ok ? "OK" : "FAILED"} (${count(report.errors.length, "error")}, ${count(report.warnings.length, "warning")}) [${count(summary.tablesAudited, "table")}, ${count(summary.viewsAudited, "view")}, ${count(summary.matviewsAudited, "materialized view")}, ${count(summary.functionsAudited, "function")}]`,
+        `roles inspected: ${displayText(report.inspectedRoles.join(", ")) || "none"}`,
+        ...diagnosticLines(report.diagnostics),
       ];
-      for (const d of report.diagnostics) {
-        lines.push(`[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${d.object})`);
-        lines.push(`  ${d.message}`);
-        lines.push(`  remediation: ${d.remediationSql}`);
-      }
       rendered = `${lines.join("\n")}\n`;
     }
 
@@ -951,11 +966,7 @@ async function cmdDiff(args: readonly string[], io: ResolvedCliIo): Promise<numb
       const lines = [
         `pgcanon diff (${report.mode}): ${status} (${report.errors.length} error(s), ${report.warnings.length} warning(s)) [runtime contract: ${contractSummary}]`,
       ];
-      for (const d of report.diagnostics) {
-        lines.push(`[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${d.object})`);
-        lines.push(`  ${d.message}`);
-        lines.push(`  remediation: ${d.remediationSql}`);
-      }
+      lines.push(...diagnosticLines(report.diagnostics));
       io.stdout(`${lines.join("\n")}\n`);
     }
     return report.ok ? EXIT_OK : EXIT_VERIFY_FAILED;

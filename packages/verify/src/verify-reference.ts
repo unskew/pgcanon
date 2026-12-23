@@ -41,6 +41,7 @@ import {
   type CatalogDiffReport,
   diffCatalogSnapshots,
 } from "./catalog-diff.js";
+import { normalizeTableSet } from "./catalog-diff-helpers.js";
 import {
   assertSupportedPgServer,
   FALLBACK_RUNTIME_ROLES,
@@ -50,7 +51,7 @@ import {
   withCatalogSession,
 } from "./catalog-introspect-raw.js";
 import { collectDescendantRelations } from "./catalog-relations.js";
-import { assertVerifyMode, type CatalogSnapshot, sortVerifyDiagnostics } from "./catalog-types.js";
+import { assertVerifyMode, type CatalogSnapshot, finishDiagnostics } from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 import {
   type VerifyRuntimeContractOptions,
@@ -831,14 +832,12 @@ export async function verifyAgainstReference(
   // Build one unified protected-table set combining bootstrap secrets, caller-supplied
   // protectedTables, explicitly declared overlay tables, receipt/system tables, and
   // any descendant partitions (via shared O(V + E) BFS) so ignore lists never hide them.
-  const normalizeIgnore = (raw: string): string =>
-    raw.includes(".") ? raw : `${defaultSchema}.${raw}`;
   const hasBootstrapSecrets =
     liveSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret") ||
     refSnap.tables.some((t) => t.schema === "app" && t.name === "_scope_secret");
   const baseProtectedTables = new Set<string>([
     ...BOOTSTRAP_SECRET_TABLES,
-    ...optProtectedTables.map(normalizeIgnore),
+    ...normalizeTableSet(optProtectedTables, defaultSchema),
   ]);
   if (overlay !== undefined) {
     for (const tableKey of overlay.tables.keys()) {
@@ -866,13 +865,12 @@ export async function verifyAgainstReference(
     ...refSnap.partitions,
     ...liveSnap.partitions,
   ]);
+  const ignoredTables = normalizeTableSet(optIgnoreTables, defaultSchema);
   const mergedCatalogIgnoreTables = [
-    ...new Set([...optIgnoreTables.map(normalizeIgnore), ...(overlay?.ignoreTables ?? [])]),
+    ...new Set([...ignoredTables, ...(overlay?.ignoreTables ?? [])]),
   ].filter((t) => !protectedTables.has(t));
 
-  const mergedOverlayIgnoreTables = optIgnoreTables
-    .map(normalizeIgnore)
-    .filter((t) => !protectedTables.has(t));
+  const mergedOverlayIgnoreTables = [...ignoredTables].filter((t) => !protectedTables.has(t));
 
   const catalogReport = diffCatalogSnapshots(liveSnap, refSnap, {
     ...diffBaseOptions,
@@ -958,12 +956,9 @@ export async function verifyAgainstReference(
     }
   }
 
-  const catalogDiagnostics = sortVerifyDiagnostics([
-    ...catalogReport.diagnostics,
-    ...extraDiagnostics,
-  ]);
+  const catalogDiagnostics = finishDiagnostics([...catalogReport.diagnostics, ...extraDiagnostics]);
   const overlayDiagnostics = overlayReport?.diagnostics ?? [];
-  const diagnostics = sortVerifyDiagnostics([...catalogDiagnostics, ...overlayDiagnostics]);
+  const diagnostics = finishDiagnostics([...catalogDiagnostics, ...overlayDiagnostics]);
   const errors = diagnostics.filter((d) => d.severity === "error");
   const warnings = diagnostics.filter((d) => d.severity === "warning");
 

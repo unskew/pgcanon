@@ -18,11 +18,13 @@ import {
 import {
   DEFAULT_RUNTIME_ROLES,
   DEFAULT_TRACKED_ROLES,
+  type PgServerCapabilities,
   readPgCapabilities,
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
 import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
 import {
+  type CatalogRoleMembershipInfo,
   type CatalogSnapshot,
   type ColumnPrivilegeSets,
   parsePgBool,
@@ -109,6 +111,64 @@ export async function assertSupportedPgServer(
   );
 }
 
+/** Every membership in the cluster, or those that lead to or from the `about` roles. */
+export async function readRoleMemberships(
+  conn: PgConnection,
+  caps: PgServerCapabilities,
+  about?: readonly string[],
+): Promise<readonly CatalogRoleMembershipInfo[]> {
+  // Before PG 16 a membership has no INHERIT / SET options of its own: inheritance follows the
+  // member's `rolinherit`, every member may `SET ROLE`, and `REVOKE` ignores the grantor.
+  const perGrant = caps.membershipGrantOptions;
+  const inheritOption = perGrant ? "am.inherit_option" : "m.rolinherit";
+  const setOption = perGrant ? "am.set_option" : "true";
+  const grantors = perGrant
+    ? `COALESCE(
+              pg_catalog.array_agg(DISTINCT g.rolname) FILTER (WHERE am.inherit_option OR am.set_option),
+              pg_catalog.array_agg(DISTINCT g.rolname)
+            )::text`
+    : "NULL";
+  const res = await conn.query<{
+    readonly member: string;
+    readonly granted: string;
+    readonly admin_option: string;
+    readonly inherit_option: string;
+    readonly set_option: string;
+    readonly grantors: string | null;
+  }>(
+    `SELECT m.rolname AS member,
+            r.rolname AS granted,
+            pg_catalog.bool_or(am.admin_option)::text AS admin_option,
+            pg_catalog.bool_or(${inheritOption})::text AS inherit_option,
+            pg_catalog.bool_or(${setOption})::text AS set_option,
+            ${grantors} AS grantors
+       FROM pg_catalog.pg_auth_members am
+       JOIN pg_catalog.pg_roles m ON m.oid = am.member
+       JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+       LEFT JOIN pg_catalog.pg_roles g ON g.oid = am.grantor
+      WHERE $1::text[] IS NULL
+         OR m.rolname = ANY($1::text[])
+         OR r.rolname = ANY($1::text[])
+         OR EXISTS (
+           SELECT 1
+             FROM pg_catalog.pg_roles t
+            WHERE t.rolname = ANY($1::text[])
+              AND pg_catalog.pg_has_role(r.oid, t.oid, 'MEMBER')
+         )
+      GROUP BY m.rolname, r.rolname
+      ORDER BY m.rolname, r.rolname`,
+    [about ?? null],
+  );
+  return res.rows.map((m) => ({
+    member: m.member,
+    granted: m.granted,
+    adminOption: parsePgBool(m.admin_option),
+    inheritOption: parsePgBool(m.inherit_option),
+    setOption: parsePgBool(m.set_option),
+    ...(m.grantors !== null ? { grantors: parsePgTextArray(m.grantors) } : {}),
+  }));
+}
+
 export async function runIntrospectionOnConn(
   conn: PgConnection,
   tracked: readonly string[],
@@ -192,44 +252,7 @@ export async function runIntrospectionOnConn(
     byRole: tempByRole,
   };
 
-  // Before PG 16 a membership has no INHERIT / SET options of its own: inheritance follows the
-  // member's `rolinherit`, and every member may `SET ROLE`.
-  const inheritOption = caps.membershipGrantOptions ? "am.inherit_option" : "m.rolinherit";
-  const setOption = caps.membershipGrantOptions ? "am.set_option" : "true";
-  const membershipsRes = await conn.query<{
-    readonly member: string;
-    readonly granted: string;
-    readonly admin_option: string;
-    readonly inherit_option: string;
-    readonly set_option: string;
-  }>(
-    `SELECT m.rolname AS member,
-            r.rolname AS granted,
-            pg_catalog.bool_or(am.admin_option)::text AS admin_option,
-            pg_catalog.bool_or(${inheritOption})::text AS inherit_option,
-            pg_catalog.bool_or(${setOption})::text AS set_option
-       FROM pg_catalog.pg_auth_members am
-       JOIN pg_catalog.pg_roles m ON m.oid = am.member
-       JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
-      WHERE m.rolname = ANY($1::text[])
-         OR r.rolname = ANY($1::text[])
-         OR EXISTS (
-           SELECT 1
-             FROM pg_catalog.pg_roles t
-            WHERE t.rolname = ANY($1::text[])
-              AND pg_catalog.pg_has_role(r.oid, t.oid, 'MEMBER')
-         )
-      GROUP BY m.rolname, r.rolname
-      ORDER BY m.rolname, r.rolname`,
-    [existingTracked],
-  );
-  const trackedMemberships = membershipsRes.rows.map((m) => ({
-    member: m.member,
-    granted: m.granted,
-    adminOption: parsePgBool(m.admin_option),
-    inheritOption: parsePgBool(m.inherit_option),
-    setOption: parsePgBool(m.set_option),
-  }));
+  const trackedMemberships = await readRoleMemberships(conn, caps, existingTracked);
   const runtimeMemberships = trackedMemberships.filter((m) => existingRuntimeSet.has(m.member));
 
   // 2. Functions in every non-system schema (excluding extension members)

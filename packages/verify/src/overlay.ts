@@ -40,9 +40,9 @@ import {
   type CatalogPolicyInfo,
   type CatalogSnapshot,
   type CatalogTriggerInfo,
+  finishDiagnostics,
   qualifiedName,
   quoteIdent,
-  sortVerifyDiagnostics,
 } from "./catalog-types.js";
 
 export type { OverlayTableSpec, SemanticOverlay, SemanticOverlaySpec } from "@pgcanon/core";
@@ -2033,7 +2033,7 @@ export function verifyOverlay(
     }
   }
 
-  const sorted = sortVerifyDiagnostics(diagnostics);
+  const sorted = finishDiagnostics(diagnostics);
   const errors = sorted.filter((d) => d.severity === "error");
   const warnings = sorted.filter((d) => d.severity === "warning");
   return {

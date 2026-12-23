@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPgDriver } from "@pgcanon/core";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { isTautologyPredicate } from "../src/audit-rules.js";
 import { runCli } from "../src/cli.js";
 import {
   auditCatalogSnapshot,
@@ -17,7 +18,6 @@ import {
   type CatalogSnapshot,
   emitBootstrapSql,
   formatAuditSarif,
-  isTautologyPredicate,
 } from "../src/index.js";
 
 declare module "vitest" {
@@ -241,15 +241,12 @@ describe("auditCatalogSnapshot & formatAuditSarif — pure unit tests", () => {
     expect(report.ok).toBe(true);
     expect(report.diagnostics).toEqual([]);
     expect(report.summary).toEqual({
-      schemasAudited: 1,
       tablesAudited: 1,
       viewsAudited: 1,
       matviewsAudited: 0,
       functionsAudited: 1,
-      rolesInspected: 2,
-      errorCount: 0,
-      warningCount: 0,
     });
+    expect(report.inspectedRoles).toEqual(["app_web"]);
   });
 
   it("detects every core security and integrity rule with actionable remediation SQL", () => {
@@ -535,13 +532,44 @@ describe("auditCatalogSnapshot & formatAuditSarif — pure unit tests", () => {
         readonly tool: {
           readonly driver: { readonly name: string; readonly rules: readonly unknown[] };
         };
-        readonly results: readonly unknown[];
+        readonly results: readonly {
+          readonly locations: readonly {
+            readonly physicalLocation: {
+              readonly artifactLocation: { readonly uri: string };
+              readonly region: { readonly startLine: number };
+            };
+          }[];
+          readonly partialFingerprints: { readonly primaryLocationLineHash: string };
+        }[];
       }[];
     };
     expect(sarif.version).toBe("2.1.0");
     expect(sarif.runs[0]?.tool.driver.name).toBe("pgcanon");
     expect(sarif.runs[0]?.tool.driver.rules.length).toBe(codes.size);
-    expect(sarif.runs[0]?.results.length).toBe(report.diagnostics.length);
+    const results = sarif.runs[0]?.results ?? [];
+    expect(results.length).toBe(report.diagnostics.length);
+    // GitHub code scanning needs a location in every result and tracks alerts by fingerprint.
+    for (const [i, result] of results.entries()) {
+      expect(result.locations[0]?.physicalLocation).toEqual({
+        artifactLocation: {
+          uri: `database/${encodeURIComponent(report.diagnostics[i]?.object ?? "")}`,
+        },
+        region: { startLine: 1 },
+      });
+    }
+    const fingerprints = results.map((r) => r.partialFingerprints.primaryLocationLineHash);
+    expect(new Set(fingerprints).size).toBe(fingerprints.length);
+    // The same finding keeps its fingerprint when the findings around it change.
+    const fewer = auditCatalogSnapshot(
+      { ...snap, tables: snap.tables.filter((t) => t.name === "empty_rls") },
+      { preset: "supabase" },
+    );
+    const kept = fewer.diagnostics.findIndex((d) => d.code === "AUDIT_RLS_NO_POLICIES");
+    const was = report.diagnostics.findIndex((d) => d.code === "AUDIT_RLS_NO_POLICIES");
+    const fewerSarif = formatAuditSarif(fewer, "0.1.0") as typeof sarif;
+    expect(fewerSarif.runs[0]?.results[kept]?.partialFingerprints.primaryLocationLineHash).toBe(
+      fingerprints[was],
+    );
   });
 
   it("honors failOn: 'warning' and ignoreTables / ignoreSchemas", () => {
@@ -701,7 +729,10 @@ describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end",
         `);
 
         // Programmatic API check
-        const directReport = await auditLiveDatabase(leakyDriver, { preset: "supabase" });
+        const directReport = await auditLiveDatabase(leakyDriver, {
+          preset: "supabase",
+          trackedRoles: ["anon", "authenticated"],
+        });
         expect(directReport.ok).toBe(false);
         const directCodes = new Set(directReport.diagnostics.map((d) => d.code));
         expect(directCodes.has("AUDIT_RLS_DISABLED")).toBe(true);
@@ -727,6 +758,8 @@ describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end",
           leakyUrl,
           "--preset",
           "supabase",
+          "--tracked-roles",
+          "anon,authenticated",
           "--json",
         ]);
         expect(jsonRes.code).toBe(1);
@@ -746,6 +779,8 @@ describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end",
           leakyUrl,
           "--preset",
           "supabase",
+          "--tracked-roles",
+          "anon,authenticated",
           "--format",
           "sarif",
           "--out",
@@ -805,6 +840,17 @@ describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end",
 });
 
 describe("pgcanon audit on pgcanon's own bootstrap", () => {
+  // The test cluster is shared: other files create, change and drop roles while these run.
+  const BOOTSTRAP_ROLES = [
+    "app_web",
+    "app_worker",
+    "migrator",
+    "invariant_owner",
+    "audit_writer",
+    "retention_owner",
+    "purge_owner",
+    "search_owner",
+  ].join(",");
   const PLATFORM_WORDS = /authenticated|auth\.uid|\banon\b|supabase|postgrest|user_id/i;
 
   async function withBootstrappedDb(
@@ -843,7 +889,14 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
   }
 
   async function auditJson(url: string): Promise<readonly { code: string; object: string }[]> {
-    const { stdout } = await execVerifyCli(["audit", "--url", url, "--json"]);
+    const { stdout } = await execVerifyCli([
+      "audit",
+      "--url",
+      url,
+      "--tracked-roles",
+      BOOTSTRAP_ROLES,
+      "--json",
+    ]);
     return (JSON.parse(stdout) as { diagnostics: { code: string; object: string }[] }).diagnostics;
   }
 
@@ -871,7 +924,7 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
     });
   });
 
-  it("still reports a tampered secret table, a copy of one, and the migrator then", async () => {
+  it("reports a tampered secret table by its custody, a copy of one as any other table", async () => {
     await withBootstrappedDb("tampered", async (url) => {
       const driver = createPgDriver({ connectionString: url, max: 1 });
       try {
@@ -886,16 +939,15 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
       const diags = await auditJson(url);
       const codesFor = (object: string) =>
         diags.filter((d) => d.object === object).map((d) => d.code);
-      expect(codesFor("app._scope_secret")).toContain("AUDIT_RLS_NO_POLICIES");
-      expect(codesFor("public._system_audit_secret")).toContain("AUDIT_RLS_NO_POLICIES");
-      // One of the two secret tables no longer matches, so the bootstrap is not recognised.
-      expect(
-        diags.some((d) => d.code === "AUDIT_NON_SUPERUSER_BYPASSRLS" && d.object === "migrator"),
-      ).toBe(true);
+      expect(codesFor("app._scope_secret")).toEqual(["AUDIT_PGCANON_SECRET_TABLE"]);
+      expect(codesFor("public._system_audit_secret")).toEqual([
+        "AUDIT_RLS_NOT_FORCED",
+        "AUDIT_RLS_NO_POLICIES",
+      ]);
     });
   });
 
-  it("still reports a secret table with a trigger that could copy the secret out", async () => {
+  it("reports a trigger on a secret table, and the migrator where one table is not the bootstrap's", async () => {
     await withBootstrappedDb("trigger", async (url) => {
       const driver = createPgDriver({ connectionString: url, max: 1 });
       try {
@@ -909,10 +961,20 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
         await driver.close();
       }
       const diags = await auditJson(url);
-      expect(
-        diags.filter((d) => d.object === "app._system_audit_secret").map((d) => d.code),
-      ).toContain("AUDIT_RLS_NO_POLICIES");
-      expect(diags.filter((d) => d.object === "app._scope_secret")).toEqual([]);
+      const codesFor = (object: string, from = diags) =>
+        from.filter((d) => d.object === object).map((d) => d.code);
+      expect(codesFor("app._system_audit_secret")).toEqual(["AUDIT_PGCANON_SECRET_TABLE"]);
+      expect(codesFor("app._scope_secret")).toEqual([]);
+
+      const other = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await other.query("ALTER TABLE app._system_audit_secret ADD COLUMN note text");
+      } finally {
+        await other.close();
+      }
+      const changed = await auditJson(url);
+      expect(codesFor("app._system_audit_secret", changed)).toContain("AUDIT_RLS_NO_POLICIES");
+      expect(codesFor("migrator", changed)).toEqual(["AUDIT_NON_SUPERUSER_BYPASSRLS"]);
     });
   });
 
@@ -928,8 +990,9 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
       } finally {
         await driver.close();
       }
-      const text = await execVerifyCli(["audit", "--url", url]);
-      const sarif = await execVerifyCli(["audit", "--url", url, "--format", "sarif"]);
+      const args = ["audit", "--url", url, "--tracked-roles", BOOTSTRAP_ROLES];
+      const text = await execVerifyCli(args);
+      const sarif = await execVerifyCli([...args, "--format", "sarif"]);
       expect(text.stdout).toContain("AUDIT_RLS_NO_POLICIES");
       expect(sarif.stdout).toContain("AUDIT_RLS_NO_POLICIES");
       expect(text.stdout).not.toMatch(PLATFORM_WORDS);

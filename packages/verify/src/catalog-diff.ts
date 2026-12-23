@@ -14,6 +14,7 @@ import {
   indexDropRemediation,
   isExpressionIndex,
   isPartialIndex,
+  normalizeTableSet,
   qTable,
   sameStringArray,
   sameStringSet,
@@ -65,9 +66,11 @@ import {
   type CatalogTableInfo,
   type CatalogTriggerInfo,
   type CatalogViewInfo,
+  finishDiagnostics,
+  isSecurityInvokerView,
   qualifiedName,
   quoteIdent,
-  sortVerifyDiagnostics,
+  quoteTypeNames,
 } from "./catalog-types.js";
 
 export interface CatalogDiffOptions {
@@ -97,19 +100,8 @@ export interface CatalogDiffReport {
   readonly warnings: readonly VerifyDiagnostic[];
 }
 
-function normalizeTableSet(
-  entries: readonly string[] | undefined,
-  defaultSchema: string,
-): Set<string> {
-  const out = new Set<string>();
-  for (const raw of entries ?? []) {
-    out.add(raw.includes(".") ? raw : qualifiedName(defaultSchema, raw));
-  }
-  return out;
-}
-
 function qFnSig(fn: CatalogFunctionInfo): string {
-  return `${quoteIdent(fn.schema)}.${quoteIdent(fn.name)}(${fn.identityArgs})`;
+  return `${qTable(fn.schema, fn.name)}(${quoteTypeNames(fn.identityArgs)})`;
 }
 
 function fnWord(fn: CatalogFunctionInfo): "FUNCTION" | "PROCEDURE" {
@@ -117,7 +109,7 @@ function fnWord(fn: CatalogFunctionInfo): "FUNCTION" | "PROCEDURE" {
 }
 
 function buildDiffReport(mode: VerifyMode, diagnostics: VerifyDiagnostic[]): CatalogDiffReport {
-  const sorted = sortVerifyDiagnostics(diagnostics);
+  const sorted = finishDiagnostics(diagnostics);
   const errors = sorted.filter((d) => d.severity === "error");
   const warnings = sorted.filter((d) => d.severity === "warning");
   return {
@@ -2089,9 +2081,7 @@ function compareViewsAndMatviews(
   for (const [vKey, v] of liveViews) {
     if (!refViews.has(vKey)) {
       const key = qualifiedName(v.schema, v.name);
-      const hasSecurityInvoker = v.reloptions.some(
-        (o) => o.toLowerCase() === "security_invoker=true",
-      );
+      const hasSecurityInvoker = isSecurityInvokerView(v.reloptions);
       const hasRuntimeWrite = Object.values(v.writeByRole ?? {}).some(Boolean);
       const viewPrivByRole = live.privileges.tablePrivs[key] ?? {};
       const hasOtherRuntimePriv = live.runtimeRoles.some((role) => {

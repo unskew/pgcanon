@@ -3,7 +3,12 @@
  * primitives for `@pgcanon/verify` catalog comparison modules.
  */
 
-import { type CatalogIndexInfo, parsePgTextArray, quoteIdent } from "./catalog-types.js";
+import {
+  type CatalogIndexInfo,
+  parsePgTextArray,
+  qualifiedName,
+  quoteIdent,
+} from "./catalog-types.js";
 
 export const PG_IDENT_PART = `(?:"(?:""|[^"])+"|[a-z_][a-z0-9_$]*)`;
 
@@ -24,6 +29,15 @@ export function canonicalAcl(acl: string): string {
 
 export function qTable(schema: string, name: string): string {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`;
+}
+
+/** Table names from an option such as `ignoreTables`; a bare name means `defaultSchema`. */
+export function normalizeTableSet(
+  entries: readonly string[] | undefined,
+  defaultSchema: string,
+): Set<string> {
+  const names = (entries ?? []).map((raw) => raw.trim()).filter((raw) => raw !== "");
+  return new Set(names.map((raw) => (raw.includes(".") ? raw : qualifiedName(defaultSchema, raw))));
 }
 
 export function triggerEnableClause(enabled: string): string {

@@ -11,7 +11,7 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
-import { assertVerifyMode, qualifiedName } from "@pgcanon/verify/internal";
+import { assertVerifyMode, isSecurityInvokerView, qualifiedName } from "@pgcanon/verify/internal";
 import type {
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,
@@ -502,7 +502,7 @@ function checkPartitionsMatviewsViews(
   const declaredViews = new Set(graph.spec.views.map((v) => qualifiedName(v.schema, v.name)));
   for (const liveView of snap.views) {
     const key = qualifiedName(liveView.schema, liveView.name);
-    if (!declaredViews.has(key) && !liveView.reloptions.includes("security_invoker=true")) {
+    if (!declaredViews.has(key) && !isSecurityInvokerView(liveView.reloptions)) {
       out.push({
         severity: "error",
         category: "security",
@@ -537,7 +537,7 @@ function checkPartitionsMatviewsViews(
         remediationSql: `ALTER VIEW ${key} OWNER TO ${viewSpec.owner};`,
       });
     }
-    if (!liveView.reloptions.includes("security_invoker=true")) {
+    if (!isSecurityInvokerView(liveView.reloptions)) {
       out.push({
         severity: "error",
         category: "security",

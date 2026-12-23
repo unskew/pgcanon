@@ -16,12 +16,12 @@ export { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-
 export {
   assertVerifyMode,
   decodeTriggerType,
+  isSecurityInvokerView,
   mapPgPolicyCmd,
   parsePgBool,
   parsePgTextArray,
   qualifiedName,
   quoteIdent,
-  sortVerifyDiagnostics,
 } from "./catalog-types.js";
 export {
   extractAllFlagValues,

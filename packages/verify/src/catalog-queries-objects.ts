@@ -347,6 +347,7 @@ export async function introspectSchemaObjects(
     readonly rls: string;
     readonly force_rls: string;
     readonly direct_grants: string | null;
+    readonly non_owner_grantees: string | null;
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
     readonly partition_bound: string | null;
@@ -377,6 +378,7 @@ export async function introspectSchemaObjects(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
                      )
             ) AS direct_grants,
+            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
@@ -415,6 +417,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly write_roles: string | null;
     readonly column_defaults: string | null;
+    readonly reads: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
@@ -447,7 +450,20 @@ export async function introspectSchemaObjects(
                  AND a.attnum > 0
                  AND NOT a.attisdropped
                  AND a.atthasdef
-            ) AS column_defaults
+            ) AS column_defaults,
+            (
+              SELECT pg_catalog.jsonb_agg(DISTINCT pg_catalog.jsonb_build_array(refn.nspname, refc.relname))::text
+                FROM pg_catalog.pg_rewrite rw
+                JOIN pg_catalog.pg_depend dep
+                  ON dep.classid = 'pg_catalog.pg_rewrite'::regclass
+                 AND dep.objid = rw.oid
+                 AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+                 AND dep.refobjid <> c.oid
+                JOIN pg_catalog.pg_class refc ON refc.oid = dep.refobjid
+                JOIN pg_catalog.pg_namespace refn ON refn.oid = refc.relnamespace
+               WHERE rw.ev_class = c.oid
+                 AND rw.rulename = '_RETURN'
+            ) AS reads
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -469,6 +485,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly relispopulated: string;
     readonly reloptions: string | null;
+    readonly non_owner_grantees: string | null;
     readonly ref_tables: string | null;
   }>(
     `WITH RECURSIVE deps(root, relid) AS (
@@ -500,6 +517,7 @@ export async function introspectSchemaObjects(
             ) AS select_roles,
             mv.relispopulated::text AS relispopulated,
             mv.reloptions::text AS reloptions,
+            ${classNonOwnerGranteesExpr("mv")} AS non_owner_grantees,
             (
               SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
                 FROM deps d
@@ -1346,6 +1364,7 @@ export async function introspectSchemaObjects(
       replicaIdentity: mapReplicaIdentity(p.replica_identity),
       reloptions: parsePgTextArray(p.reloptions),
       physicalAttCount: Number.parseInt(p.relnatts, 10),
+      nonOwnerGrantees: parsePgTextArray(p.non_owner_grantees),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1363,6 +1382,9 @@ export async function introspectSchemaObjects(
       selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
       writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
       columnDefaults: parseJsonStringMap(v.column_defaults),
+      reads: ((v.reads === null ? [] : JSON.parse(v.reads)) as readonly [string, string][]).map(
+        ([schema, name]) => ({ schema, name }),
+      ),
     })),
     matviews: matviewsRes.rows.map((m) => ({
       schema: m.nspname,
@@ -1375,6 +1397,7 @@ export async function introspectSchemaObjects(
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
       reloptions: parsePgTextArray(m.reloptions),
       columns: matviewColumnsByRel.get(`${m.nspname}\0${m.relname}`) ?? [],
+      nonOwnerGrantees: parsePgTextArray(m.non_owner_grantees),
     })),
     columns: tableColumns,
     policies: policiesRes.rows.map((p) => ({

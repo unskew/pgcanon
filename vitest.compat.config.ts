@@ -29,7 +29,7 @@ export default defineConfig({
       "packages/kernel/test/overlay-locks.test.ts",
       "packages/kernel/test/p0-*.test.ts",
       "packages/kernel/test/p1-*.test.ts",
-      "packages/verify/test/audit.test.ts",
+      "packages/verify/test/*.test.ts",
     ],
     exclude: [
       "**/node_modules/**",

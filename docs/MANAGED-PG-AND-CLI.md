@@ -26,9 +26,21 @@ Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` user
 
 ### `pgcanon audit` *(Single-URL Read-Only Security & Integrity Audit)*
 
-Audits a single live PostgreSQL 15+ database inside one `REPEATABLE READ READ ONLY` transaction (always rolled back) without requiring a reference database, migration directory, or `SemanticOverlay`. Auto-discovers non-system cluster roles and checks RLS coverage (`ENABLE`/`FORCE`, missing policies, permissive `USING (true)` / `WITH CHECK (true)` tautologies), self-updatable sensitive billing/admin columns, `PUBLIC`/`anon` grants, direct child-partition exposure, views missing `security_invoker = true`, materialized views exposing RLS tables, `SECURITY DEFINER` functions with mutable `search_path` or `PUBLIC`/`anon` `EXECUTE`, invalid indexes, `NOT VALID` constraints, unlogged tables, rewrite rules, and custom `BYPASSRLS` login roles.
+Audits a single live PostgreSQL 15+ database inside one `REPEATABLE READ READ ONLY` transaction (always rolled back). It needs no reference database, migration directory, or `SemanticOverlay`.
 
-The tables that `pgcanon bootstrap` creates on purpose with RLS and no policies (`app._scope_secret`, `app._system_audit_secret`), and the bootstrap's `migrator` BYPASSRLS, are not reported, but only while they keep exactly the bootstrapped shape: owner, columns, no policies, no grants, and a `migrator` with no `CREATEROLE`, `CREATEDB` or `REPLICATION`. A changed or copied table is audited like any other, and so is one with a trigger, or whose owner role any inspected role belongs to; a `migrator` that belongs to any role is still reported. Recognition does not check `SECURITY DEFINER` functions that read the tables, the owner roles' own attributes (such as `LOGIN`), or roles left out by `--tracked-roles`; review those separately. Suggested SQL never grants access: a table with RLS and no policies is reported as denying everyone except its owner and BYPASSRLS roles, which may be intended.
+It checks:
+- **Row-level security:** tables without it or without `FORCE`, tables with no policies, and permissive policies that limit nothing (`USING (true)`) unless a restrictive policy covers the same commands and roles.
+- **Grants:** tables open to `PUBLIC` or `anon`, partitions that can be used directly, and columns whose names suggest a balance, plan, or right that a runtime role may update.
+- **Views:** views that read an RLS table as an owner the policies do not apply to, and materialized views that copy one.
+- **`SECURITY DEFINER` functions:** a `search_path` that is not pinned or that a temporary table can shadow, and `EXECUTE` for `PUBLIC` or `anon`.
+- **Roles:** login roles with `BYPASSRLS`, and login roles that can act as one that has it.
+- **Integrity:** invalid indexes, constraints that are `NOT VALID` or `NOT ENFORCED`, unlogged tables, and rewrite rules.
+
+**Whose access counts.** The audit reads every role except PostgreSQL's own `pg_*`, and judges what each login role can use the way PostgreSQL does: its own grants, those of the groups it belongs to, and those of roles it can `SET ROLE` to. A table's owner, superusers and `BYPASSRLS` roles do not count as exposure, and neither does a grant in a schema the role cannot use. The report lists the roles it inspected; if none of them looks like an application role, it says so with `AUDIT_NO_RUNTIME_ROLES`, and `--runtime-roles` names yours.
+
+**Suggested SQL** can be run exactly as printed, but read it first: enabling row-level security on a table without policies denies every role that is not its owner. No suggestion grants access. Where the right fix depends on your application (a policy's predicate, the columns a role may change), the suggestion removes the access and says what to add back.
+
+**pgcanon's own objects.** The two secret tables that `pgcanon bootstrap` creates (`app._scope_secret`, `app._system_audit_secret`) have RLS and no policies on purpose. They are recognised by their columns and get their own check, `AUDIT_PGCANON_SECRET_TABLE`: any other owner, grant, policy, trigger, or member of the owner role is an error. The bootstrap's `migrator` may have `BYPASSRLS`, unless it also has `CREATEROLE`, `CREATEDB` or `REPLICATION` or belongs to another role. The audit does not look inside `SECURITY DEFINER` functions, so review any of your own that read the secret tables.
 
 ```bash
 # Generic PostgreSQL 15+ audit (text output)
@@ -38,13 +50,16 @@ pnpm exec pgcanon audit --url "$DATABASE_URL"
 pnpm exec pgcanon audit --url "$DATABASE_URL" --preset supabase --format sarif --out pgcanon-audit.sarif
 ```
 
+In SARIF output every finding has a location, `database/<object>`, because code scanning needs one; no such file exists in the repository. Its fingerprint is made of the rule and the object, so an alert stays the same alert between runs.
+
 Flags:
 - `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
 - `--preset <generic|supabase>` — Rule preset (default `generic`; `supabase` excludes Supabase platform schemas and enforces PostgREST `anon`/`authenticated` exposure rules).
 - `--format <text|json|sarif>` — Report format (default `text`; `--json` is an alias for `--format json`).
 - `--fail-on <error|warning>` — Minimum finding severity returning exit code `1` (default `error`).
-- `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Skip additional schemas or tables (`table` or `schema.table`).
-- `--tracked-roles <r1,r2>` / `--runtime-roles <r1,r2>` — Override auto-discovered `pg_roles` / runtime role sets.
+- `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Skip additional schemas or tables (`table` means `public.table`; otherwise `schema.table`).
+- `--tracked-roles <r1,r2>` — Roles to read, with every role they can act as (default: every role except `pg_*`).
+- `--runtime-roles <r1,r2>` — Roles your application connects as (default: the login roles that do not administer the server). A role that does not exist is an error (exit code `2`).
 - `--out <file>` — Write report output to a file instead of stdout.
 
 ### `pgcanon diff` *(Primary Verification Architecture, ADR-002)*

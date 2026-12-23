@@ -6,6 +6,7 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
+import { isSecurityInvokerView } from "@pgcanon/verify/internal";
 import { type CatalogColumnInfo, introspectCatalog } from "./catalog-introspect.js";
 import { defineGraph } from "./graph.js";
 import type { ForeignKeyDeleteAction } from "./types/graph-types.js";
@@ -289,9 +290,7 @@ export async function scaffoldGraph(
   lines.push("})");
 
   const views = snapshot.views.filter(
-    (v) =>
-      v.schema === targetSchema &&
-      v.reloptions.some((o) => o.toLowerCase() === "security_invoker=true"),
+    (v) => v.schema === targetSchema && isSecurityInvokerView(v.reloptions),
   );
   if (views.length > 0) {
     lines.push("  .views([");

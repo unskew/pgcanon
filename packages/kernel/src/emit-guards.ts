@@ -7,7 +7,7 @@
 
 import { PgCanonInvariantError } from "@pgcanon/core";
 import type { CatalogPolicyInfo, CatalogSnapshot, CatalogTriggerInfo } from "@pgcanon/verify";
-import { qualifiedName, quoteIdent } from "@pgcanon/verify/internal";
+import { isSecurityInvokerView, qualifiedName, quoteIdent } from "@pgcanon/verify/internal";
 import { validateGraph } from "./graph.js";
 import type {
   AnyTableDef,
@@ -643,7 +643,7 @@ export function emitCatalogGuards(graph: Graph, options?: EmitGuardsOptions): Em
   for (const view of graph.spec.views) {
     const key = qualifiedName(view.schema, view.name);
     const liveView = existingViews.get(key);
-    if (liveView === undefined || !liveView.reloptions.includes("security_invoker=true")) {
+    if (liveView === undefined || !isSecurityInvokerView(liveView.reloptions)) {
       viewStmts.push(`ALTER VIEW ${key} SET (security_invoker = true);`);
     }
     if (existing === undefined || liveView === undefined) {
