@@ -1374,7 +1374,7 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
         err.code === "PGCANON_REFERENCE_MIGRATION_FAILED" &&
         isPgCanonCommitUnknownError(err.cause) &&
         err.message.startsWith(
-          "Reference migration 0001_lost.sql (as admin) got no conclusive answer",
+          "Reference migration 0001_lost.sql (as admin) got no conclusive answer [57P01]",
         ),
     );
 

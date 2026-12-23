@@ -195,7 +195,7 @@ It needs a spare pool connection, so size the pool for it and set `connectionTim
 
 - `connectionTimeoutMillis` bounds the wait for a pool connection, including a new login. Behind PgBouncer, `connect()` returns at once and the first statement waits for a server link (up to PgBouncer's `query_wait_timeout`), so only `query_timeout` covers that wait.
 - `query_timeout` bounds each statement on the client. Keep it above the role's `statement_timeout`, so that PostgreSQL reports a slow statement as `57014` (`TimedOut`) before the client gives up on it.
-- A client timeout on `COMMIT` means the outcome is unknown: the result is `commit_unknown`.
+- A client timeout on `COMMIT` means the outcome is unknown: `withScope` returns `commit_unknown`, and a queue call throws `PgCanonCommitUnknownError`.
 
 The role settings (`statement_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`) end the work on the server, but cannot tell a client whose connection was cut. Queue calls, like `withScope`, retry a connection lost before `COMMIT`.
 

@@ -183,7 +183,9 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
         isPgCanonInvariantError(err) &&
         err.code === "PGCANON_MIGRATION_FAILED" &&
         isPgCanonCommitUnknownError(err.cause) &&
-        err.message.startsWith("Migration 0001_lost.sql (as admin) got no conclusive answer"),
+        err.message.startsWith(
+          "Migration 0001_lost.sql (as admin) got no conclusive answer [57P01]",
+        ),
     );
     const adminCheck = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
     try {

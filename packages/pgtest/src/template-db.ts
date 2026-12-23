@@ -386,11 +386,13 @@ export async function prepareTemplateDatabase(
             ) {
               throw error;
             }
-            const detail = isPgDatabaseError(error)
-              ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
+            const unknown = isPgCanonCommitUnknownError(error);
+            const pgError: unknown = unknown ? error.cause : error;
+            const detail = isPgDatabaseError(pgError)
+              ? ` [${pgError.code}${pgError.detail ? `: ${pgError.detail}` : ""}]`
               : "";
-            const outcome = isPgCanonCommitUnknownError(error)
-              ? "got no conclusive answer, so whether it committed is unknown"
+            const outcome = unknown
+              ? `got no conclusive answer${detail}, so whether it committed is unknown`
               : `failed${detail}`;
             throw new PgCanonInvariantError(
               "PGCANON_MIGRATION_FAILED",
