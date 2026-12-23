@@ -23,8 +23,8 @@
  * - Astra M9: mixed-case (`"Billing"`) and reserved-keyword (`"order"`) `tableSchema` work across
  *   `emitBootstrapSql`, `verifyRuntimeContract`, `resolveReceiptStoreSpec`,
  *   `defineOverlay`, and live `withScope` keyed idempotency receipts.
- * - Astra M10: `defineOverlay` rejects `lockOrder` cycles/self-loops/anchor conflicts immediately,
- *   and `verifyOverlay` reports `INVALID_LOCK_ORDER` if bypassed.
+ * - Astra M10: `verifyOverlay` reports `INVALID_LOCK_ORDER` for a hand-built overlay that bypasses
+ *   `defineOverlay` (whose cycle, self-loop and anchor-conflict rejections are in overlay-locks).
  * - Astra M11: `pgtest` database lifecycle serializes create/terminate/drop via PG advisory locks.
  * - Astra L1: zero-column tables still trigger `verifyOverlay` `MISSING_OVERLAY_COLUMN` errors.
  * - Astra L2: `lexSqlSegments` / `splitTopLevelSqlStatements` terminate `--` comments on `\r`.
@@ -220,27 +220,8 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     });
     expect(() => resolveReceiptStoreSpec({ table: "bad table.command_receipts" })).toThrow();
 
-    // Astra M10: defineOverlay fails closed on lockOrder cycles / self-loops / anchor conflicts
-    expect(() =>
-      defineOverlay({
-        tables: { a: { scope: { kind: "tenant" } } },
-        lockOrder: [["a", "a"]],
-      }),
-    ).toThrow(/PGCANON_LOCK_ORDER_CYCLE|Cycle detected/);
-
-    expect(() =>
-      defineOverlay({
-        tables: {
-          a: { scope: { kind: "tenant" } },
-          b: { scope: { kind: "tenant" } },
-        },
-        lockOrder: [
-          ["a", "b"],
-          ["b", "a"],
-        ],
-      }),
-    ).toThrow(/Lock order conflict/);
-
+    // Astra M10: defineOverlay's lockOrder cycle and self-loop rejections are checked by
+    // overlay-locks.test.ts (exact codes).
     // If a manually constructed SemanticOverlay bypasses defineOverlay, verifyOverlay flags INVALID_LOCK_ORDER
     const bypassedOverlay = {
       spec: {
