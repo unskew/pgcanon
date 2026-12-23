@@ -28,6 +28,8 @@ Credential hygiene: `--url`, `--ref-url`, `--admin-url`, and `DATABASE_URL` user
 
 Audits a single live PostgreSQL 15+ database inside one `REPEATABLE READ READ ONLY` transaction (always rolled back) without requiring a reference database, migration directory, or `SemanticOverlay`. Auto-discovers non-system cluster roles and checks RLS coverage (`ENABLE`/`FORCE`, missing policies, permissive `USING (true)` / `WITH CHECK (true)` tautologies), self-updatable sensitive billing/admin columns, `PUBLIC`/`anon` grants, direct child-partition exposure, views missing `security_invoker = true`, materialized views exposing RLS tables, `SECURITY DEFINER` functions with mutable `search_path` or `PUBLIC`/`anon` `EXECUTE`, invalid indexes, `NOT VALID` constraints, unlogged tables, rewrite rules, and custom `BYPASSRLS` login roles.
 
+The tables that `pgcanon bootstrap` creates on purpose with RLS and no policies (`app._scope_secret`, `app._system_audit_secret`), and the bootstrap's `migrator` BYPASSRLS, are not reported, but only while they keep exactly the bootstrapped shape: owner, columns, no policies, no grants, and a `migrator` with no `CREATEROLE`, `CREATEDB` or `REPLICATION`. A changed or copied table is audited like any other. Suggested SQL never grants access: a table with RLS and no policies is reported as denying everyone except its owner and BYPASSRLS roles, which may be intended.
+
 ```bash
 # Generic PostgreSQL 15+ audit (text output)
 pnpm exec pgcanon audit --url "$DATABASE_URL"
