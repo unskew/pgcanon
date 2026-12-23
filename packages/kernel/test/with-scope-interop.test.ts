@@ -1166,6 +1166,59 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     expect(destroyed).toBe(true);
   });
 
+  it.each([
+    ["FATAL", "XX000"],
+    ["PANIC", "58030"],
+  ])(
+    "reports a ROLLBACK TO SAVEPOINT that ends the session at %s %s, not the error the body caught",
+    async (severity, code) => {
+      const domainError = new Error("undo this savepoint");
+      const rollbackError = Object.assign(new Error(`${severity} ${code}`), {
+        code,
+        severity,
+        length: 100,
+      });
+      const driver = makeMockDriver(async () =>
+        makeScopeMockConn({
+          onQuery: async (sql) => {
+            const entry = scopeEntryReply(sql);
+            if (entry !== undefined) return entry;
+            if (sql.startsWith("ROLLBACK TO SAVEPOINT")) throw rollbackError;
+            return { rows: [], rowCount: 0, command: "SELECT" };
+          },
+        }),
+      );
+      const outcome = await withScope(
+        driver,
+        asTenant(TENANT_A, USER_OWNER),
+        { operation: "ws.savepoint_rollback_fatal", maxRetries: 0 },
+        async (tx) => {
+          await tx
+            .savepoint(async () => {
+              throw domainError;
+            })
+            .catch((error: unknown) => {
+              if (error !== domainError) throw error;
+            });
+          return "unreachable";
+        },
+      ).then(
+        (res) => ({ res }),
+        (error: unknown) => ({ error }),
+      );
+      // Whatever shape the failure takes, it carries the rollback's error and never the
+      // domain error the body already handled.
+      const carried = "error" in outcome ? outcome.error : outcome.res;
+      expect(carried).not.toBe(domainError);
+      expect(JSON.stringify(carried, Object.getOwnPropertyNames(carried))).not.toContain(
+        "undo this savepoint",
+      );
+      expect("error" in outcome ? outcome.error : (outcome.res as { error?: unknown }).error).toBe(
+        rollbackError,
+      );
+    },
+  );
+
   it("handles non-PG COMMIT timeouts as CommitUnknown without ROLLBACK, skips ROLLBACK on PG COMMIT errors, and preserves CommitUnknown on retries", async () => {
     // 1. COMMIT throwing non-PG "Query read timeout" -> CommitUnknown, destroy=true, no ROLLBACK.
     let timeoutRollback = false;

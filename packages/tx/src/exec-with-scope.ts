@@ -1339,7 +1339,8 @@ export async function withScope<
                   // A reject signal already rejects the whole operation via `latchedReject`.
                   if (hasLatchedFatalError || isRejectSignal(bodyError)) return;
                   hasLatchedFatalError = true;
-                  // If the session ended during the rollback, or the rollback got no server
+                  // If the session ended during the rollback (a lost connection, 25P03/25P04,
+                  // or any error raised at FATAL or PANIC), or the rollback got no server
                   // answer at all (a client read timeout), that is why the operation failed:
                   // report that, never the error the body may already have caught and
                   // handled. An ordinary server answer (such as 3B001) keeps the body's error.
@@ -1348,7 +1349,9 @@ export async function withScope<
                     fromThisConn &&
                     (isConnectionLossError(rollbackError) ||
                       (isPgDatabaseError(rollbackError) &&
-                        FATAL_TIMEOUT_CODES.has(rollbackError.code ?? "")));
+                        (FATAL_TIMEOUT_CODES.has(rollbackError.code ?? "") ||
+                          rollbackError.severity === "FATAL" ||
+                          rollbackError.severity === "PANIC")));
                   const noServerAnswer = fromThisConn && !isPgDatabaseError(rollbackError);
                   latchedFatalError = sessionEnded || noServerAnswer ? rollbackError : bodyError;
                 },
