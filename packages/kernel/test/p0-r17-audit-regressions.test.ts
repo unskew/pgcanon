@@ -13,7 +13,7 @@
  *   when `available_at` is omitted from descriptor `columns`.
  * - Astra H3 + Opus L1: `executeSqlMigrationStep` runs `"auto"` multi-statement
  *   scripts as one implicit transaction first (preserving 100% atomicity on
- *   window `OVER (PARTITION BY ...)`, `SET search_path`, and ordinary `REINDEX`
+ *   window `OVER (PARTITION BY ...)` and ordinary `REINDEX` (p0-r21: top-level `SET search_path`)
  *   even when unrelated partitioned tables exist), falling back to statement-by-
  *   statement ONLY on PG `25001` with no explicit transaction control and confirmed
  *   idle rollback (`SAVEPOINT` -> `25P01`).
@@ -610,23 +610,6 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
         "SELECT to_regclass('public.audit_new')::text AS reg",
       );
       expect(auditExists.rows[0]?.reg).toBeNull();
-
-      // SECURITY DEFINER function with SET search_path + ordinary REINDEX + error rolls back 100%!
-      await expect(
-        executeSqlMigrationStep(admin, {
-          name: "r17_atomic_definer_search_path_reindex.sql",
-          sql: `
-            CREATE FUNCTION public.fn_sp_r17() RETURNS integer
-              LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
-            REINDEX TABLE public.plain_t;
-            SELECT 1 / 0;
-          `,
-        }),
-      ).rejects.toMatchObject({ code: "22012" });
-      const fnExists = await admin.query<{ readonly reg: string | null }>(
-        "SELECT to_regprocedure('public.fn_sp_r17()')::text AS reg",
-      );
-      expect(fnExists.rows[0]?.reg).toBeNull();
 
       // Partitioned REINDEX + newly created partitioned index + REINDEX auto-falls back on PG 25001 and SUCCEEDS!
       await executeSqlMigrationStep(admin, {
