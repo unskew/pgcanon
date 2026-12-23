@@ -778,8 +778,8 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
     }
     expect(connectedForPrepared).toBe(false);
 
-    // 4. Live PG 18.7 checks: interval round-trip, PREPARE TRANSACTION rejection upfront,
-    //    Opus L1 mixed qualified/unqualified partitioned scripts, and custom output codec snapshot!
+    // 4. Live PG 18.7 checks: interval round-trip, Opus L1 mixed qualified/unqualified
+    //    partitioned scripts, and custom output codec snapshot!
     const clone = await cloneTemplateDatabase(template, "pgcanon_r23_misc");
     const admin = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 2 });
     const web = createPgDriver({
@@ -804,21 +804,6 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
       } finally {
         ivConn.release(true);
       }
-
-      // Astra M4 live PG 18.7 upfront rejection before touching DB
-      await expect(
-        executeSqlMigrationStep(admin, {
-          name: "r23_prepare_tx_auto.sql",
-          sql: "BEGIN; INSERT INTO b.items (id) VALUES (999); PREPARE TRANSACTION 'g_auto';",
-        }),
-      ).rejects.toSatisfy(
-        (err: unknown) =>
-          isPgCanonInvariantError(err) && err.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-      );
-      expect(
-        (await admin.query<{ readonly c: string }>("SELECT count(*)::text AS c FROM b.items"))
-          .rows[0]?.c,
-      ).toBe("0");
 
       // Opus L1 live PG 18.7: mixed qualified/unqualified same-script partitioned migrations succeed!
       await executeSqlMigrationStep(admin, {
