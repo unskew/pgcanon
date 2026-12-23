@@ -20,6 +20,7 @@ pnpm add -D @types/pg
 
 > **Important semantics:**
 > - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`, on a connection lost before `COMMIT`, and for keyed operations on an unknown `COMMIT`), so keep non-idempotent external side effects outside the callback.
+> - A callback that throws while other queries on `tx` are still running fails with `PGCANON_UNAWAITED_EFFECT` and is not retried. `Promise.all` does this when one of its queries fails, so use `Promise.allSettled` and rethrow the first failure if you want those errors retried.
 > - Do **not** call manual `BEGIN`/`COMMIT`/`ROLLBACK`, an ORM's `db.transaction()`, or another `withScope` inside a `withScope` callback. They are rejected with `PGCANON_TX_CONTROL_FORBIDDEN` or `PGCANON_NESTED_TRANSACTION`. Pass `tx` to your service functions instead, and use `tx.savepoint(...)` for a step that may fail ([Composing Service Functions](#composing-service-functions)).
 > - **Trust boundary:** Scope proof helpers defend against GUC tampering (`set_config`) and forged TypeScript scope objects, and `enter_tenant_user` verifies DB membership (`tenant_members`) plus single-entry `PGC01` re-entry protection. Your application tier remains responsible for authenticating the caller before constructing `asUser(userId)` / `asTenant(tenantId, userId)`.
 
@@ -170,8 +171,9 @@ await txRunner.withScope(
 
 **`tx.savepoint(body)`** returns what `body` returns and rethrows what it throws:
 
-- Savepoints nest, but `await` each one before using `tx` again. Using `tx` from outside an open savepoint, for example in a `Promise.all`, is rejected with `PGCANON_CONCURRENT_SAVEPOINT`.
-- `tx.reject(...)` inside a savepoint still rejects the whole operation.
+- Savepoints nest, but `await` each one, and everything its body starts, before using `tx` again. Using `tx` outside an open savepoint, or starting one while other work on `tx` is running (for example in a `Promise.all`), fails the whole operation with `PGCANON_CONCURRENT_SAVEPOINT`, even if you catch that error. Returning while a savepoint or its queries are still running fails it with `PGCANON_UNAWAITED_EFFECT`.
+- `Promise.all` inside a savepoint is fine. When one branch fails, the whole step is undone, and any query the other branches send afterwards is refused.
+- `tx.reject(...)` inside a savepoint still rejects the whole operation, and so does a queue lease lost in `completeQueueItem(tx, ...)`.
 - An uncaught `40001`, `40P01`, or `55P03` still retries the whole operation from `BEGIN`.
 - Each savepoint adds two round trips (`SAVEPOINT` and `RELEASE`), or three when it rolls back.
 
@@ -187,7 +189,7 @@ await txRunner.withScope(
 );
 ```
 
-It needs a spare pool connection, so size the pool for it and set `connectionTimeoutMillis`. It must not touch rows the outer transaction has locked.
+It needs a spare pool connection, so size the pool for it and set `connectionTimeoutMillis`. It must not touch rows the outer transaction has locked. If the outer operation is retried, its callback runs again and so does this one: give it an idempotency key if it must be recorded only once.
 
 ## Timeouts
 

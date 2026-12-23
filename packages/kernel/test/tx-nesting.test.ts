@@ -65,11 +65,14 @@ describe("nested transactions and tx.savepoint", () => {
   let worker: PgDriver;
   let migrator: PgDriver;
 
-  const insertBatch = (tx: Pick<ScopedTxQueryContext, "query">, code: string) =>
-    tx.query(
-      "INSERT INTO public.export_batches (tenant_id, id, batch_code, created_by) VALUES ($1::uuid, pg_catalog.uuidv7(), $2::text, $3::uuid)",
-      [TENANT, code, OWNER],
-    );
+  const insertStatement = (code: string) => ({
+    sql: "INSERT INTO public.export_batches (tenant_id, id, batch_code, created_by) VALUES ($1::uuid, pg_catalog.uuidv7(), $2::text, $3::uuid)",
+    params: [TENANT, code, OWNER],
+  });
+  const insertBatch = (tx: Pick<ScopedTxQueryContext, "query">, code: string) => {
+    const { sql, params } = insertStatement(code);
+    return tx.query(sql, params);
+  };
   const committed = async (): Promise<readonly string[]> => {
     const res = await migrator.query<{ readonly batch_code: string }>(
       "SELECT batch_code FROM public.export_batches ORDER BY batch_code",
@@ -311,7 +314,7 @@ describe("nested transactions and tx.savepoint", () => {
     expect(await committed()).toEqual(["KEPT", "KEPT-AFTER", "OUTER"]);
   });
 
-  it("rejects using tx outside a savepoint that is still open", async () => {
+  it("fails the operation when tx is used outside a savepoint that is still open, even if caught", async () => {
     const seen: string[] = [];
     const code = await codeOf(
       withScope(web, scope, { operation: "sp.concurrent" }, async (tx) => {
@@ -331,9 +334,276 @@ describe("nested transactions and tx.savepoint", () => {
       "PGCANON_CONCURRENT_SAVEPOINT",
       "PGCANON_CONCURRENT_SAVEPOINT",
     ]);
-    expect(code).toBe("resolved");
-    expect(await committed()).toEqual(["AFTER", "IN-SAVEPOINT"]);
+    // The refused work is missing, so committing the rest would be a silent partial result.
+    expect(code).toBe("PGCANON_CONCURRENT_SAVEPOINT");
+    expect(await committed()).toEqual([]);
   });
+
+  it("undoes a failed savepoint as a whole when its body left other branches running", async () => {
+    const stragglers: string[] = [];
+    const res = await withScope(web, scope, { operation: "sp.straggler" }, async (tx) => {
+      await insertBatch(tx, "ORDER");
+      const caught = await tx
+        .savepoint(() =>
+          Promise.all([
+            (async () => {
+              for (const code of ["STEP-1", "STEP-2", "STEP-3", "STEP-4"]) {
+                await insertBatch(tx, code);
+              }
+            })().catch((error: unknown) => {
+              stragglers.push(isPgCanonInvariantError(error) ? error.code : String(error));
+            }),
+            (async () => {
+              throw new Error("promo rejected");
+            })(),
+          ]),
+        )
+        .catch((error: Error) => error.message);
+      // Gives the chain time to try its next statements.
+      await tx.query("SELECT pg_catalog.pg_sleep(0.05)");
+      await insertBatch(tx, "AFTER");
+      return caught;
+    });
+    expect(res.status === "applied" && res.value).toBe("promo rejected");
+    expect(stragglers).toEqual(["PGCANON_CONCURRENT_SAVEPOINT"]);
+    expect(await committed()).toEqual(["AFTER", "ORDER"]);
+  });
+
+  it("ends a child savepoint with its failed parent, and keeps the transaction usable", async () => {
+    const child: string[] = [];
+    const res = await withScope(web, scope, { operation: "sp.orphan" }, async (tx) => {
+      await tx
+        .savepoint(async () => {
+          await insertBatch(tx, "PARENT");
+          let childStarted!: () => void;
+          const started = new Promise<void>((resolve) => {
+            childStarted = resolve;
+          });
+          void codeOf(
+            tx.savepoint(async () => {
+              await insertBatch(tx, "CHILD-1");
+              childStarted();
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              await insertBatch(tx, "CHILD-2");
+            }),
+          ).then((code) => child.push(code));
+          await started;
+          throw new Error("parent failed");
+        })
+        .catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await insertBatch(tx, "AFTER");
+      await tx.savepoint(() => insertBatch(tx, "NEXT"));
+    });
+    expect(res.status).toBe("applied");
+    expect(child).toEqual(["PGCANON_CONCURRENT_SAVEPOINT"]);
+    expect(await committed()).toEqual(["AFTER", "NEXT"]);
+  });
+
+  it("refuses a savepoint while a pipeline is running, so the pipeline cannot be half undone", async () => {
+    const code = await codeOf(
+      withScope(web, scope, { operation: "sp.pipeline" }, async (tx) => {
+        await Promise.all([
+          tx.conn.pipeline?.(["P-1", "P-2", "P-3"].map(insertStatement)),
+          tx
+            .savepoint(async () => {
+              await insertBatch(tx, "STEP");
+              throw new Error("step failed");
+            })
+            .catch(() => {}),
+        ]);
+        await insertBatch(tx, "AFTER");
+      }),
+    );
+    expect(code).toBe("PGCANON_CONCURRENT_SAVEPOINT");
+    expect(await committed()).toEqual([]);
+
+    // A failed savepoint cuts its own pipeline short: none of it survives.
+    const res = await withScope(web, scope, { operation: "sp.own_pipeline" }, async (tx) => {
+      let pipeline: Promise<string> | undefined;
+      await tx
+        .savepoint(async () => {
+          pipeline = codeOf(
+            Promise.resolve(tx.conn.pipeline?.(["Q-1", "Q-2"].map(insertStatement))),
+          );
+          throw new Error("step failed");
+        })
+        .catch(() => {});
+      expect(await pipeline).toBe("PGCANON_CONCURRENT_SAVEPOINT");
+      await insertBatch(tx, "KEPT");
+    });
+    expect(res.status).toBe("applied");
+    expect(await committed()).toEqual(["KEPT"]);
+  });
+
+  it("never commits while a savepoint is open, or after its body left work behind", async () => {
+    let late: Promise<unknown> | undefined;
+    const raced = await codeOf(
+      withScope(web, scope, { operation: "sp.race" }, async (tx) => {
+        await insertBatch(tx, "ORDER");
+        late = codeOf(
+          tx.savepoint(async () => {
+            await insertBatch(tx, "STEP-1");
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            await insertBatch(tx, "STEP-2");
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }),
+    );
+    expect(raced).toBe("PGCANON_UNAWAITED_EFFECT");
+    expect(await late).toBe("PGCANON_ESCAPED_TRANSACTION");
+    expect(await committed()).toEqual([]);
+
+    const unawaited = await codeOf(
+      withScope(web, scope, { operation: "sp.unawaited" }, async (tx) => {
+        await tx
+          .savepoint(async () => {
+            void insertBatch(tx, "STEP");
+          })
+          .catch(() => {});
+      }),
+    );
+    expect(unawaited).toBe("PGCANON_UNAWAITED_EFFECT");
+    expect(await committed()).toEqual([]);
+
+    // Work a finished body scheduled for later would otherwise be dropped without a trace.
+    const scheduled = await codeOf(
+      withScope(web, scope, { operation: "sp.scheduled" }, async (tx) => {
+        await tx.savepoint(async () => {
+          await insertBatch(tx, "STEP");
+          setTimeout(() => void insertBatch(tx, "LATER"), 10);
+        });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }),
+    );
+    expect(scheduled).toBe("PGCANON_CONCURRENT_SAVEPOINT");
+    expect(await committed()).toEqual([]);
+  });
+
+  it("raises no unhandledRejection for work it refuses and the callback awaits later", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const code = await codeOf(
+        withScope(web, scope, { operation: "sp.late_await" }, async (tx) => {
+          const first = tx.savepoint(() => tx.query("SELECT pg_catalog.pg_sleep(0.02)"));
+          const query = tx.query("SELECT 1");
+          await first;
+          await query;
+        }),
+      );
+      expect(code).toBe("PGCANON_CONCURRENT_SAVEPOINT");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  it("commits exactly what the callback was told, for random mixes of queries, pipelines and savepoints", async () => {
+    // Every insert that resolved, inside savepoints that all resolved, is committed; nothing else
+    // is. An operation that throws commits nothing. Each program is generated from the seed
+    // before it runs, so a failure can be replayed.
+    type Program =
+      | { readonly kind: "insert"; readonly codes: readonly string[] }
+      | { readonly kind: "pipeline"; readonly codes: readonly string[] }
+      | { readonly kind: "wait"; readonly ms: number }
+      | { readonly kind: "fail" }
+      | { readonly kind: "seq" | "all"; readonly steps: readonly Program[] }
+      | { readonly kind: "savepoint"; readonly body: Program };
+    let state = 0x5eed;
+    const pick = (n: number): number => {
+      state = (Math.imul(state, 1_103_515_245) + 12_345) & 0x7fffffff;
+      return Math.floor((state / 0x80000000) * n);
+    };
+    let nextCode = 0;
+    const leaf = (): Program => {
+      const roll = pick(10);
+      if (roll < 6) return { kind: "insert", codes: [`c${nextCode++}`] };
+      if (roll < 7) {
+        return { kind: "pipeline", codes: [0, 1, 2].map(() => `c${nextCode++}`) };
+      }
+      return roll < 9 ? { kind: "wait", ms: pick(3) } : { kind: "fail" };
+    };
+    const seq = (length: number, make: () => Program): Program => ({
+      kind: "seq",
+      steps: Array.from({ length }, make),
+    });
+    const generate = (depth: number): Program => {
+      if (depth >= 2) return leaf();
+      const roll = pick(10);
+      if (roll < 3) return leaf();
+      if (roll < 4) return { kind: "all", steps: [generate(depth + 1), generate(depth + 1)] };
+      // A step with concurrent branches is the shape that can leave work behind.
+      const branches: Program = { kind: "all", steps: [seq(4, leaf), seq(2, leaf)] };
+      return { kind: "savepoint", body: roll < 7 ? branches : seq(3, () => generate(depth + 1)) };
+    };
+
+    const outcomes = { applied: 0, threw: 0, undoneSteps: 0 };
+    for (let index = 0; index < 200; index += 1) {
+      const program = seq(3, () => generate(0));
+      nextCode = 0;
+      await migrator.query("DELETE FROM public.export_batches");
+      const outcome = await withScope(
+        web,
+        scope,
+        { operation: "sp.random", maxRetries: 0 },
+        async (tx) => {
+          // Resolves to the codes that must be in the database if everything around it commits.
+          const run = async (step: Program): Promise<readonly string[]> => {
+            switch (step.kind) {
+              case "insert":
+                for (const code of step.codes) await insertBatch(tx, code);
+                return step.codes;
+              case "pipeline":
+                await tx.conn.pipeline?.(step.codes.map(insertStatement));
+                return step.codes;
+              case "wait":
+                await new Promise((resolve) => setTimeout(resolve, step.ms));
+                return [];
+              case "fail":
+                throw new Error("domain failure");
+              case "seq": {
+                const codes: string[] = [];
+                for (const inner of step.steps) codes.push(...(await run(inner)));
+                return codes;
+              }
+              case "all":
+                return (await Promise.all(step.steps.map(run))).flat();
+              case "savepoint":
+                return tx
+                  .savepoint(() => run(step.body))
+                  .catch(() => {
+                    outcomes.undoneSteps += 1;
+                    return [];
+                  });
+            }
+          };
+          const codes = await run(program);
+          // Gives anything a failed step left behind the chance to write.
+          await tx.query("SELECT pg_catalog.pg_sleep(0.004)");
+          return codes;
+        },
+      ).catch((error: unknown) => error);
+      const applied =
+        typeof outcome === "object" && outcome !== null && "status" in outcome
+          ? (outcome as { readonly status: string; readonly value?: readonly string[] })
+          : undefined;
+      if (applied === undefined) outcomes.threw += 1;
+      else outcomes.applied += 1;
+      expect(await committed(), `program ${index}: ${JSON.stringify(program)}`).toEqual(
+        [...(applied?.value ?? [])].sort(),
+      );
+    }
+    // The generator must keep reaching both results, and undone steps in operations that go on.
+    expect(outcomes.applied).toBeGreaterThan(40);
+    expect(outcomes.threw).toBeGreaterThan(20);
+    expect(outcomes.undoneSteps).toBeGreaterThan(40);
+  }, 60_000);
 
   it("never commits when a savepoint could not be rolled back, even if the error is caught", async () => {
     const boom = new Error("boom");

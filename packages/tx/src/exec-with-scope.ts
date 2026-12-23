@@ -92,7 +92,7 @@ import {
   isSessionLossBeforeCommit,
   TxLeaseController,
 } from "./tx-lifecycle.js";
-import { assertNoEnclosingScope, createTxNesting } from "./tx-nesting.js";
+import { assertNoEnclosingScope, createTxNesting, type TxWork } from "./tx-nesting.js";
 
 const REJECT_SIGNAL = Symbol("pgcanon/with-scope-reject");
 
@@ -669,7 +669,7 @@ function createGuardedConnection(
   operation: string,
   onBodyQuery: (count?: number) => void,
   onTrace: ((event: TraceEvent) => void) | undefined,
-  assertQueryInOpenSavepoint: () => void,
+  beginWork: () => TxWork,
 ): {
   readonly guarded: PgConnection;
   markFinished(): void;
@@ -682,7 +682,7 @@ function createGuardedConnection(
   const pendingOps = new Set<Promise<unknown>>();
   let fatalBreach: PgCanonInvariantError | undefined;
 
-  const track = <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+  const track = <T>(label: string, fn: (work: TxWork) => Promise<T>): Promise<T> => {
     if (bodyFinished) {
       return Promise.reject(
         new PgCanonInvariantError(
@@ -691,21 +691,28 @@ function createGuardedConnection(
         ),
       );
     }
+    let work: TxWork;
     try {
-      assertQueryInOpenSavepoint();
-    } catch (conflict) {
-      return Promise.reject(conflict);
+      work = beginWork();
+    } catch (refusal) {
+      // Never an unhandled rejection: the operation fails anyway, or the savepoint this
+      // belonged to has already failed.
+      const refused = Promise.reject(refusal);
+      void refused.catch(() => {});
+      return refused;
     }
     inFlight += 1;
     let inner: Promise<T>;
     try {
-      inner = fn();
+      inner = fn(work);
     } catch (syncError) {
       inFlight -= 1;
+      work.end();
       return Promise.reject(syncError);
     }
     const op = inner.finally(() => {
       inFlight -= 1;
+      work.end();
       pendingOps.delete(op);
     });
     pendingOps.add(op);
@@ -818,7 +825,7 @@ function createGuardedConnection(
     ...(pipelineFn !== undefined
       ? {
           pipeline(queries: readonly PgStatement[]): Promise<readonly PgQueryResult[]> {
-            return track("tx.pipeline", async () => {
+            return track("tx.pipeline", async (work) => {
               if (queries.length === 0) {
                 return [];
               }
@@ -857,6 +864,7 @@ function createGuardedConnection(
               // sent if an earlier statement fails.
               const results: PgQueryResult[] = [];
               for (const stmt of snapshot) {
+                work.assertLevelOpen();
                 onTrace?.({
                   operation,
                   label: `${operation}.body.pipeline`,
@@ -1288,20 +1296,25 @@ export async function withScope<
             fingerprint = lockedIdempotency.fingerprint;
           }
 
-          const nesting = createTxNesting(operation);
-          const guard = createGuardedConnection(
-            trackedConn,
-            operation,
-            onBody,
-            onTrace,
-            nesting.assertQueryInOpenSavepoint,
-          );
           let latchedReject:
             | { readonly guard: string; readonly detail?: string | undefined }
             | undefined;
           let latchedLeaseLost: { readonly queue: string } | undefined;
           let hasLatchedFatalError = false;
           let latchedFatalError: unknown;
+          const latchFatal = (error: unknown): void => {
+            if (hasLatchedFatalError) return;
+            hasLatchedFatalError = true;
+            latchedFatalError = error;
+          };
+          const nesting = createTxNesting(operation, latchFatal);
+          const guard = createGuardedConnection(
+            trackedConn,
+            operation,
+            onBody,
+            onTrace,
+            nesting.beginWork,
+          );
           const tx: ScopedTxContext<TGuard, TScope, TOverlay> = {
             conn: guard.guarded,
             pgClient: asPgClient(guard.guarded, {
@@ -1338,7 +1351,6 @@ export async function withScope<
                 (bodyError, rollbackError) => {
                   // A reject signal already rejects the whole operation via `latchedReject`.
                   if (hasLatchedFatalError || isRejectSignal(bodyError)) return;
-                  hasLatchedFatalError = true;
                   // If the session ended during the rollback (a lost connection, 25P03/25P04,
                   // or any error raised at FATAL or PANIC), or the rollback got no server
                   // answer at all (a client read timeout), that is why the operation failed:
@@ -1353,7 +1365,7 @@ export async function withScope<
                           rollbackError.severity === "FATAL" ||
                           rollbackError.severity === "PANIC")));
                   const noServerAnswer = fromThisConn && !isPgDatabaseError(rollbackError);
-                  latchedFatalError = sessionEnded || noServerAnswer ? rollbackError : bodyError;
+                  latchFatal(sessionEnded || noServerAnswer ? rollbackError : bodyError);
                 },
                 savepointBody,
               );
@@ -1370,10 +1382,7 @@ export async function withScope<
                   "PGCANON_UNKNOWN_GUARD",
                   `withScope("${operation}") rejected with undeclared guard ${JSON.stringify(guardCode)} (declared: ${[...allowedGuards].join(", ")})`,
                 );
-                if (!hasLatchedFatalError) {
-                  hasLatchedFatalError = true;
-                  latchedFatalError = unknownErr;
-                }
+                latchFatal(unknownErr);
                 throw unknownErr;
               }
               if (latchedReject === undefined) {
@@ -1383,12 +1392,7 @@ export async function withScope<
             },
           };
           registerInternalTxLatch(tx, {
-            latchFatal(error: unknown) {
-              if (!hasLatchedFatalError) {
-                hasLatchedFatalError = true;
-                latchedFatalError = error;
-              }
-            },
+            latchFatal,
             latchLeaseLost(queue: string) {
               if (latchedLeaseLost === undefined) {
                 latchedLeaseLost = { queue };
@@ -1440,6 +1444,12 @@ export async function withScope<
           try {
             value = await nesting.runBody(() => body(tx));
             await checkDrainedAndBreach();
+            if (nesting.hasOpenSavepoint()) {
+              throw new PgCanonInvariantError(
+                "PGCANON_UNAWAITED_EFFECT",
+                `Operation "${operation}" exited while a tx.savepoint(...) was still open`,
+              );
+            }
           } catch (bodyError) {
             await checkDrainedAndBreach(bodyError);
             if (hasLatchedFatalError) {
