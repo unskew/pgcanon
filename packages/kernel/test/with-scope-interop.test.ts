@@ -181,6 +181,25 @@ function makeMockDriver(
   };
 }
 
+/** The replies a scope-entry mock gives to `BEGIN` and to the tenant entry; `undefined` otherwise. */
+function scopeEntryReply(sql: string):
+  | {
+      readonly rows: Record<string, unknown>[];
+      readonly rowCount: number | null;
+      readonly command: string;
+    }
+  | undefined {
+  if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+  if (sql.includes("app.enter_tenant_user")) {
+    return {
+      rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
+      rowCount: 1,
+      command: "SELECT",
+    };
+  }
+  return undefined;
+}
+
 function makeScopeMockConn(
   overrides: {
     readonly onQuery?: (
@@ -526,14 +545,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
         connects += 1;
         const conn = makeScopeMockConn({
           onQuery: async (sql) => {
-            if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-            if (sql.includes("app.enter_tenant_user")) {
-              return {
-                rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-                rowCount: 1,
-                command: "SELECT",
-              };
-            }
+            const entry = scopeEntryReply(sql);
+            if (entry !== undefined) return entry;
             if (sql === "ROLLBACK") return { rows: [], rowCount: null, command: "ROLLBACK" };
             if (sql === "SELECT 1") throw failure();
             return { rows: [], rowCount: 0, command: "SELECT" };
@@ -588,14 +601,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           if (d) destroyed += 1;
         },
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "COMMIT") {
             throw new Error("Connection terminated unexpectedly");
           }
@@ -620,14 +627,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       }
       return makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql.includes("receipt.lookup")) return { rows: [], rowCount: 0, command: "SELECT" };
           if (sql.includes("receipt.insert")) {
             return { rows: [{ id: PROP_A }], rowCount: 1, command: "INSERT" };
@@ -654,14 +655,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     const preCommitDriver = makeMockDriver(async () =>
       makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "SELECT 1") throw new Error("Connection terminated unexpectedly");
           return { rows: [], rowCount: 0, command: "SELECT" };
         },
@@ -686,14 +681,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       attempts += 1;
       return makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "ROLLBACK") return { rows: [], rowCount: null, command: "ROLLBACK" };
           throw makePgErr("55P03", "canceling statement due to lock timeout");
         },
@@ -934,14 +923,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       attempts += 1;
       return makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "SELECT pg_sleep(1)") {
             await new Promise((r) => setTimeout(r, 15));
             return { rows: [], rowCount: 0, command: "SELECT" };
@@ -993,14 +976,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           wasDestroyed = destroy;
         },
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "ROLLBACK") {
             sawRollback = true;
             return { rows: [], rowCount: null, command: "ROLLBACK" };
@@ -1186,14 +1163,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           destroyed = d;
         },
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "COMMIT") throw serverError("58030", "PANIC");
           if (sql === "ROLLBACK") {
             rolledBack = true;
@@ -1224,14 +1195,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
           timeoutDestroyed = d;
         },
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "COMMIT") throw new Error("Query read timeout");
           if (sql === "ROLLBACK") {
             timeoutRollback = true;
@@ -1256,14 +1221,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     const deferredDriver = makeMockDriver(async () =>
       makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql === "COMMIT") {
             throw makePgErr("23505", "deferred duplicate", { constraint: "uniq_x" });
           }
@@ -1303,14 +1262,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       makeMockDriver(async (attempt) =>
         makeScopeMockConn({
           onQuery: async (sql) => {
-            if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-            if (sql.includes("app.enter_tenant_user")) {
-              return {
-                rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }],
-                rowCount: 1,
-                command: "SELECT",
-              };
-            }
+            const entry = scopeEntryReply(sql);
+            if (entry !== undefined) return entry;
             if (sql.includes("receipt.lookup")) {
               return { rows: [], rowCount: 0, command: "SELECT" };
             }
@@ -1438,14 +1391,8 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     const receiptDupDriver = makeMockDriver(async () =>
       makeScopeMockConn({
         onQuery: async (sql) => {
-          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
+          const entry = scopeEntryReply(sql);
+          if (entry !== undefined) return entry;
           if (sql.includes("receipt.lookup")) return { rows: [], rowCount: 0, command: "SELECT" };
           if (sql.includes("receipt.insert")) {
             throw makePgErr("23505", "duplicate receipt", {
