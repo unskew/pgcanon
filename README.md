@@ -167,7 +167,7 @@ pnpm exec pgcanon diff \
 
 `withScope` owns the whole transaction: it sends `BEGIN`, enters the scope, runs your callback, and commits. `createTxRunner(driver, { overlay, applicationName: true })` is the same thing with your defaults already set.
 
-- **Retries:** `40001`, `40P01`, and `55P03` rerun the callback from `BEGIN` (`maxRetries`, default `2`). Keep emails, HTTP calls, and other side effects outside it.
+- **Retries:** `40001`, `40P01`, `55P03`, a connection lost before `COMMIT`, and, for keyed operations, an unknown `COMMIT` rerun the callback from `BEGIN` (`maxRetries`, default `2`). Keep emails, HTTP calls, and other side effects outside it. Set `connectionTimeoutMillis` and `query_timeout` on the pool: `pg` has no client timeouts by default ([details](packages/tx/README.md#timeouts)).
 - **Outcomes:** rejections and timeouts come back as typed results. If the connection drops after `COMMIT` is sent, you get `status: "commit_unknown"` instead of a guess.
 - **Your query layer:** `tx.pgClient` is typed as a `pg.PoolClient` and parses values the way `pg` normally does. Manual `BEGIN`/`COMMIT`/`ROLLBACK` are blocked, and unawaited queries are reported.
 - **Cost:** one more round trip than a plain `BEGIN`, query, `COMMIT` ([details](packages/tx/README.md#round-trips)).

@@ -19,7 +19,7 @@ pnpm add -D @types/pg
 - **`defineQueue` / `queueFromOverlay` / `claimQueueBatch` / `completeQueueItem`** — upfront descriptor validation (fencing, reversible scalar PK types, and distinct encoded statuses verified in `defineQueue`), `FOR NO KEY UPDATE SKIP LOCKED` lease claiming binding physical `(tableoid, ctid)` tuple identity (decoding/validating returned rows before `COMMIT`; requires table-level `SELECT` plus `UPDATE` on mutable delivery columns for `app_worker`), returning full-contract-branded `{ row, claim }` pairs even when `selectColumns` omits PK or fencing columns, unified `completeQueueItem` supporting BOTH standalone `PgDriver` transactions (`updated: true | false`) AND atomic in-transaction `completeQueueItem(tx, queue, ...)` completion (defaulting stale leases to automatic atomic rollback via `WithScopeFailure` `{ kind: "LeaseLost", queue }` and narrowing return type to `updated: true`, with explicit `onStale: "return"` opt-out), descriptor-level column/status defaults (`statuses`, `lastErrorColumn`, auto-redacted `lastError` in traces), monotonic `lease_epoch` fencing (random `uuid` tokens or non-pruned integer epochs), coalescing `revColumn` CAS completion, bounded pre-COMMIT transient retries releasing connections before sleep (never retrying decoder bugs), full `BEGIN`/`COMMIT` envelope tracing, and `PgCanonCommitUnknownError` on ambiguous `COMMIT` outcomes.
 
 > **Important semantics:**
-> - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`), so keep non-idempotent external side effects outside the callback.
+> - `withScope` defaults to `maxRetries: 2` (re-running the callback on `40001`/`40P01`/`55P03`/receipt-`23505`, on a connection lost before `COMMIT`, and for keyed operations on an unknown `COMMIT`), so keep non-idempotent external side effects outside the callback.
 > - Do **not** call manual `BEGIN`/`COMMIT`/`ROLLBACK`, an ORM's `db.transaction()`, or another `withScope` inside a `withScope` callback. They are rejected with `PGCANON_TX_CONTROL_FORBIDDEN` or `PGCANON_NESTED_TRANSACTION`. Pass `tx` to your service functions instead, and use `tx.savepoint(...)` for a step that may fail ([Composing Service Functions](#composing-service-functions)).
 > - **Trust boundary:** Scope proof helpers defend against GUC tampering (`set_config`) and forged TypeScript scope objects, and `enter_tenant_user` verifies DB membership (`tenant_members`) plus single-entry `PGC01` re-entry protection. Your application tier remains responsible for authenticating the caller before constructing `asUser(userId)` / `asTenant(tenantId, userId)`.
 
@@ -42,8 +42,13 @@ import {
 
 // Separate least-privilege drivers per trust tier: app_web for web requests, app_worker for background workers.
 // Close drivers on process shutdown (or pass an existing `pg.Pool` to `fromPgPool(pool)` and call `pool.end()` yourself).
-const webDriver = createPgDriver({ connectionString: process.env["APP_WEB_URL"] });
-const workerDriver = createPgDriver({ connectionString: process.env["APP_WORKER_URL"] });
+// pg sets no timeouts by default; see "Timeouts" below.
+const timeouts = { connectionTimeoutMillis: 5_000, query_timeout: 30_000 };
+const webDriver = createPgDriver({ connectionString: process.env["APP_WEB_URL"], ...timeouts });
+const workerDriver = createPgDriver({
+  connectionString: process.env["APP_WORKER_URL"],
+  ...timeouts,
+});
 
 const overlay = defineOverlay({
   tables: {
@@ -183,6 +188,16 @@ await txRunner.withScope(
 ```
 
 It needs a spare pool connection, so size the pool for it and set `connectionTimeoutMillis`. It must not touch rows the outer transaction has locked.
+
+## Timeouts
+
+`withScope` and the queue calls finish only when PostgreSQL or the pool gives them an answer, and `pg` sets no client timeouts by default. Without them, a call can wait indefinitely for a free pool connection, or on a server that has gone silent. Set them on the pool:
+
+- `connectionTimeoutMillis` bounds the wait for a pool connection, including a new login. Behind PgBouncer, `connect()` returns at once and the first statement waits for a server link (up to PgBouncer's `query_wait_timeout`), so only `query_timeout` covers that wait.
+- `query_timeout` bounds each statement on the client. Keep it above the role's `statement_timeout`, so that PostgreSQL reports a slow statement as `57014` (`TimedOut`) before the client gives up on it.
+- A client timeout on `COMMIT` means the outcome is unknown: the result is `commit_unknown`.
+
+The role settings (`statement_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`) end the work on the server, but cannot tell a client whose connection was cut. Queue calls, like `withScope`, retry a connection lost before `COMMIT`.
 
 ## Round Trips
 

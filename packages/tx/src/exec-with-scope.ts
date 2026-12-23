@@ -179,7 +179,10 @@ export interface WithScopeBaseOptions<
    * closed at runtime if an undeclared guard code is passed.
    */
   readonly guards?: readonly TGuard[] | undefined;
-  /** Bounded retry count on 40001/40P01/55P03/receipt-23505 (default: `2`, or `0` in `preview` mode). */
+  /**
+   * Bounded retry count on 40001/40P01/55P03/receipt-23505, on a connection lost before
+   * COMMIT, and for keyed operations on an unknown COMMIT (default: `2`, or `0` in `preview` mode).
+   */
   readonly maxRetries?: number | undefined;
   /** Optional `SET LOCAL lock_timeout` in milliseconds (default: `500` in `preview` mode). */
   readonly lockTimeoutMs?: number | undefined;
