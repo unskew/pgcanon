@@ -25,6 +25,7 @@ import {
   enterScopeOnConn,
   FATAL_TIMEOUT_CODES,
   insertCommandReceiptWithCanonicalJson,
+  isSessionLossBeforeCommit,
   type KernelReceiptDescriptor,
   lockAndLookupReceipt,
   prepareScopedTransaction,
@@ -591,7 +592,11 @@ export async function atomic(
         }
         throw error;
       }
-      if (isConnectionLossError(error) || commitOutcomeUnknown(error, commitSent, txOpen)) {
+      // Before COMMIT, an 08xxx at ERROR is an ordinary error and 57P05 ends the session.
+      if (
+        (commitSent ? isConnectionLossError(error) : isSessionLossBeforeCommit(error)) ||
+        commitOutcomeUnknown(error, commitSent, txOpen)
+      ) {
         destroyOnRelease = true;
         txOpen = false;
         if (commitSent) {
@@ -789,7 +794,11 @@ export async function unsafeSql<TValue>(
       txOpen = false;
       throw breach;
     }
-    if (isConnectionLossError(error) || commitOutcomeUnknown(error, commitSent, txOpen)) {
+    // Before COMMIT, an 08xxx at ERROR is an ordinary error and 57P05 ends the session.
+    if (
+      (commitSent ? isConnectionLossError(error) : isSessionLossBeforeCommit(error)) ||
+      commitOutcomeUnknown(error, commitSent, txOpen)
+    ) {
       destroyOnRelease = true;
       return {
         status: "rejected",

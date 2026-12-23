@@ -65,4 +65,4 @@ export {
   resolveStatusBinding,
 } from "./queue-descriptor.js";
 export { runInternalQueueStatement } from "./queue-exec.js";
-export { classifyDispatchedCommitError } from "./tx-lifecycle.js";
+export { classifyDispatchedCommitError, isSessionLossBeforeCommit } from "./tx-lifecycle.js";
