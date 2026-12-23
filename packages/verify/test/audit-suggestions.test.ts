@@ -309,7 +309,12 @@ describe("who can use what", () => {
       await db.query(`GRANT USAGE ON SCHEMA hidden TO ${STEP}`);
       const opened = await audit(db, { trackedRoles: [WEB] });
       expect(find(opened, "AUDIT_PUBLIC_TABLE_GRANT", "hidden.p")?.severity).toBe("error");
-      expect(find(opened, "AUDIT_RLS_DISABLED", "hidden.t")?.severity).toBe("warning");
+      // From 16 on, the schema comes only with SET ROLE, which leaves the table grant behind.
+      const reads = (await as(db, WEB, "SELECT v FROM hidden.t")) !== "42501";
+      expect(reads).toBe(!pg16);
+      expect(find(opened, "AUDIT_RLS_DISABLED", "hidden.t")?.severity).toBe(
+        reads ? "error" : "warning",
+      );
     });
   });
 
