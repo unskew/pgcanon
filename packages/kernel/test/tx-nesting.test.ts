@@ -423,6 +423,49 @@ describe("nested transactions and tx.savepoint", () => {
     expect(await committed()).toEqual([]);
   });
 
+  it("reports a transaction_timeout (25P04) as TimedOut after one attempt, inside a savepoint too", async () => {
+    // The server ends the session with FATAL 25P04 while the body's statement runs; the
+    // ROLLBACK TO SAVEPOINT that follows then fails as a lost connection. The operation
+    // must still report the server's reason and must not re-run the body.
+    const pool = new pg.Pool({
+      connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
+      options: "-c transaction_timeout=300",
+      max: 1,
+    });
+    pool.on("error", () => {});
+    const driver = fromPgPool(pool);
+    try {
+      const reports: Record<string, unknown> = {};
+      for (const where of ["outside", "savepoint", "savepoint-caught"] as const) {
+        let attempts = 0;
+        const result = await withScope(driver, scope, { operation: where }, async (tx) => {
+          attempts += 1;
+          await insertBatch(tx, where);
+          const work = () => tx.query("SELECT pg_catalog.pg_sleep(5)");
+          if (where === "outside") await work();
+          else if (where === "savepoint") await tx.savepoint(work);
+          else await tx.savepoint(work).catch(() => undefined);
+        }).catch((error: unknown) => ({ status: "threw" as const, error }));
+        reports[where] = {
+          attempts,
+          outcome:
+            result.status === "rejected"
+              ? [result.reason.kind, "code" in result.reason ? result.reason.code : undefined]
+              : result.status,
+        };
+      }
+      const timedOut = { attempts: 1, outcome: ["TimedOut", "25P04"] };
+      expect(reports).toEqual({
+        outside: timedOut,
+        savepoint: timedOut,
+        "savepoint-caught": timedOut,
+      });
+      expect(await committed()).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+
   it("reports a connection lost while rolling a savepoint back as lost, not as the error the body caught", async () => {
     // Seed (wire-fault campaign, savepoint lane, every route): the body's domain error is
     // caught, the connection dies before `ROLLBACK TO SAVEPOINT`, and withScope used to
