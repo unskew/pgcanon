@@ -16,13 +16,11 @@
  *     integer `lease_epoch` together with `retentionDays`/`pruneFunction`, non-owner `DELETE`,
  *     or `ON DELETE CASCADE`, while accepting permanent integer-epoch coalescing queues AND
  *     prunable `uuid` coalescing queues.
- * - Astra M1 + Opus L1 (real PG 18.7 cluster with `max_prepared_transactions = 10`!):
- *   - `executeSqlMigrationStep` rejects `PREPARE TRANSACTION` / `COMMIT PREPARED` /
- *     `ROLLBACK PREPARED` upfront in `"auto"`, `"statement-by-statement"`, AND verbatim
- *     `"transactional"` modes (`PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED`) with zero
- *     dangling `pg_prepared_xacts` entries, clean `DROP DATABASE`, and zero interference
- *     with another concurrent session's prepared transaction!
- *   - Verbatim `"transactional"` mode still executes valid non-2PC SQL verbatim.
+ * - Astra M1 + Opus L1: `executeSqlMigrationStep` rejects two-phase transaction control in
+ *   every execution mode before connecting (p0-r23). p0-r19's recording driver pins every
+ *   statement it sends, on the lease and on the pool (the script, its own idle-check
+ *   SAVEPOINT and, in auto mode, one catalog probe), so it cannot touch another session's
+ *   prepared transaction.
  * - Astra M2 + Opus L2 (live PG 18.7):
  *   - Dropped column slots (`pg_class.relnatts`) expand the physical tuple null bitmap:
  *     1 visible `text STORAGE PLAIN` + 7 dropped columns (`relnatts = 8`, `t_hoff = 24`)
@@ -44,13 +42,6 @@
  *   SQL so post-dispatch caller mutations never corrupt returned acquisition metadata.
  */
 
-import { execFile as execFileCallback } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import {
   asSystem,
   asTenant,
@@ -59,19 +50,13 @@ import {
   createPgDriver,
   isConnectionLossError,
   isPgCanonCommitUnknownError,
-  isPgCanonInvariantError,
   nullableField,
   PgCanonInvariantError,
   type PgDriver,
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import {
-  containsPreparedTxControl,
-  executeSqlMigrationStep,
-  isCommitOutcomeUnknownSqlState,
-  safeReleaseConnection,
-} from "@pgcanon/core/internal";
+import { isCommitOutcomeUnknownSqlState, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   prepareTemplateDatabase,
@@ -95,44 +80,8 @@ import {
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 
-const execFile = promisify(execFileCallback);
-
 const TENANT_ID = "01950000-0000-7000-8000-000000000024";
 const USER_ID = "01950000-0000-7000-8000-000000000244";
-
-function findPg18BinDir(): string {
-  const candidates = [
-    process.env["PGCANON_PG18_BIN"],
-    "/opt/homebrew/opt/postgresql@18/bin",
-    "/usr/local/opt/postgresql@18/bin",
-    "/usr/lib/postgresql/18/bin",
-    "",
-  ].filter((v): v is string => v !== undefined);
-  for (const dir of candidates) {
-    if (dir === "") return "";
-    if (existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl"))) {
-      return dir;
-    }
-  }
-  return "";
-}
-
-async function reservePort(): Promise<number> {
-  return await new Promise<number>((resolve, reject) => {
-    const srv = createServer();
-    srv.unref();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (addr === null || typeof addr === "string") {
-        srv.close(() => reject(new Error("failed to reserve port")));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
   let adminUrl = "";
@@ -995,120 +944,4 @@ describe("P0 Round 24 pre-publish audit regressions (live PG 18.7)", () => {
       await liveClone.drop();
     }
   }, 60_000);
-
-  // Always boots its own local server, so running it against an external one proves nothing.
-  it.skipIf(process.env["PGCANON_TEST_ADMIN_URL"] !== undefined)(
-    "Astra M1 & Opus L1 (live PG 18.7 with max_prepared_transactions = 10): PREPARE TRANSACTION rejected upfront across all execution modes without touching concurrent sessions' prepared transactions",
-    async () => {
-      expect(containsPreparedTxControl("SELECT 1 AS begin; SELECT 'begin atomic' AS t;")).toBe(
-        false,
-      );
-      expect(
-        containsPreparedTxControl("BEGIN; CREATE TABLE t1 (id int); PREPARE TRANSACTION 'g';"),
-      ).toBe(true);
-      expect(containsPreparedTxControl("COMMIT PREPARED 'g';")).toBe(true);
-      expect(containsPreparedTxControl("ROLLBACK PREPARED 'g';")).toBe(true);
-
-      const binDir = findPg18BinDir();
-      const pgTool = (name: string): string => (binDir === "" ? name : join(binDir, name));
-      const port = await reservePort();
-      const dataDir = await mkdtemp(join(tmpdir(), "pgcanon-r24-2pc-"));
-      const logFile = join(dataDir, "postgres.log");
-      let started = false;
-      try {
-        await execFile(pgTool("initdb"), [
-          "-D",
-          dataDir,
-          "-U",
-          "postgres",
-          "--auth=trust",
-          "--encoding=UTF8",
-          "--locale=C",
-        ]);
-        await execFile(pgTool("pg_ctl"), [
-          "-D",
-          dataDir,
-          "-l",
-          logFile,
-          "-w",
-          "-o",
-          `-h 127.0.0.1 -p ${port} -k ${dataDir} -c max_prepared_transactions=10 -c listen_addresses=127.0.0.1`,
-          "start",
-        ]);
-        started = true;
-
-        const twoPcUrl = `postgres://postgres@127.0.0.1:${port}/postgres`;
-        const admin = createPgDriver({ connectionString: twoPcUrl, max: 3 });
-        try {
-          // Confirm real PG 18.7 has max_prepared_transactions = 10!
-          const setting = await admin.query<{ readonly v: string }>(
-            "SELECT current_setting('max_prepared_transactions') AS v",
-          );
-          expect(Number(setting.rows[0]?.v)).toBe(10);
-
-          await admin.query("CREATE TABLE public.concurrent_t (id integer PRIMARY KEY)");
-
-          // 1. Concurrent session creates a genuine prepared transaction on the same DB & role!
-          const otherConn = await admin.connect();
-          try {
-            await otherConn.query("BEGIN");
-            await otherConn.query("INSERT INTO public.concurrent_t (id) VALUES (777)");
-            await otherConn.query("PREPARE TRANSACTION 'other_session_2pc'");
-          } finally {
-            otherConn.release();
-          }
-
-          // 2. Running a normal migration in BOTH "auto" and "transactional" modes MUST NOT
-          //    disturb or roll back `other_session_2pc`!
-          await executeSqlMigrationStep(admin, {
-            name: "r24_normal_tx.sql",
-            executionMode: "transactional",
-            sql: "CREATE TABLE public.ok_mig_t (id integer PRIMARY KEY); SELECT 'begin atomic' AS label;",
-          });
-          await executeSqlMigrationStep(admin, {
-            name: "r24_normal_auto.sql",
-            sql: "INSERT INTO public.ok_mig_t (id) VALUES (1);",
-          });
-
-          // 3. Running PREPARE TRANSACTION in ALL three execution modes ("auto", "statement-by-statement",
-          //    AND verbatim "transactional") fails closed upfront with PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED!
-          for (const mode of ["auto", "statement-by-statement", "transactional"] as const) {
-            await expect(
-              executeSqlMigrationStep(admin, {
-                name: `r24_2pc_${mode}.sql`,
-                executionMode: mode,
-                sql: `BEGIN; CREATE TABLE public.leaked_${mode.replaceAll("-", "_")} (id int); PREPARE TRANSACTION 'mig_${mode}';`,
-              }),
-            ).rejects.toSatisfy(
-              (err: unknown) =>
-                isPgCanonInvariantError(err) &&
-                err.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-            );
-          }
-
-          // 4. Only the concurrent session's prepared transaction exists, and COMMIT PREPARED succeeds!
-          const prepRows = await admin.query<{ readonly gid: string }>(
-            "SELECT gid::text AS gid FROM pg_catalog.pg_prepared_xacts ORDER BY gid",
-          );
-          expect(prepRows.rows.map((r) => r.gid)).toEqual(["other_session_2pc"]);
-
-          await admin.query("COMMIT PREPARED 'other_session_2pc'");
-          const committedRow = await admin.query<{ readonly id: string }>(
-            "SELECT id::text AS id FROM public.concurrent_t",
-          );
-          expect(committedRow.rows.map((r) => r.id)).toEqual(["777"]);
-        } finally {
-          await admin.close();
-        }
-      } finally {
-        if (started) {
-          await execFile(pgTool("pg_ctl"), ["-D", dataDir, "-m", "immediate", "stop"]).catch(
-            () => {},
-          );
-        }
-        await rm(dataDir, { recursive: true, force: true }).catch(() => {});
-      }
-    },
-    60_000,
-  );
 });
