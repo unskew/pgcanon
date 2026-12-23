@@ -19,11 +19,10 @@ import {
   type PgDriver,
   type PgLeasedConnection,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import { FATAL_TIMEOUT_CODES, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
-  FATAL_TIMEOUT_CODES,
   insertCommandReceiptWithCanonicalJson,
   isSessionLossBeforeCommit,
   type KernelReceiptDescriptor,
@@ -600,7 +599,7 @@ export async function atomic(
         }
         throw error;
       }
-      // Before COMMIT, an 08xxx at ERROR is an ordinary error and 57P05 ends the session.
+      // Before COMMIT, an 08xxx at ERROR is an ordinary error.
       if (
         (commitSent ? isConnectionLossError(error) : isSessionLossBeforeCommit(error)) ||
         commitOutcomeUnknown(error, commitSent, txOpen)
@@ -802,7 +801,7 @@ export async function unsafeSql<TValue>(
       txOpen = false;
       throw breach;
     }
-    // Before COMMIT, an 08xxx at ERROR is an ordinary error and 57P05 ends the session.
+    // Before COMMIT, an 08xxx at ERROR is an ordinary error.
     if (
       (commitSent ? isConnectionLossError(error) : isSessionLossBeforeCommit(error)) ||
       commitOutcomeUnknown(error, commitSent, txOpen)

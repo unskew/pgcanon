@@ -25,14 +25,17 @@ import {
   type PgDatabaseError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import { type PgReplicaRoutingDriver, safeReleaseConnection } from "@pgcanon/core/internal";
+import {
+  FATAL_TIMEOUT_CODES,
+  type PgReplicaRoutingDriver,
+  safeReleaseConnection,
+} from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
   buildApplicationNameStatement,
   buildPreEntryRuntimeContext,
   buildScopeEntryStatement,
   enterScopeOnConn,
-  FATAL_TIMEOUT_CODES,
   prepareScopedTransaction,
   type ReadTraceEvent,
   type ScopeEntryResult,

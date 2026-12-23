@@ -18,13 +18,8 @@ import {
   type PgLeasedConnection,
   type RoundTripMetrics,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
-import {
-  FATAL_TIMEOUT_CODES,
-  type SystemAuditTicket,
-  securityBreachToThrow,
-  wrapTraceObserver,
-} from "./exec-scope.js";
+import { FATAL_TIMEOUT_CODES, safeReleaseConnection } from "@pgcanon/core/internal";
+import { type SystemAuditTicket, securityBreachToThrow, wrapTraceObserver } from "./exec-scope.js";
 import type { ScopedTxQueryContext } from "./exec-with-scope.js";
 import {
   type ClaimQueueBatchOptions,

@@ -215,7 +215,16 @@ export function toPrivilegeMisconfigError(error: PgDatabaseError): PgCanonInvari
   );
 }
 
-const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set(["57P01", "57P02", "57P03"]);
+/** Shutdowns, a refused connection, and `idle_session_timeout`. */
+const CONNECTION_LOSS_SQLSTATES: ReadonlySet<string> = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "57P05",
+]);
+
+/** Timeouts that end the session together with its open transaction. */
+export const FATAL_TIMEOUT_CODES: ReadonlySet<string> = new Set(["25P03", "25P04"]);
 
 /** Matches the entire PostgreSQL SQLSTATE class 08 (Connection Exception, incl. 08006, 08007, 08P01). */
 const PG_CLASS_08_SQLSTATE_RE = /^08[0-9A-Z]{3}$/i;
@@ -324,7 +333,7 @@ const PG_CONNECTION_LOSS_MESSAGES: readonly string[] = [
  * - Entire SQLSTATE class `08xxx` (Connection Exception, including PgBouncer `08P01`,
  *   `08006`, `08007`),
  * - `40003` (`statement_completion_unknown`),
- * - `57P01`/`57P02`/`57P03` (admin/crash/cannot-connect-now shutdown).
+ * - `57P01`/`57P02`/`57P03`/`57P05` (shutdowns and `idle_session_timeout`).
  */
 export function isCommitOutcomeUnknownSqlState(code: string | undefined): boolean {
   if (typeof code !== "string" || code.length !== 5) return false;
@@ -334,7 +343,8 @@ export function isCommitOutcomeUnknownSqlState(code: string | undefined): boolea
 }
 
 /**
- * Classifies a connection drop: PostgreSQL admin-shutdown (`57P01`/`57P02`/`57P03`),
+ * Classifies a connection drop: PostgreSQL shutdowns (`57P01`/`57P02`/`57P03`),
+ * `idle_session_timeout` (`57P05`),
  * the entire SQLSTATE class `08xxx` (including PgBouncer `08P01`), an explicit Node
  * errno allowlist, or node-postgres connection-loss messages (checked for driver
  * errors and unverified non-standard 5-character codes such as `"DBERR"`, but NEVER
@@ -365,7 +375,7 @@ export function isConnectionLossError(error: unknown): boolean {
  * Walks the entire `.cause` chain (cycle-safe) and returns `true` if ANY error
  * in the chain represents connection loss OR an unknown-outcome PostgreSQL
  * SQLSTATE (`08xxx` including PgBouncer `08P01`, `40003` `statement_completion_unknown`,
- * or `57P01`/`57P02`/`57P03`). Ensures wrapper errors carrying an outer SQLSTATE
+ * or `57P01`/`57P02`/`57P03`/`57P05`). Ensures wrapper errors carrying an outer SQLSTATE
  * (e.g. `40001` or `DBERR`) around an inner `40003` or socket failure can never
  * mask an ambiguous `COMMIT` as a definitive rollback.
  */
@@ -387,6 +397,55 @@ export function isCommitOutcomeUnknownError(error: unknown): boolean {
     }
   }
   return false;
+}
+
+/** Whether an untranslated severity says that the error ended its backend. */
+function raisedAtFatal(error: PgDatabaseError): boolean {
+  return error.severity === "FATAL" || error.severity === "PANIC";
+}
+
+/** Whether nothing can run on the session that raised `error` any more. */
+export function isSessionEndedError(error: unknown): boolean {
+  return (
+    isConnectionLossError(error) ||
+    (isPgDatabaseError(error) &&
+      (raisedAtFatal(error) || FATAL_TIMEOUT_CODES.has(error.code ?? "")))
+  );
+}
+
+/**
+ * Whether a server `ErrorResponse` ended its session: it was raised at `FATAL` or `PANIC`
+ * (PgBouncer's `08P01` when it drops a client, a protocol violation), or, when the
+ * severity is translated by `lc_messages`, carries a SQLSTATE PostgreSQL uses to end one.
+ * The same SQLSTATEs at `ERROR` (`RAISE`, a parallel worker, a foreign server) and an
+ * `08xxx` at `ERROR` (a bind parameter mismatch) leave the session usable.
+ */
+export function serverErrorEndsSession(error: unknown): boolean {
+  if (!isVerifiedPgServerError(error)) return false;
+  if (raisedAtFatal(error)) return true;
+  const code = error.code ?? "";
+  return (
+    error.severity !== "ERROR" &&
+    (CONNECTION_LOSS_SQLSTATES.has(code) || FATAL_TIMEOUT_CODES.has(code))
+  );
+}
+
+/** SQLSTATE classes that `COMMIT` raises only as an `ERROR`, before the commit record. */
+const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
+
+/**
+ * Whether the backend may have died answering `COMMIT` with `error`, possibly after its
+ * commit record reached disk (a failed WAL flush is a `PANIC`). pg passes on only the
+ * severity text as `lc_messages` translated it (a German server sends `PANIK`), so any
+ * severity but an untranslated `ERROR` counts, unless `COMMIT` raises its SQLSTATE only as
+ * an `ERROR`.
+ */
+export function mayHaveEndedBackend(error: PgDatabaseError): boolean {
+  if (error.severity === undefined || error.severity === "ERROR") return false;
+  return (
+    raisedAtFatal(error) ||
+    !ERROR_ONLY_COMMIT_CLASSES.has((error.code ?? "").slice(0, 2).toUpperCase())
+  );
 }
 
 export function assertNever(value: never, context = "Unexpected union variant"): never {

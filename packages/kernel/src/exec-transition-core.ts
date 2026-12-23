@@ -23,7 +23,7 @@ import type { TransitionFailure } from "./types/kernel-result-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type { AnyTransition, IdempotencyDescriptor } from "./types/transition-types.js";
 
-export { FATAL_TIMEOUT_CODES } from "@pgcanon/tx/internal";
+export { FATAL_TIMEOUT_CODES } from "@pgcanon/core/internal";
 export { type BodyOutcome, executeTransitionBody } from "./exec-effects.js";
 export {
   assertCounterAnchorsLocked,

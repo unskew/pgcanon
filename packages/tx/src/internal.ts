@@ -33,7 +33,6 @@ export {
   buildScopeEntryStatement,
   enterScopeOnConn,
   enterSystemScopeWithAudit,
-  FATAL_TIMEOUT_CODES,
   issueSystemAuditTicket,
   prepareScopedTransaction,
   securityBreachToThrow,

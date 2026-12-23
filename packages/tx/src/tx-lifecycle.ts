@@ -11,9 +11,13 @@ import {
   isCommitOutcomeUnknownError,
   isConnectionLossError,
   isPgDatabaseError,
-  type PgDatabaseError,
 } from "@pgcanon/core";
-import { isKnownPgSqlStateClass, isVerifiedPgServerError } from "@pgcanon/core/internal";
+import {
+  FATAL_TIMEOUT_CODES,
+  isKnownPgSqlStateClass,
+  isVerifiedPgServerError,
+  mayHaveEndedBackend,
+} from "@pgcanon/core/internal";
 import { findInCauseChain } from "./tx-attempt.js";
 
 export type TxConnPhase =
@@ -53,7 +57,7 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
   if (pgErr === undefined) {
     return "commit_unknown";
   }
-  if (pgErr.code === "25P03" || pgErr.code === "25P04") {
+  if (FATAL_TIMEOUT_CODES.has(pgErr.code ?? "")) {
     return "aborted_fatal";
   }
   const backendMayHaveDied = findInCauseChain(error, (e) =>
@@ -62,29 +66,18 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
   return backendMayHaveDied === true ? "commit_unknown" : "aborted_clean";
 }
 
-/** SQLSTATE classes that `COMMIT` raises only as an `ERROR`, before the commit record. */
-const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
-
-function mayHaveEndedBackend(error: PgDatabaseError): boolean {
-  const severity = error.severity;
-  if (severity === undefined || severity === "ERROR") return false;
-  if (severity === "FATAL" || severity === "PANIC") return true;
-  return !ERROR_ONLY_COMMIT_CLASSES.has((error.code ?? "").slice(0, 2).toUpperCase());
-}
-
 /**
  * Whether an error raised before `COMMIT` was sent means the session is gone, so the
  * operation may run again on a new connection. A server error raised at `ERROR` with a
  * `routine` (PostgreSQL names the function that raised it) ended only the transaction,
  * whatever its SQLSTATE: a bind parameter count mismatch is `08P01` at `ERROR`, and so is a
  * `RAISE`. PgBouncer before 1.16 labels the disconnects it causes `ERROR` without a
- * `routine`, so those still count as lost. `57P05` (`idle_session_timeout`) ends the
- * session like `57P01`. After `COMMIT` was sent, `classifyDispatchedCommitError` decides.
+ * `routine`, so those still count as lost. After `COMMIT` was sent,
+ * `classifyDispatchedCommitError` decides.
  */
 export function isSessionLossBeforeCommit(error: unknown): boolean {
-  if (isPgDatabaseError(error)) {
-    if (error.severity === "ERROR" && typeof error.routine === "string") return false;
-    if (error.code === "57P05") return error.severity !== "ERROR";
+  if (isPgDatabaseError(error) && error.severity === "ERROR" && typeof error.routine === "string") {
+    return false;
   }
   return isConnectionLossError(error);
 }

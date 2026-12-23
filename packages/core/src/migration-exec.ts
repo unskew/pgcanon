@@ -10,8 +10,11 @@ import {
   sessionEndedError,
 } from "./driver.js";
 import {
+  FATAL_TIMEOUT_CODES,
   isCommitOutcomeUnknownError,
   isPgDatabaseError,
+  isSessionEndedError,
+  mayHaveEndedBackend,
   PgCanonCommitUnknownError,
   PgCanonInvariantError,
 } from "./errors.js";
@@ -73,9 +76,6 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
   return "other";
 }
 
-/** SQLSTATE classes that `COMMIT` raises only as an `ERROR`, before the commit record. */
-const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
-
 /**
  * Whether a failed statement got no answer that settles whether it committed. It reads
  * the top-level error only, along the lines of `@pgcanon/tx`:
@@ -84,7 +84,7 @@ const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"
  * - a statement other than `COMMIT` raised at an untranslated `ERROR` with a `routine`
  *   (PostgreSQL names the function that raised it) rolled back, whatever its SQLSTATE: a
  *   `RAISE` or an unreachable foreign server can raise `08xxx` that way;
- * - otherwise `08xxx`, `40003` and `57P01`-`57P03` are unknown, and so are the
+ * - otherwise `08xxx`, `40003`, `57P01`-`57P03` and `57P05` are unknown, and so are the
  *   untranslated severities `FATAL` and `PANIC`;
  * - for a `COMMIT` statement, a severity other than an untranslated `ERROR` is unknown too
  *   (pg passes on only the translated text, which may hide a `FATAL`), unless its SQLSTATE
@@ -93,15 +93,10 @@ const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"
  */
 function outcomeUnknown(error: unknown, isCommit: boolean): boolean {
   if (!isPgDatabaseError(error)) return true;
-  if (error.code === "25P03" || error.code === "25P04") return false;
+  if (FATAL_TIMEOUT_CODES.has(error.code ?? "")) return false;
   if (!isCommit && error.severity === "ERROR" && typeof error.routine === "string") return false;
   if (isCommitOutcomeUnknownError(error)) return true;
-  if (error.severity === "FATAL" || error.severity === "PANIC") return true;
-  return (
-    isCommit &&
-    error.severity !== "ERROR" &&
-    !ERROR_ONLY_COMMIT_CLASSES.has((error.code ?? "").slice(0, 2).toUpperCase())
-  );
+  return isSessionEndedError(error) || (isCommit && mayHaveEndedBackend(error));
 }
 
 async function probeMigrationCatalogContext(

@@ -1435,7 +1435,9 @@ describe("Audit remediation: connection poisoning, COMMIT tag, connection-loss c
       true,
     );
     expect(isConnectionLossError(new Error("invalid socket option in user parser"))).toBe(false);
-    expect(isConnectionLossError(Object.assign(new Error("admin"), { code: "57P01" }))).toBe(true);
+    for (const code of ["57P01", "57P02", "57P03", "57P05"]) {
+      expect(isConnectionLossError(Object.assign(new Error("ended"), { code }))).toBe(true);
+    }
 
     const postCommit = makeFakeDriver(async (sql) => {
       if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");

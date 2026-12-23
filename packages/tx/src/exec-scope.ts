@@ -26,8 +26,6 @@ import {
   UTF8,
 } from "@pgcanon/core/internal";
 
-export const FATAL_TIMEOUT_CODES = new Set(["25P03", "25P04"]);
-
 export interface ScopeEntryResult {
   readonly nowUtc: PgInstant;
   readonly runtimeContext: ScopeRuntimeContext;

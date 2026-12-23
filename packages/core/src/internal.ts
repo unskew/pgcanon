@@ -63,10 +63,13 @@ export { safeReleaseConnection, sessionEndedError } from "./driver.js";
 export { dropDatabaseIfExists, terminateDatabaseSessions } from "./drop-database.js";
 export {
   assertNever,
+  FATAL_TIMEOUT_CODES,
   isCommitOutcomeUnknownSqlState,
   isKnownPgSqlStateClass,
   isSecurityBreachError,
+  isSessionEndedError,
   isVerifiedPgServerError,
+  mayHaveEndedBackend,
   toSecurityBreachError,
 } from "./errors.js";
 export { functionBodySha256, sha256Hex } from "./hash.js";

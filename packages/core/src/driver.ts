@@ -12,9 +12,9 @@ import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
 import {
   isPgDatabaseError,
-  isVerifiedPgServerError,
   markPgServerError,
   PgCanonInvariantError,
+  serverErrorEndsSession,
 } from "./errors.js";
 
 export type { AsPgClientOptions, PgClientLike } from "./pg-client.js";
@@ -354,30 +354,6 @@ function tagIfPgWireError(error: unknown): void {
   }
 }
 
-/** SQLSTATEs PostgreSQL raises at `FATAL` when it ends the session. */
-const SESSION_ENDING_SQLSTATES: ReadonlySet<string> = new Set([
-  "57P01",
-  "57P02",
-  "57P03",
-  "25P03",
-  "25P04",
-]);
-
-/**
- * True when a server `ErrorResponse` ended this session: it was raised at `FATAL` or
- * `PANIC` (PgBouncer's `08P01` when it drops a client, a protocol violation), or, when the
- * severity is translated by `lc_messages`, carries a SQLSTATE PostgreSQL uses to end a
- * session. Nothing can run on the connection afterwards, and node-postgres would queue a
- * later statement until the socket closes, so if that close never arrives the statement
- * waits forever. The same SQLSTATEs at `ERROR` (`RAISE`, a parallel worker, a foreign
- * server) and an `08xxx` at `ERROR` (a bind parameter mismatch) leave the session usable.
- */
-function endsSession(error: unknown): boolean {
-  if (!isVerifiedPgServerError(error)) return false;
-  if (error.severity === "FATAL" || error.severity === "PANIC") return true;
-  return error.severity !== "ERROR" && SESSION_ENDING_SQLSTATES.has(error.code ?? "");
-}
-
 /** Each bundled-driver lease's latched session-ending error, read by `sessionEndedError`. */
 const LEASE_SESSION_ERRORS = new WeakMap<object, () => Error | undefined>();
 
@@ -460,7 +436,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         return await fn();
       } catch (error) {
         tagIfPgWireError(error);
-        if (asyncFatalError === undefined && error instanceof Error && endsSession(error)) {
+        if (
+          asyncFatalError === undefined &&
+          error instanceof Error &&
+          serverErrorEndsSession(error)
+        ) {
           // Every later statement on this connection now fails at once with this error, and
           // closing the socket fails any statement node-postgres already queued behind it.
           asyncFatalError = error;

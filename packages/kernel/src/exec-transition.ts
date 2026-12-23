@@ -15,11 +15,10 @@ import {
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
+import { FATAL_TIMEOUT_CODES, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
   enterScopeOnConn,
-  FATAL_TIMEOUT_CODES,
   insertCommandReceiptWithCanonicalJson,
   isSessionLossBeforeCommit,
   type KernelReceiptDescriptor,
@@ -650,7 +649,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         throw error;
       }
 
-      // Before COMMIT, an 08xxx at ERROR is an ordinary error and 57P05 ends the session.
+      // Before COMMIT, an 08xxx at ERROR is an ordinary error.
       if (
         (commitSent ? isConnectionLossError(error) : isSessionLossBeforeCommit(error)) ||
         commitOutcomeUnknown(error, commitSent, txOpen)

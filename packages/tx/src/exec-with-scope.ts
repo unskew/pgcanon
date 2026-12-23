@@ -42,7 +42,9 @@ import {
 } from "@pgcanon/core";
 import {
   assertOperationLabel,
+  FATAL_TIMEOUT_CODES,
   isCommitOutcomeUnknownSqlState,
+  isSessionEndedError,
   lexSqlSegments,
   type ResolvedReceiptStore,
   resolveReceiptStoreSpec,
@@ -57,7 +59,6 @@ import {
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
-  FATAL_TIMEOUT_CODES,
   type SystemAuditTicket,
   securityBreachToThrow,
   type TraceEvent,
@@ -1357,13 +1358,7 @@ export async function withScope<
                   // report that, never the error the body may already have caught and
                   // handled. An ordinary server answer (such as 3B001) keeps the body's error.
                   const fromThisConn = isFromThisConn(rollbackError);
-                  const sessionEnded =
-                    fromThisConn &&
-                    (isConnectionLossError(rollbackError) ||
-                      (isPgDatabaseError(rollbackError) &&
-                        (FATAL_TIMEOUT_CODES.has(rollbackError.code ?? "") ||
-                          rollbackError.severity === "FATAL" ||
-                          rollbackError.severity === "PANIC")));
+                  const sessionEnded = fromThisConn && isSessionEndedError(rollbackError);
                   const noServerAnswer = fromThisConn && !isPgDatabaseError(rollbackError);
                   latchFatal(sessionEnded || noServerAnswer ? rollbackError : bodyError);
                 },
@@ -1412,11 +1407,7 @@ export async function withScope<
                   if (maybeBreach !== undefined) {
                     lease.markPoisoned();
                     drainedBreach ??= maybeBreach;
-                  } else if (
-                    isConnectionLossError(item.reason) ||
-                    (isPgDatabaseError(item.reason) &&
-                      FATAL_TIMEOUT_CODES.has(item.reason.code ?? ""))
-                  ) {
+                  } else if (isSessionEndedError(item.reason)) {
                     lease.markPoisoned();
                   }
                 }
