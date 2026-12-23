@@ -517,6 +517,65 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     expect(bodyRuns).toBe(1);
   });
 
+  it("classifies a lost connection, a lock timeout and a statement timeout that the body rethrows inside its own error, as an ORM does", async () => {
+    // Drizzle rethrows a failed query as an untagged error whose `cause` is the driver's
+    // error, so withScope must find the driver's error through the cause chain.
+    const wrapped = async (failure: () => Error, maxRetries: number) => {
+      let connects = 0;
+      const driver = makeMockDriver(async () => {
+        connects += 1;
+        const conn = makeScopeMockConn({
+          onQuery: async (sql) => {
+            if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+            if (sql.includes("app.enter_tenant_user")) {
+              return {
+                rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+                rowCount: 1,
+                command: "SELECT",
+              };
+            }
+            if (sql === "ROLLBACK") return { rows: [], rowCount: null, command: "ROLLBACK" };
+            if (sql === "SELECT 1") throw failure();
+            return { rows: [], rowCount: 0, command: "SELECT" };
+          },
+        });
+        // tx.pgClient sends through queryRaw, with the statement as a config object or text.
+        return {
+          ...conn,
+          queryRaw: (config: string | { readonly text: string }, params?: readonly unknown[]) =>
+            conn.query(typeof config === "string" ? config : config.text, params),
+        } as never;
+      });
+      const res = await withScope(
+        driver,
+        asTenant(TENANT_A, USER_OWNER),
+        { operation: "ws.orm_wrapped", maxRetries },
+        async (tx) => {
+          await tx.pgClient.query("SELECT 1").catch((error: unknown) => {
+            throw new Error("Failed query", { cause: error });
+          });
+        },
+      );
+      return { res, connects };
+    };
+
+    const lost = await wrapped(() => new Error("Connection terminated unexpectedly"), 1);
+    expect(lost.res).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+    expect(lost.connects).toBe(2);
+    const contended = await wrapped(
+      () => makePgErr("55P03", 'could not obtain lock on row in relation "proposals"'),
+      1,
+    );
+    expect(contended.res).toMatchObject({ status: "rejected", reason: { kind: "Contended" } });
+    expect(contended.connects).toBe(2);
+    const timedOut = await wrapped(
+      () => makePgErr("57014", "canceling statement due to statement timeout"),
+      1,
+    );
+    expect(timedOut.res).toMatchObject({ status: "rejected", reason: { kind: "TimedOut" } });
+    expect(timedOut.connects).toBe(1);
+  });
+
   it("preserves CommitUnknown across dropped-after-COMMIT and reconnect failures, plus ConnectionLost and retry", async () => {
     // 1. Dropped after COMMIT on attempt 0, reconnect fails on attempt 1 -> CommitUnknown.
     let destroyed = 0;
