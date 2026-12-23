@@ -10,7 +10,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createPgDriver, PgCanonInvariantError, type PgDriver } from "@pgcanon/core";
+import {
+  createPgDriver,
+  isPgCanonCommitUnknownError,
+  isPgCanonInvariantError,
+  PgCanonInvariantError,
+  type PgDriver,
+} from "@pgcanon/core";
 import type { CatalogSnapshot } from "@pgcanon/verify";
 import {
   defineOverlay,
@@ -1345,6 +1351,32 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     expect(report.ok).toBe(true);
     expect(report.errors).toEqual([]);
     expect(report.warnings.map((w) => w.code)).toEqual(["SAME_CLUSTER_REFERENCE"]);
+
+    // A reference migration whose session ends before it answers has an unknown outcome.
+    await expect(
+      verifyAgainstReference(
+        liveDriver,
+        {
+          kind: "migrations",
+          adminUrl,
+          migrations: [
+            {
+              name: "0001_lost.sql",
+              sql: "SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid());",
+            },
+          ],
+        },
+        { mode: "exact", allowSameCluster: true, checkRuntimeContract: "never" },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isPgCanonInvariantError(err) &&
+        err.code === "PGCANON_REFERENCE_MIGRATION_FAILED" &&
+        isPgCanonCommitUnknownError(err.cause) &&
+        err.message.startsWith(
+          "Reference migration 0001_lost.sql (as admin) got no conclusive answer",
+        ),
+    );
 
     const leftovers = await adminBase.query<{ readonly datname: string }>(
       `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1::text ESCAPE '\\'`,

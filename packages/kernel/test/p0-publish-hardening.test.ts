@@ -39,6 +39,7 @@ import {
   completeQueueItem,
   defineQueue,
   fromPgPool,
+  isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   outputShape,
   type PgDriver,
@@ -165,11 +166,30 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
         }),
       "PGCANON_MIGRATION_FAILED",
     );
+    // A migration whose session ends before it answers did not just fail: its outcome is unknown.
+    await expect(
+      prepareTemplateDatabase({
+        adminUrl: cfg.adminUrl,
+        templateName: `${failingTplName}_lost`,
+        migrations: [
+          {
+            name: "0001_lost.sql",
+            sql: "SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid());",
+          },
+        ],
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isPgCanonInvariantError(err) &&
+        err.code === "PGCANON_MIGRATION_FAILED" &&
+        isPgCanonCommitUnknownError(err.cause) &&
+        err.message.startsWith("Migration 0001_lost.sql (as admin) got no conclusive answer"),
+    );
     const adminCheck = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
     try {
       const leftover = await adminCheck.query(
-        "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1::text",
-        [failingTplName],
+        "SELECT 1 FROM pg_catalog.pg_database WHERE datname = ANY($1::text[])",
+        [[failingTplName, `${failingTplName}_lost`]],
       );
       expect(leftover.rows).toHaveLength(0);
     } finally {

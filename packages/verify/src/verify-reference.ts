@@ -17,6 +17,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   createPgDriver,
+  isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
@@ -478,9 +479,12 @@ async function withEphemeralReferenceDb<T>(
         const detail = isPgDatabaseError(error)
           ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
           : "";
+        const outcome = isPgCanonCommitUnknownError(error)
+          ? "got no conclusive answer, so whether it committed is unknown"
+          : `failed${detail}`;
         throw new PgCanonInvariantError(
           "PGCANON_REFERENCE_MIGRATION_FAILED",
-          `Reference migration ${step.name} (as ${runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
+          `Reference migration ${step.name} (as ${runAs}) ${outcome}: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
       } finally {

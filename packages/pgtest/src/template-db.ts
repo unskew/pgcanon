@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import {
   createPgDriver,
+  isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
@@ -388,9 +389,12 @@ export async function prepareTemplateDatabase(
             const detail = isPgDatabaseError(error)
               ? ` [${error.code}${error.detail ? `: ${error.detail}` : ""}]`
               : "";
+            const outcome = isPgCanonCommitUnknownError(error)
+              ? "got no conclusive answer, so whether it committed is unknown"
+              : `failed${detail}`;
             throw new PgCanonInvariantError(
               "PGCANON_MIGRATION_FAILED",
-              `Migration ${step.name} (as ${runAs}) failed${detail}: ${error instanceof Error ? error.message : String(error)}`,
+              `Migration ${step.name} (as ${runAs}) ${outcome}: ${error instanceof Error ? error.message : String(error)}`,
               { cause: error },
             );
           } finally {
