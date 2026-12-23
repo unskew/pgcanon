@@ -269,6 +269,7 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
       expect(scoped.status).toBe("applied");
       expect(attempt).toBe(2);
       expect(maxConcurrentDuringBackoff).toBe(0);
+      expect(activeLeases).toBe(0);
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
