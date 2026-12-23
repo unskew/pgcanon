@@ -24,9 +24,8 @@
  *   non-zero sub-microsecond digits symmetrically across encode/toWire/decode/fromWire
  *   and losslessly canonicalizing excess trailing zeroes).
  * - Astra M4: Two-phase `PREPARE TRANSACTION` / `COMMIT PREPARED` / `ROLLBACK PREPARED`
- *   rejected upfront (`PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED`), plus post-execution
- *   `pg_prepared_xacts` detection in verbatim `"transactional"` mode rolling back ONLY
- *   newly created transactions owned by `current_user`.
+ *   rejected upfront (`PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED`) in every execution mode,
+ *   before a connection is taken.
  * - Astra L1: `PgCodec` `readonly` function properties prevent unsound contravariant
  *   widening (`PgCodec<string | number, string> = codecs.text` rejected at compile time).
  * - Opus L1: Mixed schema-qualified vs unqualified same-script partitioned tables
@@ -50,7 +49,11 @@ import {
   type PgLeasedConnection,
   type PgQueryResult,
 } from "@pgcanon/core";
-import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
+import {
+  containsPreparedTxControl,
+  executeSqlMigrationStep,
+  planMigrationStatements,
+} from "@pgcanon/core/internal";
 import {
   cloneTemplateDatabase,
   createBarrier,
@@ -723,13 +726,27 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
     expect(codecs.interval.encode("PT0.0000000S")).toBe("PT0.000000S");
     expect(codecs.interval.encode("PT-1.123456000S")).toBe("PT-1.123456S");
 
-    // 3. Astra M4: planMigrationStatements flags PREPARE TRANSACTION / COMMIT|ROLLBACK PREPARED,
-    //    and verbatim "transactional" mode rejects PREPARE TRANSACTION upfront BEFORE connecting!
+    // 3. Astra M4: planMigrationStatements and containsPreparedTxControl flag PREPARE
+    //    TRANSACTION / COMMIT|ROLLBACK PREPARED (and not look-alike words), and every execution
+    //    mode rejects PREPARE TRANSACTION upfront BEFORE connecting!
     expect(
       planMigrationStatements("BEGIN; SELECT 1; PREPARE TRANSACTION 'g1';").hasPreparedTxControl,
     ).toBe(true);
     expect(planMigrationStatements("COMMIT PREPARED 'g1';").hasPreparedTxControl).toBe(true);
     expect(planMigrationStatements("ROLLBACK PREPARED 'g1';").hasPreparedTxControl).toBe(true);
+    expect(containsPreparedTxControl("SELECT 1 AS begin; SELECT 'begin atomic' AS t;")).toBe(false);
+    // These reach the lexer (they contain the words), which must see a string, a comment and
+    // an ordinary prepared statement.
+    expect(
+      containsPreparedTxControl(
+        "PREPARE r23_q AS SELECT 'PREPARE TRANSACTION x'; -- COMMIT PREPARED 'g'\nSELECT 1;",
+      ),
+    ).toBe(false);
+    expect(
+      containsPreparedTxControl("BEGIN; CREATE TABLE t1 (id int); PREPARE TRANSACTION 'g';"),
+    ).toBe(true);
+    expect(containsPreparedTxControl("COMMIT PREPARED 'g';")).toBe(true);
+    expect(containsPreparedTxControl("ROLLBACK PREPARED 'g';")).toBe(true);
 
     let connectedForPrepared = false;
     const mockPrepDriver: PgDriver = {
@@ -747,16 +764,18 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
       },
       async close() {},
     };
-    await expect(
-      executeSqlMigrationStep(mockPrepDriver, {
-        name: "r23_verbatim_prepare_tx.sql",
-        executionMode: "transactional",
-        sql: "BEGIN; SELECT 1; PREPARE TRANSACTION 'my_leaked_tx';",
-      }),
-    ).rejects.toSatisfy(
-      (err: unknown) =>
-        isPgCanonInvariantError(err) && err.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-    );
+    for (const executionMode of ["auto", "statement-by-statement", "transactional"] as const) {
+      await expect(
+        executeSqlMigrationStep(mockPrepDriver, {
+          name: `r23_prepare_tx_${executionMode}.sql`,
+          executionMode,
+          sql: "BEGIN; SELECT 1; PREPARE TRANSACTION 'my_leaked_tx';",
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          isPgCanonInvariantError(err) && err.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
+      );
+    }
     expect(connectedForPrepared).toBe(false);
 
     // 4. Live PG 18.7 checks: interval round-trip, PREPARE TRANSACTION rejection upfront,

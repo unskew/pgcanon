@@ -345,41 +345,65 @@ describe("P0 Round 19 pre-publish audit regressions (live PG 18.7)", () => {
       expect(afterMig.rows[0]?.locks).toBe("0");
 
       // Zero-replay pre-execution check: partitioned REINDEX target is detected via pg_class
-      // BEFORE statement 0 regardless of server lc_messages locale (single-pass execution, never replayed).
-      let callCount = 0;
-      const preCheckDriver: PgDriver = {
+      // BEFORE statement 0 regardless of server lc_messages locale (single-pass execution, never
+      // replayed). The driver records every statement, on the lease and on the pool, so a
+      // statement the executor adds of its own (such as a pg_prepared_xacts sweep) shows here.
+      const sent: string[] = [];
+      const recordingDriver: PgDriver = {
         async connect(): Promise<PgLeasedConnection> {
           return {
             async query<TRow = Record<string, unknown>>(sql: string): Promise<PgQueryResult<TRow>> {
+              const isProbe = sql.includes("pg_catalog.to_regclass");
+              sent.push(isProbe ? "<catalog probe>" : sql);
               if (sql.startsWith("SAVEPOINT ")) {
                 throw Object.assign(new Error("no tx"), { code: "25P01" });
               }
-              if (sql.includes("pg_catalog.pg_prepared_xacts")) {
-                return { rows: [], rowCount: 0, command: "SELECT" };
-              }
-              if (sql.includes("pg_catalog.to_regclass")) {
+              if (isProbe) {
                 return {
                   rows: [{ has_part: "t" } as unknown as TRow],
                   rowCount: 1,
                   command: "SELECT",
                 };
               }
-              callCount += 1;
               return { rows: [], rowCount: 0, command: "OK" };
             },
             release() {},
           };
         },
-        async query() {
+        async query(sql: string) {
+          sent.push(`pool: ${sql}`);
           return { rows: [], rowCount: 0, command: "OK" };
         },
         async close() {},
       };
-      await executeSqlMigrationStep(preCheckDriver, {
-        name: "r19_locale_independent_part_reindex.sql",
-        sql: "SELECT 1; REINDEX TABLE public.part_events;",
-      });
-      expect(callCount).toBe(2); // 2 split statements executed ONCE (zero retry/replay!)
+      const sentFor = async (
+        sql: string,
+        executionMode?: "transactional",
+      ): Promise<readonly string[]> => {
+        sent.length = 0;
+        await executeSqlMigrationStep(recordingDriver, {
+          name: "r19_sent.sql",
+          sql,
+          ...(executionMode !== undefined ? { executionMode } : {}),
+        });
+        return [...sent];
+      };
+      const idleCheck = "SAVEPOINT _pgcanon_migration_idle_check";
+      const twoStatements = "SELECT 1; REINDEX TABLE public.part_events;";
+      // auto, the probe finds a partitioned target: split, each statement exactly once.
+      expect(await sentFor(twoStatements)).toEqual([
+        "<catalog probe>",
+        "SELECT 1",
+        "REINDEX TABLE public.part_events",
+        idleCheck,
+      ]);
+      // auto, one statement: the script verbatim, no probe.
+      expect(await sentFor("REINDEX TABLE public.part_events;")).toEqual([
+        "REINDEX TABLE public.part_events;",
+        idleCheck,
+      ]);
+      // transactional: the script verbatim, no probe.
+      expect(await sentFor(twoStatements, "transactional")).toEqual([twoStatements, idleCheck]);
     } finally {
       await managedDriver.close();
       await rawPool.end().catch(() => {});
