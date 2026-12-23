@@ -72,16 +72,21 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
 const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
 
 /**
- * Whether a failed statement got no answer that settles whether it committed: no server
- * error at all (a lost connection, a client read timeout), or a session that ended
- * (`08xxx`, `57P01`-`57P03`, `FATAL`, `PANIC`), except by `25P03`/`25P04`, which fire before
- * anything commits. For a `COMMIT`, a severity other than an untranslated `ERROR` is unknown
- * too (pg passes on only the translated text, which may hide a `FATAL`), unless its SQLSTATE
- * is one that `COMMIT` raises only as an `ERROR`.
+ * Whether a failed statement got no answer that settles whether it committed, by the
+ * rules `@pgcanon/tx` uses. No server error at all (a lost connection, a client read
+ * timeout) is unknown; `25P03`/`25P04` fire before anything commits. Any other statement
+ * raised at an untranslated `ERROR` with a `routine` (PostgreSQL names the function that
+ * raised it) rolled back, whatever its SQLSTATE: a `RAISE` or an unreachable foreign server
+ * can raise `08xxx` that way. Otherwise `08xxx`, `40003`, `57P01`-`57P03`, `FATAL` and
+ * `PANIC` are unknown. For a `COMMIT`, any `08xxx` is unknown, and so is a severity other
+ * than an untranslated `ERROR` (pg passes on only the translated text, which may hide a
+ * `FATAL`), unless its SQLSTATE is one that `COMMIT` raises only as an `ERROR`.
  */
 function outcomeUnknown(error: unknown, isCommit: boolean): boolean {
-  if (isCommitOutcomeUnknownError(error) || !isPgDatabaseError(error)) return true;
+  if (!isPgDatabaseError(error)) return true;
   if (error.code === "25P03" || error.code === "25P04") return false;
+  if (!isCommit && error.severity === "ERROR" && typeof error.routine === "string") return false;
+  if (isCommitOutcomeUnknownError(error)) return true;
   if (error.severity === "FATAL" || error.severity === "PANIC") return true;
   return (
     isCommit &&
@@ -300,7 +305,8 @@ export async function executeSqlMigrationStep(
           pendingInBlock = 0;
           inExplicitTx = txKind === "rollback_and_chain";
         } else if (txKind === "begin") {
-          pendingInBlock = 0;
+          // A BEGIN inside an open block is only a warning (25001); the block goes on.
+          if (!inExplicitTx) pendingInBlock = 0;
           inExplicitTx = true;
         } else if (serverTxStatus !== undefined ? serverTxStatus !== "I" : inExplicitTx) {
           pendingInBlock += 1;

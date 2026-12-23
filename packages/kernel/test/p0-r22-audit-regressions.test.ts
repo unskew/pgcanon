@@ -870,8 +870,11 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
             if (status === "I") throw Object.assign(new Error("no tx"), { code: "25P01" });
             return { rows: [], rowCount: null, command: "SAVEPOINT" } as never;
           }
-          if (/^\s*BEGIN/.test(text)) status = "T";
-          if (/^\s*COMMIT/.test(text)) status = "I";
+          const head = text.replace(/^(\s*--[^\n]*\n)*\s*/, "").toUpperCase();
+          if (head.startsWith("BEGIN")) status = "T";
+          if (head.startsWith("COMMIT") || (head.startsWith("ROLLBACK") && !/\bTO\b/.test(head))) {
+            status = "I";
+          }
           return { rows: [], rowCount: 0, command: "OK" } as never;
         },
         ...(reportsStatus ? { txStatus: () => status } : {}),
@@ -976,6 +979,43 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
       ]),
     );
     expect(translated.error).toMatchObject({ code: "42P07" });
+    // An 08xxx that PostgreSQL raised at ERROR in a statement (an unreachable foreign
+    // server, a RAISE) rolled back; at COMMIT any 08xxx stays unknown, as in @pgcanon/tx.
+    const serverError = (code: string, message: string) => () =>
+      Object.assign(new Error(message), { code, severity: "ERROR", routine: "ereport_test" });
+    const unreachable = await run(
+      split,
+      new Map([["INDEX CONCURRENTLY", serverError("08001", "could not connect to server")]]),
+    );
+    expect(isPgCanonCommitUnknownError(unreachable.error)).toBe(false);
+    expect(unreachable.error).toMatchObject({ code: "08001" });
+    const commit08 = await run(split, new Map([["COMMIT", serverError("08006", "lost")]]));
+    expect(isPgCanonCommitUnknownError(commit08.error)).toBe(true);
+
+    // The committed count: a BEGIN inside an open block (only a warning) keeps the block's
+    // statements; with or without the driver's ReadyForQuery status, a rolled-back block
+    // counts nothing and an autocommit statement counts at once.
+    const exists = serverError("42P07", "relation already exists");
+    const nestedBegin = await run(
+      `-- pgcanon: non-transactional
+      BEGIN; INSERT INTO public.t VALUES (1); BEGIN; COMMIT; CREATE TABLE r22_fail (x int);`,
+      new Map([["r22_fail", exists]]),
+    );
+    expect(nestedBegin.error).toMatchObject({ code: "PGCANON_MIGRATION_PARTIALLY_APPLIED" });
+    expect(String((nestedBegin.error as Error).message)).toContain("after 1 prior statement(s)");
+    for (const reportsStatus of [true, false]) {
+      const counted = await run(
+        `-- pgcanon: non-transactional
+        BEGIN; INSERT INTO public.t VALUES (1); ROLLBACK;
+        CREATE TABLE r22_x (x int); CREATE TABLE r22_fail (x int);`,
+        new Map([["r22_fail", exists]]),
+        reportsStatus,
+      );
+      expect(counted.error, `reportsStatus ${reportsStatus}`).toMatchObject({
+        code: "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+      });
+      expect(String((counted.error as Error).message)).toContain("after 1 prior statement(s)");
+    }
 
     // A statement that fails is not followed by a ROLLBACK the session may never answer.
     const failed = await run(
