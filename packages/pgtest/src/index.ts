@@ -54,3 +54,15 @@ export {
   withClonedDatabase,
   withTemplateDatabase,
 } from "./template-db.js";
+export type {
+  StartWireProxyOptions,
+  WireConnectionState,
+  WireCutMode,
+  WireDirection,
+  WireFault,
+  WireFaultAction,
+  WireInterceptContext,
+  WireMessage,
+  WireProxyHandle,
+} from "./wire-proxy.js";
+export { startWireProxy } from "./wire-proxy.js";
