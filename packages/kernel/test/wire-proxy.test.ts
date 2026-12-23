@@ -110,7 +110,7 @@ describe("wire proxy", () => {
     client.write(all.subarray(9));
     await expect.poll(() => proxy?.messages().length).toBe(3);
     expect(proxy.messages().map((m) => [m.direction, m.index, m.type, m.detail])).toEqual([
-      ["frontend", 0, "startup", undefined],
+      ["frontend", 0, "startup", "user=wire"],
       ["frontend", 1, "Q", "SELECT 1"],
       ["frontend", 2, "Q", "SELECT 2"],
     ]);

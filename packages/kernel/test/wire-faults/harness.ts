@@ -631,6 +631,60 @@ const sleepMs = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms).unref());
 
 /**
+ * What a hung trial was waiting on: each pool client's socket and query state, what the
+ * proxy saw on each connection, and (behind PgBouncer) PgBouncer's own view.
+ */
+async function describeHang(env: WireEnv, pools: readonly pg.Pool[]): Promise<string> {
+  type ClientInternals = pg.Client & {
+    readonly _queryable?: boolean;
+    readonly _ending?: boolean;
+    readonly _ended?: boolean;
+    readonly _connected?: boolean;
+    readonly _activeQuery?: { readonly text?: string } | null;
+    readonly _queryQueue?: readonly unknown[];
+  };
+  const parts: string[] = [];
+  for (const [i, pool] of pools.entries()) {
+    const clients = (pool as unknown as { readonly _clients: readonly ClientInternals[] })._clients;
+    parts.push(
+      `pool${i} total=${pool.totalCount} idle=${pool.idleCount} waiting=${pool.waitingCount}`,
+    );
+    for (const c of clients) {
+      const stream = c.connection.stream as import("node:net").Socket;
+      parts.push(
+        `  client port=${String(stream.localPort)} destroyed=${String(stream.destroyed)} state=${stream.readyState} connected=${String(c._connected)} queryable=${String(c._queryable)} ending=${String(c._ending)} ended=${String(c._ended)} active=${JSON.stringify(c._activeQuery?.text?.slice(0, 40) ?? null)} queued=${String(c._queryQueue?.length)}`,
+      );
+    }
+  }
+  for (const w of env.proxy.connections()) {
+    parts.push(
+      `  wire c${w.connection} clientPort=${String(w.clientPort)} closed=${String(w.closed)} cut=${w.cutBy === undefined ? "-" : `${w.cutBy.direction}#${w.cutBy.index}`} ready=${String(w.lastReadyStatus)} unanswered=${w.unansweredSyncs}`,
+    );
+  }
+  if (env.bouncer !== undefined) {
+    try {
+      const consoleClient = await bouncerConsole(env, env.bouncer);
+      for (const command of ["SHOW POOLS", "SHOW CLIENTS", "SHOW SERVERS"]) {
+        const res = await consoleClient.query<Record<string, unknown>>(command);
+        const rows = res.rows
+          .filter((r) => r["database"] === env.bouncer?.database)
+          .map((r) =>
+            command === "SHOW POOLS"
+              ? `cl_active=${String(r["cl_active"])} cl_waiting=${String(r["cl_waiting"])} sv_active=${String(r["sv_active"])} sv_idle=${String(r["sv_idle"])} sv_used=${String(r["sv_used"])} sv_login=${String(r["sv_login"])} maxwait=${String(r["maxwait"])}`
+              : `${String(r["state"])}:${String(r["port"])}`,
+          );
+        parts.push(`  pgbouncer ${command}: ${rows.join(", ") || "none"}`);
+      }
+    } catch (error) {
+      parts.push(
+        `  pgbouncer console failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
  * Ends `pool`, bounded: a client the operation never gave back (a hung trial) cannot keep
  * the campaign waiting. Returns a problem when the pool had to be torn down by force.
  */
@@ -698,6 +752,7 @@ export async function runTrial(
     if (timer !== undefined) clearTimeout(timer);
   }
 
+  const hangEvidence = reported.kind === "hung" ? await describeHang(env, pools) : undefined;
   const wireConnections = env.proxy.connections();
   const fired = env.proxy.firedFaults();
   const proxyFailures = env.proxy.failures();
@@ -716,7 +771,9 @@ export async function runTrial(
   env.proxy.reset([]);
 
   const violations: string[] = [...audit.violations];
-  if (reported.kind === "hung") violations.push("operation did not finish (hung)");
+  if (reported.kind === "hung") {
+    violations.push(`operation did not finish (hung); evidence: ${hangEvidence ?? "none"}`);
+  }
   // A fault that could not do what it says (a kill that failed, an invalid split) makes
   // the trial meaningless; never let it pass as if the fault had happened.
   for (const failure of proxyFailures) {
