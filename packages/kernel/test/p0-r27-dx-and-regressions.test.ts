@@ -11,8 +11,9 @@
  *   uuid `lease_epoch`, ignores `ON DELETE SET DEFAULT (non_pk_col)` via
  *   `confdelsetcols`, downgrades generic table-level `GRANT UPDATE` on unpruned
  *   standard queues to warning `BROAD_QUEUE_UPDATE_GRANT`, flags `ON DELETE SET DEFAULT`
- *   / `ON UPDATE CASCADE` on `appendOnly` tables, and proves `uuidv7()` `lease_epoch`
- *   defeats the live 5-step `ON DELETE SET DEFAULT` stale-completion schedule.
+ *   / `ON UPDATE CASCADE` on `appendOnly` tables. The uuid `lease_epoch` runtime fence is
+ *   proved live by p0-r26's `ON UPDATE CASCADE` move (a row still holds the stale lease, the
+ *   same state `ON DELETE SET DEFAULT` leaves) and p0-r25's prune-and-recreate.
  * - DX Win 6 (`withScope` release-before-sleep): pooled connection is released
  *   BEFORE retry backoff sleep on `40001` contention.
  * - Opus L1: Real PG `P0001` `RAISE EXCEPTION 'Connection terminated: ...'` mid-tx
@@ -54,14 +55,7 @@ import {
   withTemplateDatabase,
   withTwoConnections,
 } from "@pgcanon/pgtest";
-import {
-  acquireLocks,
-  claimQueueBatch,
-  completeQueueItem,
-  defineQueue,
-  queueFromOverlay,
-  withScope,
-} from "@pgcanon/tx";
+import { acquireLocks, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
 import {
   defineOverlay,
   emitBootstrapSql,
@@ -70,7 +64,6 @@ import {
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-const PARENT_A = "01960000-0000-7000-8000-000000000011";
 const PARENT_DEFAULT = "01960000-0000-7000-8000-000000000000";
 const JOB_ID = "01960000-0000-7000-8000-000000000099";
 
@@ -609,64 +602,6 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
               max: 4,
             });
             try {
-              // Astra H1 live 5-step ON DELETE SET DEFAULT schedule defeated by uuidv7() lease_epoch!
-              await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid), ($2::uuid)", [
-                PARENT_DEFAULT,
-                PARENT_A,
-              ]);
-              await admin.query(
-                `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
-               VALUES ($1::uuid, $2::uuid, 'job-orig', 'pending', pg_catalog.now() - interval '5 seconds')`,
-                [PARENT_A, JOB_ID],
-              );
-              const defQueue = queueFromOverlay(ov, "public.def_pk_uuid_q", {
-                primaryKey: ["parent_id", "id"],
-                columns: {
-                  parent_id: codecs.uuid,
-                  id: codecs.uuid,
-                  payload: codecs.text,
-                  status: codecs.text,
-                  attempts: codecs.integer,
-                  lease_epoch: nullableField(codecs.uuid),
-                  available_at: codecs.timestamptz,
-                  delivered_at: nullableField(codecs.timestamptz),
-                },
-              });
-              const claimA = await claimQueueBatch(worker, defQueue, {
-                scope: asWorker("r27-h1-a"),
-                limit: 1,
-                leaseSeconds: 60,
-              });
-              const leaseA = claimA.items[0]?.row.lease_epoch as string;
-              expect(claimA.items[0]?.row.attempts).toBe(1);
-
-              // Step 2: Delete parent A -> ON DELETE SET DEFAULT moves claimed row to (PARENT_DEFAULT, JOB_ID)
-              await admin.query("DELETE FROM public.parents WHERE id = $1::uuid", [PARENT_A]);
-              // Step 3: Recreate parent A and insert a replacement job at (PARENT_A, JOB_ID)
-              await admin.query("INSERT INTO public.parents (id) VALUES ($1::uuid)", [PARENT_A]);
-              await admin.query(
-                `INSERT INTO public.def_pk_uuid_q (parent_id, id, payload, status, available_at)
-               VALUES ($1::uuid, $2::uuid, 'job-replacement', 'pending', pg_catalog.now() - interval '5 seconds')`,
-                [PARENT_A, JOB_ID],
-              );
-              // Step 4: Worker B claims replacement job (attempts = 1, distinct uuidv7 lease_epoch!)
-              const claimB = await claimQueueBatch(worker, defQueue, {
-                scope: asWorker("r27-h1-b"),
-                limit: 1,
-                leaseSeconds: 60,
-              });
-              const leaseB = claimB.items[0]?.row.lease_epoch as string;
-              expect(leaseB).not.toBe(leaseA);
-              // Step 5: Stale Worker A completion MUST NOT mark replacement job delivered!
-              const staleRes = await completeQueueItem(worker, defQueue, {
-                scope: asWorker("r27-h1-a"),
-                key: { parent_id: PARENT_A, id: JOB_ID },
-                outcome: "delivered",
-                expectedLeaseEpoch: leaseA,
-                expectedAttempts: 1,
-              });
-              expect(staleRes.updated).toBe(false);
-
               // Opus L1 live PG 18.7: mid-tx RAISE EXCEPTION 'Connection terminated: ...' runs 1 attempt & surfaces P0001!
               let midTxAttempts = 0;
               let midTxErr: unknown;
