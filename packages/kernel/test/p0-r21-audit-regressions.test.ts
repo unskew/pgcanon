@@ -590,7 +590,8 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
       async close() {},
     });
 
-    for (const code of ["08006", "08007"]) {
+    // ECONNRESET: a socket error with no SQLSTATE at all, as a driver wrapper would see it.
+    for (const code of ["08006", "08007", "ECONNRESET"]) {
       const res = await withScope(
         makeWrappedCommitErrDriver(code),
         asWorker("w-r21"),
@@ -601,6 +602,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
       if (res.status === "commit_unknown") {
         expect(isPgCanonCommitUnknownError(res.error)).toBe(true);
         expect(isPgCanonInvariantError(res.error.cause)).toBe(true);
+        expect((res.error.cause as PgCanonInvariantError).code).toBe("PGCANON_CUSTOM_WRAP");
       }
 
       const q = defineQueue({

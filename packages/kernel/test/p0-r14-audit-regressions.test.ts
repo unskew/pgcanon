@@ -12,7 +12,8 @@
  * - Astra M3: Upfront snapshotting of `selectColumns` in `claimQueueBatch`.
  * - Astra M4: Array-element accessor rejection and detached single-pass materialization in `codecs.jsonb` and `canonicalJsonStringify`.
  * - Astra M5: Collation-safe semijoin/LATERAL row-lock deduplication under nondeterministic ICU collations (single + merged).
- * - Astra M6 & L1: Wrapped connection loss during initial `COMMIT` returns `CommitUnknown` preserving `cause`, and `withScope` snapshots `onConstraint`.
+ * - Astra L1: `withScope` snapshots `onConstraint`. (Astra M6, a wrapped connection loss during
+ *   `COMMIT`, is covered by p0-r21's wrapped COMMIT rows, one of them a cause with no SQLSTATE.)
  * - Astra L2: `startPgBouncer().stop()` shares one in-flight teardown promise and awaits definitive process termination.
  * - Astra L3: Guarded `withScope` / `singleStatement: true` queries strip `QueryConfig.name` so zero named prepared statements leak onto pooled sessions.
  */
@@ -26,11 +27,9 @@ import {
   canonicalJsonStringify,
   codecs,
   createPgDriver,
-  PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
-  type PgQueryResult,
   type PgRawQueryConfig,
   type PgRawQueryResult,
   type PgStatement,
@@ -793,63 +792,13 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
     }
   }, 45_000);
 
-  it("Astra M6, L1 & L3: wrapped first-COMMIT transport error returns CommitUnknown, onConstraint is snapshotted, and guarded queries stay unnamed", async () => {
+  it("Astra L1 & L3: onConstraint is snapshotted, and guarded queries stay unnamed", async () => {
     const clone = await cloneTemplateDatabase(template, "pgcanon_r14_tx_custody");
     const worker = createPgDriver({
       connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
       max: 2,
     });
     try {
-      // --- Astra M6: Wrapped ECONNRESET during first COMMIT returns CommitUnknown with cause ---
-      const wrappedDriver: PgDriver = {
-        async connect(): Promise<PgLeasedConnection> {
-          const inner = await worker.connect();
-          const wrappedConn: PgLeasedConnection = {
-            async query<TRow = Record<string, unknown>>(
-              sql: string,
-              params?: readonly unknown[],
-            ): Promise<PgQueryResult<TRow>> {
-              if (sql.trim() === "COMMIT") {
-                const netErr = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
-                throw new PgCanonInvariantError("DRIVER_WRAPPED_NET", "Commit response lost", {
-                  cause: netErr,
-                });
-              }
-              return inner.query<TRow>(sql, params);
-            },
-            ...(inner.querySingleStatement !== undefined
-              ? {
-                  querySingleStatement: inner.querySingleStatement.bind(inner),
-                }
-              : {}),
-            ...(inner.queryRaw !== undefined ? { queryRaw: inner.queryRaw.bind(inner) } : {}),
-            ...(inner.pipeline !== undefined ? { pipeline: inner.pipeline.bind(inner) } : {}),
-            ...(inner.execScript !== undefined ? { execScript: inner.execScript.bind(inner) } : {}),
-            release(destroy?: boolean): void {
-              inner.release(destroy);
-            },
-          };
-          return wrappedConn;
-        },
-        query: worker.query.bind(worker),
-        close: () => Promise.resolve(),
-      };
-
-      const m6Res = await withScope(
-        wrappedDriver,
-        asSystem("test-worker", TENANT_ID, "r14-m6"),
-        { operation: "r14_m6_wrapped_commit", maxRetries: 0 },
-        async (tx) => {
-          await tx.conn.query("SELECT 1");
-          return { ok: true };
-        },
-      );
-      expect(m6Res.status).toBe("commit_unknown");
-      if (m6Res.status === "commit_unknown") {
-        expect(m6Res.error.cause).toBeInstanceOf(PgCanonInvariantError);
-        expect((m6Res.error.cause as PgCanonInvariantError).code).toBe("DRIVER_WRAPPED_NET");
-      }
-
       // --- Astra L1: Mutating options.onConstraint mid-flight does not break ConstraintViolation mapping ---
       await withScope(
         worker,
