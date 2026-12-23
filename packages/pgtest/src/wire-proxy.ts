@@ -60,14 +60,12 @@ export type WireFaultAction =
   | { readonly kind: "stall"; readonly when: "before" | "after" }
   /**
    * Hold the matched frame and call `run` (for example to terminate the backend with
-   * `pg_terminate_backend` and wait until it is gone). Afterwards the frame is forwarded
-   * (`then: "forward"`, the default) or the connection is cut before it. If `run` throws,
-   * the connection is cut and the error is reported through `failures()`.
+   * `pg_terminate_backend` and wait until it is gone), then forward the frame. If `run`
+   * throws, the connection is cut and the error is reported through `failures()`.
    */
   | {
       readonly kind: "intercept";
       readonly run: (context: WireInterceptContext) => Promise<void>;
-      readonly then?: "forward" | "cut";
     };
 
 export interface WireFault {
@@ -121,12 +119,8 @@ export interface WireConnectionState {
 export interface StartWireProxyOptions {
   readonly targetHost: string;
   readonly targetPort: number;
-  /** Loopback interface to listen on (default `127.0.0.1`). */
-  readonly listenHost?: string | undefined;
   /** Initial fault plan (default: none). */
   readonly faults?: readonly WireFault[] | undefined;
-  /** Keep a log of every frame (default `true`). */
-  readonly record?: boolean | undefined;
 }
 
 export interface WireProxyHandle {
@@ -392,8 +386,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       `Invalid wire proxy targetPort: ${String(targetPort)}`,
     );
   }
-  const listenHost = options.listenHost ?? "127.0.0.1";
-  const record = options.record !== false;
+  const listenHost = "127.0.0.1";
 
   let faults: readonly WireFault[] = [];
   let epoch = 0;
@@ -402,7 +395,6 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
   let fired: WireFault[] = [];
   let failures: WireProxyFailure[] = [];
   let states: MutableConnState[] = [];
-  const liveSockets = new Set<Socket>();
   const liveKillers = new Set<() => void>();
 
   const setFaults = (next: readonly WireFault[] | undefined): void => {
@@ -429,8 +421,6 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     client.setNoDelay(true);
     const server = tcpConnect({ host: targetHost, port: targetPort });
     server.setNoDelay(true);
-    liveSockets.add(client);
-    liveSockets.add(server);
 
     const readers = {
       frontend: new FrameReader("frontend"),
@@ -443,7 +433,6 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     };
     const pumping = { frontend: false, backend: false };
     let stalled = false;
-    let shutdownStarted = false;
     const peerEnded = { frontend: false, backend: false };
     let serverReady = false;
     // Frontend frames wait for the upstream connection, so "cut after" a frame sent before
@@ -495,8 +484,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     };
 
     const shutdown = (mode: WireCutMode): void => {
-      if (shutdownStarted) return;
-      shutdownStarted = true;
+      if (state.closed) return;
       state.closed = true;
       queues.frontend.length = 0;
       queues.backend.length = 0;
@@ -551,7 +539,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
         detail: describeFrame(direction, type, frame),
       };
       counters[direction] += 1;
-      if (record && connEpoch === epoch) log.push(message);
+      log.push(message);
       return message;
     };
 
@@ -581,7 +569,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
           const next = queue.shift();
           if (next === undefined) break;
           const message = observe(direction, next.type, next.frame);
-          const matched = connEpoch === epoch ? faults.filter((f) => faultMatches(f, message)) : [];
+          const matched = faults.filter((f) => faultMatches(f, message));
           let cutAfter: WireCutMode | undefined;
           let stallAfter = false;
           let split: number | undefined;
@@ -630,11 +618,6 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
                 });
               } catch (error) {
                 fail(fault, error);
-                state.cutBy = fault;
-                shutdown("close");
-                return;
-              }
-              if (action.then === "cut") {
                 state.cutBy = fault;
                 shutdown("close");
                 return;
@@ -694,16 +677,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
         if (direction === "backend") return;
         // A black-holed connection: once the client gives up, let the server see EOF.
         stalled = false;
-        state.closed = true;
-        if (!server.destroyed) {
-          if (serverReady) {
-            server.end();
-            drainAndDestroy(server);
-          } else {
-            server.destroy();
-          }
-        }
-        if (!client.destroyed) client.destroy();
+        shutdown("close");
         return;
       }
       // A natural EOF: forward whatever that peer already sent, then close the other side.
@@ -715,12 +689,10 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     client.on("end", () => onPeerGone("frontend"));
     server.on("end", () => onPeerGone("backend"));
     client.on("close", () => {
-      liveSockets.delete(client);
       onPeerGone("frontend");
       if (server.destroyed) liveKillers.delete(kill);
     });
     server.on("close", () => {
-      liveSockets.delete(server);
       onPeerGone("backend");
       if (client.destroyed) liveKillers.delete(kill);
     });
@@ -742,6 +714,9 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
   const port = address.port;
 
   const snapshot = (s: MutableConnState): WireConnectionState => ({ ...s });
+  const destroyAll = (): void => {
+    for (const killConn of [...liveKillers]) killConn();
+  };
 
   return {
     host: listenHost,
@@ -777,13 +752,9 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     failures(): readonly WireProxyFailure[] {
       return [...failures];
     },
-    destroyAll(): void {
-      for (const killConn of [...liveKillers]) killConn();
-      for (const socket of [...liveSockets]) socket.destroy();
-    },
+    destroyAll,
     async stop(): Promise<void> {
-      for (const killConn of [...liveKillers]) killConn();
-      for (const socket of [...liveSockets]) socket.destroy();
+      destroyAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

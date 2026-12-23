@@ -834,13 +834,10 @@ export async function runTrial(
 export async function recordLane(
   env: WireEnv,
   lane: Lane,
-  faults: readonly WireFault[] = [],
 ): Promise<{ readonly result: TrialResult; readonly messages: readonly WireMessage[] }> {
-  const result = await runTrial(env, lane, faults, "record");
+  const result = await runTrial(env, lane, [], "record");
   return { result, messages: result.messages ?? [] };
 }
-
-export type CutKind = "before" | "after";
 
 /** `T(detail)` for a recorded frame. */
 export function describeFrameShort(m: WireMessage): string {
@@ -851,10 +848,7 @@ export function describeFrameShort(m: WireMessage): string {
 export function singleCutPlans(
   messages: readonly WireMessage[],
   connection: number,
-  options: {
-    readonly mode?: "close" | "reset";
-    readonly whens?: readonly CutKind[];
-  } = {},
+  options: { readonly mode?: "close" | "reset" } = {},
 ): Array<{
   readonly label: string;
   readonly faults: readonly WireFault[];
@@ -867,7 +861,7 @@ export function singleCutPlans(
   }> = [];
   for (const m of messages) {
     if (m.connection !== connection) continue;
-    for (const when of options.whens ?? (["before", "after"] as const)) {
+    for (const when of ["before", "after"] as const) {
       const action: WireFaultAction = {
         kind: "cut",
         when,
