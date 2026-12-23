@@ -172,6 +172,13 @@ function isPgcanonSecretTable(
   if (table.hasPublicGrants || table.hasPublicColumnGrants !== false) return false;
   if (table.nonOwnerGrantees === undefined || table.nonOwnerGrantees.length > 0) return false;
   const superusers = new Set(snapshot.roles.filter((r) => r.superuser).map((r) => r.name));
+  // A tracked role that can become the owner (any membership: INHERIT, SET or ADMIN) reads
+  // the secret as the owner; a trigger can copy the secret out when it rotates.
+  if (snapshot.trackedMemberships === undefined) return false;
+  if (snapshot.trackedMemberships.some((m) => m.granted === owner)) return false;
+  if (snapshot.triggers.some((t) => t.schema === table.schema && t.table === table.name)) {
+    return false;
+  }
   for (const privs of [
     snapshot.privileges.tablePrivs[qname],
     snapshot.privileges.anyColumnPrivs[qname],
@@ -747,11 +754,13 @@ export function auditCatalogSnapshot(
   for (const role of snapshot.roles) {
     if (role.superuser || !role.login || !role.bypassRls) continue;
     if (MANAGED_INFRA_ROLES.has(role.name)) continue;
-    // The bootstrap's `migrator` (LOGIN BYPASSRLS, nothing more) where both of its secret
-    // tables are present exactly as bootstrapped. Any further right is still reported.
+    // The bootstrap's `migrator` (LOGIN BYPASSRLS, no role memberships, nothing more) where
+    // both of its secret tables are present exactly as bootstrapped. Any further right is
+    // still reported.
     if (
       role.name === "migrator" &&
       pgcanonBootstrapTables === PGCANON_SECRET_TABLES.size &&
+      (snapshot.trackedMemberships ?? []).every((m) => m.member !== "migrator") &&
       !role.createRole &&
       !role.createDb &&
       !role.replication

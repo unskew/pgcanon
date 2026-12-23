@@ -895,6 +895,27 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
     });
   });
 
+  it("still reports a secret table with a trigger that could copy the secret out", async () => {
+    await withBootstrappedDb("trigger", async (url) => {
+      const driver = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await driver.query(`
+          CREATE FUNCTION public.copy_out() RETURNS trigger LANGUAGE plpgsql AS $f$
+          BEGIN RETURN NEW; END $f$;
+          CREATE TRIGGER copy_out AFTER UPDATE ON app._system_audit_secret
+            FOR EACH ROW EXECUTE FUNCTION public.copy_out();
+        `);
+      } finally {
+        await driver.close();
+      }
+      const diags = await auditJson(url);
+      expect(
+        diags.filter((d) => d.object === "app._system_audit_secret").map((d) => d.code),
+      ).toContain("AUDIT_RLS_NO_POLICIES");
+      expect(diags.filter((d) => d.object === "app._scope_secret")).toEqual([]);
+    });
+  });
+
   it("never shows platform-specific advice under the generic preset, in text or SARIF", async () => {
     await withBootstrappedDb("generic", async (url) => {
       const driver = createPgDriver({ connectionString: url, max: 1 });
