@@ -114,7 +114,7 @@ To keep the ontology sharp and the reference kernel readable, `pgcanon` will **n
 - **Support multiple SQL dialects or end-of-life Postgres versions.** PostgreSQL only: 15+ for the published packages, 18+ for the private kernel, which relies on `MERGE ... WHEN NOT MATCHED BY SOURCE ... RETURNING` and `RETURNING OLD/NEW` (ADR-006).
 - **Own DDL migration lifecycle.** Users author and run plain SQL migrations. `pgcanon` ships diffed, lock-safe `emitCatalogGuards(graph)` and `verifySchema(clientOrPool, graph, { mode })` (with actionable remediation SQL in diagnostics) without becoming a migration runner.
 - **Wrap 100% of PostgreSQL syntax.** Keep the typed expression AST intentionally compact (~80% algebraic core) and offer typed `expr.sql(codec)` for reads and traced `unsafeSql(scope, sql, codec)` for rare imperative writes inside the capability envelope.
-- **Run a proxy server or custom wire protocol.** It is a plain library over a thin `PgDriver` port (shipping a `pg` adapter by default, pipelining-ready), tested behind transaction-mode PgBouncer.
+- **Run a proxy server or custom wire protocol.** It is a plain library over a thin `PgDriver` port (shipping a `pg` adapter by default, pipelining-ready), tested behind transaction-mode PgBouncer. The only proxy anywhere is test tooling: `@pgcanon/pgtest`'s `startWireProxy` cuts a test connection at a chosen protocol message, and no runtime package uses or needs it.
 - **Replace streaming IVM or local-first sync engines.** `pgcanon` owns transactional OLTP reads, writes, invariants, and `queue` outbox emission.
 
 **Explicitly deferred past v0 (API kept forward-compatible, not claimed until exercised by a scenario):**

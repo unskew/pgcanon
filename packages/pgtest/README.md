@@ -62,7 +62,53 @@ await withPgCluster(async (cluster) => {
 - **Cluster (`cluster.ts`):** `ensurePgCluster`, `verifyPgServer`, `buildConnectionUrl`, `PgClusterHandle`, `ConnectionUrlOverride` — connects to `PGCANON_TEST_ADMIN_URL` or boots an isolated local PostgreSQL 15+ cluster (dynamically discovering installed PG `>= 15` binaries).
 - **Template DBs (`template-db.ts`):** `prepareTemplateDatabase`, `cloneTemplateDatabase`, `SqlMigrationStep`, `PrepareTemplateOptions`, `WithClonedDatabaseOptions`, `TemplateDatabaseHandle`, `ClonedDatabaseHandle` — migrates one template database per run (failing closed with `PGCANON_TEMPLATE_EXISTS` unless `replaceExisting: true`, serializing lifecycle sections via advisory locks on `coordinationDatabase`, and binding teardown to the created database OID) and clones isolated databases with `STRATEGY FILE_COPY` (`file_copy_method = 'clone'` with automatic `'copy'` fallback and full `datacl` / `pg_db_role_setting` parity).
 - **Concurrency (`concurrency.ts`):** `createBarrier`, `getBackendPid`, `waitUntilBlockedBy`, `inspectActiveLocks`, `SyncBarrier`, `WaitBlockedOptions`, `ActiveLockRow` — synchronizes direct connections via PostgreSQL's lock manager instead of sleeps.
-- **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port.
+- **PgBouncer (`pgbouncer.ts`):** `findPgBouncerBinary`, `startPgBouncer`, `PgBouncerHandle`, `PgBouncerUserEntry`, `StartPgBouncerOptions` — spawns a local `pool_mode = transaction` PgBouncer instance on an ephemeral loopback port. Tests that cut PgBouncer's links to PostgreSQL should pass `serverLoginRetrySeconds: 0`, or PgBouncer waits 15 s before reconnecting after a failed login. `adminUsers` plus `adminUrlFor` reach PgBouncer's admin console, for example `KILL db` then `RESUME db` to start a test with no pooled server links.
+- **Wire faults (`wire-proxy.ts`):** `startWireProxy`, `WireProxyHandle`, `WireFault`, `WireFaultAction`, `WireMessage`, `WireConnectionState`, `WireDirection`, `WireCutMode`, `WireInterceptContext`, `WireProxyFailure`, `StartWireProxyOptions` — a test-only TCP proxy that reads PostgreSQL protocol messages and breaks the connection at an exact message. See [Cutting a connection at a chosen message](#cutting-a-connection-at-a-chosen-message).
+
+## Cutting a connection at a chosen message
+
+`startWireProxy` sits between your client and PostgreSQL (or PgBouncer) and lets a test break the connection between two protocol messages, so you can check what your code reports when the network fails at that exact point. A fault names the connection (in the order the proxy accepted them, starting at `0`), the direction (`frontend` is client to server, `backend` is server to client), and the message's position in that direction. Faults key on message counts, never on timing, so a failing fault list reproduces the same cut every time. Messages the client sends before the proxy has connected to the server wait for that connection, so a cut after the startup message still delivers it.
+
+```ts
+import { startWireProxy } from "@pgcanon/pgtest";
+
+const proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: 5432 });
+
+// 1. Run the operation once without faults and look at the messages.
+proxy.reset();
+await runOperation(proxy.urlFor(databaseUrl));
+const commit = proxy
+  .messages()
+  .find((m) => m.direction === "frontend" && m.type === "Q" && m.detail === "COMMIT");
+
+// 2. Run it again, closing the connection right after COMMIT reaches the server.
+proxy.reset([
+  {
+    connection: 0,
+    direction: "frontend",
+    index: commit!.index,
+    action: { kind: "cut", when: "after" },
+  },
+]);
+const outcome = await runOperation(proxy.urlFor(databaseUrl));
+// PostgreSQL committed, but the client never saw the reply: it must not report a rollback.
+
+await proxy.stop();
+```
+
+What a fault can do at its message:
+
+| `action`                                     | Effect                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `{ kind: "cut", when: "before" \| "after" }` | Closes both sockets before forwarding the message, or right after it. The default `mode: "close"` sends FIN, so the server reads everything forwarded before it sees the end; `mode: "reset"` sends RST.                                                                                                                                                                                                                       |
+| `{ kind: "stall", when }`                    | Stops forwarding in both directions without closing anything, like a network black hole, including messages another fault is still holding. The client only notices through its own timeout (for example `pg`'s `query_timeout`).                                                                                                                                                                                              |
+| `{ kind: "intercept", run, then? }`          | Holds the message and awaits `run({ message, backendPid, upstreamLocalPort })` (for example `pg_terminate_backend(backendPid)`), then forwards it or cuts. Before `BackendKeyData`, find the backend by `pg_stat_activity.client_port = upstreamLocalPort`. Behind PgBouncer, `backendPid` is PgBouncer's key, not a PostgreSQL backend. If `run` throws, the proxy cuts the connection and reports the error in `failures()`. |
+| `{ kind: "split", at? }`                     | Sends the message in two writes a few milliseconds apart, so the receiver reads it in two pieces. A split point outside the message is reported in `failures()`.                                                                                                                                                                                                                                                               |
+| `{ kind: "delay", ms }`                      | Holds the message (and everything after it in that direction) for `ms`.                                                                                                                                                                                                                                                                                                                                                        |
+
+`messages()` returns every message since the last `reset()`, with a short `detail` (`user` and `application_name` for the startup message, the SQL for `Query` and `Parse`, the tag for `CommandComplete`, the status for `ReadyForQuery`, the SQLSTATE for `ErrorResponse`). `connections()` and `connectionByClientPort(port)` report what the proxy itself saw on each connection: the backend PID, the last `ReadyForQuery` status, and how many `Sync` or `Query` messages are still unanswered. Use these to check, without trusting the client library, that a connection was idle when it went back to a pool. `failures()` lists faults that could not do what they say (an intercept that threw, an impossible split); a test should treat any entry as a broken trial, not as the fault having happened. Connections that stay open across `reset()` (such as PgBouncer's links to PostgreSQL) take a new number when they next carry a message.
+
+The proxy is test tooling only: it does not speak TLS, and none of the runtime packages use it. pgcanon's own fault campaign (`packages/kernel/test/wire-faults-*.test.ts`) uses it to cut every message of `withScope` and the queue functions, directly and on both sides of PgBouncer.
 
 ## Environment Variables
 
