@@ -44,6 +44,7 @@ import {
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
+  rollbackAfterDurableOutcome,
   throwIfSessionEnded,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
@@ -385,12 +386,19 @@ export async function atomic(
         }
         if (lookup.kind === "conflict") {
           commitUncertain = false;
-          return await rollbackWith(conn, { kind: "IdempotencyConflict", key: idem.key });
+          onEnvelope();
+          destroyOnRelease = !(await rollbackAfterDurableOutcome(conn));
+          txOpen = false;
+          return {
+            status: "rejected",
+            reason: { kind: "IdempotencyConflict", key: idem.key },
+            metrics: { envelopeRoundTrips, bodyRoundTrips },
+          };
         }
         if (lookup.kind === "replay") {
           commitUncertain = false;
           onEnvelope();
-          await conn.query("ROLLBACK");
+          destroyOnRelease = !(await rollbackAfterDurableOutcome(conn));
           txOpen = false;
           return {
             status: "replayed",

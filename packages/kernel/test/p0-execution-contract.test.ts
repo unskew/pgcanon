@@ -1067,6 +1067,63 @@ describe("Slice A live PG 18 regressions: H1, H3, H4", () => {
 describe("Cycle 2 Slice 1 unit regressions", () => {
   const scope = asTenant(TENANT_ID, USER_ID);
 
+  it("reports a committed command as replayed even if the replay's cleanup ROLLBACK loses its connection", async () => {
+    // Attempt 0 commits but its reply is lost; attempt 1 finds the receipt, then loses its
+    // connection while rolling back its own (read-only) work.
+    const lost = (): Error => new Error("Connection terminated unexpectedly");
+    const world = () => {
+      let stored: Record<string, unknown> | undefined;
+      let inserted: Record<string, unknown> | undefined;
+      return makeFakeDriver(async (raw, params, attempt) => {
+        const sql = raw.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+        if (sql.startsWith("COMMIT")) {
+          stored = inserted;
+          throw lost();
+        }
+        if (sql.startsWith("ROLLBACK")) {
+          if (attempt > 0) throw lost();
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("enter_tenant_user")) {
+          return {
+            rows: [{ now_utc: "2026-01-01T00:00:00.000000Z", actor_role: "owner" }],
+            rowCount: 1,
+          };
+        }
+        if (/INSERT INTO .*command_receipts/s.test(sql)) {
+          inserted = {
+            id: "r1",
+            command_fingerprint: params?.[5],
+            fingerprint_version: String(params?.[6]),
+            outcome_schema_version: String(params?.[7]),
+            outcome_json: params?.[8],
+          };
+          return { rows: [{ id: "r1", outcome_json: params?.[8] }], rowCount: 1 };
+        }
+        if (/FROM .*command_receipts/s.test(sql)) {
+          return { rows: stored !== undefined ? [stored] : [], rowCount: stored ? 1 : 0 };
+        }
+        return { rows: [{}], rowCount: 1 };
+      });
+    };
+    const keyed = sqlTransition(contractGraph, {
+      name: "c2.keyed_replay",
+      scopes: ["tenant"],
+      touchesTables: ["proposals"],
+      output: okShape,
+      idempotency: () => ({ key: "K1", canonicalInput: { a: 1 } }),
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    const single = world();
+    const applied = await apply(single.driver, keyed, scope, {}, { maxRetries: 1 });
+    expect(applied).toMatchObject({ status: "replayed", value: { ok: true } });
+    expect(single.destroyed).toEqual([true, true]);
+    const steps = world();
+    const atomically = await atomic(steps.driver, scope, [[keyed, {}]], { maxRetries: 1 });
+    expect(atomically).toMatchObject({ status: "replayed", value: [{ ok: true }] });
+    expect(steps.destroyed).toEqual([true, true]);
+  });
+
   it("H1: rejects unawaited and escaped async effects (PGCANON_UNAWAITED_EFFECT / PGCANON_ESCAPED_TRANSACTION)", async () => {
     let releaseQuery: (() => void) | undefined;
     let queryStarted = false;

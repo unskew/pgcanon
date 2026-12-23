@@ -46,6 +46,7 @@ import {
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
+  rollbackAfterDurableOutcome,
   throwIfSessionEnded,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
@@ -446,7 +447,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         if (lookup.kind === "conflict") {
           commitUncertain = false;
           onEnvelope();
-          await conn.query("ROLLBACK");
+          destroyOnRelease = !(await rollbackAfterDurableOutcome(conn));
           txOpen = false;
           return {
             status: "rejected",
@@ -457,7 +458,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         if (lookup.kind === "replay") {
           commitUncertain = false;
           onEnvelope();
-          await conn.query("ROLLBACK");
+          destroyOnRelease = !(await rollbackAfterDurableOutcome(conn));
           txOpen = false;
           return {
             status: "replayed",

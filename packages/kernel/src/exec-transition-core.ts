@@ -6,7 +6,7 @@
  * `exec-locks.ts` and `exec-effects.ts` (re-exported here for compatibility).
  */
 
-import type { AnyScope, PgQueryResult } from "@pgcanon/core";
+import type { AnyScope, PgConnection, PgQueryResult } from "@pgcanon/core";
 import {
   classifyInsufficientPrivilege,
   isPgCanonCommitUnknownError,
@@ -31,6 +31,20 @@ export {
   getBackendPidOnConn,
   resolveFootprintAnchorKey,
 } from "./exec-locks.js";
+
+/**
+ * Ends the transaction once a committed receipt has decided the outcome (a replay or an
+ * idempotency conflict). A failed cleanup costs only the connection, never that outcome.
+ * Returns whether the connection is still clean.
+ */
+export async function rollbackAfterDurableOutcome(conn: PgConnection): Promise<boolean> {
+  try {
+    await conn.query("ROLLBACK");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Default receipt table + `UNIQUE NULLS NOT DISTINCT` idempotency constraint name. */
 export const DEFAULT_RECEIPT_TABLE = "public.command_receipts";
