@@ -1,8 +1,8 @@
 /**
  * Core invariant: Round 6 audit regression suite (Claude Opus XHigh + GPT-6.3-Astra XHigh)
  * verifying every confirmed High, Medium, and Low fix across unit tests and live PG 18.7:
- * - Astra H1: uncertain `COMMIT` followed by unmapped PG SQLSTATE (`42P01`) during receipt
- *   lookup preserves `CommitUnknown` in both `withScope` and `apply`.
+ * - Astra H1: uncertain `COMMIT` followed by an unmapped SQLSTATE during receipt lookup
+ *   preserves `CommitUnknown` (covered by p0-r7's 42501 case for `withScope` and `apply`).
  * - Astra H2: `compatible` mode uses an affirmative provably-non-null DEFAULT / IDENTITY check,
  *   rejecting `NOT NULL DEFAULT NULLIF(1, 1)` and missing `defaultExpr` while accepting literal,
  *   sequence, timestamp, UUID, and IDENTITY defaults.
@@ -52,10 +52,7 @@ import {
   defineCodec,
   isPgCanonInvariantError,
   nullableField,
-  outputShape,
   type PgConnection,
-  type PgDriver,
-  type PgLeasedConnection,
   type PgQueryResult,
   shape,
 } from "@pgcanon/core";
@@ -65,7 +62,6 @@ import {
   requiresNonTransactionalExecution,
   splitTopLevelSqlStatements,
 } from "@pgcanon/core/internal";
-import { apply, col, defineGraph, defineTable, transition } from "@pgcanon/kernel";
 import {
   buildConnectionUrl,
   cloneTemplateDatabase,
@@ -109,47 +105,6 @@ async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
   } catch (err) {
     expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
   }
-}
-
-function makeCommitUnknownDriver(receiptLookupErr: Error & { code?: string }): PgDriver {
-  let connectCount = 0;
-  const makeConn = (attempt: number): PgLeasedConnection => ({
-    async query<TRow = Record<string, unknown>>(sql: string): Promise<PgQueryResult<TRow>> {
-      if (sql.includes("enter_tenant_user")) {
-        return {
-          rows: [{ now_utc: "2026-12-21T00:00:00.000000Z", actor_role: "admin" } as TRow],
-          rowCount: 1,
-        };
-      }
-      if (sql.startsWith("COMMIT")) {
-        const drop = Object.assign(new Error("Connection terminated unexpectedly"), {
-          code: "57P01",
-        });
-        throw drop;
-      }
-      if (attempt === 1 && sql.includes("INSERT INTO") && sql.includes("command_receipts")) {
-        return { rows: [{ id: JOB_1 } as TRow], rowCount: 1 };
-      }
-      if (attempt >= 2 && sql.includes("command_receipts")) {
-        throw receiptLookupErr;
-      }
-      return { rows: [], rowCount: 0 };
-    },
-    async pipeline() {
-      return [];
-    },
-    release() {},
-  });
-  return {
-    async query<TRow = Record<string, unknown>>(): Promise<PgQueryResult<TRow>> {
-      return { rows: [], rowCount: 0 };
-    },
-    async connect(): Promise<PgLeasedConnection> {
-      connectCount += 1;
-      return makeConn(connectCount);
-    },
-    async close() {},
-  };
 }
 
 describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () => {
@@ -232,49 +187,6 @@ describe("Round 6 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
 
   afterAll(async () => {
     await tpl?.drop();
-  });
-
-  it("Astra H1: preserves CommitUnknown when post-COMMIT receipt lookup fails with an unmapped SQLSTATE (withScope & apply)", async () => {
-    const missingRelErr = Object.assign(
-      new Error('relation "public.command_receipts" does not exist'),
-      { code: "42P01" },
-    );
-
-    const txDriver = makeCommitUnknownDriver(missingRelErr);
-    const txRes = await withScope(
-      txDriver,
-      asTenant(TENANT_A, USER_A),
-      {
-        operation: "r6.commit_unknown_tx",
-        idempotency: () => ({ key: "idem-r6-1", canonicalInput: { op: 1 } }),
-        output: outputShape({ ok: codecs.boolean }),
-      },
-      async () => ({ ok: true }),
-    );
-    expect(txRes.status).toBe("commit_unknown");
-
-    const graph = defineGraph({
-      tenants: defineTable("tenants", {
-        scope: { kind: "global", public: true },
-        lifecycle: { kind: "mutable" },
-        columns: { id: col.uuid() },
-        primaryKey: ["id"],
-        grants: {},
-      }),
-    });
-    const tr = transition(graph, "r6.commit_unknown_apply")
-      .scopes("tenant")
-      .idempotency(() => ({ key: "idem-r6-2", canonicalInput: { n: 1 } }))
-      .output(outputShape({ ok: codecs.boolean }))
-      .sql({
-        execute: async () => ({ kind: "applied", value: { ok: true } }),
-      });
-    const applyDriver = makeCommitUnknownDriver(missingRelErr);
-    const applyRes = await apply(applyDriver, tr, asTenant(TENANT_A, USER_A), {});
-    expect(applyRes.status).toBe("rejected");
-    if (applyRes.status === "rejected") {
-      expect(applyRes.reason.kind).toBe("CommitUnknown");
-    }
   });
 
   it("Astra M3, M4, M7, M8, M9, M12, L1, L2, L3, L5, L6 + Opus L3 + Astra L4: pure unit regressions", async () => {
