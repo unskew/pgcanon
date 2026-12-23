@@ -24,6 +24,17 @@ export interface StartPgBouncerOptions {
   readonly database: string;
   readonly users: readonly PgBouncerUserEntry[];
   readonly defaultPoolSize?: number;
+  /**
+   * PgBouncer's `server_login_retry` in seconds (PgBouncer's default is 15). After a server
+   * connection fails during login, PgBouncer waits this long before connecting again, so
+   * tests that cut server connections set it to `0`.
+   */
+  readonly serverLoginRetrySeconds?: number;
+  /**
+   * Users (from `users`) allowed on PgBouncer's admin console, the virtual `pgbouncer`
+   * database reached through `adminUrlFor`, for commands such as `KILL db` and `RESUME db`.
+   */
+  readonly adminUsers?: readonly string[];
 }
 
 export interface PgBouncerHandle {
@@ -31,6 +42,8 @@ export interface PgBouncerHandle {
   readonly port: number;
   readonly database: string;
   urlFor(role: string, password: string): string;
+  /** URL of PgBouncer's admin console (database `pgbouncer`) for an entry of `adminUsers`. */
+  adminUrlFor(role: string, password: string): string;
   stop(): Promise<void>;
 }
 
@@ -235,6 +248,22 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
   };
 
   try {
+    const loginRetry = options.serverLoginRetrySeconds;
+    if (loginRetry !== undefined && (!Number.isInteger(loginRetry) || loginRetry < 0)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_PGBOUNCER_OPTION",
+        `serverLoginRetrySeconds must be a non-negative integer, got ${String(loginRetry)}`,
+      );
+    }
+    const adminUsers = (options.adminUsers ?? []).map((name) => {
+      if (!options.users.some((u) => u.username === name)) {
+        throw new PgCanonInvariantError(
+          "PGCANON_INVALID_PGBOUNCER_OPTION",
+          `adminUsers entry ${JSON.stringify(name)} is not in users`,
+        );
+      }
+      return assertIniToken(name, "admin user");
+    });
     const firstUser = options.users[0];
     if (firstUser === undefined) {
       throw new PgCanonInvariantError(
@@ -261,6 +290,10 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       `auth_file = ${userlistPath}`,
       "pool_mode = transaction",
       `default_pool_size = ${options.defaultPoolSize ?? 4}`,
+      ...(options.serverLoginRetrySeconds !== undefined
+        ? [`server_login_retry = ${options.serverLoginRetrySeconds}`]
+        : []),
+      ...(adminUsers.length > 0 ? [`admin_users = ${adminUsers.join(",")}`] : []),
       "max_client_conn = 50",
       "ignore_startup_parameters = extra_float_digits,application_name",
       `logfile = ${logPath}`,
@@ -278,6 +311,12 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       spawnError = err;
     });
 
+    const adminUrlFor = (role: string, password: string): string =>
+      rewritePgConnectionString(`postgres://127.0.0.1:${port}/postgres`, {
+        user: role,
+        password,
+        database: "pgbouncer",
+      });
     const urlFor = (role: string, password: string): string =>
       rewritePgConnectionString(`postgres://127.0.0.1:${port}/postgres`, {
         user: role,
@@ -389,6 +428,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       port,
       database: options.database,
       urlFor,
+      adminUrlFor,
       stop,
     };
   } catch (error) {
