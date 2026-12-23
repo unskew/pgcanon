@@ -154,6 +154,8 @@ const SSL_REQUEST_CODE = 80877103;
 const GSSENC_REQUEST_CODE = 80877104;
 const CANCEL_REQUEST_CODE = 80877102;
 const MAX_FRAME_BYTES = 1 << 30;
+/** Longest delay Node's timers accept; anything above it would fire after 1 ms. */
+const MAX_DELAY_MS = 2_147_483_647;
 /** Pause between the two halves of a split frame (long enough for the receiver to read the first). */
 const SPLIT_PAUSE_MS = 3;
 
@@ -359,11 +361,11 @@ function assertValidFaults(faults: readonly WireFault[]): void {
     }
     if (
       fault.action.kind === "delay" &&
-      (!Number.isFinite(fault.action.ms) || fault.action.ms < 0)
+      !(fault.action.ms >= 0 && fault.action.ms <= MAX_DELAY_MS)
     ) {
       throw new PgCanonInvariantError(
         "PGCANON_WIRE_PROXY_FAULT",
-        `Wire delay must be a non-negative number of milliseconds, got ${String(fault.action.ms)}`,
+        `Wire delay must be 0 to ${MAX_DELAY_MS} milliseconds, got ${String(fault.action.ms)}`,
       );
     }
   }
@@ -375,7 +377,9 @@ function assertValidFaults(faults: readonly WireFault[]): void {
  *
  * This is test tooling for proving how client code behaves when a real connection
  * fails between two protocol messages. It is not a production proxy: it speaks no
- * TLS (an `SSLRequest` is forwarded unchanged and the server is expected to answer `N`).
+ * TLS. An `SSLRequest` is forwarded unchanged; if the server accepts it (`S`), the proxy
+ * reports that through `failures()` and cuts the connection, since it cannot read frames
+ * inside TLS.
  */
 export async function startWireProxy(options: StartWireProxyOptions): Promise<WireProxyHandle> {
   const targetHost = options.targetHost;
@@ -462,12 +466,13 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     const destinationOf = (direction: WireDirection): Socket =>
       direction === "frontend" ? server : client;
 
-    const writeTo = async (direction: WireDirection, bytes: Buffer): Promise<void> => {
-      if (direction === "frontend" && !serverReady && !(await serverConnected)) return;
+    /** Resolves to whether the bytes were handed to a socket that was still open. */
+    const writeTo = async (direction: WireDirection, bytes: Buffer): Promise<boolean> => {
+      if (direction === "frontend" && !serverReady && !(await serverConnected)) return false;
       const dest = destinationOf(direction);
-      if (dest.destroyed || dest.writableEnded) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        dest.write(bytes, () => resolve());
+      if (dest.destroyed || dest.writableEnded) return false;
+      return new Promise<boolean>((resolve) => {
+        dest.write(bytes, (error) => resolve(error === undefined || error === null));
       });
     };
 
@@ -488,6 +493,8 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       state.closed = true;
       queues.frontend.length = 0;
       queues.backend.length = 0;
+      // A held frame is dropped now, so its timer must not keep the process alive.
+      for (const wake of [...sleepers]) wake();
       if (mode === "reset") {
         client.resetAndDestroy();
         if (server.connecting) {
@@ -569,6 +576,20 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
           const next = queue.shift();
           if (next === undefined) break;
           const message = observe(direction, next.type, next.frame);
+          if (message.type === "ssl-response" && message.detail !== "N") {
+            fail(
+              undefined,
+              new PgCanonInvariantError(
+                "PGCANON_WIRE_PROXY_TLS",
+                `The server answered ${JSON.stringify(message.detail)} to an encryption request, but the wire proxy cannot read frames inside TLS`,
+                {
+                  remediation: "Connect with sslmode=disable, or turn TLS off on the test server.",
+                },
+              ),
+            );
+            shutdown("close");
+            return;
+          }
           const matched = faults.filter((f) => faultMatches(f, message));
           let cutAfter: WireCutMode | undefined;
           let stallAfter = false;
@@ -625,15 +646,28 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
               if (state.closed || stalled) return;
             }
           }
+          let delivered: boolean;
           if (split !== undefined) {
             await writeTo(direction, next.frame.subarray(0, split));
             await sleep(SPLIT_PAUSE_MS);
             if (state.closed || stalled) return;
-            await writeTo(direction, next.frame.subarray(split));
+            delivered = await writeTo(direction, next.frame.subarray(split));
           } else {
-            await writeTo(direction, next.frame);
+            delivered = await writeTo(direction, next.frame);
           }
-          noteForwarded(direction, next.type, next.frame);
+          if (delivered) {
+            noteForwarded(direction, next.type, next.frame);
+          } else {
+            for (const fault of matched) {
+              fail(
+                fault,
+                new PgCanonInvariantError(
+                  "PGCANON_WIRE_PROXY_FAULT",
+                  `${direction} frame ${message.index} (${message.type}) was never delivered: the receiving socket was already closed`,
+                ),
+              );
+            }
+          }
           if (cutAfter !== undefined) {
             shutdown(cutAfter);
             return;
@@ -685,7 +719,9 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       if (!pumping[direction] && queues[direction].length === 0) shutdown("close");
     };
     client.on("error", () => {});
-    server.on("error", () => {});
+    server.on("error", (error) => {
+      if (!serverReady) fail(undefined, error);
+    });
     client.on("end", () => onPeerGone("frontend"));
     server.on("end", () => onPeerGone("backend"));
     client.on("close", () => {

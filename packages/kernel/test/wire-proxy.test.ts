@@ -268,4 +268,61 @@ describe("wire proxy", () => {
     expect(pieces[0]?.length).toBe(3);
     client.destroy();
   });
+
+  it("reports a frame it could not deliver because the target refused the connection", async () => {
+    server = await fakeServer();
+    const { port } = server;
+    await server.close();
+    const fault: WireFault = {
+      direction: "frontend",
+      index: 0,
+      action: { kind: "cut", when: "after" },
+    };
+    proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: port, faults: [fault] });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await closed(client);
+    expect(proxy.failures().map((f) => f.error)).toContainEqual(
+      expect.objectContaining({ code: "ECONNREFUSED" }),
+    );
+  });
+
+  it("reports a server that accepts TLS instead of waiting on frames it cannot read", async () => {
+    server = await fakeServer((socket) => socket.once("data", () => socket.write("S")));
+    proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: server.port });
+    const client = await connectClient(proxy.port);
+    const sslRequest = Buffer.alloc(8);
+    sslRequest.writeInt32BE(8, 0);
+    sslRequest.writeInt32BE(80877103, 4);
+    client.write(sslRequest);
+    await closed(client);
+    expect(proxy.failures().map((f) => f.error)).toEqual([
+      expect.objectContaining({ code: "PGCANON_WIRE_PROXY_TLS" }),
+    ]);
+  });
+
+  it("refuses a delay longer than a timer can hold, and drops a held frame's timer at the end", async () => {
+    server = await fakeServer((socket) =>
+      socket.once("data", () => socket.write(typedFrame("Z", "I"))),
+    );
+    const target = { targetHost: "127.0.0.1", targetPort: server.port };
+    const delayed = (ms: number): WireFault[] => [
+      { direction: "backend", index: 0, action: { kind: "delay", ms } },
+    ];
+    for (const ms of [2 ** 31, Number.POSITIVE_INFINITY, Number.NaN, -1]) {
+      await expect(startWireProxy({ ...target, faults: delayed(ms) })).rejects.toMatchObject({
+        code: "PGCANON_WIRE_PROXY_FAULT",
+      });
+    }
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+    proxy = await startWireProxy({ ...target, faults: delayed(2_000_000_000) });
+    const client = await connectClient(proxy.port);
+    const before = timers();
+    client.write(startupFrame());
+    await expect.poll(() => proxy?.firedFaults().length).toBe(1);
+    expect(timers()).toBeGreaterThan(before);
+    client.destroy();
+    await expect.poll(() => proxy?.connections()[0]?.closed).toBe(true);
+    await expect.poll(timers).toBeLessThanOrEqual(before);
+  });
 });
