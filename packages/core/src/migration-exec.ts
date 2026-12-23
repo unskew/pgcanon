@@ -4,7 +4,12 @@
  */
 
 import { type PgDriver, type PgLeasedConnection, safeReleaseConnection } from "./driver.js";
-import { isPgDatabaseError, PgCanonInvariantError } from "./errors.js";
+import {
+  isCommitOutcomeUnknownError,
+  isPgDatabaseError,
+  PgCanonCommitUnknownError,
+  PgCanonInvariantError,
+} from "./errors.js";
 import type { SqlMigrationStep } from "./shared-types.js";
 import {
   containsPreparedTxControl,
@@ -61,6 +66,18 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
     return hasAndChainSuffix(tokens) ? "rollback_and_chain" : "rollback";
   }
   return "other";
+}
+
+/**
+ * Whether an error answering `COMMIT` leaves its outcome unknown. Only a server error raised
+ * at an untranslated `ERROR` severity proves the transaction rolled back, as do `25P03` and
+ * `25P04` (the session timed out before `COMMIT` ran). A lost connection, a client read
+ * timeout, or a session that ended while handling `COMMIT` may follow a durable commit.
+ */
+function commitReplyInconclusive(error: unknown): boolean {
+  if (isCommitOutcomeUnknownError(error) || !isPgDatabaseError(error)) return true;
+  if (error.code === "25P03" || error.code === "25P04") return false;
+  return error.severity !== "ERROR";
 }
 
 async function probeMigrationCatalogContext(
@@ -140,9 +157,11 @@ async function probeMigrationCatalogContext(
  *      statement once. Otherwise it runs atomically in one implicit transaction with no
  *      automatic replay.
  *
- * Always verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`) state via
- * `SAVEPOINT` -> `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`) and always disposes
- * the dedicated migration connection so session state never leaks back to a pool.
+ * Always verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`) state, from the
+ * driver's last `ReadyForQuery` status when it reports one and otherwise via `SAVEPOINT` ->
+ * `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`), and always destroys the dedicated migration
+ * connection so session state never leaks back to a pool. Statement-by-statement, a
+ * `COMMIT` that gets no conclusive answer throws `PgCanonCommitUnknownError`.
  */
 export async function executeSqlMigrationStep(
   driver: PgDriver,
@@ -230,6 +249,20 @@ export async function executeSqlMigrationStep(
         try {
           await conn.query(stmt);
         } catch (stmtErr) {
+          if (
+            (txKind === "commit" || txKind === "commit_and_chain") &&
+            commitReplyInconclusive(stmtErr)
+          ) {
+            const known =
+              committedStatements > 0
+                ? ` ${committedStatements} earlier statement(s) are known committed.`
+                : "";
+            throw new PgCanonCommitUnknownError(
+              stepName,
+              `Migration "${stepName}" got no conclusive answer to the COMMIT at statement ${i + 1}/${stmts.length}, so whether its explicit transaction committed is unknown.${known} Check the database before running it again: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              { cause: stmtErr },
+            );
+          }
           if (committedStatements > 0) {
             const txNote = inExplicitTx ? " (the active explicit transaction was rolled back)" : "";
             throw new PgCanonInvariantError(
@@ -284,30 +317,33 @@ export async function executeSqlMigrationStep(
       }
     }
 
-    let leftInTransaction = false;
-    try {
-      await conn.query("SAVEPOINT _pgcanon_migration_idle_check");
-      leftInTransaction = true;
-    } catch (probeErr) {
-      if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
-        leftInTransaction = false;
-      } else if (isPgDatabaseError(probeErr) && probeErr.code === "25P02") {
+    // The driver's last ReadyForQuery status answers without a round trip; a driver that
+    // does not report it gets the SAVEPOINT probe, which only a transaction accepts.
+    const lastStatus = conn.txStatus?.();
+    let leftInTransaction = lastStatus === "T" || lastStatus === "E";
+    if (lastStatus === undefined) {
+      try {
+        await conn.query("SAVEPOINT _pgcanon_migration_idle_check");
         leftInTransaction = true;
-      } else {
-        throw probeErr;
+      } catch (probeErr) {
+        if (isPgDatabaseError(probeErr) && probeErr.code === "25P01") {
+          leftInTransaction = false;
+        } else if (isPgDatabaseError(probeErr) && probeErr.code === "25P02") {
+          leftInTransaction = true;
+        } else {
+          throw probeErr;
+        }
       }
     }
     if (leftInTransaction) {
-      await conn.query("ROLLBACK").catch(() => {});
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
         `Migration "${stepName}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,
       );
     }
-  } catch (err) {
-    await conn.query("ROLLBACK").catch(() => {});
-    throw err;
   } finally {
+    // Always destroyed, never returned to a pool: closing the session rolls back any open
+    // transaction, without waiting on a ROLLBACK that a stalled connection would never answer.
     safeReleaseConnection(conn, true);
   }
 }

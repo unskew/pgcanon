@@ -36,9 +36,12 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
+  isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   outputShape,
   type PgDatabaseError,
+  type PgDriver,
+  type PgLeasedConnection,
 } from "@pgcanon/core";
 import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
@@ -841,4 +844,116 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
       await clone.drop();
     }
   }, 60_000);
+
+  it("migration executor: a COMMIT with no conclusive answer is unknown, the idle check reads ReadyForQuery, and no ROLLBACK is awaited", async () => {
+    // A fake connection that answers like PostgreSQL by ReadyForQuery status, records what
+    // it was sent, and fails the statements named in `fail`.
+    const run = async (
+      sql: string,
+      fail: ReadonlyMap<string, () => Error>,
+      reportsStatus = true,
+    ): Promise<{
+      readonly error: unknown;
+      readonly sent: string[];
+      readonly destroyed: boolean;
+    }> => {
+      const sent: string[] = [];
+      let status: "I" | "T" = "I";
+      let destroyed = false;
+      const conn: PgLeasedConnection = {
+        async query(text: string) {
+          sent.push(text);
+          const failure = [...fail].find(([needle]) => text.includes(needle))?.[1];
+          if (failure !== undefined) throw failure();
+          if (text.startsWith("SAVEPOINT ")) {
+            if (status === "I") throw Object.assign(new Error("no tx"), { code: "25P01" });
+            return { rows: [], rowCount: null, command: "SAVEPOINT" } as never;
+          }
+          if (/^\s*BEGIN/.test(text)) status = "T";
+          if (/^\s*COMMIT/.test(text)) status = "I";
+          return { rows: [], rowCount: 0, command: "OK" } as never;
+        },
+        ...(reportsStatus ? { txStatus: () => status } : {}),
+        release(destroy?: boolean) {
+          destroyed = destroy === true;
+        },
+      };
+      const driver: PgDriver = {
+        connect: async () => conn,
+        query: async () => ({ rows: [], rowCount: 0, command: "OK" }) as never,
+        close: async () => {},
+      };
+      const error = await executeSqlMigrationStep(driver, { name: "r22_exec.sql", sql }).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      return { error, sent, destroyed };
+    };
+    const split = `-- pgcanon: non-transactional
+      CREATE INDEX CONCURRENTLY r22_i ON public.t (x);
+      BEGIN;
+      INSERT INTO public.t VALUES (1);
+      COMMIT;`;
+
+    // The reply to COMMIT is lost: PostgreSQL may have committed, so it is unknown, never
+    // "the active explicit transaction was rolled back".
+    const lost = await run(
+      split,
+      new Map([["COMMIT", () => new Error("Connection terminated unexpectedly")]]),
+    );
+    expect(isPgCanonCommitUnknownError(lost.error)).toBe(true);
+    expect(String((lost.error as Error).message)).toContain(
+      "1 earlier statement(s) are known committed",
+    );
+    expect(lost.sent.some((t) => t.startsWith("ROLLBACK"))).toBe(false);
+    expect(lost.destroyed).toBe(true);
+
+    // PostgreSQL refused the COMMIT (a deferred constraint at ERROR): it rolled back.
+    const refused = await run(
+      split,
+      new Map([
+        [
+          "COMMIT",
+          () =>
+            Object.assign(new Error("insert or update violates foreign key constraint"), {
+              code: "23503",
+              severity: "ERROR",
+            }),
+        ],
+      ]),
+    );
+    expect(isPgCanonCommitUnknownError(refused.error)).toBe(false);
+    expect(refused.error).toMatchObject({ code: "PGCANON_MIGRATION_PARTIALLY_APPLIED" });
+    expect(String((refused.error as Error).message)).toContain("was rolled back");
+
+    // The idle check reads the driver's ReadyForQuery status: no SAVEPOINT when it is known.
+    const idle = await run("CREATE TABLE public.t2 (x int);", new Map());
+    expect(idle.error).toBeUndefined();
+    expect(idle.sent).toEqual(["CREATE TABLE public.t2 (x int);"]);
+    const open = await run("BEGIN; CREATE TABLE public.t3 (x int);", new Map());
+    expect(open.error).toMatchObject({ code: "PGCANON_MIGRATION_UNCOMMITTED_TX" });
+    expect(open.sent).toEqual(["BEGIN; CREATE TABLE public.t3 (x int);"]);
+    expect(open.destroyed).toBe(true);
+    // A driver that does not report the status still gets the SAVEPOINT probe.
+    const probed = await run("CREATE TABLE public.t4 (x int);", new Map(), false);
+    expect(probed.error).toBeUndefined();
+    expect(probed.sent).toEqual([
+      "CREATE TABLE public.t4 (x int);",
+      "SAVEPOINT _pgcanon_migration_idle_check",
+    ]);
+
+    // A statement that fails is not followed by a ROLLBACK the session may never answer.
+    const failed = await run(
+      "CREATE TABLE public.t5 (x int);",
+      new Map([
+        [
+          "CREATE TABLE",
+          () => Object.assign(new Error("boom"), { code: "42P07", severity: "ERROR" }),
+        ],
+      ]),
+    );
+    expect(failed.error).toMatchObject({ code: "42P07" });
+    expect(failed.sent).toEqual(["CREATE TABLE public.t5 (x int);"]);
+    expect(failed.destroyed).toBe(true);
+  });
 });
