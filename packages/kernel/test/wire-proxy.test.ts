@@ -217,6 +217,36 @@ describe("wire proxy", () => {
     expect(failures[0]?.fault?.index).toBe(1);
   });
 
+  it("does not blame an intercept that ended the receiver for the frame it held", async () => {
+    server = await fakeServer();
+    let ran = 0;
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [
+        {
+          direction: "frontend",
+          index: 1,
+          action: {
+            kind: "intercept",
+            // The proxy writes the held frame before it can notice the reset.
+            run: async () => {
+              ran += 1;
+              server?.sockets[0]?.resetAndDestroy();
+            },
+          },
+        },
+      ],
+    });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await expect.poll(() => bytes(server?.reads[0]).length).toBe(startupFrame().length);
+    client.write(queryFrame("SELECT 1"));
+    await closed(client);
+    expect(ran).toBe(1);
+    expect(proxy.failures()).toEqual([]);
+  });
+
   it("gives an intercept the upstream local port and reports an out-of-range split", async () => {
     let upstream: number | undefined;
     server = await fakeServer();

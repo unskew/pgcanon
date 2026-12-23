@@ -60,8 +60,9 @@ export type WireFaultAction =
   | { readonly kind: "stall"; readonly when: "before" | "after" }
   /**
    * Hold the matched frame and call `run` (for example to terminate the backend with
-   * `pg_terminate_backend` and wait until it is gone), then forward the frame. If `run`
-   * throws, the connection is cut and the error is reported through `failures()`.
+   * `pg_terminate_backend` and wait until it is gone), then forward the frame if its
+   * receiver is still there. If `run` throws, the connection is cut and the error is
+   * reported through `failures()`.
    */
   | {
       readonly kind: "intercept";
@@ -659,6 +660,8 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
             noteForwarded(direction, next.type, next.frame);
           } else {
             for (const fault of matched) {
+              // It did what it says once `run` returned, which may well be ending the receiver.
+              if (fault.action.kind === "intercept") continue;
               fail(
                 fault,
                 new PgCanonInvariantError(
