@@ -708,6 +708,7 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ] as const;
         for (const form of ["method", "standalone"] as const) {
           let lockErr: unknown;
+          let nextErr: unknown;
           await withScope(
             web,
             asTenant(TENANT_A, USER_A),
@@ -717,10 +718,18 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
                 form === "method"
                   ? tx.acquireLocks(missingTableLock, null)
                   : acquireLocks(tx, missingTableLock, null);
-              await new Promise((r) => setTimeout(r, 30));
+              // Queued behind the lock statement on the same connection: once it settles
+              // (25P02, the transaction already aborted), the lock has failed. One more
+              // macrotask lets Node report a rejection nothing handles.
+              nextErr = await tx.query("SELECT 1").then(
+                () => undefined,
+                (error: unknown) => error,
+              );
+              await new Promise((r) => setImmediate(r));
               lockErr = await locked.catch((error: unknown) => error);
             },
           ).catch(() => undefined);
+          expect(nextErr).toMatchObject({ code: "25P02" });
           expect(lockErr).toMatchObject({ code: "42P01" });
         }
 
