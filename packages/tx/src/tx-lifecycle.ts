@@ -27,6 +27,10 @@ export type CommitErrorClassification = "commit_unknown" | "aborted_fatal" | "ab
  *   unverified custom 5-char driver codes (such as `"DBERR"` without PG wire
  *   provenance), or non-PG transport errors -> `"commit_unknown"`
  * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"`
+ * - Any other server error raised at `FATAL` or `PANIC` -> `"commit_unknown"`: the
+ *   backend died while handling COMMIT, possibly after its commit record reached disk
+ *   (a failed WAL flush is a `PANIC`). pg exposes only the localizable severity text, so
+ *   a server whose `lc_messages` translates it is classified by SQLSTATE alone.
  * - Verified PostgreSQL server errors or official PostgreSQL 18 SQLSTATE classes
  *   (e.g. `40001`, deferred `23503`) -> `"aborted_clean"` (definitive server-side rollback).
  */
@@ -44,6 +48,9 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
   }
   if (pgErr.code === "25P03" || pgErr.code === "25P04") {
     return "aborted_fatal";
+  }
+  if (pgErr.severity === "FATAL" || pgErr.severity === "PANIC") {
+    return "commit_unknown";
   }
   return "aborted_clean";
 }

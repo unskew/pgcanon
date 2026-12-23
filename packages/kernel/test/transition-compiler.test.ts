@@ -1315,6 +1315,60 @@ describe("Audit remediation: connection poisoning, COMMIT tag, connection-loss c
     );
   });
 
+  it.each<readonly [string, () => FakeQueryResult]>([
+    [
+      "a client read timeout",
+      () => {
+        throw new Error("Query read timeout");
+      },
+    ],
+    [
+      "40003 statement_completion_unknown",
+      () => {
+        throw Object.assign(new Error("statement completion unknown"), { code: "40003" });
+      },
+    ],
+    [
+      "a PANIC (failed WAL flush)",
+      () => {
+        throw Object.assign(new Error("could not fsync file"), {
+          code: "58030",
+          severity: "PANIC",
+          length: 100,
+        });
+      },
+    ],
+    [
+      "a reply with no command tag",
+      // Overrides the fake's inferred tag with none, as a driver that omits it would.
+      () => ({ rows: [], rowCount: 0, command: undefined }) as unknown as FakeQueryResult,
+    ],
+  ])(
+    "a COMMIT that ends in %s is CommitUnknown, sends no ROLLBACK and destroys the connection",
+    async (_, onCommit) => {
+      const run = async (call: (driver: PgDriver) => Promise<unknown>) => {
+        const fake = makeFakeDriver(async (sql) => {
+          if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+          if (sql === "COMMIT") return onCommit();
+          return EMPTY;
+        });
+        const res = await call(fake.driver);
+        return { res, queries: fake.queries, destroyed: fake.destroyed };
+      };
+      const outcomes = [
+        await run((d) => apply(d, simple, scope, {}, { maxRetries: 2 })),
+        await run((d) => atomic(d, scope, [[simple as never, {}]], { maxRetries: 2 })),
+        await run((d) => unsafeSql(d, scope, "SELECT 1::text", [], codecs.text)),
+      ];
+      for (const { res, queries, destroyed } of outcomes) {
+        expect(res).toMatchObject({ status: "rejected", reason: { kind: "CommitUnknown" } });
+        expect(queries.filter((q) => q === "COMMIT")).toHaveLength(1);
+        expect(queries).not.toContain("ROLLBACK");
+        expect(destroyed).toEqual([true]);
+      }
+    },
+  );
+
   it("a statement failure swallowed inside execute() poisons the context and can never report applied", async () => {
     const swallowing = sqlTransition(testGraph, {
       name: "u7.swallow",

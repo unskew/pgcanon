@@ -9,11 +9,15 @@
 import type { AnyScope, PgQueryResult } from "@pgcanon/core";
 import {
   classifyInsufficientPrivilege,
+  isPgCanonCommitUnknownError,
   isPgDatabaseError,
+  PgCanonCommitUnknownError,
   PgCanonInvariantError,
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
+import { sessionEndedError } from "@pgcanon/core/internal";
 import type { KernelReceiptDescriptor } from "@pgcanon/tx/internal";
+import { classifyDispatchedCommitError } from "@pgcanon/tx/internal";
 import type { Graph } from "./types/graph-types.js";
 import type { TransitionFailure } from "./types/kernel-result-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
@@ -77,14 +81,52 @@ export function resolveReceiptStore(graph: Graph): ReceiptStoreConfig {
   return { table: resolvedTable, uniqueConstraint: resolvedConstraint };
 }
 
-/** Asserts PostgreSQL answered `COMMIT` with the `COMMIT` command tag (never `ROLLBACK`). */
+/**
+ * Asserts PostgreSQL answered `COMMIT` with the `COMMIT` command tag. A `ROLLBACK` tag
+ * is a definite rollback (`PGCANON_UNEXPECTED_COMMIT_TAG`); a missing or other tag
+ * settles nothing, so it throws `PgCanonCommitUnknownError`.
+ */
 export function assertCommitTag(res: PgQueryResult<unknown>, operation: string): void {
-  if (res.command !== "COMMIT") {
+  if (res.command === "COMMIT") return;
+  const tag = JSON.stringify(res.command ?? null);
+  if (res.command === "ROLLBACK") {
     throw new PgCanonInvariantError(
       "PGCANON_UNEXPECTED_COMMIT_TAG",
-      `COMMIT for "${operation}" answered command tag ${JSON.stringify(res.command ?? null)} (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
+      `COMMIT for "${operation}" answered command tag ${tag} (expected "COMMIT"); the transaction was aborted and rolled back by PostgreSQL`,
     );
   }
+  throw new PgCanonCommitUnknownError(
+    operation,
+    `COMMIT for "${operation}" answered command tag ${tag} (expected "COMMIT"); its durable outcome is unknown`,
+    { commandTag: res.command },
+  );
+}
+
+/**
+ * Throws the error that already ended this connection's session, if its driver
+ * recorded one. Called just before `COMMIT` counts as sent: the driver would refuse
+ * to send it, so PostgreSQL has rolled the transaction back.
+ */
+export function throwIfSessionEnded(conn: unknown): void {
+  const ended = sessionEndedError(conn);
+  if (ended !== undefined) throw ended;
+}
+
+/**
+ * Whether an attempt failed after sending `COMMIT` in a way that leaves the outcome
+ * unknown. While its reply is outstanding, `classifyDispatchedCommitError` decides (a
+ * lost connection, a client read timeout, `40003`, `FATAL` or `PANIC`); once a reply
+ * arrived, only a missing command tag does.
+ */
+export function commitOutcomeUnknown(
+  error: unknown,
+  commitSent: boolean,
+  awaitingCommitReply: boolean,
+): boolean {
+  if (!commitSent) return false;
+  return awaitingCommitReply
+    ? classifyDispatchedCommitError(error) === "commit_unknown"
+    : isPgCanonCommitUnknownError(error);
 }
 
 /**

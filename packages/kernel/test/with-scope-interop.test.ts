@@ -11,6 +11,7 @@
 import { asPgClient } from "@pgcanon/core";
 import { assertPgTypeName } from "@pgcanon/core/internal";
 import { type ScopedTxContext, withScope } from "@pgcanon/tx";
+import { classifyDispatchedCommitError } from "@pgcanon/tx/internal";
 import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";
 import {
@@ -1117,6 +1118,54 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     expect(bodyTraces[0]?.redactedParams).toEqual(["[REDACTED]", "[REDACTED]"]);
     expect(bodyTraces[1]?.redactedParams).toEqual(["[REDACTED]"]);
     expect(bodyTraces[2]?.redactedParams).toEqual(["[REDACTED]"]);
+  });
+
+  it("treats a server error raised at FATAL or PANIC in answer to COMMIT as an unknown outcome", async () => {
+    const serverError = (code: string, severity: string) =>
+      Object.assign(new Error(`${severity} ${code}`), { code, severity, length: 100 });
+    // A failed WAL flush PANICs after the commit record may already be on disk.
+    expect(classifyDispatchedCommitError(serverError("58030", "PANIC"))).toBe("commit_unknown");
+    expect(classifyDispatchedCommitError(serverError("XX000", "FATAL"))).toBe("commit_unknown");
+    // Controls: the session timeouts and ERROR-level answers stay definite.
+    expect(classifyDispatchedCommitError(serverError("25P03", "FATAL"))).toBe("aborted_fatal");
+    expect(classifyDispatchedCommitError(serverError("25P04", "FATAL"))).toBe("aborted_fatal");
+    expect(classifyDispatchedCommitError(serverError("23505", "ERROR"))).toBe("aborted_clean");
+    expect(classifyDispatchedCommitError(serverError("40001", "ERROR"))).toBe("aborted_clean");
+
+    let rolledBack = false;
+    let destroyed: boolean | undefined;
+    const driver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onRelease: (d) => {
+          destroyed = d;
+        },
+        onQuery: async (sql) => {
+          if (sql.includes("BEGIN")) return { rows: [], rowCount: null, command: "BEGIN" };
+          if (sql.includes("app.enter_tenant_user")) {
+            return {
+              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
+              rowCount: 1,
+              command: "SELECT",
+            };
+          }
+          if (sql === "COMMIT") throw serverError("58030", "PANIC");
+          if (sql === "ROLLBACK") {
+            rolledBack = true;
+            return { rows: [], rowCount: null, command: "ROLLBACK" };
+          }
+          return { rows: [], rowCount: 0, command: "SELECT" };
+        },
+      }),
+    );
+    const res = await withScope(
+      driver,
+      asTenant(TENANT_A, USER_OWNER),
+      { operation: "ws.commit_panic", maxRetries: 1 },
+      async () => "ok",
+    );
+    expect(res.status).toBe("commit_unknown");
+    expect(rolledBack).toBe(false);
+    expect(destroyed).toBe(true);
   });
 
   it("handles non-PG COMMIT timeouts as CommitUnknown without ROLLBACK, skips ROLLBACK on PG COMMIT errors, and preserves CommitUnknown on retries", async () => {

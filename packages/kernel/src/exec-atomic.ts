@@ -39,9 +39,11 @@ import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js"
 import {
   actorRoleSatisfies,
   assertCommitTag,
+  commitOutcomeUnknown,
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
+  throwIfSessionEnded,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import { assertOperationLabel, opComment } from "./format-sql.js";
@@ -551,6 +553,7 @@ export async function atomic(
         appliedValues = canonicalWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
       }
 
+      throwIfSessionEnded(conn);
       commitSent = true;
       onEnvelope();
       const commitRes = await conn.query("COMMIT");
@@ -588,7 +591,7 @@ export async function atomic(
         }
         throw error;
       }
-      if (isConnectionLossError(error)) {
+      if (isConnectionLossError(error) || commitOutcomeUnknown(error, commitSent, txOpen)) {
         destroyOnRelease = true;
         txOpen = false;
         if (commitSent) {
@@ -769,6 +772,7 @@ export async function unsafeSql<TValue>(
     });
 
     envelopeRoundTrips += 1;
+    throwIfSessionEnded(conn);
     commitSent = true;
     const commitRes = await conn.query("COMMIT");
     txOpen = false;
@@ -785,7 +789,7 @@ export async function unsafeSql<TValue>(
       txOpen = false;
       throw breach;
     }
-    if (isConnectionLossError(error)) {
+    if (isConnectionLossError(error) || commitOutcomeUnknown(error, commitSent, txOpen)) {
       destroyOnRelease = true;
       return {
         status: "rejected",

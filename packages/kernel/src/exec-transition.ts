@@ -41,9 +41,11 @@ import { runProjectionOnConn } from "./exec-read.js";
 import {
   actorRoleSatisfies,
   assertCommitTag,
+  commitOutcomeUnknown,
   intersectRequiredRoles,
   mapWriteSqlState,
   resolveReceiptStore,
+  throwIfSessionEnded,
   toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import {
@@ -586,6 +588,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       await options?.testHooks?.beforeCommit?.(hookCtx);
 
+      throwIfSessionEnded(conn);
       commitSent = true;
       onEnvelope();
       const commitRes = await conn.query("COMMIT");
@@ -645,7 +648,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         throw error;
       }
 
-      if (isConnectionLossError(error)) {
+      if (isConnectionLossError(error) || commitOutcomeUnknown(error, commitSent, txOpen)) {
         destroyOnRelease = true;
         txOpen = false;
         if (commitSent) {
