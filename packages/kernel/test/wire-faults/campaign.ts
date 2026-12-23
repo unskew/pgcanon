@@ -220,6 +220,9 @@ function misfire(plan: Plan, result: TrialResult): string | undefined {
   return undefined;
 }
 
+/** Runs of a plan whose fault a server timeout pre-empted, before it counts as unfired. */
+const MAX_TIMEOUT_PLAN_ATTEMPTS = 3;
+
 /** The first connection after connection 0 that opened a transaction: the retry. */
 function firstRetryConnection(txConnections: ReadonlySet<number>): number | undefined {
   return [...txConnections].filter((c) => c !== 0).sort((a, b) => a - b)[0];
@@ -242,7 +245,7 @@ export async function sweepLane(
   let retryConnections = 0;
   let trials = 0;
 
-  const run = async (plan: Plan): Promise<TrialResult | undefined> => {
+  const run = async (plan: Plan, attempt = 1): Promise<TrialResult | undefined> => {
     if (failures.length >= maxFailures) return undefined;
     const trial = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
     const timeoutProblem =
@@ -259,12 +262,23 @@ export async function sweepLane(
         ? trial
         : { ...trial, violations: [...trial.violations, timeoutProblem] };
     trials += 1;
-    const problem = misfire(plan, result);
-    if (problem !== undefined) unfired.push(problem);
     const key = outcomeKey(result);
     outcomes[key] = (outcomes[key] ?? 0) + 1;
     options.onTrial?.(result);
     if (result.violations.length > 0) failures.push(result);
+    const problem = misfire(plan, result);
+    if (problem === undefined) return result;
+    // A server timeout counts idle time on a busy machine too, so it can end the session a
+    // frame or two before the planned fault. That run was judged above, but it did not
+    // test what the plan says: run the plan again, and fail it if it never fires.
+    const timedOutEarly = (result.messages ?? []).some(
+      (m) =>
+        m.direction === "backend" &&
+        m.type === "E" &&
+        (m.detail === "25P03" || m.detail === "25P04"),
+    );
+    if (timedOutEarly && attempt < MAX_TIMEOUT_PLAN_ATTEMPTS) return run(plan, attempt + 1);
+    unfired.push(attempt > 1 ? `${problem} (${attempt} runs)` : problem);
     return result;
   };
   /** A recording run under a prefix: judged like any trial, and its frames returned. */
