@@ -32,12 +32,9 @@
  * - Opus L1: standalone `verifyRuntimeContract` rejects `OR true` bypasses on system ceilings.
  * - Opus L2: PG 16+ multi-grantor `pg_auth_members` rows are aggregated via `bool_or`.
  * - Opus L3: `--allow-member` and contract-tuning flags preserve `"auto"` gating on non-kernel DBs.
- * - Opus Design #3: `pgcanon bootstrap --emit-passwords --out` writes files with `0o600` mode.
+ * (Opus Design #3, `bootstrap --emit-passwords --out` writing mode `0o600`, is checked by p0-r8.)
  */
 
-import { mkdtemp, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   asPgClient,
   asTenant,
@@ -273,7 +270,7 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
   });
 
-  it("Astra M2, M4, M5, M6, L1 + Opus Design #3: strict codec types, nested-array params, binary-mode rejection, queue role validation, CLI flags & 0o600 password files", async () => {
+  it("Astra M2, M4, M5, M6, L1: strict codec types, nested-array params, binary-mode rejection, queue role validation & CLI flags", async () => {
     // Astra M2: non-string runtime values rejected BEFORE regex coercion across every scalar codec
     const shapeTest = outputShape({
       n: codecs.numeric,
@@ -500,24 +497,6 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
     );
     expect(exitIdenticalUrl).toBe(2);
     expect(errBuf).toContain("identical --url and --ref-url");
-
-    // Opus Design #3: bootstrap --emit-passwords --out writes 0o600 permissions
-    const tmpDir = await mkdtemp(join(tmpdir(), "pgcanon-r7-pw-"));
-    try {
-      const outPath = join(tmpDir, "0001_bootstrap.sql");
-      const exitBoot = await runVerifyCli(["bootstrap", "--emit-passwords", "--out", outPath], {
-        env: {
-          PGCANON_MIGRATOR_PASSWORD: "secret_mig_pw",
-          PGCANON_APP_WEB_PASSWORD: "secret_web_pw",
-          PGCANON_APP_WORKER_PASSWORD: "secret_wrk_pw",
-        },
-      });
-      expect(exitBoot).toBe(0);
-      const st = await stat(outPath);
-      expect(st.mode & 0o777).toBe(0o600);
-    } finally {
-      await rm(tmpDir, { recursive: true, force: true });
-    }
   });
 
   it("Astra H3: indeterminate cluster identity with matching database name fails closed on direct driver reference", async () => {
