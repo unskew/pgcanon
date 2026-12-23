@@ -186,7 +186,7 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
     expect(connErr.join("")).not.toContain("ref_secret_pw");
   });
 
-  it("queue pre-COMMIT transient 55P03/40001 retries release connection BEFORE sleeping", async () => {
+  it("queue and withScope pre-COMMIT 40001 retries release their connection BEFORE sleeping", async () => {
     let activeLeases = 0;
     let maxConcurrentDuringBackoff = 0;
     let attempt = 0;
@@ -243,6 +243,7 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
       maxConcurrentDuringBackoff = Math.max(maxConcurrentDuringBackoff, activeLeases);
       return origSetTimeout(fn, Math.min(ms ?? 0, 5), ...rest);
     }) as typeof setTimeout;
+    // The backoff sleep is the only timer either path starts: sample the leases held then.
     try {
       const batch = await claimQueueBatch(fakeDriver, retryQueue, {
         scope: asWorker("retry-worker"),
@@ -251,6 +252,21 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
         maxRetries: 2,
       });
       expect(batch.items).toEqual([]);
+      expect(attempt).toBe(2);
+      expect(maxConcurrentDuringBackoff).toBe(0);
+
+      attempt = 0;
+      maxConcurrentDuringBackoff = -1;
+      const scoped = await withScope(
+        fakeDriver,
+        asWorker("retry-worker"),
+        { operation: "wave1.retry_release", maxRetries: 1 },
+        async (tx) => {
+          await tx.query("UPDATE public.retry_q SET status = 'seen'");
+          return "ok";
+        },
+      );
+      expect(scoped.status).toBe("applied");
       expect(attempt).toBe(2);
       expect(maxConcurrentDuringBackoff).toBe(0);
     } finally {

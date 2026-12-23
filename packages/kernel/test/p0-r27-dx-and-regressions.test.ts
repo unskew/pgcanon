@@ -14,8 +14,8 @@
  *   / `ON UPDATE CASCADE` on `appendOnly` tables. The uuid `lease_epoch` runtime fence is
  *   proved live by p0-r26's `ON UPDATE CASCADE` move (a row still holds the stale lease, the
  *   same state `ON DELETE SET DEFAULT` leaves) and p0-r25's prune-and-recreate.
- * - DX Win 6 (`withScope` release-before-sleep): pooled connection is released
- *   BEFORE retry backoff sleep on `40001` contention.
+ * - DX Win 6 (`withScope` release-before-sleep) is checked in p0-wave1-dx-redesign, which
+ *   samples the leases held while the backoff timer runs.
  * - Opus L1: Real PG `P0001` `RAISE EXCEPTION 'Connection terminated: ...'` mid-tx
  *   and in a deferred COMMIT trigger surfaces `P0001` (1 attempt, NOT `ConnectionLost`
  *   or `CommitUnknown`), while synthetic `{ code: "DBERR", message: "Connection terminated unexpectedly" }`
@@ -42,7 +42,6 @@ import {
   isPgDatabaseError,
   nullableField,
   outputShape,
-  type PgDriver,
 } from "@pgcanon/core";
 import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
 import {
@@ -205,79 +204,6 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     ).rejects.toSatisfy(
       (e: unknown) => isPgCanonInvariantError(e) && e.code === "PGCANON_INVALID_CLAIMED_REV",
     );
-  });
-
-  it("DX Win 6: withScope releases its pooled connection BEFORE sleeping on 40001 retry backoff", async () => {
-    let activeLeases = 0;
-    let leasesObservedDuringSleep = -1;
-    let attemptNum = 0;
-
-    const fakeDriver: PgDriver = {
-      async query() {
-        throw new Error("unused");
-      },
-      async connect() {
-        attemptNum += 1;
-        const cur = attemptNum;
-        activeLeases += 1;
-        let released = false;
-        const runQuery = async (sql: string) => {
-          if (sql.includes("enter_worker")) {
-            return {
-              rows: [{ now_utc: "2026-12-21T00:00:00.000000Z" }],
-              rowCount: 1,
-              command: "SELECT",
-            } as never;
-          }
-          if (sql.includes("fail_first") && cur === 1) {
-            const err = Object.assign(new Error("could not serialize access"), { code: "40001" });
-            throw err;
-          }
-          if (sql.includes("COMMIT")) {
-            return { rows: [], rowCount: 0, command: "COMMIT" } as never;
-          }
-          return { rows: [{ ok: "1" }], rowCount: 1, command: "SELECT" } as never;
-        };
-        return {
-          query: runQuery,
-          querySingleStatement: runQuery,
-          async pipeline() {
-            return [];
-          },
-          txStatus() {
-            return "I";
-          },
-          release() {
-            if (!released) {
-              released = true;
-              activeLeases -= 1;
-              if (cur === 1) {
-                leasesObservedDuringSleep = activeLeases;
-              }
-            }
-          },
-        };
-      },
-      async close() {},
-    };
-
-    const res = await withScope(
-      fakeDriver,
-      asWorker("r27-retry"),
-      { operation: "r27.retry_release", maxRetries: 1 },
-      async (tx) => {
-        // Verify on attempt 2 that attempt 1 had already released its lease before backoff sleep!
-        if (attemptNum === 2) {
-          expect(leasesObservedDuringSleep).toBe(0);
-        }
-        await tx.query("SELECT 1 /* fail_first */");
-        return "ok";
-      },
-    );
-    expect(res.status).toBe("applied");
-    expect(attemptNum).toBe(2);
-    expect(leasesObservedDuringSleep).toBe(0);
-    expect(activeLeases).toBe(0);
   });
 
   it("DX Win 1 + Win 3 + Astra H1/M2/L1 + Opus L1: live PostgreSQL 18.7 end-to-end verification", async () => {
