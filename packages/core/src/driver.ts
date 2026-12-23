@@ -354,7 +354,7 @@ function tagIfPgWireError(error: unknown): void {
   }
 }
 
-/** SQLSTATEs PostgreSQL raises only while ending the session. */
+/** SQLSTATEs PostgreSQL raises at `FATAL` when it ends the session. */
 const SESSION_ENDING_SQLSTATES: ReadonlySet<string> = new Set([
   "57P01",
   "57P02",
@@ -365,20 +365,17 @@ const SESSION_ENDING_SQLSTATES: ReadonlySet<string> = new Set([
 
 /**
  * True when a server `ErrorResponse` ended this session: it was raised at `FATAL` or
- * `PANIC` (PgBouncer's `08P01` when it drops a client, a protocol violation), or carries a
- * SQLSTATE PostgreSQL raises only while ending a session (which also covers servers whose
- * `lc_messages` translates the severity). Nothing can run on the connection afterwards,
- * and node-postgres would queue a later statement until the socket closes, so if that
- * close never arrives the statement waits forever. An `08xxx` raised at `ERROR` (a bind
- * parameter mismatch, a remote server in `postgres_fdw`) leaves the session usable.
+ * `PANIC` (PgBouncer's `08P01` when it drops a client, a protocol violation), or, when the
+ * severity is translated by `lc_messages`, carries a SQLSTATE PostgreSQL uses to end a
+ * session. Nothing can run on the connection afterwards, and node-postgres would queue a
+ * later statement until the socket closes, so if that close never arrives the statement
+ * waits forever. The same SQLSTATEs at `ERROR` (`RAISE`, a parallel worker, a foreign
+ * server) and an `08xxx` at `ERROR` (a bind parameter mismatch) leave the session usable.
  */
 function endsSession(error: unknown): boolean {
   if (!isVerifiedPgServerError(error)) return false;
-  return (
-    error.severity === "FATAL" ||
-    error.severity === "PANIC" ||
-    SESSION_ENDING_SQLSTATES.has(error.code ?? "")
-  );
+  if (error.severity === "FATAL" || error.severity === "PANIC") return true;
+  return error.severity !== "ERROR" && SESSION_ENDING_SQLSTATES.has(error.code ?? "");
 }
 
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
@@ -450,8 +447,18 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       } catch (error) {
         tagIfPgWireError(error);
         if (asyncFatalError === undefined && error instanceof Error && endsSession(error)) {
-          // Every later statement on this connection now fails at once with this error.
+          // Every later statement on this connection now fails at once with this error, and
+          // closing the socket fails any statement node-postgres already queued behind it.
           asyncFatalError = error;
+          try {
+            (
+              client as unknown as {
+                readonly connection?: { readonly stream?: { readonly destroy?: () => void } };
+              }
+            ).connection?.stream?.destroy?.();
+          } catch {
+            // The session is already over; the socket is closed on release regardless.
+          }
         }
         if (asyncFatalError !== undefined) {
           throw asyncFatalError;
