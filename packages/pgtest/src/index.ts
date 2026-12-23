@@ -63,6 +63,7 @@ export type {
   WireFaultAction,
   WireInterceptContext,
   WireMessage,
+  WireProxyFailure,
   WireProxyHandle,
 } from "./wire-proxy.js";
 export { startWireProxy } from "./wire-proxy.js";

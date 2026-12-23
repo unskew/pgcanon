@@ -29,7 +29,7 @@ export interface WireMessage {
   readonly type: string;
   /** Total frame length in bytes, including the type byte. */
   readonly length: number;
-  /** Short readable detail: SQL head for `Query`/`Parse`, tag for `CommandComplete`, status for `ReadyForQuery`, SQLSTATE for `ErrorResponse`. */
+  /** Short readable detail: `user` and `application_name` for a startup message, SQL head for `Query`/`Parse`, tag for `CommandComplete`, status for `ReadyForQuery`, SQLSTATE for `ErrorResponse`. */
   readonly detail?: string | undefined;
 }
 
@@ -44,7 +44,11 @@ export type WireCutMode = "close" | "reset";
 export type WireFaultAction =
   /** Close both sockets before (`before`) or right after (`after`) forwarding the matched frame. */
   | { readonly kind: "cut"; readonly when: "before" | "after"; readonly mode?: WireCutMode }
-  /** Forward the matched frame in two writes split at `at` bytes (default: middle), yielding between them. */
+  /**
+   * Forward the matched frame in two writes split at `at` bytes (default: middle), pausing
+   * a few milliseconds between them so the receiver almost always reads two pieces. An
+   * `at` outside `1..length-1` is reported through `failures()` and the frame goes whole.
+   */
   | { readonly kind: "split"; readonly at?: number }
   /** Hold the matched frame (and everything after it in that direction) for `ms` before forwarding. */
   | { readonly kind: "delay"; readonly ms: number }
@@ -57,7 +61,8 @@ export type WireFaultAction =
   /**
    * Hold the matched frame and call `run` (for example to terminate the backend with
    * `pg_terminate_backend` and wait until it is gone). Afterwards the frame is forwarded
-   * (`then: "forward"`, the default) or the connection is cut before it.
+   * (`then: "forward"`, the default) or the connection is cut before it. If `run` throws,
+   * the connection is cut and the error is reported through `failures()`.
    */
   | {
       readonly kind: "intercept";
@@ -76,8 +81,25 @@ export interface WireFault {
 
 export interface WireInterceptContext {
   readonly message: WireMessage;
-  /** Backend PID announced in `BackendKeyData`, when the frame came after it. */
+  /**
+   * Backend PID announced in `BackendKeyData`, when the frame came after it. In front of
+   * PgBouncer this is PgBouncer's own key, not a PostgreSQL backend.
+   */
   readonly backendPid: number | undefined;
+  /**
+   * Local port of the proxy's socket to the target. Against PostgreSQL itself this is the
+   * backend's `pg_stat_activity.client_port`, which finds the backend before it has sent
+   * `BackendKeyData` (for example during authentication).
+   */
+  readonly upstreamLocalPort: number | undefined;
+}
+
+/** Something that kept a fault (or the proxy itself) from doing what it says. */
+export interface WireProxyFailure {
+  readonly connection: number;
+  /** The fault that failed, or `undefined` when the proxy itself failed (for example a malformed frame). */
+  readonly fault: WireFault | undefined;
+  readonly error: unknown;
 }
 
 /** Independent per-connection protocol view kept by the proxy. */
@@ -88,11 +110,11 @@ export interface WireConnectionState {
   readonly backendPid: number | undefined;
   /** Last `ReadyForQuery` status forwarded to the client: `I` idle, `T` in transaction, `E` failed transaction. */
   readonly lastReadyStatus: "I" | "T" | "E" | undefined;
-  /** `Sync`/`Query` frames forwarded to the server that have no forwarded `ReadyForQuery` yet. */
+  /** `Sync`/`Query`/`FunctionCall` frames forwarded to the server that have no forwarded `ReadyForQuery` yet. */
   readonly unansweredSyncs: number;
-  /** True once the proxy cut, stalled, or saw either socket close. */
+  /** True once the proxy cut the connection or saw either socket close. A stall leaves it `false`; see `cutBy`. */
   readonly closed: boolean;
-  /** Which fault ended the connection, if any. */
+  /** Which fault cut or stalled the connection, if any. */
   readonly cutBy: WireFault | undefined;
 }
 
@@ -127,6 +149,8 @@ export interface WireProxyHandle {
   connectionByClientPort(clientPort: number): WireConnectionState | undefined;
   /** Faults that matched a frame since the last `reset()`. */
   firedFaults(): readonly WireFault[];
+  /** Faults that could not do what they say (and proxy errors) since the last `reset()`. */
+  failures(): readonly WireProxyFailure[];
   /** Destroys every open connection (without counting as a fault). */
   destroyAll(): void;
   stop(): Promise<void>;
@@ -136,6 +160,8 @@ const SSL_REQUEST_CODE = 80877103;
 const GSSENC_REQUEST_CODE = 80877104;
 const CANCEL_REQUEST_CODE = 80877102;
 const MAX_FRAME_BYTES = 1 << 30;
+/** Pause between the two halves of a split frame (long enough for the receiver to read the first). */
+const SPLIT_PAUSE_MS = 3;
 
 interface MutableConnState {
   connection: number;
@@ -173,8 +199,24 @@ function errorFieldsCode(buf: Buffer): string | undefined {
   return undefined;
 }
 
+function startupDetail(frame: Buffer): string | undefined {
+  // StartupMessage body: protocol version, then (name, value) cstring pairs ending in 0.
+  const wanted = new Set(["user", "application_name"]);
+  const parts: string[] = [];
+  let offset = 8;
+  while (offset < frame.length && frame[offset] !== 0) {
+    const name = cstringAt(frame, offset);
+    offset += Buffer.byteLength(name, "utf8") + 1;
+    const value = cstringAt(frame, offset);
+    offset += Buffer.byteLength(value, "utf8") + 1;
+    if (wanted.has(name)) parts.push(`${name}=${value}`);
+  }
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
 function describeFrame(direction: WireDirection, type: string, frame: Buffer): string | undefined {
   if (direction === "frontend") {
+    if (type === "startup") return startupDetail(frame);
     if (type === "Q") return headOf(cstringAt(frame, 5));
     if (type === "P") {
       const name = cstringAt(frame, 5);
@@ -197,15 +239,33 @@ function describeFrame(direction: WireDirection, type: string, frame: Buffer): s
  */
 class FrameReader {
   private buffer: Buffer = Buffer.alloc(0);
+  /** Chunks held back until the next frame is complete, so a large frame is copied once. */
+  private held: Buffer[] = [];
+  private heldBytes = 0;
+  /** Bytes needed in `buffer` before parsing can make progress. */
+  private needed = 0;
   untypedFramesExpected: number;
   singleByteResponsesExpected = 0;
+  private readonly direction: WireDirection;
 
-  constructor(private readonly direction: WireDirection) {
+  constructor(direction: WireDirection) {
+    this.direction = direction;
     this.untypedFramesExpected = direction === "frontend" ? 1 : 0;
   }
 
   push(chunk: Buffer): Array<{ readonly type: string; readonly frame: Buffer }> {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    if (this.buffer.length + this.heldBytes + chunk.length < this.needed) {
+      this.held.push(chunk);
+      this.heldBytes += chunk.length;
+      return [];
+    }
+    this.buffer =
+      this.buffer.length === 0 && this.held.length === 0
+        ? chunk
+        : Buffer.concat([this.buffer, ...this.held, chunk]);
+    this.held = [];
+    this.heldBytes = 0;
+    this.needed = 0;
     const out: Array<{ readonly type: string; readonly frame: Buffer }> = [];
     for (;;) {
       if (this.singleByteResponsesExpected > 0) {
@@ -216,7 +276,10 @@ class FrameReader {
         continue;
       }
       if (this.untypedFramesExpected > 0) {
-        if (this.buffer.length < 8) break;
+        if (this.buffer.length < 8) {
+          this.needed = 8;
+          break;
+        }
         const len = this.buffer.readInt32BE(0);
         if (len < 8 || len > MAX_FRAME_BYTES) {
           throw new PgCanonInvariantError(
@@ -224,7 +287,10 @@ class FrameReader {
             `Malformed ${this.direction} untyped frame length ${len}`,
           );
         }
-        if (this.buffer.length < len) break;
+        if (this.buffer.length < len) {
+          this.needed = len;
+          break;
+        }
         const code = this.buffer.readInt32BE(4);
         const frame = this.buffer.subarray(0, len);
         this.buffer = this.buffer.subarray(len);
@@ -243,7 +309,10 @@ class FrameReader {
         }
         continue;
       }
-      if (this.buffer.length < 5) break;
+      if (this.buffer.length < 5) {
+        this.needed = 5;
+        break;
+      }
       const len = this.buffer.readInt32BE(1);
       if (len < 4 || len > MAX_FRAME_BYTES) {
         throw new PgCanonInvariantError(
@@ -251,7 +320,10 @@ class FrameReader {
           `Malformed ${this.direction} frame length ${len}`,
         );
       }
-      if (this.buffer.length < len + 1) break;
+      if (this.buffer.length < len + 1) {
+        this.needed = len + 1;
+        break;
+      }
       const frame = this.buffer.subarray(0, len + 1);
       this.buffer = this.buffer.subarray(len + 1);
       out.push({ type: String.fromCharCode(frame[0] ?? 0), frame });
@@ -328,6 +400,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
   let nextOrdinal = 0;
   let log: WireMessage[] = [];
   let fired: WireFault[] = [];
+  let failures: WireProxyFailure[] = [];
   let states: MutableConnState[] = [];
   const liveSockets = new Set<Socket>();
   const liveKillers = new Set<() => void>();
@@ -373,16 +446,35 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     let shutdownStarted = false;
     const peerEnded = { frontend: false, backend: false };
     let serverReady = false;
-    const pendingToServer: Buffer[] = [];
+    // Frontend frames wait for the upstream connection, so "cut after" a frame sent before
+    // the connect completed still delivers it before the FIN.
+    const serverConnected = new Promise<boolean>((resolve) => {
+      server.once("connect", () => {
+        serverReady = true;
+        resolve(true);
+      });
+      server.once("close", () => resolve(false));
+    });
+    const sleepers = new Set<() => void>();
+    const sleep = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const wake = (): void => {
+          clearTimeout(timer);
+          sleepers.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, ms);
+        sleepers.add(wake);
+      });
+    const fail = (fault: WireFault | undefined, error: unknown): void => {
+      if (connEpoch === epoch) failures.push({ connection: ordinal, fault, error });
+    };
 
     const destinationOf = (direction: WireDirection): Socket =>
       direction === "frontend" ? server : client;
 
-    const writeTo = (direction: WireDirection, bytes: Buffer): Promise<void> => {
-      if (direction === "frontend" && !serverReady) {
-        pendingToServer.push(bytes);
-        return Promise.resolve();
-      }
+    const writeTo = async (direction: WireDirection, bytes: Buffer): Promise<void> => {
+      if (direction === "frontend" && !serverReady && !(await serverConnected)) return;
       const dest = destinationOf(direction);
       if (dest.destroyed || dest.writableEnded) return Promise.resolve();
       return new Promise<void>((resolve) => {
@@ -434,6 +526,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       if (!client.destroyed) client.destroy();
       if (!server.destroyed) server.destroy();
       state.closed = true;
+      for (const wake of [...sleepers]) wake();
     };
     liveKillers.add(kill);
 
@@ -464,7 +557,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
 
     const noteForwarded = (direction: WireDirection, type: string, frame: Buffer): void => {
       if (direction === "frontend") {
-        if (type === "S" || type === "Q") state.unansweredSyncs += 1;
+        if (type === "S" || type === "Q" || type === "F") state.unansweredSyncs += 1;
         if (type === "ssl-request" || type === "gssenc-request") {
           readers.backend.singleByteResponsesExpected += 1;
         }
@@ -510,24 +603,49 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
               }
               stallAfter = true;
             } else if (action.kind === "delay") {
-              await new Promise((resolve) => setTimeout(resolve, action.ms));
-              if (state.closed) return;
+              await sleep(action.ms);
+              // A stall from the other direction while this frame was held stops it too.
+              if (state.closed || stalled) return;
             } else if (action.kind === "split") {
-              split = action.at ?? Math.max(1, Math.floor(next.frame.length / 2));
+              const at = action.at ?? Math.floor(next.frame.length / 2);
+              if (Number.isInteger(at) && at >= 1 && at < next.frame.length) {
+                split = at;
+              } else {
+                fail(
+                  fault,
+                  new PgCanonInvariantError(
+                    "PGCANON_WIRE_PROXY_FAULT",
+                    `Split point ${String(at)} is outside a ${next.frame.length}-byte ${direction} frame`,
+                  ),
+                );
+              }
             } else {
-              await action.run({ message, backendPid: state.backendPid });
+              try {
+                // The upstream socket's port is known once it has connected.
+                if (!serverReady) await serverConnected;
+                await action.run({
+                  message,
+                  backendPid: state.backendPid,
+                  upstreamLocalPort: server.localPort,
+                });
+              } catch (error) {
+                fail(fault, error);
+                state.cutBy = fault;
+                shutdown("close");
+                return;
+              }
               if (action.then === "cut") {
                 state.cutBy = fault;
                 shutdown("close");
                 return;
               }
-              if (state.closed) return;
+              if (state.closed || stalled) return;
             }
           }
-          if (split !== undefined && split > 0 && split < next.frame.length) {
+          if (split !== undefined) {
             await writeTo(direction, next.frame.subarray(0, split));
-            await new Promise((resolve) => setImmediate(resolve));
-            if (state.closed) return;
+            await sleep(SPLIT_PAUSE_MS);
+            if (state.closed || stalled) return;
             await writeTo(direction, next.frame.subarray(split));
           } else {
             await writeTo(direction, next.frame);
@@ -555,22 +673,20 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       let frames: Array<{ readonly type: string; readonly frame: Buffer }>;
       try {
         frames = readers[direction].push(chunk);
-      } catch {
+      } catch (error) {
+        fail(undefined, error);
         shutdown("reset");
         return;
       }
       for (const f of frames) queues[direction].push(f);
-      void pump(direction).catch(() => shutdown("reset"));
+      void pump(direction).catch((error: unknown) => {
+        fail(undefined, error);
+        shutdown("reset");
+      });
     };
 
     client.on("data", onData("frontend"));
     server.on("data", onData("backend"));
-    server.once("connect", () => {
-      serverReady = true;
-      for (const bytes of pendingToServer.splice(0)) {
-        if (!server.destroyed) server.write(bytes);
-      }
-    });
 
     const onPeerGone = (direction: WireDirection): void => {
       if (stalled) {
@@ -642,6 +758,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       nextOrdinal = 0;
       log = [];
       fired = [];
+      failures = [];
       states = [];
     },
     messages(): readonly WireMessage[] {
@@ -656,6 +773,9 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     },
     firedFaults(): readonly WireFault[] {
       return [...fired];
+    },
+    failures(): readonly WireProxyFailure[] {
+      return [...failures];
     },
     destroyAll(): void {
       for (const killConn of [...liveKillers]) killConn();
