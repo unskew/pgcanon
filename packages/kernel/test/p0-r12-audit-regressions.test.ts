@@ -355,27 +355,24 @@ describe("Round 12 pre-publish audit regressions (live PG 18.7 + unit)", () => {
           FOREIGN KEY (tenant_id, job_id) REFERENCES public.jobs (tenant_id, id) NOT ENFORCED;
         RESET ROLE;
       `);
-        let truncateBlockedByNotEnforced = false;
-        try {
-          await liveAdmin.execScript?.("BEGIN; TRUNCATE public.jobs; ROLLBACK;");
-        } catch {
-          truncateBlockedByNotEnforced = true;
-        }
-        if (truncateBlockedByNotEnforced) {
-          const h2NotEnforcedDiff = diffCatalogSnapshots(
-            await introspectCatalogRaw(liveAdmin),
-            refSnap,
-            { mode: "compatible" },
-          );
-          expect(h2NotEnforcedDiff.ok).toBe(false);
-          expect(
-            h2NotEnforcedDiff.errors.some(
-              (e) =>
-                e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
-                e.object === "constraint:public.staging.staging_job_not_enforced_fkey",
-            ),
-          ).toBe(true);
-        }
+        // PostgreSQL 18 still refuses to TRUNCATE a table that a NOT ENFORCED FK references,
+        // so the extra constraint changes behaviour and compatible mode must reject it.
+        await expect(
+          liveAdmin.execScript?.("BEGIN; TRUNCATE public.jobs; ROLLBACK;"),
+        ).rejects.toMatchObject({ code: "0A000" });
+        const h2NotEnforcedDiff = diffCatalogSnapshots(
+          await introspectCatalogRaw(liveAdmin),
+          refSnap,
+          { mode: "compatible" },
+        );
+        expect(h2NotEnforcedDiff.ok).toBe(false);
+        expect(
+          h2NotEnforcedDiff.errors.some(
+            (e) =>
+              e.code === "INCOMPATIBLE_EXTRA_CONSTRAINT" &&
+              e.object === "constraint:public.staging.staging_job_not_enforced_fkey",
+          ),
+        ).toBe(true);
 
         await liveAdmin.execScript?.("SET ROLE migrator; DROP TABLE public.staging; RESET ROLE;");
 
