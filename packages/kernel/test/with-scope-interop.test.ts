@@ -29,6 +29,7 @@ import {
   type ReadTraceEvent,
 } from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
+import { expectAsyncInvariantCode } from "./expect-invariant.js";
 
 const TENANT_A = "01950000-0000-7000-8000-000000000a01";
 const TENANT_B = "01950000-0000-7000-8000-000000000b01";
@@ -131,15 +132,6 @@ async function openHarness(label: string): Promise<LiveHarness> {
       await clone.drop();
     },
   };
-}
-
-async function expectAsyncInvariantCode(fn: () => Promise<unknown>, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
 }
 
 function makePgErr(code: string, message: string, extra?: Record<string, string>): Error {

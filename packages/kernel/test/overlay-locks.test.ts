@@ -6,15 +6,7 @@
  * `@pgcanon/kernel/testing` (zero `defineGraph`).
  */
 
-import {
-  asSystem,
-  asTenant,
-  asWorker,
-  codecs,
-  createPgDriver,
-  isPgCanonInvariantError,
-  type PgDriver,
-} from "@pgcanon/core";
+import { asSystem, asTenant, asWorker, codecs, createPgDriver, type PgDriver } from "@pgcanon/core";
 import {
   acquireLocks,
   compileOverlayLock,
@@ -34,6 +26,7 @@ import {
   type TemplateDatabaseHandle,
   waitUntilBlockedBy,
 } from "../src/testing/index.js";
+import { expectAsyncInvariantCode, expectInvariantCode } from "./expect-invariant.js";
 
 const TENANT_A = "01960000-0000-7000-8000-000000000a01";
 const TENANT_B = "01960000-0000-7000-8000-000000000b01";
@@ -159,24 +152,6 @@ ALTER FUNCTION app.enter_tenant_user(uuid, uuid, text[]) OWNER TO invariant_owne
 REVOKE ALL ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.enter_tenant_user(uuid, uuid, text[]) TO app_web;
 `;
-
-function expectInvariantCode(fn: () => unknown, code: string): void {
-  try {
-    fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
-
-async function expectAsyncInvariantCode(fn: () => Promise<unknown>, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 const runtimeForA = {
   scopeKind: "tenant" as const,

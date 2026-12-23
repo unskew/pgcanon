@@ -35,24 +35,7 @@ import {
   transition,
 } from "../src/index.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
-
-function expectInvariantCode(fn: () => unknown, code: string): void {
-  try {
-    fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
-
-async function expectAsyncInvariantCode(fn: () => Promise<unknown>, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
+import { expectAsyncInvariantCode, expectInvariantCode } from "./expect-invariant.js";
 
 const TENANT_ID = "01970000-0000-7000-8000-000000000001";
 const USER_ID = "01970000-0000-7000-8000-000000000002";

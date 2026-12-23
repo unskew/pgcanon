@@ -30,7 +30,6 @@ import {
   deriveLockStrength,
   expr,
   formatJsonObject,
-  isPgCanonInvariantError,
   type PgConnection,
   type PgDriver,
   type PgLeasedConnection,
@@ -39,15 +38,7 @@ import {
   run,
   type ScopedColumnRefs,
 } from "../src/index.js";
-
-function expectInvariantCode(fn: () => unknown, code: string): void {
-  try {
-    fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
+import { expectInvariantCode } from "./expect-invariant.js";
 
 const sampleGraph = defineGraph({
   users: defineTable("users", {
