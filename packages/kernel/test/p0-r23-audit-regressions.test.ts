@@ -832,13 +832,13 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
         `,
       });
 
-      // Negative control preserving Astra R22 H2: distinct schemas (`public.items_c` vs `b.items`)
-      // STILL stay 100% atomic!
+      // Negative control preserving Astra R22 H2: the same name in distinct schemas
+      // (`public.items` vs `b.items`) STILL stays 100% atomic: only the schema tells them apart.
       await expect(
         executeSqlMigrationStep(admin, {
           name: "r23_distinct_schema_still_atomic.sql",
           sql: `
-            CREATE TABLE items_c (id integer NOT NULL) PARTITION BY LIST (id);
+            CREATE TABLE items (id integer NOT NULL) PARTITION BY LIST (id);
             REINDEX TABLE b.items;
             SELECT 1 / 0;
           `,
@@ -853,7 +853,7 @@ describe("P0 Round 23 pre-publish audit regressions (live PG 18.7)", () => {
       expect(
         (
           await admin.query<{ readonly oid: string | null }>(
-            "SELECT to_regclass('public.items_c') AS oid",
+            "SELECT to_regclass('public.items') AS oid",
           )
         ).rows[0]?.oid,
       ).toBeNull();
