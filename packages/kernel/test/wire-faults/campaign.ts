@@ -1,6 +1,6 @@
 /**
  * Core invariant: Enumerates fault plans for a lane from a recorded fault-free run
- * — a cut before and after every frame of every connection in both directions, the
+ * — a cut at every message boundary of every connection in both directions, the
  * same on the retry connection after a cut on either side of `COMMIT`, a server-side
  * kill before every client frame, server timeouts at every in-transaction boundary, a
  * black hole around every `Sync`/`Query`, and whole-run frame splitting — and runs each
@@ -301,8 +301,8 @@ export async function sweepLane(
   };
   const connections = [...new Set(messages.map((m) => m.connection))];
 
-  // 1. Every frame of every connection of the fault-free run (the operation's own, a side
-  //    pool, a second worker), cut before and after, in both directions.
+  // 1. Every message boundary of every connection of the fault-free run (the operation's
+  //    own, a side pool, a second worker), in both directions.
   for (const connection of connections) {
     for (const mode of options.resetMode === true
       ? (["close", "reset"] as const)

@@ -844,7 +844,15 @@ export function describeFrameShort(m: WireMessage): string {
   return `${m.type}${m.detail !== undefined ? `(${m.detail})` : ""}`;
 }
 
-/** Every single-cut plan on `connection` derived from a recorded run. */
+/**
+ * Every distinct single-cut plan on `connection` derived from a recorded run: a cut after
+ * each frame, and a cut before a frame only where the connection's previous frame went the
+ * other way (or there is none). "After frame k" and "before frame k+1" deliver the same
+ * bytes in both directions when both frames go the same way with nothing logged between
+ * them on that connection (other connections' frames do not matter): the peers react only
+ * to frames that change direction. A trace of the old plan set showed every dropped
+ * "before" plan ending exactly like its "after" twin.
+ */
 export function singleCutPlans(
   messages: readonly WireMessage[],
   connection: number,
@@ -859,9 +867,13 @@ export function singleCutPlans(
     readonly faults: readonly WireFault[];
     readonly targets: readonly WireMessage[];
   }> = [];
+  let previous: WireMessage | undefined;
   for (const m of messages) {
     if (m.connection !== connection) continue;
-    for (const when of ["before", "after"] as const) {
+    const whens =
+      previous?.direction === m.direction ? (["after"] as const) : (["before", "after"] as const);
+    previous = m;
+    for (const when of whens) {
       const action: WireFaultAction = {
         kind: "cut",
         when,

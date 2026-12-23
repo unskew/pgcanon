@@ -4,7 +4,7 @@
  * message boundary: `withScope` (plain, final-attempt, side connection, savepoint,
  * preview, serializable, reject, system, keyed) and the queue (claim, complete,
  * stale lease, reclaim, in-transaction completion, coalescing with one and two
- * workers) are cut before and after every frame of every connection in both
+ * workers) are cut at every message boundary of every connection in both
  * directions, between the client and a transaction-mode PgBouncer, plus black holes
  * and split frames. Same rules as `wire-faults-direct.test.ts`.
  */
