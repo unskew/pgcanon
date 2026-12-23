@@ -24,6 +24,7 @@ import {
   verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { itOnPg } from "./pg-major.js";
 
 const cfg = inject("pgTestConfig");
 const major = Math.floor(cfg.serverVersionNum / 10_000);
@@ -129,6 +130,51 @@ describe(`published packages on PostgreSQL ${cfg.serverVersion}`, () => {
     );
     expect(pinned.rows.map((r) => r.rolname)).toEqual(major >= 17 ? ["app_web", "app_worker"] : []);
   });
+
+  itOnPg(18, "uuidv7()")(
+    "re-running the bootstrap brings a 0.1.0 database level with a fresh one",
+    async () => {
+      const idDefaults = async () =>
+        (
+          await liveAdmin.query<{ readonly name: string; readonly def: string }>(
+            `SELECT table_name::text AS name, column_default::text AS def
+               FROM information_schema.columns
+              WHERE table_schema = 'public' AND column_name = 'id'
+                AND table_name IN ('system_access_log', 'command_receipts') ORDER BY 1`,
+          )
+        ).rows;
+      const random = "gen_random_uuid()";
+      // 0.1.0 created both tables with this default.
+      await liveAdmin.query(`
+        ALTER TABLE public.system_access_log ALTER COLUMN id SET DEFAULT uuidv7();
+        ALTER TABLE public.command_receipts ALTER COLUMN id SET DEFAULT uuidv7();`);
+      expect((await verify()).errors.map((d) => d.code)).toEqual([
+        "COLUMN_DEFAULT_DRIFT",
+        "COLUMN_DEFAULT_DRIFT",
+      ]);
+
+      await liveAdmin.query(emitBootstrapSql());
+      expect(await idDefaults()).toEqual([
+        { name: "command_receipts", def: random },
+        { name: "system_access_log", def: random },
+      ]);
+      expect((await verify()).errors).toEqual([]);
+
+      // A default the application chose itself is left alone.
+      const own = "'00000000-0000-4000-8000-000000000000'::uuid";
+      await liveAdmin.query(
+        `ALTER TABLE public.system_access_log ALTER COLUMN id SET DEFAULT ${own}`,
+      );
+      await liveAdmin.query(emitBootstrapSql());
+      expect(await idDefaults()).toEqual([
+        { name: "command_receipts", def: random },
+        { name: "system_access_log", def: own },
+      ]);
+      await liveAdmin.query(
+        `ALTER TABLE public.system_access_log ALTER COLUMN id SET DEFAULT ${random}`,
+      );
+    },
+  );
 
   it("passes the runtime contract, warning where total transaction time is unbounded", async () => {
     const report = await verifyRuntimeContract(liveAdmin);

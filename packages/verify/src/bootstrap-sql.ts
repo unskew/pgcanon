@@ -1232,6 +1232,32 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
   ].join("\n");
 }
 
+/**
+ * `0.1.0` created both tables with `DEFAULT uuidv7()`, which `CREATE TABLE IF NOT EXISTS`
+ * keeps on a re-run, so `pgcanon diff` against a fresh bootstrap would report drift forever.
+ * Only that default is replaced, never one the application chose.
+ */
+function replaceUuidv7IdDefaultsSql(qts: string): readonly string[] {
+  return [
+    "DO $$",
+    "DECLARE",
+    "  _table regclass;",
+    "BEGIN",
+    "  FOR _table IN",
+    "    SELECT d.adrelid",
+    "      FROM pg_catalog.pg_attrdef d",
+    "      JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum",
+    "     WHERE a.attname = 'id'",
+    `       AND d.adrelid IN (${sqlLit(`${qts}.system_access_log`)}::regclass, ${sqlLit(`${qts}.command_receipts`)}::regclass)`,
+    "       AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) IN ('uuidv7()', 'pg_catalog.uuidv7()')",
+    "  LOOP",
+    "    EXECUTE pg_catalog.format('ALTER TABLE %s ALTER COLUMN id SET DEFAULT pg_catalog.gen_random_uuid()', _table);",
+    "  END LOOP;",
+    "END",
+    "$$;",
+  ];
+}
+
 function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
   const qts = sqlSchemaIdent(ts);
   const qTenantsTable = tenantsTable !== undefined ? sqlQualifiedTable(tenantsTable) : undefined;
@@ -1289,6 +1315,8 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     ");",
     `CREATE INDEX IF NOT EXISTS idx_command_receipts_created_at ON ${qts}.command_receipts (created_at, id);`,
     `COMMENT ON TABLE ${qts}.command_receipts IS 'pgcanon:scope=tenant lifecycle=appendOnlyWithRetention minAgeDays=30';`,
+    "",
+    ...replaceUuidv7IdDefaultsSql(qts),
     "",
     `REVOKE ALL ON TABLE ${qts}.system_access_log, ${qts}.command_receipts FROM PUBLIC;`,
     `GRANT SELECT ON TABLE ${qts}.system_access_log TO app_worker;`,

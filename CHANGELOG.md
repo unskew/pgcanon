@@ -35,6 +35,7 @@ Changes since the `0.1.0` published to npm on 2026-12-21. They were first writte
 ### Fixed
 
 - **`@pgcanon/tx` — `acquireLocks`:** a call that rejects before anyone awaits it no longer causes an `unhandledRejection`.
+- **`@pgcanon/verify` — re-running the bootstrap on a `0.1.0` database** replaces the `uuidv7()` defaults of `system_access_log.id` and `command_receipts.id` with `gen_random_uuid()`. Without that, `pgcanon diff` against a freshly bootstrapped reference reported `COLUMN_DEFAULT_DRIFT` that no re-run cleared.
 - **`@pgcanon/pgtest`, `@pgcanon/verify`:** a non-superuser admin can bootstrap the roles it creates (including on 15), clean up databases, and boot a cluster when no locale is set.
 
 ### Documentation
