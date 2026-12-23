@@ -1328,12 +1328,19 @@ export async function withScope<
             savepoint<T>(savepointBody: () => Promise<T>): Promise<T> {
               return nesting.savepoint(
                 (sql) => guard.guarded.query(sql),
-                (bodyError) => {
+                (bodyError, rollbackError) => {
                   // A reject signal already rejects the whole operation via `latchedReject`.
-                  if (!hasLatchedFatalError && !isRejectSignal(bodyError)) {
-                    hasLatchedFatalError = true;
-                    latchedFatalError = bodyError;
-                  }
+                  if (hasLatchedFatalError || isRejectSignal(bodyError)) return;
+                  hasLatchedFatalError = true;
+                  // If the session ended during the rollback, that is why the operation
+                  // failed: report it as a connection loss (retried, or ConnectionLost),
+                  // never as the error the body may already have caught and handled.
+                  const sessionEnded =
+                    isFromThisConn(rollbackError) &&
+                    (isConnectionLossError(rollbackError) ||
+                      (isPgDatabaseError(rollbackError) &&
+                        FATAL_TIMEOUT_CODES.has(rollbackError.code ?? "")));
+                  latchedFatalError = sessionEnded ? rollbackError : bodyError;
                 },
                 savepointBody,
               );

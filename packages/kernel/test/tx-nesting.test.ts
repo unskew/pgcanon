@@ -416,6 +416,57 @@ describe("nested transactions and tx.savepoint", () => {
     expect(await committed()).toEqual([]);
   });
 
+  it("reports a connection lost while rolling a savepoint back as lost, not as the error the body caught", async () => {
+    // Seed (wire-fault campaign, savepoint lane, every route): the body's domain error is
+    // caught, the connection dies before `ROLLBACK TO SAVEPOINT`, and withScope used to
+    // throw that caught error instead of reporting (or retrying) the lost connection.
+    const domainError = new Error("undo this savepoint");
+    const killOwnBackend = async (tx: Pick<ScopedTxQueryContext, "query">): Promise<void> => {
+      const own = await tx.query<{ readonly pid: string }>(
+        "SELECT pg_catalog.pg_backend_pid()::text AS pid",
+      );
+      const pid = own.rows[0]?.pid;
+      await singleConn.query("SELECT pg_catalog.pg_terminate_backend($1::int)", [pid]);
+      for (let i = 0; i < 500; i += 1) {
+        const left = await singleConn.query<{ readonly n: string }>(
+          "SELECT count(*)::text AS n FROM pg_catalog.pg_stat_activity WHERE pid = $1::int",
+          [pid],
+        );
+        if (left.rows[0]?.n === "0") return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`backend ${String(pid)} did not exit`);
+    };
+    const run = async (operation: string, maxRetries?: number) => {
+      let attempts = 0;
+      const result = await withScope(
+        web,
+        scope,
+        { operation, ...(maxRetries !== undefined ? { maxRetries } : {}) },
+        async (tx) => {
+          attempts += 1;
+          await insertBatch(tx, operation);
+          await tx
+            .savepoint(async () => {
+              if (attempts === 1) await killOwnBackend(tx);
+              throw domainError;
+            })
+            .catch((error: unknown) => {
+              if (error !== domainError) throw error;
+            });
+        },
+      ).catch((error: unknown) => ({ status: "threw" as const, error }));
+      return { result, attempts };
+    };
+
+    const final = await run("SP-LOST-FINAL", 0);
+    expect(final.result).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+    const retried = await run("SP-LOST-RETRIED");
+    expect(retried.result.status).toBe("applied");
+    expect(retried.attempts).toBe(2);
+    expect(await committed()).toEqual(["SP-LOST-RETRIED"]);
+  });
+
   it("retries a transient failure raised inside a savepoint from BEGIN", async () => {
     let attempts = 0;
     const res = await withScope(web, scope, { operation: "sp.retry" }, async (tx) => {

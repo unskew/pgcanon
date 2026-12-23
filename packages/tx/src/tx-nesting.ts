@@ -57,7 +57,7 @@ export interface TxNesting {
   /** Runs `body` between `SAVEPOINT` and `RELEASE`, rolling back to the savepoint on error. */
   savepoint<T>(
     execute: (sql: string) => Promise<unknown>,
-    onRollbackFailed: (bodyError: unknown) => void,
+    onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
     body: () => Promise<T>,
   ): Promise<T>;
 }
@@ -104,7 +104,7 @@ export function createTxNesting(operation: string): TxNesting {
 
     async savepoint<T>(
       execute: (sql: string) => Promise<unknown>,
-      onRollbackFailed: (bodyError: unknown) => void,
+      onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
       body: () => Promise<T>,
     ): Promise<T> {
       assertQueryInOpenSavepoint();
@@ -123,10 +123,10 @@ export function createTxNesting(operation: string): TxNesting {
             try {
               await execute(`ROLLBACK TO SAVEPOINT ${savepoint.name}`);
               await execute(`RELEASE SAVEPOINT ${savepoint.name}`);
-            } catch {
+            } catch (rollbackError) {
               // The savepoint's writes may still be in the transaction, so a caller that
               // catches `bodyError` must never be able to commit them.
-              onRollbackFailed(bodyError);
+              onRollbackFailed(bodyError, rollbackError);
             }
             throw bodyError;
           }
