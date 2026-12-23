@@ -474,6 +474,83 @@ describe("nested transactions and tx.savepoint", () => {
     expect(await committed()).toEqual(["SP-LOST-RETRIED"]);
   });
 
+  // A session that ended before COMMIT was sent rolled back on the server, so the attempt
+  // is retried, or reported as ConnectionLost on the last one: never commit_unknown.
+  it.each<
+    readonly [
+      string,
+      (tx: ScopedTxQueryContext, endSession: () => Promise<void>) => Promise<unknown>,
+    ]
+  >([
+    ["the body returns after its idle session was terminated", (_, endSession) => endSession()],
+    [
+      "the body swallows the error of the statement that ended its session",
+      async (tx) => {
+        const swallowed = await tx
+          .query("SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())")
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        // The fatal error answered that statement (not a later, unsolicited message).
+        expect(swallowed).toMatchObject({ code: "57P01", severity: "FATAL" });
+      },
+    ],
+    [
+      "the body swallows a lost connection on the SAVEPOINT statement",
+      async (tx, endSession) => {
+        await endSession();
+        await tx.savepoint(async () => undefined).catch(() => undefined);
+      },
+    ],
+  ])("never reports commit_unknown when %s", async (_, body) => {
+    const pool = new pg.Pool({
+      connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 1,
+    });
+    pool.on("error", () => {});
+    let raw: pg.PoolClient | undefined;
+    pool.on("acquire", (client) => {
+      raw = client;
+    });
+    const driver = fromPgPool(pool);
+    /** Terminates this attempt's backend and waits until its client has seen the socket end. */
+    const endSession = async (): Promise<void> => {
+      const client = raw as (pg.PoolClient & { readonly processID?: number }) | undefined;
+      if (client?.processID === undefined) throw new Error("no pooled client was acquired");
+      const ended = new Promise((resolve) => client.once("end", resolve));
+      await singleConn.query("SELECT pg_catalog.pg_terminate_backend($1::int)", [client.processID]);
+      await ended;
+    };
+    const run = async (operation: string, maxRetries?: number) => {
+      let attempts = 0;
+      const result = await withScope(
+        driver,
+        scope,
+        { operation, ...(maxRetries !== undefined ? { maxRetries } : {}) },
+        async (tx) => {
+          attempts += 1;
+          await insertBatch(tx, operation);
+          if (attempts === 1) await body(tx, endSession);
+        },
+      ).catch((error: unknown) => ({ status: "threw" as const, error }));
+      return { result, attempts };
+    };
+    try {
+      const final = await run("ENDED-FINAL", 0);
+      expect(final.result).toMatchObject({
+        status: "rejected",
+        reason: { kind: "ConnectionLost" },
+      });
+      const retried = await run("ENDED-RETRIED");
+      expect(retried.result).toMatchObject({ status: "applied" });
+      expect(retried.attempts).toBe(2);
+      expect(await committed()).toEqual(["ENDED-RETRIED"]);
+    } finally {
+      await pool.end();
+    }
+  });
+
   // Seed (wire-fault campaign under full-suite load, PgBouncer -> PostgreSQL route,
   // savepoint lane, `c1 backend#42 Z(T) cut-after`): PgBouncer's FATAL 08P01 reached the
   // client but its close did not, and the savepoint's ROLLBACK TO waited behind the dead

@@ -378,6 +378,20 @@ function endsSession(error: unknown): boolean {
   return error.severity !== "ERROR" && SESSION_ENDING_SQLSTATES.has(error.code ?? "");
 }
 
+/** Each bundled-driver lease's latched session-ending error, read by `sessionEndedError`. */
+const LEASE_SESSION_ERRORS = new WeakMap<object, () => Error | undefined>();
+
+/**
+ * Package-internal: the error after which a lease from this package's pg driver can no
+ * longer run anything (a socket error, or an `ErrorResponse` that ended the session), or
+ * `undefined` while it is usable or when `conn` comes from another driver. A caller about
+ * to send `COMMIT` checks it first: a statement the driver refuses is never sent.
+ */
+export function sessionEndedError(conn: unknown): Error | undefined {
+  if (typeof conn !== "object" || conn === null) return undefined;
+  return LEASE_SESSION_ERRORS.get(conn)?.();
+}
+
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   assertNoBinaryMode((pool as { readonly options?: unknown }).options, "pg.Pool");
   const connect = async (): Promise<PgLeasedConnection> => {
@@ -467,7 +481,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       }
     };
 
-    return {
+    const leased: PgLeasedConnection = {
       txStatus(): PgTxStatus | undefined {
         return lastReadyForQueryStatus;
       },
@@ -624,6 +638,8 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         }
       },
     };
+    LEASE_SESSION_ERRORS.set(leased, () => asyncFatalError);
+    return leased;
   };
 
   return {

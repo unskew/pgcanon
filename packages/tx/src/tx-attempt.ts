@@ -17,7 +17,7 @@ import {
   type PgStatement,
   type TxIsolation,
 } from "@pgcanon/core";
-import { opComment } from "@pgcanon/core/internal";
+import { opComment, sessionEndedError } from "@pgcanon/core/internal";
 import {
   enterScopeOnConn,
   type LocalTxSettings,
@@ -67,6 +67,12 @@ export function isErrorFromTrackedConn(dbOriginErrors: WeakSet<object>, error: u
   return typeof error === "object" && error !== null && dbOriginErrors.has(error);
 }
 
+/** The leased connection behind each tracked wrapper, and the set its errors go into. */
+const TRACKED_CONNECTIONS = new WeakMap<
+  PgConnection,
+  { readonly raw: PgConnection; readonly dbOriginErrors: WeakSet<object> }
+>();
+
 /**
  * Wraps a leased connection so every error thrown by this attempt's database
  * connection is recorded in `dbOriginErrors`. Prevents external errors inside
@@ -81,7 +87,7 @@ export function wrapTrackedConnection(
   const rawFn = conn.queryRaw;
   const pipelineFn = conn.pipeline;
   const execScriptFn = conn.execScript;
-  return {
+  const tracked: PgConnection = {
     async query<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
@@ -151,6 +157,8 @@ export function wrapTrackedConnection(
         }
       : {}),
   };
+  TRACKED_CONNECTIONS.set(tracked, { raw: conn, dbOriginErrors });
+  return tracked;
 }
 
 export function validateRetryAndLockTimeout(
@@ -310,6 +318,15 @@ export async function commitScopedTransaction(opts: {
   readonly outcome: "committed" | "rolled_back" | "unknown";
   readonly command: string | undefined;
 }> {
+  // A session the driver already knows has ended cannot take COMMIT: the driver would
+  // refuse to send it, so PostgreSQL has rolled the transaction back. Fail before COMMIT
+  // counts as dispatched, so the attempt is retried or reported as the loss it is.
+  const tracked = TRACKED_CONNECTIONS.get(opts.conn);
+  const ended = sessionEndedError(tracked?.raw ?? opts.conn);
+  if (ended !== undefined) {
+    if (tracked !== undefined) tagDbOriginError(tracked.dbOriginErrors, ended);
+    throw ended;
+  }
   emitEnvelopeTrace(opts.onTrace, opts.operation, `${opts.operation}.commit`, "COMMIT", []);
   opts.onEnvelope();
   opts.lease.markCommitDispatched();
