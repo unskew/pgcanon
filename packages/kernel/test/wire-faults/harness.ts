@@ -558,9 +558,15 @@ async function probePooledConnections(
   const idle: Array<{ readonly client: pg.PoolClient }> = [];
   for (const pool of pools) {
     const entries = (pool as unknown as { readonly _idle?: unknown })._idle;
-    if (!Array.isArray(entries) || entries.length !== pool.idleCount) {
+    // pg-pool's idleCount is this array's length, so check the entries' shape instead.
+    if (
+      !Array.isArray(entries) ||
+      entries.some(
+        (e) => typeof (e as { client?: { query?: unknown } } | null)?.client?.query !== "function",
+      )
+    ) {
       problems.push(
-        `the probe cannot list the pool's idle connections (_idle is ${Array.isArray(entries) ? `${entries.length} long, idleCount ${pool.idleCount}` : typeof entries}): pg-pool internals changed`,
+        `the probe cannot list the pool's idle connections (_idle is ${Array.isArray(entries) ? "an array of unexpected entries" : typeof entries}): pg-pool internals changed`,
       );
       continue;
     }
