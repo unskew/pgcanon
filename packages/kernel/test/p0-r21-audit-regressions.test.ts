@@ -29,7 +29,8 @@
  * - Astra L1: Bulk & merged `acquireLocks` / `compileOverlayLock` serialize custom-delimiter
  *   scalar keys (`box`, `arrayDelimiter: ";"`) using delimiter-aware PG array literals.
  * - Astra L2: Forced `statement-by-statement` mode tracks explicit `BEGIN`/`COMMIT` boundaries
- *   so a rolled-back `BEGIN; INSERT ...; SELECT 1/0; COMMIT;` never falsely claims committed rows.
+ *   so a rolled-back explicit transaction never falsely claims committed rows (covered by
+ *   p0-r22's savepoint case, which starts with the same statements and goes further).
  * - Opus L3: `MISSING_QUEUE_TABLE_SELECT` checks only claiming/worker roles (`app_worker` or
  *   roles holding `UPDATE`), permitting least-privilege read-only column `SELECT` for `app_web`.
  */
@@ -344,31 +345,6 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
           typeof (err as PgDatabaseError).hint === "string" &&
           (err as PgDatabaseError).hint?.includes("statement-by-statement") === true,
       );
-
-      // 6. Astra L2: forced statement-by-statement mode with explicit BEGIN...SELECT 1/0...COMMIT
-      //    does NOT falsely throw PGCANON_MIGRATION_PARTIALLY_APPLIED claiming statements committed!
-      await expect(
-        executeSqlMigrationStep(admin, {
-          name: "r21_forced_stmt_explicit_tx.sql",
-          executionMode: "statement-by-statement",
-          sql: `
-            BEGIN;
-            INSERT INTO public.items (id) VALUES (99);
-            SELECT 1 / 0;
-            COMMIT;
-          `,
-        }),
-      ).rejects.toSatisfy(
-        (err: unknown) =>
-          !isPgCanonInvariantError(err) &&
-          typeof err === "object" &&
-          err !== null &&
-          (err as PgDatabaseError).code === "22012",
-      );
-      expect(
-        (await admin.query<{ readonly c: string }>("SELECT count(*)::text AS c FROM public.items"))
-          .rows[0]?.c,
-      ).toBe("0");
     } finally {
       await admin.close();
       await clone.drop();
