@@ -139,6 +139,12 @@ export interface Lane {
    * written for them are known to have run.
    */
   readonly expectOutcomes?: readonly string[];
+  /**
+   * How the operation reports a server timeout (`25P03`/`25P04`) that ended its session
+   * inside the transaction: `withScope` returns `rejected: TimedOut` with that SQLSTATE,
+   * a standalone queue call throws the server's error (default `"rejected"`).
+   */
+  readonly serverTimeoutReport?: "rejected" | "threw";
   /** Retry prefixes that must open a second connection (default 1; keyed lanes 3). */
   readonly minRetryConnections?: number;
   /** Clean setup before faults are armed (uses direct, unproxied connections). */
@@ -439,6 +445,8 @@ class ReleaseAudit {
   readonly views = new WeakMap<pg.PoolClient, ClientWireView>();
   releasesForReuse = 0;
   releasesDestroyed = 0;
+  /** COMMITs the trial's clients handed to their sockets (pg writes a Query frame for each). */
+  commitsSent = 0;
 
   constructor(private readonly proxy: WireProxyHandle | undefined) {}
 
@@ -453,6 +461,23 @@ class ReleaseAudit {
       };
       view.port = internals.connection?.stream?.localPort;
       view.lastReady = "I";
+      // pg calls `connection.query(text)` only when it writes a simple Query to the socket,
+      // never for a statement still queued or one the driver refused to send.
+      const wire = internals.connection as { query?: (text: string) => unknown } | undefined;
+      const writeQuery = wire?.query;
+      if (wire !== undefined && typeof writeQuery === "function") {
+        wire.query = (text: string) => {
+          if (
+            text
+              .replace(/\/\*[\s\S]*?\*\//g, "")
+              .trim()
+              .toUpperCase() === "COMMIT"
+          ) {
+            this.commitsSent += 1;
+          }
+          return writeQuery.call(wire, text);
+        };
+      }
       internals.connection?.on("readyForQuery", (msg) => {
         view.lastReady = msg.status;
       });
@@ -736,6 +761,7 @@ export async function runTrial(
     },
   };
   await lane.prepare?.(ctx);
+  audit.commitsSent = 0;
   await dropBouncerServerLinks(env);
   env.proxy.reset(faults);
 
@@ -771,6 +797,13 @@ export async function runTrial(
   env.proxy.reset([]);
 
   const violations: string[] = [...audit.violations];
+  // An unknown outcome is true only for a COMMIT that was sent: before that, PostgreSQL
+  // has rolled back and the library must say so (or retry).
+  const saidUnknown =
+    reported.kind === "commit_unknown" || (reported.kind === "threw" && reported.commitUnknown);
+  if (saidUnknown && audit.commitsSent === 0) {
+    violations.push(`reported ${describeReported(reported)} although no client sent COMMIT`);
+  }
   if (reported.kind === "hung") {
     violations.push(`operation did not finish (hung); evidence: ${hangEvidence ?? "none"}`);
   }

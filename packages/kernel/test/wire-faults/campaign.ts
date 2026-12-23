@@ -12,9 +12,11 @@
 import type { WireFault, WireMessage } from "../../src/testing/index.js";
 import {
   describeFrameShort,
+  describeReported,
   findCommitFrame,
   formatFailure,
   type Lane,
+  type Reported,
   recordLane,
   runTrial,
   singleCutPlans,
@@ -65,6 +67,11 @@ interface Plan {
   readonly targets: readonly WireMessage[];
   /** The last fault may legitimately not fire (the server ended the session first). */
   readonly lastMayNotFire?: boolean;
+  /**
+   * When every fault fired, a server timeout ended this connection's session inside the
+   * transaction, and the operation must report it as one (`serverTimeoutViolation`).
+   */
+  readonly expectServerTimeoutOn?: number;
   readonly lane?: Lane;
 }
 
@@ -74,6 +81,35 @@ export function outcomeKey(r: TrialResult): string {
   if (rep.kind === "threw") return rep.commitUnknown ? "threw:CommitUnknown" : "threw:other";
   if (rep.kind === "applied" && rep.replayed) return "applied:replayed";
   return rep.kind;
+}
+
+/**
+ * The operation's report must name the server timeout that ended `connection`'s session:
+ * `rejected: TimedOut` with the SQLSTATE PostgreSQL sent, or (for a lane whose
+ * `serverTimeoutReport` is `"threw"`) that error thrown as it is. Returns the violation,
+ * or `undefined` when the report is right or no timeout was seen on `connection`.
+ */
+export function serverTimeoutViolation(
+  lane: Lane,
+  reported: Reported,
+  messages: readonly WireMessage[],
+  connection: number,
+): string | undefined {
+  const code = messages.find(
+    (m) =>
+      m.connection === connection &&
+      m.direction === "backend" &&
+      m.type === "E" &&
+      (m.detail === "25P03" || m.detail === "25P04"),
+  )?.detail;
+  if (code === undefined) return undefined;
+  const ok =
+    (lane.serverTimeoutReport ?? "rejected") === "rejected"
+      ? reported.kind === "rejected" && reported.reason === "TimedOut" && reported.code === code
+      : reported.kind === "threw" && !reported.commitUnknown && reported.code === code;
+  return ok
+    ? undefined
+    : `PostgreSQL ended c${connection}'s session with ${code}, but the operation reported ${describeReported(reported)}`;
 }
 
 /** In-transaction client boundaries: the server is idle inside a transaction when this frame arrives. */
@@ -208,7 +244,20 @@ export async function sweepLane(
 
   const run = async (plan: Plan): Promise<TrialResult | undefined> => {
     if (failures.length >= maxFailures) return undefined;
-    const result = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
+    const trial = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
+    const timeoutProblem =
+      plan.expectServerTimeoutOn !== undefined && trial.firedFaults === plan.faults.length
+        ? serverTimeoutViolation(
+            plan.lane ?? lane,
+            trial.reported,
+            trial.messages ?? [],
+            plan.expectServerTimeoutOn,
+          )
+        : undefined;
+    const result =
+      timeoutProblem === undefined
+        ? trial
+        : { ...trial, violations: [...trial.violations, timeoutProblem] };
     trials += 1;
     const problem = misfire(plan, result);
     if (problem !== undefined) unfired.push(problem);
@@ -357,6 +406,11 @@ export async function sweepLane(
             targets: [...prefixTargets, m],
             lastMayNotFire: true,
             lane: timedLane,
+            // On the first attempt the timeout is the operation's own failure. A held
+            // ROLLBACK comes after the operation already failed for another reason.
+            ...(prefix === undefined && !/^ROLLBACK\b/i.test(m.detail ?? "")
+              ? { expectServerTimeoutOn: connection }
+              : {}),
           });
         }
       }

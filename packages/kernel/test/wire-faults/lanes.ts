@@ -538,6 +538,7 @@ async function recoverAndDeliver(ctx: TrialContext, jobId: string): Promise<stri
 /** `claimQueueBatch` under faults. */
 export const queueClaimLane: Lane = {
   name: "queue-claim",
+  serverTimeoutReport: "threw",
   stallEverySync: true,
   expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
@@ -598,6 +599,7 @@ export const queueClaimLane: Lane = {
 /** Standalone `completeQueueItem` with a valid lease under faults. */
 export const queueCompleteLane: Lane = {
   name: "queue-complete",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied", "threw:CommitUnknown"],
   stallEverySync: true,
   async prepare(ctx) {
@@ -669,6 +671,7 @@ export const queueCompleteLane: Lane = {
 /** Worker A's lease expired and worker B reclaimed the job; A's completion is faulted. */
 export const queueStaleCompleteLane: Lane = {
   name: "queue-stale-complete",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied"],
   async prepare(ctx) {
     await seedJob(ctx);
@@ -720,6 +723,7 @@ export const queueStaleCompleteLane: Lane = {
 /** Worker B's reclaim of an expired lease is faulted; A then tries to finish. */
 export const queueReclaimLane: Lane = {
   name: "queue-reclaim",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
     await seedJob(ctx);
@@ -925,6 +929,7 @@ const showTile = (t: TileRow): string =>
 function coalescingLane(name: string, bumped: boolean): Lane {
   return {
     name,
+    serverTimeoutReport: "threw",
     expectOutcomes: ["applied", "threw:CommitUnknown"],
     async prepare(ctx) {
       const id = uuidFor(ctx.id);
@@ -1071,6 +1076,7 @@ function claimedTileMatches(tile: TileRow, claim: unknown): boolean {
 /** A coalescing claim under faults (one worker). */
 export const coalescingClaimLane: Lane = {
   name: "coalescing-claim",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
     await seedTile(ctx);
@@ -1128,6 +1134,7 @@ export const coalescingClaimLane: Lane = {
  */
 export const coalescingStaleCompleteLane: Lane = {
   name: "coalescing-stale-complete",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied"],
   async prepare(ctx) {
     const id = await seedTile(ctx);
@@ -1167,6 +1174,7 @@ export const coalescingStaleCompleteLane: Lane = {
 /** Two workers on one tile: B's reclaim of A's expired lease is faulted; A then finishes late. */
 export const coalescingReclaimLane: Lane = {
   name: "coalescing-reclaim",
+  serverTimeoutReport: "threw",
   expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
     const id = await seedTile(ctx);
