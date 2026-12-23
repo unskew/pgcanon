@@ -22,7 +22,11 @@ import {
   withScope,
 } from "@pgcanon/tx";
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
-import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
+import {
+  type ClonedDatabaseHandle,
+  cloneTemplateDatabase,
+  startWireProxy,
+} from "../src/testing/index.js";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -465,6 +469,70 @@ describe("nested transactions and tx.savepoint", () => {
     expect(retried.result.status).toBe("applied");
     expect(retried.attempts).toBe(2);
     expect(await committed()).toEqual(["SP-LOST-RETRIED"]);
+  });
+
+  // Seed (wire-fault campaign under full-suite load, PgBouncer -> PostgreSQL route,
+  // savepoint lane, `c1 backend#42 Z(T) cut-after`): PgBouncer's 08P01 reached the client
+  // but its close did not, and the savepoint's ROLLBACK TO waited behind the dead
+  // connection forever. The outer error path sent a plain ROLLBACK the same way. Here
+  // PostgreSQL's own 57P01 arrives and the close never does.
+  it.each([
+    ["ROLLBACK TO SAVEPOINT", true],
+    ["ROLLBACK", false],
+  ] as const)("sends no %s on a connection that reported its own end", async (_, inSavepoint) => {
+    const target = new URL(clone.urlFor("app_web", "pgcanon_app_web"));
+    const proxy = await startWireProxy({
+      targetHost: target.hostname,
+      targetPort: Number(target.port),
+    });
+    const bounded = <T>(work: Promise<T>, ms: number): Promise<T | "still waiting"> =>
+      Promise.race([
+        work,
+        new Promise<"still waiting">((resolve) => setTimeout(() => resolve("still waiting"), ms)),
+      ]);
+    const run = async () => {
+      const driver = createPgDriver({ connectionString: proxy.urlFor(target.toString()), max: 1 });
+      try {
+        return await bounded(
+          withScope(driver, scope, { operation: "sp.session-ended", maxRetries: 0 }, (tx) => {
+            const endOwnSession = () =>
+              tx.query("SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())");
+            return inSavepoint ? tx.savepoint(endOwnSession) : endOwnSession();
+          }),
+          5_000,
+        );
+      } finally {
+        await bounded(driver.close(), 2_000);
+      }
+    };
+    try {
+      proxy.reset();
+      expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+      const fatal = proxy
+        .messages()
+        .find((m) => m.direction === "backend" && m.type === "E" && m.detail === "57P01");
+      if (fatal === undefined) throw new Error("the recorded run never saw 57P01");
+      // A frame of the recorded connection that arrives after `reset()` would renumber it
+      // into the next run, so let every recorded connection close first.
+      for (let i = 0; i < 200 && !proxy.connections().every((c) => c.closed); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(proxy.connections().every((c) => c.closed)).toBe(true);
+      // Deliver the error, then black-hole the connection so its close never arrives.
+      proxy.reset([
+        {
+          connection: fatal.connection,
+          direction: "backend",
+          index: fatal.index,
+          action: { kind: "stall", when: "after" },
+        },
+      ]);
+      expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+      expect(proxy.firedFaults()).toHaveLength(1);
+      expect(await committed()).toEqual([]);
+    } finally {
+      await proxy.stop();
+    }
   });
 
   it("retries a transient failure raised inside a savepoint from BEGIN", async () => {

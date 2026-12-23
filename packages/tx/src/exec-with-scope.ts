@@ -1294,6 +1294,11 @@ export async function withScope<
             | undefined;
           let latchedLeaseLost: { readonly queue: string } | undefined;
           let hasLatchedFatalError = false;
+          /** This connection reported that its session is gone. */
+          const sessionEnded = (error: unknown): boolean =>
+            isFromThisConn(error) &&
+            (isConnectionLossError(error) ||
+              (isPgDatabaseError(error) && FATAL_TIMEOUT_CODES.has(error.code ?? "")));
           let latchedFatalError: unknown;
           const tx: ScopedTxContext<TGuard, TScope, TOverlay> = {
             conn: guard.guarded,
@@ -1332,16 +1337,12 @@ export async function withScope<
                   // A reject signal already rejects the whole operation via `latchedReject`.
                   if (hasLatchedFatalError || isRejectSignal(bodyError)) return;
                   hasLatchedFatalError = true;
-                  // If the session ended during the rollback, that is why the operation
-                  // failed: report it as a connection loss (retried, or ConnectionLost),
-                  // never as the error the body may already have caught and handled.
-                  const sessionEnded =
-                    isFromThisConn(rollbackError) &&
-                    (isConnectionLossError(rollbackError) ||
-                      (isPgDatabaseError(rollbackError) &&
-                        FATAL_TIMEOUT_CODES.has(rollbackError.code ?? "")));
-                  latchedFatalError = sessionEnded ? rollbackError : bodyError;
+                  // If the session ended, that is why the operation failed: report it as a
+                  // connection loss (retried, or ConnectionLost), never as the error the
+                  // body may already have caught and handled.
+                  latchedFatalError = sessionEnded(rollbackError) ? rollbackError : bodyError;
                 },
+                sessionEnded,
                 savepointBody,
               );
             },
