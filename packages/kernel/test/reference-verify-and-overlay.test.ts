@@ -1360,12 +1360,22 @@ describe("Reference-DB catalog oracle & SemanticOverlay — live PG 18.7 proof (
     ).rejects.toSatisfy(
       (err: unknown) =>
         isPgCanonInvariantError(err) &&
-        err.code === "PGCANON_REFERENCE_MIGRATION_FAILED" &&
+        err.code === "PGCANON_MIGRATION_FAILED" &&
         isPgCanonCommitUnknownError(err.cause) &&
         err.message.startsWith(
-          "Reference migration 0001_lost.sql (as admin) got no conclusive answer [57P01]",
+          "Migration 0001_lost.sql (as admin) got no conclusive answer [57P01]",
         ),
     );
+
+    // A misspelled role must not run the step as the administrator.
+    const misspelled = { name: "0001_x.sql", sql: "SELECT 1;", runAs: "migrater" as "migrator" };
+    await expect(
+      verifyAgainstReference(
+        liveDriver,
+        { kind: "migrations", adminUrl, migrations: [misspelled] },
+        { mode: "exact", allowSameCluster: true, checkRuntimeContract: "never" },
+      ),
+    ).rejects.toMatchObject({ code: "PGCANON_INVALID_MIGRATION_STEP" });
 
     const leftovers = await adminBase.query<{ readonly datname: string }>(
       `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1::text ESCAPE '\\'`,

@@ -232,7 +232,7 @@ function assertQualifiedTable(value: string, label: string): string {
   const dot = value.indexOf(".");
   if (dot <= 0 || dot === value.length - 1 || value.indexOf(".", dot + 1) !== -1) {
     throw new PgCanonInvariantError(
-      "PGCANON_INVALID_IDENT",
+      "PGCANON_INVALID_IDENTIFIER",
       `Expected schema-qualified identifier ("schema.table") for ${label}, got ${JSON.stringify(value)}`,
     );
   }

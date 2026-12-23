@@ -17,9 +17,6 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   createPgDriver,
-  isPgCanonCommitUnknownError,
-  isPgCanonInvariantError,
-  isPgDatabaseError,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
@@ -29,11 +26,13 @@ import {
 } from "@pgcanon/core";
 import {
   assertSamePgMajor,
+  assertSqlIdentifier,
   BOOTSTRAP_SECRET_TABLES,
   dropDatabaseIfExists,
-  executeSqlMigrationStep,
+  replayMigrations,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
+  snapshotMigrationSteps,
   terminateDatabaseSessions,
 } from "@pgcanon/core/internal";
 import {
@@ -109,26 +108,8 @@ export interface VerifyAgainstReferenceReport extends CatalogDiffReport {
   readonly runtimeContractChecked: boolean;
 }
 
-const VALID_PG_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const FLYWAY_PREFIX_RE = /^V\d+(?:[._]\d+)*__/i;
 const DBMATE_DOWN_RE = /^\s*--\s*migrate:down\b/im;
-
-function assertPgIdent(ident: string, label: string): string {
-  if (!VALID_PG_IDENT_RE.test(ident)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_IDENT",
-      `Invalid PostgreSQL identifier for ${label}: ${JSON.stringify(ident)}`,
-    );
-  }
-  return ident;
-}
-
-function buildDbUrl(
-  baseUrl: string,
-  overrides: { readonly database: string; readonly user?: string; readonly password?: string },
-): string {
-  return rewritePgConnectionString(baseUrl, overrides);
-}
 
 /**
  * Runs two concurrent async branches with `Promise.allSettled` so if one fails,
@@ -403,11 +384,11 @@ async function withEphemeralReferenceDb<T>(
   allowSameCluster: boolean,
   fn: (refDriver: PgDriver) => Promise<T>,
 ): Promise<{ readonly value: T; readonly clusterWarning?: "same" | "unknown" | undefined }> {
-  const dbName = assertPgIdent(
-    `pgc_ref_${process.pid}_${randomUUID().slice(0, 8)}`,
-    "referenceDbName",
+  const dbName = `pgc_ref_${process.pid}_${randomUUID().slice(0, 8)}`;
+  const connectRoles = (source.connectRoles ?? []).map((r) =>
+    assertSqlIdentifier(r, "connectRole"),
   );
-  const connectRoles = (source.connectRoles ?? []).map((r) => assertPgIdent(r, "connectRole"));
+  const migrations = snapshotMigrationSteps(source.migrations);
   const adminDriver = createPgDriver({
     connectionString: source.adminUrl,
     max: 1,
@@ -450,74 +431,20 @@ async function withEphemeralReferenceDb<T>(
     await adminDriver.query(`CREATE DATABASE "${dbName}"`);
     created = true;
 
-    for (const step of source.migrations) {
-      const runAs = step.runAs ?? "admin";
-      const stepUrl =
-        runAs === "migrator"
-          ? buildDbUrl(source.adminUrl, {
-              database: dbName,
-              user: "migrator",
-              ...(source.migratorPassword !== undefined
-                ? { password: source.migratorPassword }
-                : {}),
-            })
-          : buildDbUrl(source.adminUrl, { database: dbName });
-      const stepDriver = createPgDriver({
-        connectionString: stepUrl,
-        max: 1,
-        applicationName: "pgcanon-ref-migrate",
-      });
-      try {
-        await executeSqlMigrationStep(stepDriver, step);
-      } catch (error) {
-        if (
-          isPgCanonInvariantError(error) &&
-          (error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX" ||
-            error.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED")
-        ) {
-          throw error;
-        }
-        const unknown = isPgCanonCommitUnknownError(error);
-        // The executor's own errors (unknown, partially applied) carry the server's as the cause.
-        const pgError: unknown = isPgDatabaseError(error)
-          ? error
-          : (error as { readonly cause?: unknown } | null)?.cause;
-        const detail = isPgDatabaseError(pgError)
-          ? ` [${pgError.code}${pgError.detail ? `: ${pgError.detail}` : ""}]`
-          : "";
-        const outcome = unknown
-          ? `got no conclusive answer${detail}, so whether it committed is unknown`
-          : `failed${detail}`;
-        throw new PgCanonInvariantError(
-          "PGCANON_REFERENCE_MIGRATION_FAILED",
-          `Reference migration ${step.name} (as ${runAs}) ${outcome}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-      } finally {
-        await stepDriver.close();
-      }
-    }
+    await replayMigrations({
+      adminUrl: source.adminUrl,
+      database: dbName,
+      migrations,
+      migratorPassword: source.migratorPassword,
+      connectRoles,
+    });
 
     const refDriver = createPgDriver({
-      connectionString: buildDbUrl(source.adminUrl, { database: dbName }),
+      connectionString: rewritePgConnectionString(source.adminUrl, { database: dbName }),
       max: 1,
       applicationName: "pgcanon-ref-introspect",
     });
     try {
-      const prepCheck = await refDriver.query<{ readonly cnt: string }>(
-        "SELECT count(*)::text AS cnt FROM pg_catalog.pg_prepared_xacts WHERE database = pg_catalog.current_database()",
-      );
-      if (Number(prepCheck.rows[0]?.cnt ?? "0") > 0) {
-        throw new PgCanonInvariantError(
-          "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-          `Ephemeral reference database "${dbName}" still has ${prepCheck.rows[0]?.cnt} unresolved prepared transaction(s) after migrations`,
-        );
-      }
-      if (connectRoles.length > 0) {
-        await refDriver.query(`REVOKE ALL ON DATABASE "${dbName}" FROM PUBLIC`);
-        const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-        await refDriver.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${roleList}`);
-      }
       result = await fn(refDriver);
     } finally {
       await refDriver.close();

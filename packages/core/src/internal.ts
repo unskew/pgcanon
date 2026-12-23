@@ -72,6 +72,7 @@ export {
 export { functionBodySha256, sha256Hex } from "./hash.js";
 export type { SqlMigrationExecutionStep } from "./migration-exec.js";
 export { executeSqlMigrationStep } from "./migration-exec.js";
+export { replayMigrations, snapshotMigrationSteps } from "./migration-replay.js";
 export { getCachedOverlayLockOrderRank, validateOverlayInvariant } from "./overlay.js";
 export type { PgServerCapabilities } from "./pg-capabilities.js";
 export {

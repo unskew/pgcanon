@@ -7,27 +7,25 @@
 import { randomBytes } from "node:crypto";
 import {
   createPgDriver,
-  isPgCanonCommitUnknownError,
-  isPgCanonInvariantError,
   isPgDatabaseError,
   PgCanonInvariantError,
   type PgLeasedConnection,
   type SqlMigrationStep,
 } from "@pgcanon/core";
 import {
+  assertSqlIdentifier,
   dropDatabaseIfExists,
-  executeSqlMigrationStep,
   formatPgGucSetValue,
   quotePgGucName,
   readPgCapabilities,
+  replayMigrations,
   safeReleaseConnection,
+  snapshotMigrationSteps,
   terminateDatabaseSessions,
 } from "@pgcanon/core/internal";
 import { buildConnectionUrl, verifyPgServer } from "./cluster.js";
 
 export type { SqlMigrationStep } from "@pgcanon/core";
-
-const VALID_PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 
 async function queryDbRoleSettings(
   conn: PgLeasedConnection,
@@ -60,16 +58,6 @@ async function queryDbRoleSettings(
     roleName: row.role_name,
     entry: row.entry,
   }));
-}
-
-export function assertPgIdentifier(ident: string, label: string): string {
-  if (!VALID_PG_IDENT.test(ident)) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_IDENT",
-      `Invalid PostgreSQL identifier for ${label}: ${JSON.stringify(ident)}`,
-    );
-  }
-  return ident;
 }
 
 export interface PrepareTemplateOptions {
@@ -133,7 +121,7 @@ async function connectCoordinationDriver(
   readonly driver: ReturnType<typeof createPgDriver>;
   readonly conn: PgLeasedConnection;
 }> {
-  const coordDb = assertPgIdentifier(
+  const coordDb = assertSqlIdentifier(
     coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
     "coordinationDatabase",
   );
@@ -242,7 +230,7 @@ async function dropDatabaseForce(
   expectedOid?: string,
   coordinationDatabase?: string,
 ): Promise<void> {
-  const safeName = assertPgIdentifier(dbName, "database");
+  const safeName = assertSqlIdentifier(dbName, "database");
   await withDbLifecycleLock(
     adminUrl,
     safeName,
@@ -303,26 +291,17 @@ export async function prepareTemplateDatabase(
   // so reusing or mutating a shared options object across concurrent invocations
   // can never flip `replaceExisting`, swap `adminUrl`, or alter migration steps mid-flight.
   const adminUrl = options.adminUrl;
-  const templateName = assertPgIdentifier(options.templateName, "templateName");
-  const coordinationDatabase = assertPgIdentifier(
+  const templateName = assertSqlIdentifier(options.templateName, "templateName");
+  const coordinationDatabase = assertSqlIdentifier(
     options.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
     "coordinationDatabase",
   );
   const connectRoles = Object.freeze(
-    (options.connectRoles ?? []).map((r) => assertPgIdentifier(r, "connectRole")),
+    (options.connectRoles ?? []).map((r) => assertSqlIdentifier(r, "connectRole")),
   );
   const replaceExisting = options.replaceExisting === true;
   const migratorPassword = options.migratorPassword;
-  const migrations: readonly SqlMigrationStep[] = Object.freeze(
-    options.migrations.map((step) =>
-      Object.freeze({
-        name: step.name,
-        sql: step.sql,
-        ...(step.runAs !== undefined ? { runAs: step.runAs } : {}),
-        ...(step.executionMode !== undefined ? { executionMode: step.executionMode } : {}),
-      }),
-    ),
-  );
+  const migrations = snapshotMigrationSteps(options.migrations);
 
   await verifyPgServer(adminUrl);
 
@@ -365,79 +344,13 @@ export async function prepareTemplateDatabase(
         }
         templateOid = capturedOid;
 
-        for (const step of migrations) {
-          const runAs = step.runAs ?? "admin";
-          const stepUrl =
-            runAs === "admin"
-              ? buildConnectionUrl(adminUrl, { database: templateName })
-              : buildConnectionUrl(adminUrl, {
-                  database: templateName,
-                  user: "migrator",
-                  ...(migratorPassword !== undefined ? { password: migratorPassword } : {}),
-                });
-          const driver = createPgDriver({ connectionString: stepUrl, max: 1 });
-          try {
-            await executeSqlMigrationStep(driver, step);
-          } catch (error) {
-            if (
-              isPgCanonInvariantError(error) &&
-              (error.code === "PGCANON_MIGRATION_UNCOMMITTED_TX" ||
-                error.code === "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED")
-            ) {
-              throw error;
-            }
-            const unknown = isPgCanonCommitUnknownError(error);
-            // The executor's own errors (unknown, partially applied) carry the server's as the cause.
-            const pgError: unknown = isPgDatabaseError(error)
-              ? error
-              : (error as { readonly cause?: unknown } | null)?.cause;
-            const detail = isPgDatabaseError(pgError)
-              ? ` [${pgError.code}${pgError.detail ? `: ${pgError.detail}` : ""}]`
-              : "";
-            const outcome = unknown
-              ? `got no conclusive answer${detail}, so whether it committed is unknown`
-              : `failed${detail}`;
-            throw new PgCanonInvariantError(
-              "PGCANON_MIGRATION_FAILED",
-              `Migration ${step.name} (as ${runAs}) ${outcome}: ${error instanceof Error ? error.message : String(error)}`,
-              { cause: error },
-            );
-          } finally {
-            await driver.close();
-          }
-        }
-
-        // Verify no unresolved two-phase prepared transactions remain on the template
-        // database (which would also block CREATE DATABASE ... STRATEGY FILE_COPY / DROP DATABASE).
-        const prepCheck = await lockConn.query<{ readonly cnt: string }>(
-          "SELECT count(*)::text AS cnt FROM pg_catalog.pg_prepared_xacts WHERE database = $1::text",
-          [templateName],
-        );
-        if (Number(prepCheck.rows[0]?.cnt ?? "0") > 0) {
-          throw new PgCanonInvariantError(
-            "PGCANON_MIGRATION_PREPARED_TX_UNSUPPORTED",
-            `Template database "${templateName}" still has ${prepCheck.rows[0]?.cnt} unresolved prepared transaction(s) after migrations`,
-          );
-        }
-
-        // Apply database-level ACLs on template when connectRoles are declared.
-        // Note: CREATE DATABASE ... STRATEGY FILE_COPY checkpoints automatically and does
-        // not require an explicit superuser-only CHECKPOINT command.
-        if (connectRoles.length > 0) {
-          const templateAdminDriver = createPgDriver({
-            connectionString: buildConnectionUrl(adminUrl, { database: templateName }),
-            max: 1,
-          });
-          try {
-            await templateAdminDriver.query(`REVOKE ALL ON DATABASE "${templateName}" FROM PUBLIC`);
-            const roleList = connectRoles.map((r) => `"${r}"`).join(", ");
-            await templateAdminDriver.query(
-              `GRANT CONNECT ON DATABASE "${templateName}" TO ${roleList}`,
-            );
-          } finally {
-            await templateAdminDriver.close();
-          }
-        }
+        await replayMigrations({
+          adminUrl,
+          database: templateName,
+          migrations,
+          migratorPassword,
+          connectRoles,
+        });
 
         const verifyOidRes = await lockConn.query<{ readonly oid: string }>(
           "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
@@ -499,15 +412,15 @@ export async function cloneTemplateDatabase(
 ): Promise<ClonedDatabaseHandle> {
   // Snapshot all caller-owned template fields synchronously before the first `await`.
   const adminUrl = template.adminUrl;
-  const safeClone = assertPgIdentifier(dbName, "cloneDbName");
-  const safeTemplate = assertPgIdentifier(template.templateName, "templateName");
+  const safeClone = assertSqlIdentifier(dbName, "cloneDbName");
+  const safeTemplate = assertSqlIdentifier(template.templateName, "templateName");
   const expectedTemplateOid = template.templateOid;
-  const coordinationDatabase = assertPgIdentifier(
+  const coordinationDatabase = assertSqlIdentifier(
     template.coordinationDatabase ?? DEFAULT_COORDINATION_DATABASE,
     "coordinationDatabase",
   );
   const connectRoles = Object.freeze(
-    (template.connectRoles ?? []).map((r) => assertPgIdentifier(r, "connectRole")),
+    (template.connectRoles ?? []).map((r) => assertSqlIdentifier(r, "connectRole")),
   );
 
   await verifyPgServer(adminUrl);
@@ -537,7 +450,7 @@ export async function cloneTemplateDatabase(
           }
         }
         const createClone = async (method: "clone" | "copy"): Promise<void> => {
-          // PG 15+ `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when
+          // PG 18+ `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when
           // supported; older servers have no such setting and always copy.
           if (caps.fileCopyMethod) await conn.query(`SET file_copy_method = '${method}'`);
           await conn.query(
