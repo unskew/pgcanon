@@ -58,7 +58,13 @@ import {
   prepareTemplateDatabase,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
-import { claimQueueBatch, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
+import {
+  acquireLocks,
+  claimQueueBatch,
+  completeQueueItem,
+  defineQueue,
+  withScope,
+} from "@pgcanon/tx";
 import {
   defineOverlay,
   diffCatalogSnapshots,
@@ -688,6 +694,35 @@ describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         expect(
           isPgCanonInvariantError(awaitedErr) && awaitedErr.code === "PGCANON_UNDEFINED_PARAM",
         ).toBe(true);
+
+        // Case 4: a lock request that fails while the body awaits something else, through
+        // tx.acquireLocks and the standalone acquireLocks; the caller awaits it later and
+        // still gets the rejection.
+        const missingTableLock = [
+          {
+            kind: "rows",
+            table: "public.does_not_exist_r5_locks",
+            keys: [{ id: 1 }],
+            keyCodecs: { id: codecs.integer },
+          },
+        ] as const;
+        for (const form of ["method", "standalone"] as const) {
+          let lockErr: unknown;
+          await withScope(
+            web,
+            asTenant(TENANT_A, USER_A),
+            { operation: `r5.unawaited_locks_${form}` },
+            async (tx) => {
+              const locked =
+                form === "method"
+                  ? tx.acquireLocks(missingTableLock, null)
+                  : acquireLocks(tx, missingTableLock, null);
+              await new Promise((r) => setTimeout(r, 30));
+              lockErr = await locked.catch((error: unknown) => error);
+            },
+          ).catch(() => undefined);
+          expect(lockErr).toMatchObject({ code: "42P01" });
+        }
 
         await new Promise((r) => setTimeout(r, 30));
         expect(unhandled).toEqual([]);

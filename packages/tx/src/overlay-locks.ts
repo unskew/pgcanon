@@ -1182,7 +1182,20 @@ function chooseUniqueAlias(existing: ReadonlySet<string>, base: string): string 
  * lock ordering. Prefer `tx.acquireLocks(locks)` when `overlay` is bound via
  * `withScope(..., { overlay })` or `createTxRunner(driver, { overlay })`.
  */
-export async function acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
+export function acquireLocks<const TLocks extends readonly OverlayLockRequest[]>(
+  tx: ScopedTxQueryContext,
+  locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
+  overlay: SemanticOverlay | null,
+): Promise<AcquiredLockResults<TLocks>> {
+  const pending = acquireLocksNow<TLocks>(tx, locks, overlay);
+  // Like tx.query: a lock request that fails before the caller awaits it (the body is
+  // awaiting another statement) must not surface as an unhandledRejection, which ends the
+  // process by default. A caller that awaits it still gets the rejection.
+  pending.catch(() => {});
+  return pending;
+}
+
+async function acquireLocksNow<const TLocks extends readonly OverlayLockRequest[]>(
   tx: ScopedTxQueryContext,
   locks: TLocks & NoInfer<ValidatedOverlayLockRequests<TLocks>>,
   overlay: SemanticOverlay | null,
