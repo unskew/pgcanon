@@ -189,6 +189,8 @@ interface AuditContext {
   readonly aboveRls: ReadonlySet<string>;
   /** Superusers and CREATEROLE roles. */
   readonly administrators: ReadonlySet<string>;
+  /** Roles without a login that no login but an administrator can act as. */
+  readonly dormant: ReadonlySet<string>;
   readonly memberships: readonly CatalogRoleMembershipInfo[];
   /** The role and those whose privileges it has without `SET ROLE`. */
   readonly privilegesOf: (role: string) => ReadonlySet<string>;
@@ -291,6 +293,9 @@ function buildContext(
     administrators,
   );
   const inherited = memberships.filter((m) => m.inheritOption !== false);
+  const inspected = expandRuntimeRoles(snapshot.runtimeRoles, memberships, administrators);
+  const logins = snapshot.roles.filter((r) => r.login && !administrators.has(r.name));
+  const usable = rolesReachableFrom([...inspected, ...logins.map((r) => r.name)], memberships);
   const privilegeCache = new Map<string, ReadonlySet<string>>();
   const usage = new Map((snapshot.schemaDetails ?? []).map((s) => [s.name, s]));
 
@@ -304,9 +309,12 @@ function buildContext(
     isAudited: (schema, relation) =>
       auditedSchemas.has(schema) &&
       (relation === undefined || !ignoredTables.has(qualifiedName(schema, relation))),
-    inspected: expandRuntimeRoles(snapshot.runtimeRoles, memberships, administrators),
+    inspected,
     aboveRls: new Set(snapshot.roles.filter((r) => r.superuser || r.bypassRls).map((r) => r.name)),
     administrators,
+    dormant: new Set(
+      snapshot.roles.filter((r) => !r.login && !usable.has(r.name)).map((r) => r.name),
+    ),
     memberships,
     privilegesOf: (role) => {
       const cached = privilegeCache.get(role);
@@ -369,14 +377,19 @@ function holdsTablePrivilege(
 
 /**
  * The roles that can use a table directly: inspected roles by their effective privileges, and
- * any other grantee, since the audit cannot know who will be made a member of it.
+ * any other grantee except those no login can act as, such as the owners of SECURITY DEFINER
+ * functions. Before the application's logins exist, those count too.
  */
 function tableUsers(ctx: AuditContext, rel: AuditRelation): readonly string[] {
   const inspected = ctx.inspected.filter(
     (role) => holdsTablePrivilege(ctx, rel, role, undefined) || rel.directUsers.includes(role),
   );
   const others = (rel.grantees ?? []).filter(
-    (g) => g !== "PUBLIC" && !MANAGED_INFRA_ROLES.has(g) && !ctx.inspected.includes(g),
+    (g) =>
+      g !== "PUBLIC" &&
+      !MANAGED_INFRA_ROLES.has(g) &&
+      !ctx.inspected.includes(g) &&
+      !(ctx.inspected.length > 0 && ctx.dormant.has(g)),
   );
   return heldBack(ctx, rel.schema, rel.owner, [...inspected, ...others]);
 }

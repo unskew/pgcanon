@@ -294,6 +294,7 @@ describe("who can use what", () => {
         CREATE TABLE hidden.t (v text); GRANT SELECT ON hidden.t TO ${GROUP};
         CREATE TABLE hidden.p (v text); GRANT SELECT ON hidden.p TO PUBLIC;
         CREATE TABLE public.idle (v text);
+        CREATE TABLE public.definer_only (v text); GRANT SELECT ON public.definer_only TO ${OWNER};
       `);
       expect(await as(db, WEB, "SELECT v FROM hidden.t")).toBe("42501");
       const report = await audit(db, { trackedRoles: [WEB] });
@@ -301,6 +302,14 @@ describe("who can use what", () => {
       expect(find(report, "AUDIT_RLS_DISABLED", "hidden.t")?.severity).toBe("warning");
       expect(find(report, "AUDIT_PUBLIC_TABLE_GRANT", "hidden.p")?.severity).toBe("warning");
       expect(report.diagnostics.filter((d) => d.code.includes("SENSITIVE"))).toEqual([]);
+
+      // A role that no login can act as is used only through its SECURITY DEFINER functions.
+      const definerOnly = async () =>
+        find(await audit(db), "AUDIT_RLS_DISABLED", "public.definer_only")?.severity;
+      expect(await definerOnly()).toBe("warning");
+      await admin.query(`GRANT ${OWNER} TO ${SNEAKY}`);
+      expect(await definerOnly()).toBe("error");
+      await admin.query(`REVOKE ${OWNER} FROM ${SNEAKY}`);
 
       const superuser = new URL(inject("pgTestConfig").adminUrl).username;
       const bySuperuser = await audit(db, { trackedRoles: [superuser], runtimeRoles: [superuser] });
