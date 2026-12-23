@@ -52,6 +52,7 @@ import {
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { completeCoalescingItem as completeGraphCoalescingItem } from "../src/kernel-queues.js";
+import { rolesBootstrapSql } from "./test-bootstrap.js";
 
 const TENANT_ID = "01950000-0000-7000-8000-000000000014";
 const USER_ID = "01950000-0000-7000-8000-000000000099";
@@ -63,16 +64,7 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
   beforeAll(async () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
-    const bootstrapSql = emitBootstrapSql({
-      createRoles: true,
-      pinRoleSettings: false,
-      includeSystemTables: false,
-      passwords: {
-        appWeb: "pgcanon_app_web",
-        appWorker: "pgcanon_app_worker",
-        migrator: "pgcanon_migrator",
-      },
-    });
+    const bootstrapSql = rolesBootstrapSql();
     const sysTablesSql = emitBootstrapSql({
       createRoles: false,
       pinRoleSettings: false,

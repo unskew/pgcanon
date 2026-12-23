@@ -72,12 +72,12 @@ import {
   type CatalogSnapshot,
   defineOverlay,
   diffCatalogSnapshots,
-  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { rolesBootstrapSql } from "./test-bootstrap.js";
 
 const TENANT_ID = "01950000-0000-7000-8000-000000000021";
 const USER_ID = "01950000-0000-7000-8000-000000000211";
@@ -90,16 +90,7 @@ describe("P0 Round 21 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitBootstrapSql({
-      createRoles: true,
-      pinRoleSettings: false,
-      includeSystemTables: false,
-      passwords: {
-        appWeb: "pgcanon_app_web",
-        appWorker: "pgcanon_app_worker",
-        migrator: "pgcanon_migrator",
-      },
-    });
+    const bootstrapSql = rolesBootstrapSql();
     const domainSql = `
       CREATE SCHEMA alt AUTHORIZATION migrator;
       SET ROLE migrator;

@@ -69,13 +69,13 @@ import {
 import {
   defineOverlay,
   diffCatalogSnapshots,
-  emitBootstrapSql,
   emitTenantEntrySql,
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { isRecoverableCloneMethodError } from "../../pgtest/src/template-db.js";
+import { rolesBootstrapSql } from "./test-bootstrap.js";
 
 const TENANT_ID = "01950000-0000-7000-8000-000000000020";
 const TENANT_ID_COMPACT = TENANT_ID.replaceAll("-", "");
@@ -90,16 +90,7 @@ describe("P0 Round 20 pre-publish audit regressions (live PG 18.7)", () => {
     const cfg = inject("pgTestConfig");
     adminUrl = cfg.adminUrl;
 
-    const bootstrapSql = emitBootstrapSql({
-      createRoles: true,
-      pinRoleSettings: false,
-      includeSystemTables: false,
-      passwords: {
-        appWeb: "pgcanon_app_web",
-        appWorker: "pgcanon_app_worker",
-        migrator: "pgcanon_migrator",
-      },
-    });
+    const bootstrapSql = rolesBootstrapSql();
     const domainSql = `
       SET ROLE migrator;
       CREATE TABLE public.tenants (id uuid PRIMARY KEY);
