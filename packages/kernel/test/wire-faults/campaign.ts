@@ -65,8 +65,6 @@ interface Plan {
   readonly faults: readonly WireFault[];
   /** Recorded frame each fault targets (same order as `faults`). */
   readonly targets: readonly WireMessage[];
-  /** The last fault may legitimately not fire (the server ended the session first). */
-  readonly lastMayNotFire?: boolean;
   /**
    * When every fault fired, a server timeout ended this connection's session inside the
    * transaction, and the operation must report it as one (`serverTimeoutViolation`).
@@ -190,18 +188,7 @@ function misfire(plan: Plan, result: TrialResult): string | undefined {
       (m) =>
         m.connection === connection && m.direction === fault.direction && m.index === fault.index,
     );
-    if (hit === undefined) {
-      // A server timeout may end the session before the client reaches the frame, but
-      // then PostgreSQL itself must have said so on that connection.
-      if (
-        plan.lastMayNotFire === true &&
-        i === plan.faults.length - 1 &&
-        endedByServerTimeout(seen, connection)
-      ) {
-        continue;
-      }
-      return `${plan.label}: fault ${i + 1} never fired`;
-    }
+    if (hit === undefined) return `${plan.label}: fault ${i + 1} never fired`;
     if (target !== undefined && (hit.type !== target.type || hit.detail !== target.detail)) {
       return `${plan.label}: fault ${i + 1} hit ${describeFrameShort(hit)} instead of ${describeFrameShort(target)}`;
     }
@@ -270,12 +257,9 @@ export async function sweepLane(
     if (problem === undefined) return result;
     // A server timeout counts idle time on a busy machine too, so it can end the session a
     // frame or two before the planned fault. That run was judged above, but it did not
-    // test what the plan says: run the plan again, and fail it if it never fires.
-    const timedOutEarly = (result.messages ?? []).some(
-      (m) =>
-        m.direction === "backend" &&
-        m.type === "E" &&
-        (m.detail === "25P03" || m.detail === "25P04"),
+    // test what the plan says: run the plan again, and list it as unfired if it never fires.
+    const timedOutEarly = plan.faults.some((f) =>
+      endedByServerTimeout(result.messages ?? [], f.connection ?? 0),
     );
     if (timedOutEarly && attempt < MAX_TIMEOUT_PLAN_ATTEMPTS) return run(plan, attempt + 1);
     unfired.push(attempt > 1 ? `${problem} (${attempt} runs)` : problem);
@@ -418,11 +402,11 @@ export async function sweepLane(
               { connection, direction: "frontend", index: m.index, action: waitForTimeout },
             ],
             targets: [...prefixTargets, m],
-            lastMayNotFire: true,
             lane: timedLane,
-            // On the first attempt the timeout is the operation's own failure. A held
-            // ROLLBACK comes after the operation already failed for another reason.
-            ...(prefix === undefined && !/^ROLLBACK\b/i.test(m.detail ?? "")
+            // On the first attempt the timeout is the operation's own failure. A held final
+            // ROLLBACK comes after the operation already failed for another reason; a held
+            // ROLLBACK TO SAVEPOINT does not (the body goes on after it).
+            ...(prefix === undefined && !/^\s*ROLLBACK\s*;?\s*$/i.test(m.detail ?? "")
               ? { expectServerTimeoutOn: connection }
               : {}),
           });
