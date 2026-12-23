@@ -8,6 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { executeSqlMigrationStep } from "@pgcanon/core/internal";
 import {
   asSystem,
   asTenant,
@@ -1327,6 +1328,104 @@ export const coalescingReclaimLane: Lane = {
   },
 };
 
+/**
+ * A migration script run by the executor that `pgcanon diff` and the template harness use.
+ * It reports success, a failure, an unknown outcome (`PgCanonCommitUnknownError`), or
+ * `PGCANON_MIGRATION_PARTIALLY_APPLIED` "after N prior statement(s) already committed".
+ * PostgreSQL's rows must agree: success means every row; unknown, one of the row sets the
+ * script can leave (`reachable`, smallest first); a partial application, exactly the rows
+ * of its first N statements (`partial`); any other failure, none.
+ */
+function migrationLane(
+  name: string,
+  script: (literal: string) => string,
+  reachable: readonly (readonly number[])[],
+  partial: Readonly<Record<number, readonly number[]>>,
+  expectOutcomes: readonly string[],
+): Lane {
+  const setKey = (rows: readonly number[]): string => rows.join(",");
+  return {
+    name,
+    expectOutcomes,
+    minRetryConnections: 0,
+    stallEverySync: true,
+    serverTimeoutReport: "wrapped",
+    commitsImplicitly: true,
+    destroysConnections: true,
+    async run(ctx) {
+      try {
+        await executeSqlMigrationStep(ctx.driver("worker"), {
+          name: `${name}.sql`,
+          sql: script(`'${ctx.id.replaceAll("'", "''")}'`),
+        });
+        return { kind: "applied", replayed: false, value: undefined };
+      } catch (error) {
+        return reportedFromError(error);
+      }
+    },
+    async judge(ctx, reported) {
+      const res = await ctx.env.admin.query<{ readonly n: number }>(
+        "SELECT n FROM public.wire_migration_rows WHERE marker = $1::text ORDER BY n",
+        [ctx.id],
+      );
+      const rows = setKey(res.rows.map((r) => r.n));
+      const said = describeReported(reported);
+      const all = setKey(reachable[reachable.length - 1] ?? []);
+      if (reported.kind === "applied") {
+        return rows === all ? [] : [`reported ${said} but rows {${rows}} committed`];
+      }
+      if (reported.kind === "threw" && reported.commitUnknown) {
+        return reachable.some((r) => setKey(r) === rows)
+          ? []
+          : [`reported ${said} but rows {${rows}} are not a set this script can leave`];
+      }
+      if (reported.kind === "threw" && reported.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED") {
+        const n = Number(
+          /after (\d+) prior statement\(s\) already committed/.exec(reported.message)?.[1],
+        );
+        const expected = partial[n];
+        if (expected === undefined) return [`reported ${said}, which this script cannot leave`];
+        return rows === setKey(expected)
+          ? []
+          : [`reported ${n} statement(s) committed but rows {${rows}} committed`];
+      }
+      if (reported.kind === "hung") return [];
+      return rows === "" ? [] : [`reported ${said} but rows {${rows}} committed`];
+    },
+  };
+}
+
+const migrationRow = (literal: string, n: number): string =>
+  `INSERT INTO public.wire_migration_rows (marker, n) VALUES (${literal}, ${n});`;
+
+/** One request, one implicit transaction: both rows or neither. */
+export const migrationScriptLane = migrationLane(
+  "migration-script",
+  (m) => `${migrationRow(m, 1)}\n${migrationRow(m, 2)}`,
+  [[], [1, 2]],
+  {},
+  ["applied", "threw:CommitUnknown"],
+);
+
+/** One request holding an explicit block, then a statement in its own implicit transaction. */
+export const migrationBlockScriptLane = migrationLane(
+  "migration-block-script",
+  (m) => `BEGIN;\n${migrationRow(m, 1)}\nCOMMIT;\n${migrationRow(m, 2)}`,
+  [[], [1], [1, 2]],
+  {},
+  ["applied", "threw:CommitUnknown"],
+);
+
+/** Statement by statement: one autocommit row, then a block of two. */
+export const migrationSplitLane = migrationLane(
+  "migration-split",
+  (m) =>
+    `-- pgcanon: non-transactional\n${migrationRow(m, 1)}\nBEGIN;\n${migrationRow(m, 2)}\n${migrationRow(m, 3)}\nCOMMIT;`,
+  [[], [1], [1, 2, 3]],
+  { 1: [1], 3: [1, 2, 3] },
+  ["applied", "threw:CommitUnknown", "threw:other"],
+);
+
 export const ALL_LANES: readonly Lane[] = [
   plainLane,
   plainFinalLane,
@@ -1351,4 +1450,7 @@ export const ALL_LANES: readonly Lane[] = [
   coalescingClaimLane,
   coalescingStaleCompleteLane,
   coalescingReclaimLane,
+  migrationScriptLane,
+  migrationBlockScriptLane,
+  migrationSplitLane,
 ];

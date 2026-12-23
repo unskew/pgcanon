@@ -52,6 +52,8 @@ export type Reported =
       readonly kind: "threw";
       readonly commitUnknown: boolean;
       readonly code: string | undefined;
+      /** SQLSTATE of the first server error in the thrown error's `cause` chain. */
+      readonly causeCode?: string | undefined;
       readonly message: string;
     }
   | { readonly kind: "hung" };
@@ -74,10 +76,25 @@ export function reportedFromError(error: unknown): Reported {
     typeof error === "object" && error !== null && "code" in error
       ? String((error as { readonly code?: unknown }).code)
       : undefined;
+  let causeCode: string | undefined;
+  const seen = new Set<unknown>([error]);
+  for (
+    let cur = (error as { readonly cause?: unknown } | null)?.cause;
+    typeof cur === "object" && cur !== null && !seen.has(cur);
+    cur = (cur as { readonly cause?: unknown }).cause
+  ) {
+    seen.add(cur);
+    const c = (cur as { readonly code?: unknown }).code;
+    if (typeof c === "string" && /^[0-9A-Z]{5}$/.test(c)) {
+      causeCode = c;
+      break;
+    }
+  }
   return {
     kind: "threw",
     commitUnknown: isPgCanonCommitUnknownError(error),
     code: isPgCanonInvariantError(error) ? error.code : code,
+    ...(causeCode !== undefined ? { causeCode } : {}),
     message: error instanceof Error ? error.message : String(error),
   };
 }
@@ -142,9 +159,20 @@ export interface Lane {
   /**
    * How the operation reports a server timeout (`25P03`/`25P04`) that ended its session
    * inside the transaction: `withScope` returns `rejected: TimedOut` with that SQLSTATE,
-   * a standalone queue call throws the server's error (default `"rejected"`).
+   * a standalone queue call throws the server's error, and the migration executor throws
+   * its own error with the server's as the cause (default `"rejected"`).
    */
-  readonly serverTimeoutReport?: "rejected" | "threw";
+  readonly serverTimeoutReport?: "rejected" | "threw" | "wrapped";
+  /**
+   * Statements commit on their own (autocommit, or a script sent as one request), so an
+   * unknown outcome does not need a `COMMIT` frame.
+   */
+  readonly commitsImplicitly?: boolean;
+  /**
+   * The operation destroys every connection it uses and never returns one to the pool, so
+   * the fault-free run has nothing for the release audit or the idle probe to check.
+   */
+  readonly destroysConnections?: boolean;
   /** Retry prefixes that must open a second connection (default 1; keyed lanes 3). */
   readonly minRetryConnections?: number;
   /** Clean setup before faults are armed (uses direct, unproxied connections). */
@@ -226,6 +254,14 @@ CREATE POLICY wire_markers_web ON public.wire_markers FOR ALL TO app_web
 CREATE POLICY wire_markers_worker ON public.wire_markers FOR ALL TO app_worker
   USING ((SELECT app.scope_kind()) IN ('worker', 'system'))
   WITH CHECK ((SELECT app.scope_kind()) IN ('worker', 'system'));
+
+CREATE TABLE public.wire_migration_rows (
+  marker text NOT NULL,
+  n integer NOT NULL,
+  PRIMARY KEY (marker, n)
+);
+REVOKE ALL ON public.wire_migration_rows FROM PUBLIC;
+GRANT SELECT, INSERT ON public.wire_migration_rows TO app_worker;
 
 CREATE TABLE public.wire_jobs (
   id uuid PRIMARY KEY,
@@ -841,7 +877,7 @@ export async function runTrial(
   // has rolled back and the library must say so (or retry).
   const saidUnknown =
     reported.kind === "commit_unknown" || (reported.kind === "threw" && reported.commitUnknown);
-  if (saidUnknown && audit.commitsSent === 0) {
+  if (saidUnknown && audit.commitsSent === 0 && lane.commitsImplicitly !== true) {
     violations.push(`reported ${describeReported(reported)} although no client sent COMMIT`);
   }
   if (reported.kind === "hung") {
@@ -880,12 +916,16 @@ export async function recordLane(
   // A fault-free run that released nothing for reuse, or left nothing to probe, would let
   // every faulted trial pass the release audit and probe without checking anything.
   const unchecked: string[] = [];
-  if (result.audited.releasesForReuse === 0) {
+  if (lane.destroysConnections === true) {
+    if (result.audited.releasesForReuse !== 0) {
+      unchecked.push("a lane that destroys its connections released one for reuse");
+    }
+  } else if (result.audited.releasesForReuse === 0) {
     unchecked.push(
       "the fault-free run released no connection for reuse, so the release audit checked nothing",
     );
   }
-  if (result.audited.probed === 0) {
+  if (lane.destroysConnections !== true && result.audited.probed === 0) {
     unchecked.push("the fault-free run left no idle connection to probe");
   }
   const checked =

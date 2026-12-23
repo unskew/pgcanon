@@ -84,7 +84,8 @@ export function outcomeKey(r: TrialResult): string {
 /**
  * The operation's report must name the server timeout that ended `connection`'s session:
  * `rejected: TimedOut` with the SQLSTATE PostgreSQL sent, or (for a lane whose
- * `serverTimeoutReport` is `"threw"`) that error thrown as it is. Returns the violation,
+ * `serverTimeoutReport` is `"threw"`) that error thrown as it is, or (`"wrapped"`) as the
+ * cause of the operation's own error. Returns the violation,
  * or `undefined` when the report is right or no timeout was seen on `connection`.
  */
 export function serverTimeoutViolation(
@@ -101,10 +102,13 @@ export function serverTimeoutViolation(
       (m.detail === "25P03" || m.detail === "25P04"),
   )?.detail;
   if (code === undefined) return undefined;
+  const report = lane.serverTimeoutReport ?? "rejected";
   const ok =
-    (lane.serverTimeoutReport ?? "rejected") === "rejected"
+    report === "rejected"
       ? reported.kind === "rejected" && reported.reason === "TimedOut" && reported.code === code
-      : reported.kind === "threw" && !reported.commitUnknown && reported.code === code;
+      : reported.kind === "threw" &&
+        !reported.commitUnknown &&
+        (report === "threw" ? reported.code : reported.causeCode) === code;
   return ok
     ? undefined
     : `PostgreSQL ended c${connection}'s session with ${code}, but the operation reported ${describeReported(reported)}`;
