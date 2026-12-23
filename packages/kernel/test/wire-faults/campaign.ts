@@ -1,15 +1,17 @@
 /**
  * Core invariant: Enumerates fault plans for a lane from a recorded fault-free run
- * — a cut before and after every frame of the first connection in both directions,
- * the same on the retry connection after a cut on either side of `COMMIT`, a
- * server-side kill and server timeouts before every in-transaction client frame,
- * a black hole around every `Sync`/`Query`, and whole-run frame splitting — and
- * runs each plan as one trial. Plans are derived from message counts only, so a
- * failing plan's coordinates reproduce it.
+ * — a cut before and after every frame of every connection in both directions, the
+ * same on the retry connection after a cut on either side of `COMMIT`, a server-side
+ * kill before every client frame, server timeouts at every in-transaction boundary, a
+ * black hole around every `Sync`/`Query`, and whole-run frame splitting — and runs each
+ * plan as one trial. Plans are derived from message counts only, so a failing plan's
+ * coordinates reproduce it; every plan also carries the recorded frame it targets, and
+ * a fault that fires on any other frame (the run diverged) counts as not having run.
  */
 
 import type { WireFault, WireMessage } from "../../src/testing/index.js";
 import {
+  describeFrameShort,
   findCommitFrame,
   formatFailure,
   type Lane,
@@ -18,6 +20,7 @@ import {
   singleCutPlans,
   type TrialResult,
   terminateBackend,
+  transactionConnections,
   type WireEnv,
   waitForBackendExit,
 } from "./harness.js";
@@ -46,13 +49,26 @@ export interface SweepReport {
   readonly failures: readonly TrialResult[];
   readonly outcomes: Readonly<Record<string, number>>;
   readonly boundaries: { readonly frontend: number; readonly backend: number };
-  /** Plans whose fault never matched a frame (the run diverged from the recording). */
+  /** Plans whose fault never matched a frame, or matched a different frame than recorded. */
   readonly unfired: readonly string[];
   /** How many retry prefixes produced a second connection whose frames were then cut. */
   readonly retryConnections: number;
+  /** Coverage the lane promised but the sweep did not reach (outcomes, retry connections). */
+  readonly coverageGaps: readonly string[];
 }
 
-function outcomeKey(r: TrialResult): string {
+/** One fault plan: the faults, the recorded frame each one targets, and how to run it. */
+interface Plan {
+  readonly label: string;
+  readonly faults: readonly WireFault[];
+  /** Recorded frame each fault targets (same order as `faults`). */
+  readonly targets: readonly WireMessage[];
+  /** The last fault may legitimately not fire (the server ended the session first). */
+  readonly lastMayNotFire?: boolean;
+  readonly lane?: Lane;
+}
+
+export function outcomeKey(r: TrialResult): string {
   const rep = r.reported;
   if (rep.kind === "rejected") return `rejected:${rep.reason}`;
   if (rep.kind === "threw") return rep.commitUnknown ? "threw:CommitUnknown" : "threw:other";
@@ -91,6 +107,93 @@ function idleInTransactionFrames(
   return out;
 }
 
+/**
+ * Which connection each recorded frame belongs to, by role: the startup message's `user`
+ * and `application_name` (the operation's pool, a side pool, a second worker's role). A
+ * frame with no detail (Bind, Sync, DataRow…) matches by type alone, so the role is what
+ * shows that a plan cut the same connection it was recorded on.
+ */
+const roleOfFrame = new WeakMap<WireMessage, string>();
+const PRE_STARTUP: ReadonlySet<string> = new Set(["ssl-request", "ssl-response", "gssenc-request"]);
+
+function rememberRoles(messages: readonly WireMessage[]): void {
+  const roles = new Map<number, string>();
+  for (const m of messages) {
+    if (m.direction === "frontend" && m.type === "startup") {
+      roles.set(m.connection, m.detail ?? "");
+    }
+  }
+  for (const m of messages) {
+    const role = roles.get(m.connection);
+    if (role !== undefined) roleOfFrame.set(m, role);
+  }
+}
+
+/** A server timeout ended the connection: PostgreSQL sent 25P03 or 25P04 on it. */
+function endedByServerTimeout(seen: readonly WireMessage[], connection: number): boolean {
+  return seen.some(
+    (m) =>
+      m.connection === connection &&
+      m.direction === "backend" &&
+      m.type === "E" &&
+      (m.detail === "25P03" || m.detail === "25P04"),
+  );
+}
+
+/**
+ * Where each fault of `plan` landed in `result`: `undefined` when every fault hit its
+ * recorded frame on a connection of the same role, otherwise why the plan did not test
+ * what its label says.
+ */
+function misfire(plan: Plan, result: TrialResult): string | undefined {
+  const seen = result.messages ?? [];
+  for (const [i, fault] of plan.faults.entries()) {
+    const target = plan.targets[i];
+    const connection = fault.connection ?? 0;
+    const hit = seen.find(
+      (m) =>
+        m.connection === connection && m.direction === fault.direction && m.index === fault.index,
+    );
+    if (hit === undefined) {
+      // A server timeout may end the session before the client reaches the frame, but
+      // then PostgreSQL itself must have said so on that connection.
+      if (
+        plan.lastMayNotFire === true &&
+        i === plan.faults.length - 1 &&
+        endedByServerTimeout(seen, connection)
+      ) {
+        continue;
+      }
+      return `${plan.label}: fault ${i + 1} never fired`;
+    }
+    if (target !== undefined && (hit.type !== target.type || hit.detail !== target.detail)) {
+      return `${plan.label}: fault ${i + 1} hit ${describeFrameShort(hit)} instead of ${describeFrameShort(target)}`;
+    }
+    // A cut at or before the SSL negotiation ends the connection before it names a role.
+    const wantRole =
+      target === undefined || PRE_STARTUP.has(target.type) ? undefined : roleOfFrame.get(target);
+    if (wantRole !== undefined) {
+      const role = seen.find(
+        (m) => m.connection === connection && m.direction === "frontend" && m.type === "startup",
+      )?.detail;
+      if ((role ?? "") !== wantRole) {
+        return `${plan.label}: fault ${i + 1} hit c${connection} opened as "${role ?? "?"}", recorded as "${wantRole}"`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** The first connection after connection 0 that opened a transaction: the retry. */
+function firstRetryConnection(txConnections: ReadonlySet<number>): number | undefined {
+  return [...txConnections].filter((c) => c !== 0).sort((a, b) => a - b)[0];
+}
+
+const killAction = (env: WireEnv): WireFault["action"] => ({
+  kind: "intercept",
+  run: (context) => terminateBackend(env.admin, context),
+});
+
 export async function sweepLane(
   env: WireEnv,
   lane: Lane,
@@ -102,22 +205,29 @@ export async function sweepLane(
   const unfired: string[] = [];
   let retryConnections = 0;
   let trials = 0;
-  const run = async (faults: readonly WireFault[], label: string, laneOverride?: Lane) => {
+
+  const run = async (plan: Plan): Promise<TrialResult | undefined> => {
     if (failures.length >= maxFailures) return undefined;
-    const result = await runTrial(env, laneOverride ?? lane, faults, label);
+    const result = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
     trials += 1;
-    if (result.firedFaults < faults.length && !label.includes("fires before")) {
-      // A plan whose fault never matched a frame did not test what its label claims.
-      unfired.push(label);
-    }
+    const problem = misfire(plan, result);
+    if (problem !== undefined) unfired.push(problem);
     const key = outcomeKey(result);
     outcomes[key] = (outcomes[key] ?? 0) + 1;
     options.onTrial?.(result);
     if (result.violations.length > 0) failures.push(result);
     return result;
   };
+  /** A recording run under a prefix: judged like any trial, and its frames returned. */
+  const record = async (plan: Plan): Promise<readonly WireMessage[]> => {
+    const result = await run(plan);
+    const seen = result?.messages ?? [];
+    rememberRoles(seen);
+    return seen;
+  };
 
   const recorded = await recordLane(env, lane);
+  rememberRoles(recorded.messages);
   trials += 1;
   if (recorded.result.violations.length > 0) failures.push(recorded.result);
   const messages = recorded.messages;
@@ -126,13 +236,17 @@ export async function sweepLane(
     frontend: conn0.filter((m) => m.direction === "frontend").length,
     backend: conn0.filter((m) => m.direction === "backend").length,
   };
+  const connections = [...new Set(messages.map((m) => m.connection))];
 
-  // 1. Every frame of the first connection, cut before and after, in both directions.
-  for (const mode of options.resetMode === true
-    ? (["close", "reset"] as const)
-    : (["close"] as const)) {
-    for (const plan of singleCutPlans(messages, 0, { mode })) {
-      await run(plan.faults, plan.label);
+  // 1. Every frame of every connection of the fault-free run (the operation's own, a side
+  //    pool, a second worker), cut before and after, in both directions.
+  for (const connection of connections) {
+    for (const mode of options.resetMode === true
+      ? (["close", "reset"] as const)
+      : (["close"] as const)) {
+      for (const plan of singleCutPlans(messages, connection, { mode })) {
+        await run(plan);
+      }
     }
   }
 
@@ -140,63 +254,68 @@ export async function sweepLane(
   //    sent: always retried), right before COMMIT, and right after COMMIT.
   const commit = findCommitFrame(messages, 0);
   const firstInTx = idleInTransactionFrames(messages, 0)[0];
-  const prefixes: Array<{ readonly name: string; readonly fault: WireFault }> = [];
-  if (firstInTx !== undefined && firstInTx !== commit) {
-    prefixes.push({
-      name: `cut-before first in-transaction frame #${firstInTx.index}`,
-      fault: {
+  const prefixes: Array<{ readonly name: string; readonly plan: Plan }> = [];
+  const prefixPlan = (name: string, target: WireMessage, when: "before" | "after"): Plan => ({
+    label: `record retry after ${name}`,
+    faults: [
+      {
         connection: 0,
         direction: "frontend",
-        index: firstInTx.index,
-        action: { kind: "cut", when: "before" },
+        index: target.index,
+        action: { kind: "cut", when },
       },
-    });
+    ],
+    targets: [target],
+  });
+  if (firstInTx !== undefined && firstInTx !== commit) {
+    const name = `cut-before first in-transaction frame #${firstInTx.index}`;
+    prefixes.push({ name, plan: prefixPlan(name, firstInTx, "before") });
   }
   if (commit !== undefined) {
     for (const when of ["before", "after"] as const) {
-      prefixes.push({
-        name: `cut-${when} COMMIT`,
-        fault: {
-          connection: 0,
-          direction: "frontend",
-          index: commit.index,
-          action: { kind: "cut", when },
-        },
-      });
+      const name = `cut-${when} COMMIT`;
+      prefixes.push({ name, plan: prefixPlan(name, commit, when) });
     }
   }
   if (options.retryPhase !== false) {
     for (const prefix of prefixes) {
-      const rec = await runTrial(env, lane, [prefix.fault], `record retry after ${prefix.name}`, {
-        keepMessages: true,
-      });
-      trials += 1;
-      if (rec.violations.length > 0) failures.push(rec);
-      const retryMessages = rec.messages ?? [];
-      retryConnections += retryMessages.some((m) => m.connection === 1) ? 1 : 0;
-      for (const plan of singleCutPlans(retryMessages, 1, { prefix: [prefix.fault] })) {
-        await run(plan.faults, `after ${prefix.name}: ${plan.label}`);
+      const retryMessages = await record(prefix.plan);
+      // The retry is the next connection that opens a transaction (a side pool's
+      // connection may come first).
+      const retry = firstRetryConnection(transactionConnections(retryMessages));
+      if (retry === undefined) continue;
+      retryConnections += 1;
+      for (const plan of singleCutPlans(retryMessages, retry)) {
+        await run({
+          ...plan,
+          label: `after ${prefix.name}: ${plan.label}`,
+          faults: [...prefix.plan.faults, ...plan.faults],
+          targets: [...prefix.plan.targets, ...plan.targets],
+        });
       }
     }
   }
 
-  // 3. Server-side kill before every client frame of the first connection.
+  // 3. Server-side kill before every client frame of every connection (found by its
+  //    client port before BackendKeyData).
   if (options.kills === true) {
-    for (const m of conn0.filter((x) => x.direction === "frontend" && x.type !== "startup")) {
-      await run(
-        [
+    // Before the startup message (and an SSL/GSS request) there is no backend to kill.
+    const beforeBackend = new Set(["startup", "ssl-request", "gssenc-request", "cancel-request"]);
+    for (const m of messages.filter(
+      (x) => x.direction === "frontend" && !beforeBackend.has(x.type),
+    )) {
+      await run({
+        label: `kill backend before c${m.connection} frontend#${m.index} ${describeFrameShort(m)}`,
+        faults: [
           {
-            connection: 0,
+            connection: m.connection,
             direction: "frontend",
             index: m.index,
-            action: {
-              kind: "intercept",
-              run: async ({ backendPid }) => terminateBackend(env.admin, backendPid),
-            },
+            action: killAction(env),
           },
         ],
-        `kill backend before c0 frontend#${m.index} ${m.type}${m.detail !== undefined ? `(${m.detail})` : ""}`,
-      );
+        targets: [m],
+      });
     }
   }
 
@@ -210,27 +329,35 @@ export async function sweepLane(
     const waitForTimeout: WireFault["action"] = {
       kind: "intercept",
       run: async ({ backendPid }) => {
-        if (backendPid !== undefined) await waitForBackendExit(env.admin, backendPid);
+        if (backendPid === undefined) throw new Error("no backend pid to wait for");
+        await waitForBackendExit(env.admin, backendPid);
       },
     };
     for (const [name, serverOptions] of settings) {
       const timedLane: Lane = { ...lane, pool: { ...lane.pool, serverOptions } };
       for (const prefix of [undefined, ...prefixes]) {
-        const connection = prefix === undefined ? 0 : 1;
-        const prefixFaults = prefix === undefined ? [] : [prefix.fault];
-        const rec = await runTrial(env, timedLane, prefixFaults, `record ${name}`, {
-          keepMessages: true,
+        const prefixFaults = prefix === undefined ? [] : prefix.plan.faults;
+        const prefixTargets = prefix === undefined ? [] : prefix.plan.targets;
+        const rec = await record({
+          label: `record ${name}${prefix === undefined ? "" : ` after ${prefix.name}`}`,
+          faults: prefixFaults,
+          targets: prefixTargets,
+          lane: timedLane,
         });
-        trials += 1;
-        for (const m of idleInTransactionFrames(rec.messages ?? [], connection)) {
-          await run(
-            [
+        const connection =
+          prefix === undefined ? 0 : firstRetryConnection(transactionConnections(rec));
+        if (connection === undefined) continue;
+        for (const m of idleInTransactionFrames(rec, connection)) {
+          await run({
+            label: `${prefix === undefined ? "" : `after ${prefix.name}: `}${name} fires before c${connection} frontend#${m.index} ${describeFrameShort(m)}`,
+            faults: [
               ...prefixFaults,
               { connection, direction: "frontend", index: m.index, action: waitForTimeout },
             ],
-            `${prefix === undefined ? "" : `after ${prefix.name}: `}${name} fires before c${connection} frontend#${m.index} ${m.type}${m.detail !== undefined ? `(${m.detail})` : ""}`,
-            timedLane,
-          );
+            targets: [...prefixTargets, m],
+            lastMayNotFire: true,
+            lane: timedLane,
+          });
         }
       }
     }
@@ -251,8 +378,9 @@ export async function sweepLane(
     );
     for (const m of targets) {
       for (const when of ["before", "after"] as const) {
-        await run(
-          [
+        await run({
+          label: `stall-${when} c0 frontend#${m.index} ${describeFrameShort(m)}`,
+          faults: [
             {
               connection: 0,
               direction: "frontend",
@@ -260,24 +388,26 @@ export async function sweepLane(
               action: { kind: "stall", when },
             },
           ],
-          `stall-${when} c0 frontend#${m.index} ${m.type}${m.detail !== undefined ? `(${m.detail})` : ""}`,
-          stallLane,
-        );
+          targets: [m],
+          lane: stallLane,
+        });
       }
     }
   }
 
   // 6. Every frame split into two writes: the outcome must equal the fault-free run.
   if (options.splits === true) {
-    const splitFaults: WireFault[] = conn0
-      .filter((m) => m.length > 1)
-      .map((m) => ({
-        connection: 0,
+    const splitTargets = messages.filter((m) => m.length > 1);
+    const split = await run({
+      label: "split every frame",
+      faults: splitTargets.map((m) => ({
+        connection: m.connection,
         direction: m.direction,
         index: m.index,
-        action: { kind: "split" as const, at: m.index % 2 === 0 ? 1 : Math.max(1, m.length - 1) },
-      }));
-    const split = await run(splitFaults, "split every frame");
+        action: { kind: "split" as const, at: m.index % 2 === 0 ? 1 : m.length - 1 },
+      })),
+      targets: splitTargets,
+    });
     if (split !== undefined && outcomeKey(split) !== outcomeKey(recorded.result)) {
       failures.push({
         ...split,
@@ -289,7 +419,29 @@ export async function sweepLane(
     }
   }
 
-  return { lane: lane.name, trials, failures, outcomes, boundaries, unfired, retryConnections };
+  const coverageGaps: string[] = [];
+  for (const expected of lane.expectOutcomes ?? []) {
+    if ((outcomes[expected] ?? 0) === 0) {
+      coverageGaps.push(`no trial produced ${expected} (outcomes ${JSON.stringify(outcomes)})`);
+    }
+  }
+  const minRetry = lane.minRetryConnections ?? 1;
+  if (options.retryPhase !== false && retryConnections < minRetry) {
+    coverageGaps.push(
+      `only ${retryConnections} retry prefix(es) opened a retry connection, expected ${minRetry}`,
+    );
+  }
+
+  return {
+    lane: lane.name,
+    trials,
+    failures,
+    outcomes,
+    boundaries,
+    unfired,
+    retryConnections,
+    coverageGaps,
+  };
 }
 
 export function formatReport(report: SweepReport): string {
@@ -298,6 +450,7 @@ export function formatReport(report: SweepReport): string {
     ...(report.unfired.length > 0
       ? [`  unfired plans (${report.unfired.length}): ${report.unfired.slice(0, 10).join(" | ")}`]
       : []),
+    ...report.coverageGaps.map((g) => `  COVERAGE GAP: ${g}`),
     ...report.failures.map(formatFailure),
   ].join("\n");
 }

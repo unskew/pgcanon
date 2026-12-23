@@ -1,27 +1,16 @@
 /**
- * Core invariant: Proves on real PostgreSQL 18 that `@pgcanon/tx` reports
- * transaction outcomes truthfully when a real connection fails at any protocol
- * message boundary: `withScope` (plain, savepoint, preview, serializable,
- * reject, system, keyed) and the queue (claim, complete, stale lease, reclaim,
- * in-transaction completion, coalescing) are cut before and after every frame
- * in both directions — directly, in front of PgBouncer, and between PgBouncer
- * and PostgreSQL — plus server-side kills, server timeouts, black holes and
- * split frames. PostgreSQL's committed state is the judge (see
- * `wire-faults/lanes.ts` for the rules). `PGCANON_WIRE_SWEEP=full` also cuts
- * with RST and black-holes every `Sync`/`Query`.
+ * Core invariant: The shared definition of the wire-fault campaign (see
+ * `wire-faults-direct.test.ts`): for one route, every lane is swept and PostgreSQL's
+ * committed state must agree with every reported outcome, every plan must hit the frame
+ * it was recorded against, and each lane must reach the outcomes its rules exist for.
  */
 
 import { appendFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { findPgBouncerBinary } from "../src/testing/index.js";
-import { formatReport, type SweepOptions, sweepLane } from "./wire-faults/campaign.js";
-import {
-  createWireEnv,
-  describeReported,
-  type WireEnv,
-  type WireRoute,
-} from "./wire-faults/harness.js";
-import { ALL_LANES } from "./wire-faults/lanes.js";
+import { findPgBouncerBinary } from "../../src/testing/index.js";
+import { formatReport, type SweepOptions, sweepLane } from "./campaign.js";
+import { createWireEnv, describeReported, type WireEnv, type WireRoute } from "./harness.js";
+import { ALL_LANES } from "./lanes.js";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -37,11 +26,6 @@ declare module "vitest" {
 const FULL = process.env["PGCANON_WIRE_SWEEP"] === "full";
 const LANE_FILTER = process.env["PGCANON_WIRE_LANES"];
 const ROUTE_FILTER = process.env["PGCANON_WIRE_ROUTES"];
-const hasBouncer = findPgBouncerBinary() !== undefined;
-
-const routes: readonly WireRoute[] = (
-  ["direct", "bouncer-client", "bouncer-server"] as const
-).filter((r) => ROUTE_FILTER === undefined || ROUTE_FILTER.split(",").includes(r));
 const lanes = ALL_LANES.filter(
   (l) => LANE_FILTER === undefined || LANE_FILTER.split(",").includes(l.name),
 );
@@ -59,6 +43,9 @@ function optionsFor(route: WireRoute): SweepOptions {
             ),
         }
       : {}),
+    ...(process.env["PGCANON_WIRE_MAX_FAILURES"] !== undefined
+      ? { maxFailures: Number.parseInt(process.env["PGCANON_WIRE_MAX_FAILURES"], 10) }
+      : {}),
     resetMode: FULL,
     retryPhase: true,
     kills: route !== "bouncer-client",
@@ -68,8 +55,21 @@ function optionsFor(route: WireRoute): SweepOptions {
   };
 }
 
-for (const route of routes) {
-  describe.skipIf(route !== "direct" && !hasBouncer)(`wire faults: ${route}`, () => {
+/**
+ * Defines the campaign for one route. Each route lives in its own test file so the three
+ * run in parallel. `PGCANON_WIRE_ROUTES` / `PGCANON_WIRE_LANES` narrow a run; a route a
+ * filter asks for explicitly fails, rather than passing skipped, when PgBouncer is missing.
+ */
+export function defineWireFaultSuite(route: WireRoute): void {
+  const requested = ROUTE_FILTER === undefined || ROUTE_FILTER.split(",").includes(route);
+  const needsBouncer = route !== "direct";
+  const hasBouncer = findPgBouncerBinary() !== undefined;
+  if (needsBouncer && !hasBouncer && ROUTE_FILTER !== undefined && requested) {
+    throw new Error(
+      `PGCANON_WIRE_ROUTES=${ROUTE_FILTER} asks for ${route}, but no pgbouncer binary was found`,
+    );
+  }
+  describe.skipIf(!requested || (needsBouncer && !hasBouncer))(`wire faults: ${route}`, () => {
     let env: WireEnv;
 
     beforeAll(async () => {
@@ -94,6 +94,7 @@ for (const route of routes) {
         if (reportFile !== undefined) appendFileSync(reportFile, `[${route}] ${text}\n`);
         expect(report.failures.length, text).toBe(0);
         expect(report.unfired, text).toEqual([]);
+        expect(report.coverageGaps, text).toEqual([]);
         expect(report.boundaries.frontend).toBeGreaterThan(0);
         expect(report.boundaries.backend).toBeGreaterThan(0);
       }, 3_600_000);

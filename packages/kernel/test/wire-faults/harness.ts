@@ -113,6 +113,8 @@ export interface PoolOptions {
   readonly queryTimeoutMs?: number;
   /** Extra server settings sent as the startup `options` parameter (direct route only). */
   readonly serverOptions?: string;
+  /** Startup `application_name`, so the proxy's frame log tells this pool's connections apart. */
+  readonly applicationName?: string;
 }
 
 /** Per-trial context handed to a lane. */
@@ -132,12 +134,42 @@ export interface Lane {
   readonly pool?: PoolOptions;
   /** Black-hole every Sync/Query of the first connection by default, not only COMMIT. */
   readonly stallEverySync?: boolean;
+  /**
+   * Outcome categories (see `outcomeKey`) a sweep of this lane must produce, so the rules
+   * written for them are known to have run.
+   */
+  readonly expectOutcomes?: readonly string[];
+  /** Retry prefixes that must open a second connection (default 1; keyed lanes 3). */
+  readonly minRetryConnections?: number;
   /** Clean setup before faults are armed (uses direct, unproxied connections). */
   prepare?(ctx: TrialContext): Promise<void>;
   /** The operation under test; must not throw (normalize to `Reported`). */
   run(ctx: TrialContext): Promise<Reported>;
   /** Reads PostgreSQL's truth (directly) and returns violated rules, after the trial settled. */
-  judge(ctx: TrialContext, reported: Reported): Promise<readonly string[]>;
+  judge(ctx: TrialContext, reported: Reported, evidence: TrialEvidence): Promise<readonly string[]>;
+}
+
+/** What the proxy saw during one trial, for rules that depend on where a fault landed. */
+export interface TrialEvidence {
+  readonly faults: readonly WireFault[];
+  /** Faults that matched a frame. */
+  readonly fired: readonly WireFault[];
+  readonly messages: readonly WireMessage[];
+}
+
+/** Proxied connections that opened a transaction (sent `BEGIN`) during the trial. */
+export function transactionConnections(messages: readonly WireMessage[]): ReadonlySet<number> {
+  const out = new Set<number>();
+  for (const m of messages) {
+    if (
+      m.direction === "frontend" &&
+      (m.type === "Q" || m.type === "P") &&
+      /^BEGIN\b/i.test(m.detail ?? "")
+    ) {
+      out.add(m.connection);
+    }
+  }
+  return out;
 }
 
 export interface TrialResult {
@@ -293,6 +325,9 @@ export async function createWireEnv(options: {
         database: clone.dbName,
         users,
         defaultPoolSize: 4,
+        // Cut server logins must not leave the next trial waiting out PgBouncer's 15 s backoff.
+        serverLoginRetrySeconds: 0,
+        adminUsers: [ROLE_PASSWORDS.web[0]],
       });
       const started = bouncer;
       cleanups.push(() => started.stop());
@@ -308,6 +343,9 @@ export async function createWireEnv(options: {
         database: clone.dbName,
         users,
         defaultPoolSize: 4,
+        // Cut server logins must not leave the next trial waiting out PgBouncer's 15 s backoff.
+        serverLoginRetrySeconds: 0,
+        adminUsers: [ROLE_PASSWORDS.web[0]],
       });
       const started = bouncer;
       cleanups.push(() => started.stop());
@@ -323,7 +361,7 @@ export async function createWireEnv(options: {
       if (bouncer === undefined) throw new Error("bouncer missing");
       return bouncer.urlFor(name, password);
     };
-    return {
+    const env: WireEnv = {
       route,
       clone,
       proxy,
@@ -333,8 +371,12 @@ export async function createWireEnv(options: {
       directWorker,
       direct: (role) => (role === "web" ? directWeb : directWorker),
       urlFor: faultyUrl,
-      close: closeAll,
+      close: async () => {
+        await closeBouncerConsole(env);
+        await closeAll();
+      },
     };
+    return env;
   } catch (error) {
     await closeAll();
     throw error;
@@ -448,6 +490,55 @@ class ReleaseAudit {
 }
 
 const TRIAL_DEADLINE_MS = 45_000;
+const PROBE_DEADLINE_MS = 5_000;
+
+/**
+ * Asks the server about every connection a pool still holds idle once the operation has
+ * returned: each one runs a query and the server's own `ReadyForQuery` status must say
+ * idle. A connection the cut already killed cannot carry a transaction, so it is skipped.
+ */
+async function probePooledConnections(
+  pools: readonly pg.Pool[],
+  audit: ReleaseAudit,
+): Promise<string[]> {
+  const problems: string[] = [];
+  const idle = pools.flatMap(
+    (pool) =>
+      (pool as unknown as { readonly _idle?: ReadonlyArray<{ readonly client: pg.PoolClient }> })
+        ._idle ?? [],
+  );
+  for (const { client } of idle) {
+    const view = audit.views.get(client);
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      client.query("SELECT 1").then(
+        () => ({ kind: "answered" as const }),
+        (error: unknown) =>
+          // The pool's own query_timeout (stall plans) answers for a silent connection.
+          error instanceof Error && error.message === "Query read timeout"
+            ? ({ kind: "silent" } as const)
+            : {
+                kind: "failed" as const,
+                code: (error as { readonly code?: unknown }).code,
+              },
+      ),
+      new Promise<{ readonly kind: "silent" }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "silent" }), PROBE_DEADLINE_MS);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (outcome.kind === "silent") {
+      problems.push("a connection the pool holds idle did not answer a probe query");
+    } else if (outcome.kind === "failed" && outcome.code === "25P02") {
+      problems.push("a connection the pool holds idle is inside an aborted transaction");
+    } else if (outcome.kind === "answered" && view !== undefined && view.lastReady !== "I") {
+      problems.push(
+        `a connection the pool holds idle reports ReadyForQuery status ${String(view.lastReady)} to a probe`,
+      );
+    }
+  }
+  return problems;
+}
 
 async function waitUntilSettled(
   env: WireEnv,
@@ -478,6 +569,83 @@ async function waitUntilSettled(
   }
 }
 
+/**
+ * Between PgBouncer and PostgreSQL, the frames a trial sees depend on which server links
+ * PgBouncer still has pooled. Every trial on that route therefore starts with none: the
+ * first query logs in afresh, so a recorded frame index means the same frame every time.
+ */
+async function dropBouncerServerLinks(env: WireEnv): Promise<void> {
+  if (env.route !== "bouncer-server" || env.bouncer === undefined) return;
+  // One console connection for the whole campaign (a fresh one per trial churns loopback
+  // ports fast enough to collide with TIME_WAIT and hang), every step bounded.
+  for (let attempt = 1; ; attempt += 1) {
+    const consoleClient = await bouncerConsole(env, env.bouncer);
+    try {
+      const db = env.bouncer.database;
+      await consoleClient.query(`KILL ${db}`);
+      await consoleClient.query(`RESUME ${db}`);
+      const servers = await consoleClient.query<{ readonly database: string }>("SHOW SERVERS");
+      const left = servers.rows.filter((r) => r.database === db).length;
+      if (left > 0) throw new Error(`PgBouncer still holds ${left} server link(s) after KILL`);
+      return;
+    } catch (error) {
+      consoles.delete(env);
+      consoleClient.connection.stream.destroy();
+      if (attempt >= 3) throw error;
+    }
+  }
+}
+
+const consoles = new WeakMap<WireEnv, pg.Client>();
+
+async function bouncerConsole(env: WireEnv, bouncer: PgBouncerHandle): Promise<pg.Client> {
+  const existing = consoles.get(env);
+  if (existing !== undefined) return existing;
+  const [user, password] = ROLE_PASSWORDS.web;
+  const consoleClient = new pg.Client({
+    connectionString: bouncer.adminUrlFor(user, password),
+    connectionTimeoutMillis: 5_000,
+    query_timeout: 5_000,
+  });
+  consoleClient.on("error", () => {});
+  try {
+    await consoleClient.connect();
+  } catch (error) {
+    consoleClient.connection.stream.destroy();
+    throw error;
+  }
+  consoles.set(env, consoleClient);
+  return consoleClient;
+}
+
+/** Closes the campaign's PgBouncer console connection, if one was opened. */
+async function closeBouncerConsole(env: WireEnv): Promise<void> {
+  const consoleClient = consoles.get(env);
+  consoles.delete(env);
+  if (consoleClient === undefined) return;
+  await Promise.race([consoleClient.end().catch(() => {}), sleepMs(2_000)]);
+  consoleClient.connection.stream.destroy();
+}
+
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms).unref());
+
+/**
+ * Ends `pool`, bounded: a client the operation never gave back (a hung trial) cannot keep
+ * the campaign waiting. Returns a problem when the pool had to be torn down by force.
+ */
+async function endPool(pool: pg.Pool): Promise<string | undefined> {
+  const ended = pool.end().then(
+    () => true,
+    () => true,
+  );
+  if (await Promise.race([ended, sleepMs(5_000).then(() => false)])) return undefined;
+  const clients = (pool as unknown as { readonly _clients: readonly pg.Client[] })._clients;
+  for (const client of clients) client.connection.stream.destroy();
+  await Promise.race([ended, sleepMs(5_000)]);
+  return `a pool could not close within 5 s (${clients.length} client(s) still checked out); destroyed`;
+}
+
 let trialCounter = 0;
 
 /** Runs `lane` once under `faults` and returns its evidence. */
@@ -486,7 +654,6 @@ export async function runTrial(
   lane: Lane,
   faults: readonly WireFault[],
   label: string,
-  options: { readonly keepMessages?: boolean } = {},
 ): Promise<TrialResult> {
   trialCounter += 1;
   const id = `${lane.name}-${process.pid}-${trialCounter}`;
@@ -504,6 +671,9 @@ export async function runTrial(
         connectionTimeoutMillis: 10_000,
         ...(merged.queryTimeoutMs !== undefined ? { query_timeout: merged.queryTimeoutMs } : {}),
         ...(merged.serverOptions !== undefined ? { options: merged.serverOptions } : {}),
+        ...(merged.applicationName !== undefined
+          ? { application_name: merged.applicationName }
+          : {}),
       });
       pool.on("error", () => {});
       audit.attach(pool);
@@ -512,6 +682,7 @@ export async function runTrial(
     },
   };
   await lane.prepare?.(ctx);
+  await dropBouncerServerLinks(env);
   env.proxy.reset(faults);
 
   let reported: Reported;
@@ -528,9 +699,15 @@ export async function runTrial(
   }
 
   const wireConnections = env.proxy.connections();
-  const firedFaults = env.proxy.firedFaults().length;
-  const messages = options.keepMessages === true ? env.proxy.messages() : undefined;
-  await Promise.allSettled(pools.map((pool) => pool.end()));
+  const fired = env.proxy.firedFaults();
+  const proxyFailures = env.proxy.failures();
+  const messages = env.proxy.messages();
+  // Disarm faults first so a probe cannot trip a plan the operation never reached.
+  env.proxy.reset([]);
+  const probeProblems = await probePooledConnections(pools, audit);
+  const poolProblems = (await Promise.all(pools.map(endPool))).filter(
+    (p): p is string => p !== undefined,
+  );
   if (env.route !== "bouncer-server") env.proxy.destroyAll();
   const pids = wireConnections
     .map((c) => c.backendPid)
@@ -540,8 +717,17 @@ export async function runTrial(
 
   const violations: string[] = [...audit.violations];
   if (reported.kind === "hung") violations.push("operation did not finish (hung)");
+  // A fault that could not do what it says (a kill that failed, an invalid split) makes
+  // the trial meaningless; never let it pass as if the fault had happened.
+  for (const failure of proxyFailures) {
+    violations.push(
+      `fault on c${failure.connection} could not be applied: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`,
+    );
+  }
+  violations.push(...probeProblems);
+  violations.push(...poolProblems);
   if (settleProblem !== undefined) violations.push(settleProblem);
-  violations.push(...(await lane.judge(ctx, reported)));
+  violations.push(...(await lane.judge(ctx, reported, { faults, fired, messages })));
   return {
     lane: lane.name,
     route: env.route,
@@ -549,10 +735,8 @@ export async function runTrial(
     faults,
     reported,
     violations,
-    firedFaults,
-    ...(violations.length > 0 || messages !== undefined
-      ? { messages: messages ?? env.proxy.messages() }
-      : {}),
+    firedFaults: fired.length,
+    messages,
   };
 }
 
@@ -562,11 +746,16 @@ export async function recordLane(
   lane: Lane,
   faults: readonly WireFault[] = [],
 ): Promise<{ readonly result: TrialResult; readonly messages: readonly WireMessage[] }> {
-  const result = await runTrial(env, lane, faults, "record", { keepMessages: true });
+  const result = await runTrial(env, lane, faults, "record");
   return { result, messages: result.messages ?? [] };
 }
 
 export type CutKind = "before" | "after";
+
+/** `T(detail)` for a recorded frame. */
+export function describeFrameShort(m: WireMessage): string {
+  return `${m.type}${m.detail !== undefined ? `(${m.detail})` : ""}`;
+}
 
 /** Every single-cut plan on `connection` derived from a recorded run. */
 export function singleCutPlans(
@@ -575,10 +764,17 @@ export function singleCutPlans(
   options: {
     readonly mode?: "close" | "reset";
     readonly whens?: readonly CutKind[];
-    readonly prefix?: readonly WireFault[];
   } = {},
-): Array<{ readonly label: string; readonly faults: readonly WireFault[] }> {
-  const plans: Array<{ readonly label: string; readonly faults: readonly WireFault[] }> = [];
+): Array<{
+  readonly label: string;
+  readonly faults: readonly WireFault[];
+  readonly targets: readonly WireMessage[];
+}> {
+  const plans: Array<{
+    readonly label: string;
+    readonly faults: readonly WireFault[];
+    readonly targets: readonly WireMessage[];
+  }> = [];
   for (const m of messages) {
     if (m.connection !== connection) continue;
     for (const when of options.whens ?? (["before", "after"] as const)) {
@@ -588,11 +784,9 @@ export function singleCutPlans(
         ...(options.mode !== undefined ? { mode: options.mode } : {}),
       };
       plans.push({
-        label: `c${connection} ${m.direction}#${m.index} ${m.type}${m.detail !== undefined ? `(${m.detail})` : ""} cut-${when}${options.mode === "reset" ? "-rst" : ""}`,
-        faults: [
-          ...(options.prefix ?? []),
-          { connection, direction: m.direction, index: m.index, action },
-        ],
+        label: `c${connection} ${m.direction}#${m.index} ${describeFrameShort(m)} cut-${when}${options.mode === "reset" ? "-rst" : ""}`,
+        faults: [{ connection, direction: m.direction, index: m.index, action }],
+        targets: [m],
       });
     }
   }
@@ -649,8 +843,29 @@ export async function waitForBackendExit(admin: PgDriver, pid: number): Promise<
 }
 
 /** Terminates `pid` and waits until PostgreSQL has removed it. */
-export async function terminateBackend(admin: PgDriver, pid: number | undefined): Promise<void> {
-  if (pid === undefined) throw new Error("no backend pid to terminate");
-  await admin.query("SELECT pg_catalog.pg_terminate_backend($1::int)", [pid]);
+export async function terminateBackend(
+  admin: PgDriver,
+  context: {
+    readonly backendPid: number | undefined;
+    readonly upstreamLocalPort: number | undefined;
+  },
+): Promise<void> {
+  let pid = context.backendPid;
+  if (pid === undefined && context.upstreamLocalPort !== undefined) {
+    // Before BackendKeyData (during authentication) the backend is found by its client port.
+    const res = await admin.query<{ readonly pid: string }>(
+      `SELECT pid::text AS pid FROM pg_catalog.pg_stat_activity
+        WHERE client_port = $1::int AND client_addr IN ('127.0.0.1'::inet, '::1'::inet)`,
+      [context.upstreamLocalPort],
+    );
+    const found = res.rows[0]?.pid;
+    pid = found === undefined ? undefined : Number.parseInt(found, 10);
+  }
+  if (pid === undefined) throw new Error("no backend to terminate");
+  const res = await admin.query<{ readonly ok: string }>(
+    "SELECT pg_catalog.pg_terminate_backend($1::int)::text AS ok",
+    [pid],
+  );
+  if (res.rows[0]?.ok !== "true") throw new Error(`backend ${pid} could not be terminated`);
   await waitForBackendExit(admin, pid);
 }

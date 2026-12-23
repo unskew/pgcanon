@@ -28,10 +28,13 @@ import {
   type Lane,
   OWNER,
   type Reported,
+  ROLE_PASSWORDS,
   reportedFromError,
   reportedFromScopeResult,
   TENANT,
   type TrialContext,
+  type TrialEvidence,
+  transactionConnections,
 } from "./harness.js";
 
 const tenantScope = asTenant(TENANT, OWNER);
@@ -50,14 +53,21 @@ function insertMarker(
   );
 }
 
-/** Generic rule for a single unkeyed marker write. */
-function judgeMarkerCount(reported: Reported, count: number): string[] {
+/** The operation opened a transaction on more than one connection (it retried after a fault). */
+function retried(evidence: TrialEvidence): boolean {
+  return transactionConnections(evidence.messages).size > 1;
+}
+
+/** Generic rule for a single marker write (`keyed`: the request carries an idempotency key). */
+function judgeMarkerCount(reported: Reported, count: number, keyed = false): string[] {
   const v: string[] = [];
   const said = describeReported(reported);
   if (count > 1) v.push(`marker committed ${count} times (reported ${said})`);
   switch (reported.kind) {
     case "applied":
       if (count !== 1) v.push(`reported ${said} but ${count} marker rows committed`);
+      // Only a keyed request has a receipt to replay.
+      if (reported.replayed && !keyed) v.push(`an unkeyed operation reported ${said}`);
       break;
     case "previewed":
     case "rejected":
@@ -81,11 +91,17 @@ function markerLane(
   run: (driver: PgDriver, marker: string) => Promise<Reported>,
   options: {
     readonly neverCommits?: boolean;
-    readonly extraJudge?: (ctx: TrialContext) => Promise<string[]>;
+    readonly extraJudge?: (ctx: TrialContext, reported: Reported) => Promise<string[]>;
+    readonly expectOutcomes?: readonly string[];
+    readonly minRetryConnections?: number;
   } = {},
 ): Lane {
   return {
     name,
+    ...(options.expectOutcomes !== undefined ? { expectOutcomes: options.expectOutcomes } : {}),
+    ...(options.minRetryConnections !== undefined
+      ? { minRetryConnections: options.minRetryConnections }
+      : {}),
     async run(ctx) {
       return run(ctx.driver(role), ctx.id);
     },
@@ -98,7 +114,7 @@ function markerLane(
       if (reported.kind === "threw" && reported.commitUnknown) {
         v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
       }
-      if (options.extraJudge !== undefined) v.push(...(await options.extraJudge(ctx)));
+      if (options.extraJudge !== undefined) v.push(...(await options.extraJudge(ctx, reported)));
       return v;
     },
   };
@@ -131,13 +147,93 @@ export const plainLane: Lane = {
     scopeRun("tenant", {}, (tx, marker) => insertMarker(tx, marker)),
   ),
   stallEverySync: true,
+  expectOutcomes: ["applied", "commit_unknown"],
 };
 
-export const systemLane = markerLane(
-  "system",
-  "worker",
-  scopeRun("system", {}, (tx, marker) => insertMarker(tx, marker)),
-);
+/**
+ * Unkeyed with one retry: the retry connection is the final attempt, so a connection lost
+ * there surfaces as `rejected: ConnectionLost`, which must mean nothing committed.
+ */
+export const plainFinalLane: Lane = {
+  ...markerLane(
+    "plain-final",
+    "web",
+    scopeRun("tenant", { maxRetries: 1 }, (tx, marker) => insertMarker(tx, marker)),
+  ),
+  expectOutcomes: ["applied", "commit_unknown", "rejected:ConnectionLost"],
+};
+
+const SIDE_APP = "wire-side";
+
+/**
+ * The body writes the marker, then queries through a second (side) pool. A fault on the
+ * side connection is the body's own error, not the transaction's: the transaction rolls
+ * back, the error surfaces, and the body never runs again. Only when the transaction's
+ * own connection was hit may the body legitimately run more than once.
+ */
+export const sideConnectionLane: Lane = {
+  name: "side-connection",
+  expectOutcomes: ["applied", "threw:other"],
+  async run(ctx) {
+    // A role of its own, so its connections are recognisable on every route: PgBouncer
+    // opens separate server links per user.
+    const side = ctx.driver("worker", { applicationName: SIDE_APP });
+    ctx.scratch["bodyRuns"] = 0;
+    ctx.scratch["sideFailures"] = 0;
+    return scopeRun("tenant", {}, async (tx, marker) => {
+      ctx.scratch["bodyRuns"] = Number(ctx.scratch["bodyRuns"]) + 1;
+      await insertMarker(tx, marker);
+      try {
+        await side.query("SELECT 1 AS side");
+      } catch (error) {
+        ctx.scratch["sideFailures"] = Number(ctx.scratch["sideFailures"]) + 1;
+        throw error;
+      }
+    })(ctx.driver("web"), ctx.id);
+  },
+  async judge(ctx, reported, evidence) {
+    const count = await countMarkers(ctx.env, ctx.id);
+    const v = judgeMarkerCount(reported, count);
+    if (reported.kind === "threw" && reported.commitUnknown) {
+      v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
+    }
+    // Side connections log in as the side pool's role (behind PgBouncer too: it keeps
+    // separate server links per user).
+    const side = new Set<number>();
+    for (const m of evidence.messages) {
+      if (
+        m.direction === "frontend" &&
+        m.type === "startup" &&
+        (m.detail ?? "").split(" ").includes(`user=${ROLE_PASSWORDS.worker[0]}`)
+      ) {
+        side.add(m.connection);
+      }
+    }
+    const onlySideHit =
+      evidence.fired.length > 0 && evidence.fired.every((f) => side.has(f.connection ?? 0));
+    if (evidence.fired.length === 0 || onlySideHit) {
+      const runs = Number(ctx.scratch["bodyRuns"]);
+      if (runs !== 1) {
+        v.push(`no fault hit the transaction's connection, yet the body ran ${runs} times`);
+      }
+      if (Number(ctx.scratch["sideFailures"]) > 0 && reported.kind !== "threw") {
+        v.push(
+          `the side query failed inside the body, yet withScope reported ${describeReported(reported)}`,
+        );
+      }
+    }
+    return v;
+  },
+};
+
+export const systemLane: Lane = {
+  ...markerLane(
+    "system",
+    "worker",
+    scopeRun("system", {}, (tx, marker) => insertMarker(tx, marker)),
+  ),
+  expectOutcomes: ["applied", "commit_unknown"],
+};
 
 export const serializableLane = markerLane(
   "serializable",
@@ -146,6 +242,7 @@ export const serializableLane = markerLane(
     await tx.query("SELECT count(*) FROM public.wire_markers WHERE marker = $1", [marker]);
     await insertMarker(tx, marker);
   }),
+  { expectOutcomes: ["applied", "commit_unknown"] },
 );
 
 export const savepointLane = markerLane(
@@ -163,9 +260,17 @@ export const savepointLane = markerLane(
       });
   }),
   {
-    async extraJudge(ctx) {
+    expectOutcomes: ["applied", "commit_unknown"],
+    async extraJudge(ctx, reported) {
+      const v: string[] = [];
+      // The body catches the undone savepoint's error itself; it can never be why the
+      // operation failed (a lost connection must be reported as one).
+      if (reported.kind === "threw" && reported.message === "undo this savepoint") {
+        v.push("withScope reported the savepoint error the body had already caught");
+      }
       const undone = await countMarkers(ctx.env, `${ctx.id}:undone`);
-      return undone === 0 ? [] : [`a rolled-back savepoint's write committed (${undone} rows)`];
+      if (undone !== 0) v.push(`a rolled-back savepoint's write committed (${undone} rows)`);
+      return v;
     },
   },
 );
@@ -174,7 +279,12 @@ export const previewLane = markerLane(
   "preview",
   "web",
   scopeRun("tenant", { preview: true }, (tx, marker) => insertMarker(tx, marker)),
-  { neverCommits: true },
+  {
+    neverCommits: true,
+    expectOutcomes: ["previewed", "rejected:ConnectionLost"],
+    // A preview never retries: it has nothing to commit.
+    minRetryConnections: 0,
+  },
 );
 
 export const rejectLane = markerLane(
@@ -184,7 +294,7 @@ export const rejectLane = markerLane(
     await insertMarker(tx, marker);
     return (tx as unknown as { reject(guard: string): never }).reject("NOPE");
   }),
-  { neverCommits: true },
+  { neverCommits: true, expectOutcomes: ["rejected:GuardFailed"] },
 );
 
 function keyedRun(scopeKind: "tenant" | "system", maxRetries?: number) {
@@ -222,6 +332,12 @@ function keyedLane(
   return {
     name,
     stallEverySync: maxRetries === undefined && scopeKind === "tenant",
+    expectOutcomes:
+      maxRetries === undefined
+        ? ["applied", "applied:replayed"]
+        : ["applied:replayed", "commit_unknown", "rejected:ConnectionLost"],
+    // Each prefix (in-transaction, before COMMIT, after COMMIT) is retried on a new connection.
+    minRetryConnections: 3,
     async run(ctx) {
       return run(ctx.driver(role), ctx.id);
     },
@@ -230,7 +346,13 @@ function keyedLane(
       const said = describeReported(reported);
       const count = await countMarkers(ctx.env, ctx.id);
       const receipts = await countReceipts(ctx.env, ctx.id);
-      v.push(...judgeMarkerCount(reported, count));
+      v.push(...judgeMarkerCount(reported, count, true));
+      if (reported.kind === "applied") {
+        const value = reported.value as { readonly marker?: unknown } | undefined;
+        if (value?.marker !== ctx.id) {
+          v.push(`reported ${said} with the wrong value ${JSON.stringify(value)}`);
+        }
+      }
       if (receipts !== count) {
         v.push(
           `receipt and body disagree: ${receipts} receipt(s), ${count} marker row(s) (reported ${said})`,
@@ -302,13 +424,15 @@ export const tilesQueue = defineQueue({
     available_at: codecs.timestamptz,
     updated_at: codecs.timestamptz,
   },
-} as never);
+});
 
 interface JobRow {
   readonly status: string;
   readonly attempts: number;
   readonly lease_epoch: string | null;
   readonly delivered: boolean;
+  /** Row version (`xmin`) plus timestamps: any committed write to the row changes it. */
+  readonly version: string;
 }
 
 function uuidFor(id: string): string {
@@ -323,8 +447,9 @@ async function readJob(ctx: TrialContext, jobId: string): Promise<JobRow> {
     readonly attempts: string;
     readonly lease_epoch: string | null;
     readonly delivered: string;
+    readonly version: string;
   }>(
-    "SELECT status, attempts::text AS attempts, lease_epoch::text AS lease_epoch, (delivered_at IS NOT NULL)::text AS delivered FROM public.wire_jobs WHERE id = $1::uuid",
+    "SELECT status, attempts::text AS attempts, lease_epoch::text AS lease_epoch, (delivered_at IS NOT NULL)::text AS delivered, concat_ws('/', xmin::text, available_at::text, updated_at::text) AS version FROM public.wire_jobs WHERE id = $1::uuid",
     [jobId],
   );
   const row = res.rows[0];
@@ -334,6 +459,7 @@ async function readJob(ctx: TrialContext, jobId: string): Promise<JobRow> {
     attempts: Number.parseInt(row.attempts, 10),
     lease_epoch: row.lease_epoch,
     delivered: row.delivered === "true",
+    version: row.version,
   };
 }
 
@@ -341,10 +467,11 @@ const sameJob = (a: JobRow, b: JobRow): boolean =>
   a.status === b.status &&
   a.attempts === b.attempts &&
   a.lease_epoch === b.lease_epoch &&
-  a.delivered === b.delivered;
+  a.delivered === b.delivered &&
+  a.version === b.version;
 
 const showJob = (j: JobRow): string =>
-  `${j.status}/attempts=${j.attempts}/lease=${j.lease_epoch ?? "null"}${j.delivered ? "/delivered" : ""}`;
+  `${j.status}/attempts=${j.attempts}/lease=${j.lease_epoch ?? "null"}${j.delivered ? "/delivered" : ""} [${j.version}]`;
 
 type Claim = unknown;
 
@@ -412,8 +539,10 @@ async function recoverAndDeliver(ctx: TrialContext, jobId: string): Promise<stri
 export const queueClaimLane: Lane = {
   name: "queue-claim",
   stallEverySync: true,
+  expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
-    await seedJob(ctx);
+    const jobId = await seedJob(ctx);
+    ctx.scratch["before"] = await readJob(ctx, jobId);
   },
   async run(ctx) {
     try {
@@ -428,17 +557,20 @@ export const queueClaimLane: Lane = {
       return reportedFromError(error);
     }
   },
-  async judge(ctx, reported) {
+  async judge(ctx, reported, evidence) {
     const v: string[] = [];
     const jobId = String(ctx.scratch["jobId"]);
     const job = await readJob(ctx, jobId);
-    const untouched = job.status === "pending" && job.attempts === 0 && job.lease_epoch === null;
+    const untouched = sameJob(job, ctx.scratch["before"] as JobRow);
     const said = describeReported(reported);
     if (reported.kind === "applied") {
       const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
       const first = items[0];
       if (first === undefined) {
         if (!untouched) v.push(`claim returned no items but the job changed (${showJob(job)})`);
+        else if (!retried(evidence)) {
+          v.push("claim of a claimable job returned no items without any retry");
+        }
       } else {
         const fence = claimFence(first.claim);
         if (
@@ -466,6 +598,7 @@ export const queueClaimLane: Lane = {
 /** Standalone `completeQueueItem` with a valid lease under faults. */
 export const queueCompleteLane: Lane = {
   name: "queue-complete",
+  expectOutcomes: ["applied", "threw:CommitUnknown"],
   stallEverySync: true,
   async prepare(ctx) {
     await seedJob(ctx);
@@ -536,6 +669,7 @@ export const queueCompleteLane: Lane = {
 /** Worker A's lease expired and worker B reclaimed the job; A's completion is faulted. */
 export const queueStaleCompleteLane: Lane = {
   name: "queue-stale-complete",
+  expectOutcomes: ["applied"],
   async prepare(ctx) {
     await seedJob(ctx);
     ctx.scratch["claimA"] = await cleanClaim(ctx);
@@ -586,6 +720,7 @@ export const queueStaleCompleteLane: Lane = {
 /** Worker B's reclaim of an expired lease is faulted; A then tries to finish. */
 export const queueReclaimLane: Lane = {
   name: "queue-reclaim",
+  expectOutcomes: ["applied", "threw:CommitUnknown"],
   async prepare(ctx) {
     await seedJob(ctx);
     ctx.scratch["claimA"] = await cleanClaim(ctx);
@@ -605,7 +740,7 @@ export const queueReclaimLane: Lane = {
       return reportedFromError(error);
     }
   },
-  async judge(ctx, reported) {
+  async judge(ctx, reported, evidence) {
     const v: string[] = [];
     const jobId = String(ctx.scratch["jobId"]);
     const before = ctx.scratch["before"] as JobRow;
@@ -615,14 +750,35 @@ export const queueReclaimLane: Lane = {
       const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
       const first = items[0];
       if (first === undefined) {
-        v.push(`reclaim of an expired lease returned no items (job ${showJob(job)})`);
+        // SKIP LOCKED may skip a row an aborted first attempt still has locked on a retry.
+        if (!sameJob(job, before)) {
+          v.push(`reclaim returned no items but the job changed (${showJob(job)})`);
+        } else if (!retried(evidence)) {
+          v.push(
+            `reclaim of an expired lease returned no items without any retry (${showJob(job)})`,
+          );
+        }
       } else {
         const fence = claimFence(first.claim);
         if (job.lease_epoch !== fence.leaseEpoch || job.attempts !== fence.attempts) {
           v.push(`reclaim returned lease ${fence.leaseEpoch} but PostgreSQL holds ${showJob(job)}`);
         }
       }
-    } else if (!(reported.kind === "threw" && reported.commitUnknown) && !sameJob(job, before)) {
+    } else if (reported.kind === "threw" && reported.commitUnknown) {
+      // Either the reclaim did not commit, or it committed exactly one new lease.
+      if (
+        !sameJob(job, before) &&
+        !(
+          job.status === "processing" &&
+          job.attempts === before.attempts + 1 &&
+          job.lease_epoch !== before.lease_epoch
+        )
+      ) {
+        v.push(
+          `after CommitUnknown the job is in an impossible state ${showJob(before)} -> ${showJob(job)}`,
+        );
+      }
+    } else if (!sameJob(job, before)) {
       v.push(`reclaim reported ${said} but the job was reclaimed (${showJob(job)})`);
     }
     const reclaimed = !sameJob(job, before);
@@ -650,6 +806,7 @@ export const queueReclaimLane: Lane = {
 function inTxLane(name: string, stale: boolean): Lane {
   return {
     name,
+    expectOutcomes: stale ? ["rejected:LeaseLost"] : ["applied", "commit_unknown"],
     async prepare(ctx) {
       await seedJob(ctx);
       ctx.scratch["claim"] = await cleanClaim(ctx);
@@ -685,6 +842,9 @@ function inTxLane(name: string, stale: boolean): Lane {
       const job = await readJob(ctx, jobId);
       const markers = await countMarkers(ctx.env, ctx.id);
       const delivered = job.status === "delivered" && job.delivered;
+      if (reported.kind === "threw" && reported.commitUnknown) {
+        v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
+      }
       v.push(...judgeMarkerCount(reported, markers));
       if (markers === 1 && !delivered)
         v.push(`marker committed without the completion (${showJob(job)})`);
@@ -726,6 +886,8 @@ interface TileRow {
   readonly attempted_rev: string | null;
   readonly lease_epoch: string;
   readonly attempts: number;
+  /** Row version (`xmin`) plus timestamps: any committed write to the row changes it. */
+  readonly version: string;
 }
 
 async function readTile(ctx: TrialContext, id: string): Promise<TileRow> {
@@ -735,8 +897,9 @@ async function readTile(ctx: TrialContext, id: string): Promise<TileRow> {
     readonly attempted_rev: string | null;
     readonly lease_epoch: string;
     readonly attempts: string;
+    readonly version: string;
   }>(
-    "SELECT status, dirty_rev::text AS dirty_rev, attempted_rev::text AS attempted_rev, lease_epoch::text AS lease_epoch, attempts::text AS attempts FROM public.wire_tiles WHERE id = $1::uuid",
+    "SELECT status, dirty_rev::text AS dirty_rev, attempted_rev::text AS attempted_rev, lease_epoch::text AS lease_epoch, attempts::text AS attempts, concat_ws('/', xmin::text, available_at::text, updated_at::text) AS version FROM public.wire_tiles WHERE id = $1::uuid",
     [id],
   );
   const row = res.rows[0];
@@ -749,10 +912,11 @@ const sameTile = (a: TileRow, b: TileRow): boolean =>
   a.dirty_rev === b.dirty_rev &&
   a.attempted_rev === b.attempted_rev &&
   a.lease_epoch === b.lease_epoch &&
-  a.attempts === b.attempts;
+  a.attempts === b.attempts &&
+  a.version === b.version;
 
 const showTile = (t: TileRow): string =>
-  `${t.status}/rev=${t.dirty_rev}/attempted=${t.attempted_rev ?? "null"}/epoch=${t.lease_epoch}/attempts=${t.attempts}`;
+  `${t.status}/rev=${t.dirty_rev}/attempted=${t.attempted_rev ?? "null"}/epoch=${t.lease_epoch}/attempts=${t.attempts} [${t.version}]`;
 
 /**
  * Coalescing completion under faults: the tile is claimed at rev 1; when `bumped`, a
@@ -761,6 +925,7 @@ const showTile = (t: TileRow): string =>
 function coalescingLane(name: string, bumped: boolean): Lane {
   return {
     name,
+    expectOutcomes: ["applied", "threw:CommitUnknown"],
     async prepare(ctx) {
       const id = uuidFor(ctx.id);
       ctx.scratch["tileId"] = id;
@@ -837,8 +1002,252 @@ function coalescingLane(name: string, bumped: boolean): Lane {
 export const coalescingLaneClean = coalescingLane("coalescing", false);
 export const coalescingLaneBumped = coalescingLane("coalescing-bumped", true);
 
+async function seedTile(ctx: TrialContext): Promise<string> {
+  const id = uuidFor(ctx.id);
+  ctx.scratch["tileId"] = id;
+  await ctx.env.admin.query("DELETE FROM public.wire_tiles");
+  await ctx.env.admin.query("INSERT INTO public.wire_tiles (id) VALUES ($1::uuid)", [id]);
+  return id;
+}
+
+async function cleanTileClaim(ctx: TrialContext): Promise<Claim> {
+  const res = await claimQueueBatch(ctx.env.directWorker, tilesQueue, {
+    scope: workerScope,
+    limit: 1,
+    leaseSeconds: 600,
+  });
+  const item = res.items[0];
+  if (item === undefined) throw new Error("clean tile claim found nothing");
+  return item.claim as Claim;
+}
+
+async function expireTileLeases(ctx: TrialContext): Promise<void> {
+  await ctx.env.admin.query(
+    "UPDATE public.wire_tiles SET available_at = pg_catalog.now() - interval '1 second' WHERE status = 'processing'",
+  );
+}
+
+async function completeTile(driver: PgDriver, claim: Claim): Promise<boolean> {
+  const res = await completeQueueItem(driver, tilesQueue, {
+    scope: workerScope,
+    claim,
+  } as never);
+  return (res as { readonly updated: boolean }).updated;
+}
+
+/** Recovery every tile lane ends with: expire any lease, claim cleanly, finish once. */
+async function recoverTile(ctx: TrialContext, id: string): Promise<string[]> {
+  const v: string[] = [];
+  const before = await readTile(ctx, id);
+  if (before.status === "done") return v;
+  await expireTileLeases(ctx);
+  const res = await claimQueueBatch(ctx.env.directWorker, tilesQueue, {
+    scope: workerScope,
+    limit: 1,
+    leaseSeconds: 600,
+  });
+  const item = res.items[0];
+  if (item === undefined) {
+    v.push(`recovery could not reclaim the tile (${showTile(before)})`);
+    return v;
+  }
+  if (!(await completeTile(ctx.env.directWorker, item.claim as Claim))) {
+    v.push("recovery completion of the tile was not applied");
+  }
+  const after = await readTile(ctx, id);
+  if (after.status !== "done") v.push(`recovery did not finish the tile (${showTile(after)})`);
+  return v;
+}
+
+function claimedTileMatches(tile: TileRow, claim: unknown): boolean {
+  const fence = claimFence(claim);
+  return (
+    tile.status === "processing" &&
+    tile.lease_epoch === fence.leaseEpoch &&
+    tile.attempts === fence.attempts
+  );
+}
+
+/** A coalescing claim under faults (one worker). */
+export const coalescingClaimLane: Lane = {
+  name: "coalescing-claim",
+  expectOutcomes: ["applied", "threw:CommitUnknown"],
+  async prepare(ctx) {
+    await seedTile(ctx);
+    ctx.scratch["before"] = await readTile(ctx, String(ctx.scratch["tileId"]));
+  },
+  async run(ctx) {
+    try {
+      const res = await claimQueueBatch(ctx.driver("worker"), tilesQueue, {
+        scope: workerScope,
+        limit: 1,
+        leaseSeconds: 600,
+      });
+      ctx.scratch["items"] = res.items;
+      return { kind: "applied", replayed: false, value: res.items.length };
+    } catch (error) {
+      return reportedFromError(error);
+    }
+  },
+  async judge(ctx, reported, evidence) {
+    const v: string[] = [];
+    const id = String(ctx.scratch["tileId"]);
+    const before = ctx.scratch["before"] as TileRow;
+    const tile = await readTile(ctx, id);
+    const untouched = sameTile(tile, before);
+    if (reported.kind === "applied") {
+      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
+      const first = items[0];
+      if (first === undefined) {
+        if (!untouched) v.push(`claim returned no items but the tile changed (${showTile(tile)})`);
+        else if (!retried(evidence)) {
+          v.push(`claim of a pending tile returned no items without any retry (${showTile(tile)})`);
+        }
+      } else if (!claimedTileMatches(tile, first.claim)) {
+        v.push(
+          `claim returned lease ${claimFence(first.claim).leaseEpoch} but PostgreSQL holds ${showTile(tile)}`,
+        );
+      }
+    } else if (reported.kind === "threw" && reported.commitUnknown) {
+      if (!untouched && !(tile.status === "processing" && tile.attempts === before.attempts + 1)) {
+        v.push(`after CommitUnknown the tile is in an impossible state ${showTile(tile)}`);
+      }
+    } else if (!untouched) {
+      v.push(
+        `claim reported ${describeReported(reported)} but the tile was claimed (${showTile(tile)})`,
+      );
+    }
+    v.push(...(await recoverTile(ctx, id)));
+    return v;
+  },
+};
+
+/**
+ * Two workers on one tile: A's lease expired and B reclaimed it; A's late completion is
+ * faulted and must change nothing, and B must still finish.
+ */
+export const coalescingStaleCompleteLane: Lane = {
+  name: "coalescing-stale-complete",
+  expectOutcomes: ["applied"],
+  async prepare(ctx) {
+    const id = await seedTile(ctx);
+    ctx.scratch["claimA"] = await cleanTileClaim(ctx);
+    await expireTileLeases(ctx);
+    ctx.scratch["claimB"] = await cleanTileClaim(ctx);
+    ctx.scratch["before"] = await readTile(ctx, id);
+  },
+  async run(ctx) {
+    try {
+      const updated = await completeTile(ctx.driver("worker"), ctx.scratch["claimA"]);
+      return { kind: "applied", replayed: false, value: updated };
+    } catch (error) {
+      return reportedFromError(error);
+    }
+  },
+  async judge(ctx, reported) {
+    const v: string[] = [];
+    const id = String(ctx.scratch["tileId"]);
+    const before = ctx.scratch["before"] as TileRow;
+    const tile = await readTile(ctx, id);
+    if (!sameTile(tile, before)) {
+      v.push(`a stale lease changed the tile: ${showTile(before)} -> ${showTile(tile)}`);
+    }
+    if (reported.kind === "applied" && reported.value !== false) {
+      v.push(`stale completion reported updated=${String(reported.value)}`);
+    }
+    if (!(await completeTile(ctx.env.directWorker, ctx.scratch["claimB"]))) {
+      v.push("the current lease holder could not finish the tile after the stale attempt");
+    }
+    const after = await readTile(ctx, id);
+    if (after.status !== "done") v.push(`tile not done at the end (${showTile(after)})`);
+    return v;
+  },
+};
+
+/** Two workers on one tile: B's reclaim of A's expired lease is faulted; A then finishes late. */
+export const coalescingReclaimLane: Lane = {
+  name: "coalescing-reclaim",
+  expectOutcomes: ["applied", "threw:CommitUnknown"],
+  async prepare(ctx) {
+    const id = await seedTile(ctx);
+    ctx.scratch["claimA"] = await cleanTileClaim(ctx);
+    await expireTileLeases(ctx);
+    ctx.scratch["before"] = await readTile(ctx, id);
+  },
+  async run(ctx) {
+    try {
+      const res = await claimQueueBatch(ctx.driver("worker"), tilesQueue, {
+        scope: workerScope,
+        limit: 1,
+        leaseSeconds: 600,
+      });
+      ctx.scratch["items"] = res.items;
+      return { kind: "applied", replayed: false, value: res.items.length };
+    } catch (error) {
+      return reportedFromError(error);
+    }
+  },
+  async judge(ctx, reported, evidence) {
+    const v: string[] = [];
+    const id = String(ctx.scratch["tileId"]);
+    const before = ctx.scratch["before"] as TileRow;
+    const tile = await readTile(ctx, id);
+    if (reported.kind === "applied") {
+      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
+      const first = items[0];
+      if (first === undefined) {
+        if (!sameTile(tile, before)) {
+          v.push(`reclaim returned no items but the tile changed (${showTile(tile)})`);
+        } else if (!retried(evidence)) {
+          v.push(
+            `reclaim of an expired tile lease returned no items without any retry (${showTile(tile)})`,
+          );
+        }
+      } else if (!claimedTileMatches(tile, first.claim)) {
+        v.push(
+          `reclaim returned lease ${claimFence(first.claim).leaseEpoch} but PostgreSQL holds ${showTile(tile)}`,
+        );
+      }
+    } else if (reported.kind === "threw" && reported.commitUnknown) {
+      // Either the reclaim did not commit, or it committed exactly one new lease.
+      if (
+        !sameTile(tile, before) &&
+        !(
+          tile.status === "processing" &&
+          tile.attempts === before.attempts + 1 &&
+          tile.lease_epoch !== before.lease_epoch
+        )
+      ) {
+        v.push(
+          `after CommitUnknown the tile is in an impossible state ${showTile(before)} -> ${showTile(tile)}`,
+        );
+      }
+    } else if (!sameTile(tile, before)) {
+      v.push(
+        `reclaim reported ${describeReported(reported)} but the tile was reclaimed (${showTile(tile)})`,
+      );
+    }
+    const reclaimed = !sameTile(tile, before);
+    // Worker A finishes late: only allowed if nobody took the lease over.
+    const late = await completeTile(ctx.env.directWorker, ctx.scratch["claimA"]);
+    const afterLate = await readTile(ctx, id);
+    if (reclaimed && late) {
+      v.push(
+        `worker A finished with a superseded lease (${showTile(tile)} -> ${showTile(afterLate)})`,
+      );
+    }
+    if (reclaimed && !sameTile(afterLate, tile)) {
+      v.push(`a superseded lease changed the tile: ${showTile(tile)} -> ${showTile(afterLate)}`);
+    }
+    v.push(...(await recoverTile(ctx, id)));
+    return v;
+  },
+};
+
 export const ALL_LANES: readonly Lane[] = [
   plainLane,
+  plainFinalLane,
+  sideConnectionLane,
   savepointLane,
   previewLane,
   serializableLane,
@@ -855,4 +1264,7 @@ export const ALL_LANES: readonly Lane[] = [
   queueInTxStaleLane,
   coalescingLaneClean,
   coalescingLaneBumped,
+  coalescingClaimLane,
+  coalescingStaleCompleteLane,
+  coalescingReclaimLane,
 ];
