@@ -54,41 +54,25 @@ export function asPgClient(conn: PgConnection, options?: AsPgClientOptions): PgC
     sqlOrConfig: string | PgRawQueryConfig | Record<string, unknown>,
     params: readonly unknown[] | undefined,
   ): Promise<pg.QueryResult<Record<string, unknown>>> => {
-    if (typeof sqlOrConfig === "string") {
-      if (conn.queryRaw === undefined) {
-        throw new PgCanonInvariantError(
-          "PGCANON_RAW_QUERY_UNSUPPORTED",
-          "PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing (use tx.query(...) for raw-text drivers)",
-        );
-      }
-      const res = await conn.queryRaw<Record<string, unknown>>({ text: sqlOrConfig }, params);
-      return {
-        rows: [...res.rows],
-        rowCount: res.rowCount,
-        command: res.command ?? "",
-        oid: 0,
-        fields: (res.fields ?? []) as pg.FieldDef[],
-      };
-    }
+    const cfg = typeof sqlOrConfig === "string" ? { text: sqlOrConfig } : sqlOrConfig;
     if (
-      typeof sqlOrConfig !== "object" ||
-      sqlOrConfig === null ||
-      typeof (sqlOrConfig as { readonly submit?: unknown }).submit === "function" ||
-      typeof (sqlOrConfig as { readonly text?: unknown }).text !== "string"
+      typeof cfg !== "object" ||
+      cfg === null ||
+      typeof (cfg as { readonly text?: unknown }).text !== "string"
     ) {
       throw new PgCanonInvariantError(
         "PGCANON_RAW_QUERY_UNSUPPORTED",
         "Submittable/stream query objects are not supported on asPgClient(); pass a SQL string or QueryConfig.",
       );
     }
-    const cfg = sqlOrConfig as PgRawQueryConfig;
+    const text = (cfg as PgRawQueryConfig).text;
     if (conn.queryRaw === undefined) {
       throw new PgCanonInvariantError(
         "PGCANON_RAW_QUERY_UNSUPPORTED",
-        `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing in SQL: ${cfg.text.slice(0, 160)}`,
+        `PgConnection does not implement queryRaw, which is required by asPgClient() for standard pg type parsing (use tx.query(...) for raw-text drivers); SQL: ${text.slice(0, 160)}`,
       );
     }
-    const res = await conn.queryRaw<Record<string, unknown>>(cfg, params);
+    const res = await conn.queryRaw<Record<string, unknown>>(cfg as PgRawQueryConfig, params);
     return {
       rows: [...res.rows],
       rowCount: res.rowCount,
