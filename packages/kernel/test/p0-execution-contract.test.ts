@@ -9,6 +9,8 @@
  * (M6), and operation-label validation before envelope comments (L1).
  */
 
+import { fromPgPool } from "@pgcanon/tx";
+import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";
 import { assertReadOnlySql, compileCteStatement } from "../src/compile-cte.js";
 import { compileEffect, planLockOrderWithIndices } from "../src/compile-write.js";
@@ -762,6 +764,79 @@ describe("Slice A live PG 18 regressions: H1, H3, H4", () => {
     expect(conflict.status).toBe("rejected");
     if (conflict.status === "rejected") {
       expect(conflict.reason).toEqual({ kind: "IdempotencyConflict", key: "k1" });
+    }
+  });
+
+  it("a session that ends between the body and COMMIT is retried or ConnectionLost, never CommitUnknown (apply, atomic, unsafeSql)", async () => {
+    const db = await openAntiTodoClone("ended");
+    activeDb = db;
+    const seeded = await seedProposalAndBatch(db.migrator, db.web);
+    const scope = asTenant(seeded.tenantId, seeded.userId);
+    // pg reports a FATAL that arrives while no statement is running as an "error" event on
+    // the leased client (for example in the same read as the last statement's
+    // ReadyForQuery). The bundled driver latches it, so COMMIT must not be sent at all:
+    // nothing committed, and the operation may run again.
+    const pool = new pg.Pool({
+      connectionString: db.clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 2,
+    });
+    pool.on("error", () => {});
+    const endSession = (client: pg.PoolClient | undefined): void => {
+      client?.emit(
+        "error",
+        Object.assign(new Error("terminating connection due to administrator command"), {
+          code: "57P01",
+          severity: "FATAL",
+        }),
+      );
+    };
+    let leased: pg.PoolClient | undefined;
+    let endAfterNextStatement = false;
+    const patched = new WeakSet<object>();
+    pool.on("acquire", (client) => {
+      leased = client;
+      if (patched.has(client)) return;
+      patched.add(client);
+      const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(client, {
+        query: async (...args: unknown[]) => {
+          const result = await query(...args);
+          if (endAfterNextStatement) {
+            endAfterNextStatement = false;
+            endSession(client);
+          }
+          return result;
+        },
+      });
+    });
+    const driver = fromPgPool(pool);
+    try {
+      let runs = 0;
+      const endsOnFirstRun = sqlTransition(contractGraph, {
+        name: "ended.before_commit",
+        scopes: ["tenant"],
+        touchesTables: ["proposals"],
+        output: okShape,
+        execute: async () => {
+          runs += 1;
+          if (runs === 1) endSession(leased);
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+      expect(await apply(driver, endsOnFirstRun, scope, {})).toMatchObject({ status: "applied" });
+      expect(runs).toBe(2);
+      runs = 0;
+      const atomicResult = await atomic(driver, scope, [[endsOnFirstRun as never, {}]]);
+      expect(atomicResult).toMatchObject({ status: "applied" });
+      expect(runs).toBe(2);
+      const unsafe = await unsafeSql(driver, scope, "SELECT 1::text", [], codecs.text, {
+        onTrace: (event) => {
+          if (event.phase === "body") endAfterNextStatement = true;
+        },
+      });
+      expect(unsafe).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+    } finally {
+      await pool.end();
     }
   });
 
