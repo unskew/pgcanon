@@ -991,21 +991,66 @@ function coalescingLane(name: string, bumped: boolean): Lane {
         v.push(`completion left the tile in an unexpected state ${showTile(tile)}`);
       }
       if (reported.kind === "applied") {
-        const res = reported.value as { readonly updated?: boolean };
-        if (res.updated === true && !changed)
-          v.push(`completion reported updated but nothing changed (${showTile(tile)})`);
-        if (res.updated === false && changed)
-          v.push(
-            `completion reported not updated but the tile changed (${showTile(before)} -> ${showTile(tile)})`,
-          );
+        // The lease is valid for 600 s and a revision bump does not fence it, so the only
+        // correct answer is updated: true, with the row PostgreSQL now holds.
+        v.push(...coalescingResultViolations(reported.value, tile, bumped, "completion"));
+        if (!changed) v.push(`completion reported updated but nothing changed (${showTile(tile)})`);
       } else if (!(reported.kind === "threw" && reported.commitUnknown) && changed) {
         v.push(
           `completion reported ${said} but the tile changed (${showTile(before)} -> ${showTile(tile)})`,
         );
       }
+      // The worker still holds its lease: finishing it again must converge.
+      if (!changed) {
+        const again = await completeQueueItem(
+          ctx.env.directWorker,
+          tilesQueue as never,
+          { scope: workerScope, claim: ctx.scratch["claim"] } as never,
+        );
+        const after = await readTile(ctx, id);
+        v.push(...coalescingResultViolations(again, after, bumped, "re-completion"));
+      }
       return v;
     },
   };
+}
+
+/**
+ * A coalescing completion with a valid lease must say it updated the tile, whether it was
+ * requeued (only when re-dirtied), and the status and revision PostgreSQL holds.
+ */
+function coalescingResultViolations(
+  value: unknown,
+  tile: TileRow,
+  bumped: boolean,
+  what: string,
+): string[] {
+  const res = value as {
+    readonly updated?: boolean;
+    readonly requeued?: boolean;
+    readonly statusAfter?: unknown;
+    readonly revAfter?: unknown;
+  };
+  if (res.updated !== true) {
+    return [
+      `${what} with a valid lease reported updated: ${String(res.updated)} (${showTile(tile)})`,
+    ];
+  }
+  const v: string[] = [];
+  if (res.requeued !== bumped) {
+    v.push(
+      `${what} reported requeued: ${String(res.requeued)} for ${bumped ? "a re-dirtied" : "an unchanged"} tile`,
+    );
+  }
+  if (res.statusAfter !== tile.status || String(res.revAfter) !== tile.dirty_rev) {
+    v.push(
+      `${what} reported ${String(res.statusAfter)}/rev=${String(res.revAfter)} but PostgreSQL holds ${showTile(tile)}`,
+    );
+  }
+  if (tile.status !== (bumped ? "pending" : "done")) {
+    v.push(`${what} left the tile ${showTile(tile)}`);
+  }
+  return v;
 }
 
 export const coalescingLaneClean = coalescingLane("coalescing", false);
