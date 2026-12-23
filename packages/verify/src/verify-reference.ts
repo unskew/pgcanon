@@ -477,7 +477,10 @@ async function withEphemeralReferenceDb<T>(
           throw error;
         }
         const unknown = isPgCanonCommitUnknownError(error);
-        const pgError: unknown = unknown ? error.cause : error;
+        // The executor's own errors (unknown, partially applied) carry the server's as the cause.
+        const pgError: unknown = isPgDatabaseError(error)
+          ? error
+          : (error as { readonly cause?: unknown } | null)?.cause;
         const detail = isPgDatabaseError(pgError)
           ? ` [${pgError.code}${pgError.detail ? `: ${pgError.detail}` : ""}]`
           : "";

@@ -991,6 +991,18 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
     expect(unreachable.error).toMatchObject({ code: "08001" });
     const commit08 = await run(split, new Map([["COMMIT", serverError("08006", "lost")]]));
     expect(isPgCanonCommitUnknownError(commit08.error)).toBe(true);
+    // PgBouncer before 1.16 labels the disconnects it causes ERROR without a routine.
+    const bouncerLost = await run(
+      split,
+      new Map([
+        [
+          "INDEX CONCURRENTLY",
+          () =>
+            Object.assign(new Error("server conn crashed?"), { code: "08P01", severity: "ERROR" }),
+        ],
+      ]),
+    );
+    expect(isPgCanonCommitUnknownError(bouncerLost.error)).toBe(true);
 
     // The committed count: a BEGIN inside an open block (only a warning) keeps the block's
     // statements; with or without the driver's ReadyForQuery status, a rolled-back block

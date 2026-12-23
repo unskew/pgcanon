@@ -187,11 +187,30 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
           "Migration 0001_lost.sql (as admin) got no conclusive answer [57P01]",
         ),
     );
+    // A partial application names the server's SQLSTATE too.
+    await expect(
+      prepareTemplateDatabase({
+        adminUrl: cfg.adminUrl,
+        templateName: `${failingTplName}_partial`,
+        migrations: [
+          {
+            name: "0001_partial.sql",
+            sql: "-- pgcanon: non-transactional\nCREATE TABLE public.p0_partial (x int);\nSELECT 1 / 0;",
+          },
+        ],
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isPgCanonInvariantError(err) &&
+        err.code === "PGCANON_MIGRATION_FAILED" &&
+        err.message.startsWith("Migration 0001_partial.sql (as admin) failed [22012]") &&
+        err.message.includes("after 1 prior statement(s) already committed"),
+    );
     const adminCheck = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
     try {
       const leftover = await adminCheck.query(
         "SELECT 1 FROM pg_catalog.pg_database WHERE datname = ANY($1::text[])",
-        [[failingTplName, `${failingTplName}_lost`]],
+        [[failingTplName, `${failingTplName}_lost`, `${failingTplName}_partial`]],
       );
       expect(leftover.rows).toHaveLength(0);
     } finally {

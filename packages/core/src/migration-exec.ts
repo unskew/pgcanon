@@ -72,15 +72,19 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
 const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
 
 /**
- * Whether a failed statement got no answer that settles whether it committed, by the
- * rules `@pgcanon/tx` uses. No server error at all (a lost connection, a client read
- * timeout) is unknown; `25P03`/`25P04` fire before anything commits. Any other statement
- * raised at an untranslated `ERROR` with a `routine` (PostgreSQL names the function that
- * raised it) rolled back, whatever its SQLSTATE: a `RAISE` or an unreachable foreign server
- * can raise `08xxx` that way. Otherwise `08xxx`, `40003`, `57P01`-`57P03`, `FATAL` and
- * `PANIC` are unknown. For a `COMMIT`, any `08xxx` is unknown, and so is a severity other
- * than an untranslated `ERROR` (pg passes on only the translated text, which may hide a
- * `FATAL`), unless its SQLSTATE is one that `COMMIT` raises only as an `ERROR`.
+ * Whether a failed statement got no answer that settles whether it committed. It reads
+ * the top-level error only, along the lines of `@pgcanon/tx`:
+ * - an error that is not a server error (a lost connection, a client read timeout, a
+ *   wrapper) is unknown; `25P03`/`25P04` fire before anything commits and are not;
+ * - a statement other than `COMMIT` raised at an untranslated `ERROR` with a `routine`
+ *   (PostgreSQL names the function that raised it) rolled back, whatever its SQLSTATE: a
+ *   `RAISE` or an unreachable foreign server can raise `08xxx` that way;
+ * - otherwise `08xxx`, `40003` and `57P01`-`57P03` are unknown, and so are the
+ *   untranslated severities `FATAL` and `PANIC`;
+ * - for a `COMMIT` statement, a severity other than an untranslated `ERROR` is unknown too
+ *   (pg passes on only the translated text, which may hide a `FATAL`), unless its SQLSTATE
+ *   is one that `COMMIT` raises only as an `ERROR`. A translated `PANIC` elsewhere, or at a
+ *   `COMMIT` inside a script sent as one request, is reported as the server's error.
  */
 function outcomeUnknown(error: unknown, isCommit: boolean): boolean {
   if (!isPgDatabaseError(error)) return true;
