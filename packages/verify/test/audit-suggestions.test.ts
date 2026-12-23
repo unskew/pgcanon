@@ -434,6 +434,32 @@ describe("who can use what", () => {
     });
   });
 
+  it("judges only roles a session can be, and only grants that show or change rows", async () => {
+    if (!pg16) return;
+    await withDb("actors", async (db) => {
+      await closeDefaults(db);
+      await admin.query(`GRANT ${OWNER} TO ${REPORTS} WITH INHERIT TRUE, SET FALSE`);
+      try {
+        await db.query(`
+          CREATE TABLE public.own (v text); ALTER TABLE public.own OWNER TO ${REPORTS};
+          GRANT SELECT ON public.own TO ${OWNER}, pg_write_all_data;
+          CREATE TABLE public.t (v text); ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;
+          CREATE MATERIALIZED VIEW public.copy AS SELECT * FROM public.t;
+          CREATE VIEW public.view AS SELECT * FROM public.t;
+          GRANT REFERENCES ON public.copy, public.view TO PUBLIC;
+        `);
+        expect(await as(db, REPORTS, "SELECT '' AS v", OWNER)).toBe("42501");
+        expect((await audit(db, { trackedRoles: [REPORTS, WEB] })).errors).toEqual([]);
+
+        await db.query(`GRANT SELECT ON public.own TO ${WEB}`);
+        const opened = find(await audit(db), "AUDIT_RLS_DISABLED", "public.own");
+        expect(opened?.message).toContain(`(accessible to: ${WEB})`);
+      } finally {
+        await admin.query(`REVOKE ${OWNER} FROM ${REPORTS}`);
+      }
+    });
+  });
+
   it("does not take maintenance rights for access to rows", async () => {
     if (!pg18) return;
     await withDb("maintain", async (db) => {

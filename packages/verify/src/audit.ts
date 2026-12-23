@@ -11,7 +11,7 @@ import { readPgCapabilities } from "@pgcanon/core/internal";
 import {
   type AuditCatalogOptions,
   type AuditReport,
-  auditCatalogSnapshot,
+  auditAsRoles,
   MANAGED_INFRA_ROLES,
   SUPABASE_API_ROLES,
 } from "./audit-rules.js";
@@ -38,7 +38,12 @@ export interface AuditLiveDatabaseOptions extends AuditCatalogOptions {
 async function discoverRoles(
   conn: PgConnection,
   options: AuditLiveDatabaseOptions | undefined,
-): Promise<{ readonly tracked: readonly string[]; readonly runtime: readonly string[] }> {
+): Promise<{
+  readonly tracked: readonly string[];
+  /** The application's roles, and those roles with every role whose privileges they can use. */
+  readonly starts: readonly string[];
+  readonly runtime: readonly string[];
+}> {
   const res = await conn.query<{
     readonly rolname: string;
     readonly rolcanlogin: string;
@@ -96,12 +101,12 @@ async function discoverRoles(
         AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`,
   );
   const read = [...chosen, ...runtime, ...owners.rows.map((r) => r.rolname)];
-  return { tracked: [...rolesReachableFrom(read, memberships)], runtime };
+  return { tracked: [...rolesReachableFrom(read, memberships)], starts, runtime };
 }
 
 /**
  * Introspects a live PostgreSQL 15+ database in a single `REPEATABLE READ READ ONLY`
- * transaction (always rolled back) and runs `auditCatalogSnapshot`.
+ * transaction (always rolled back) and applies the rules of `auditCatalogSnapshot`.
  */
 export async function auditLiveDatabase(
   clientOrPool: PgDriver | PgConnection,
@@ -110,8 +115,9 @@ export async function auditLiveDatabase(
   return withCatalogSession(
     clientOrPool,
     async (conn) => {
-      const { tracked, runtime } = await discoverRoles(conn, options);
-      return auditCatalogSnapshot(await runIntrospectionOnConn(conn, tracked, runtime), options);
+      const { tracked, starts, runtime } = await discoverRoles(conn, options);
+      const snapshot = await runIntrospectionOnConn(conn, tracked, runtime);
+      return auditAsRoles(snapshot, starts, options);
     },
     options?.allowNonRepeatableSnapshot === true ? { allowNonRepeatableSnapshot: true } : undefined,
   );

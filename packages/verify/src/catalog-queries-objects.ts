@@ -457,6 +457,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly write_roles: string | null;
     readonly column_defaults: string | null;
+    readonly grants: string | null;
     readonly reads: string | null;
   }>(
     `SELECT n.nspname,
@@ -465,6 +466,7 @@ export async function introspectSchemaObjects(
             c.reloptions::text AS reloptions,
             pg_catalog.pg_get_viewdef(c.oid, true) AS definition,
             (${classHasPublicGrantsExpr("c")} OR ${classHasPublicColumnGrantsExpr("c")})::text AS has_public_grants,
+            ${classGrantsExpr("c")} AS grants,
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
@@ -1452,6 +1454,7 @@ export async function introspectSchemaObjects(
       reloptions: parsePgTextArray(v.reloptions),
       definition: v.definition,
       hasPublicGrants: parsePgBool(v.has_public_grants),
+      grants: parseGrants(v.grants),
       selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
       writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
       columnDefaults: parseJsonStringMap(v.column_defaults),

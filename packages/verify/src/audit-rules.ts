@@ -219,14 +219,16 @@ interface AuditContext {
   readonly isAudited: (schema: string, relation?: string) => boolean;
   /** Application roles and every role whose privileges they can use. */
   readonly inspected: readonly string[];
+  /** Those of `inspected` that a session can be. The others only pass privileges on to these. */
+  readonly actors: readonly string[];
   /** Roles the caller named as the application's own, whatever they look like. */
   readonly named: ReadonlySet<string>;
   /** Superusers and BYPASSRLS roles: policies and most grants never apply to them. */
   readonly aboveRls: ReadonlySet<string>;
   /** Superusers and CREATEROLE roles. */
   readonly administrators: ReadonlySet<string>;
-  /** Roles without a login that no login but an administrator can act as. */
-  readonly dormant: ReadonlySet<string>;
+  /** Whether a role has no login, and no login but an administrator can act as it. */
+  readonly isDormant: (role: string) => boolean;
   readonly memberships: readonly CatalogRoleMembershipInfo[];
   /** The role and those whose privileges it has without `SET ROLE`. */
   readonly privilegesOf: (role: string) => ReadonlySet<string>;
@@ -336,6 +338,7 @@ function isPgcanonSecretTable(
 function buildContext(
   snapshot: CatalogSnapshot,
   options: AuditCatalogOptions | undefined,
+  runtime: readonly string[],
   diagnostics: VerifyDiagnostic[],
 ): AuditContext {
   const preset = options?.preset ?? "generic";
@@ -362,12 +365,14 @@ function buildContext(
       `Role(s) ${unread.map((r) => JSON.stringify(r)).join(", ")} were not read as runtime roles of this snapshot; an audit of them would pass`,
     );
   }
-  const inspected = expandRuntimeRoles(
-    options?.runtimeRoles ?? snapshot.runtimeRoles,
+  const inspected = expandRuntimeRoles(runtime, memberships, administrators);
+  const { becomes } = roleReach(
+    runtime.filter((role) => !administrators.has(role)),
     memberships,
     administrators,
   );
   const logins = snapshot.roles.filter((r) => r.login && !administrators.has(r.name));
+  const noLogin = new Set(snapshot.roles.filter((r) => !r.login).map((r) => r.name));
   const usable = roleReach(
     [...inspected, ...logins.map((r) => r.name)],
     memberships,
@@ -388,12 +393,12 @@ function buildContext(
       auditedSchemas.has(schema) &&
       (relation === undefined || !ignoredTables.has(qualifiedName(schema, relation))),
     inspected,
+    actors: inspected.filter((role) => runtime.includes(role) || becomes.has(role)),
     named,
     aboveRls: new Set(snapshot.roles.filter((r) => r.superuser || r.bypassRls).map((r) => r.name)),
     administrators,
-    dormant: new Set(
-      snapshot.roles.filter((r) => !r.login && !usable.has(r.name)).map((r) => r.name),
-    ),
+    // PostgreSQL's own roles never have a login, and are read only where a role reaches them.
+    isDormant: (role) => !usable.has(role) && (role.startsWith("pg_") || noLogin.has(role)),
     memberships,
     privilegesOf: (role) => {
       const cached = privilegeCache.get(role);
@@ -468,13 +473,13 @@ function tablePrivileges(ctx: AuditContext, rel: AuditRelation, role: string): r
 }
 
 /**
- * The roles that can use a table directly: inspected roles by their effective privileges, and
+ * The roles that can use a table directly: audited roles by their effective privileges, and
  * any other grantee except those no login can act as, such as the owners of SECURITY DEFINER
  * functions. Before the application's logins exist, those count too.
  */
 function tableUsers(ctx: AuditContext, rel: AuditRelation): readonly string[] {
   const read = ctx.snapshot.privileges.tablePrivs[rel.qname] !== undefined;
-  const inspected = ctx.inspected.filter((role) =>
+  const actors = ctx.actors.filter((role) =>
     read ? tablePrivileges(ctx, rel, role).length > 0 : rel.directUsers.includes(role),
   );
   const others = (rel.grantees ?? []).filter(
@@ -482,20 +487,49 @@ function tableUsers(ctx: AuditContext, rel: AuditRelation): readonly string[] {
       g !== "PUBLIC" &&
       !MANAGED_INFRA_ROLES.has(g) &&
       !ctx.inspected.includes(g) &&
-      !(ctx.inspected.length > 0 && ctx.dormant.has(g)),
+      !(ctx.inspected.length > 0 && ctx.isDormant(g)),
   );
-  return heldBack(ctx, rel.schema, rel.owner, [...inspected, ...others]);
+  return heldBack(ctx, rel.schema, rel.owner, [...actors, ...others]);
 }
 
-/** `["PUBLIC"]` when it holds a grant in a schema that some audited role can use. */
+function actorsWithFlag(
+  ctx: AuditContext,
+  flags: Readonly<Record<string, boolean>> | undefined,
+): readonly string[] {
+  return keysWithFlag(flags).filter((role) => ctx.actors.includes(role));
+}
+
+/** `["PUBLIC"]` when it holds a grant that some audited role needs and can use. */
 function publicUser(
   ctx: AuditContext,
   schema: string,
+  owner: string | undefined,
   hasPublicGrants: boolean,
 ): readonly string[] {
-  const reachable =
-    ctx.inspected.length === 0 || ctx.inspected.some((r) => ctx.canUseSchema(r, schema));
-  return hasPublicGrants && reachable ? ["PUBLIC"] : [];
+  const usable = ctx.actors.length === 0 || heldBack(ctx, schema, owner, ctx.actors).length > 0;
+  return hasPublicGrants && usable ? ["PUBLIC"] : [];
+}
+
+/** Whether `PUBLIC` holds one of `privileges`; without recorded grants, whether it holds any. */
+function publicHolds(
+  target: {
+    readonly hasPublicGrants?: boolean | undefined;
+    readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  },
+  privileges: readonly string[],
+): boolean {
+  if (target.hasPublicGrants !== true) return false;
+  return (
+    target.grants?.some((g) => g.grantee === "PUBLIC" && privileges.includes(g.privilege)) !== false
+  );
+}
+
+/** Whether `PUBLIC` holds more on a table than `MAINTAIN`; see `tablePrivileges`. */
+function publicUsesRows(rel: AuditRelation): boolean {
+  return publicHolds(
+    { hasPublicGrants: rel.publicGrants !== undefined, grants: rel.grants },
+    TABLE_PRIVILEGES,
+  );
 }
 
 /** Something whose ACL a suggestion changes: `sql` is how `REVOKE ... ON` names it. */
@@ -790,7 +824,7 @@ function revokeAll(ctx: AuditContext, rel: AuditRelation, roles: readonly string
 }
 
 function checkRls(ctx: AuditContext, rel: AuditRelation, users: readonly string[]): void {
-  const exposedTo = [...publicUser(ctx, rel.schema, rel.publicGrants !== undefined), ...users];
+  const exposedTo = [...publicUser(ctx, rel.schema, rel.owner, publicUsesRows(rel)), ...users];
   const enable = `ALTER TABLE ${rel.quoted} ENABLE ROW LEVEL SECURITY;`;
 
   if (rel.parent !== undefined) {
@@ -892,7 +926,7 @@ function checkAnonWrites(ctx: AuditContext, rel: AuditRelation): void {
 
 function checkSensitiveColumns(ctx: AuditContext, rel: AuditRelation): void {
   const { tablePrivs, columnPrivs } = ctx.snapshot.privileges;
-  const writers = heldBack(ctx, rel.schema, rel.owner, ctx.inspected).filter(
+  const writers = heldBack(ctx, rel.schema, rel.owner, ctx.actors).filter(
     (role) =>
       (ctx.named.has(role) || !MANAGED_INFRA_ROLES.has(role)) &&
       policiesAllow(ctx, rel, role, "UPDATE"),
@@ -1046,7 +1080,7 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
   if (rel.parent !== undefined && users.length === 0 && rel.publicGrants === undefined) return;
 
   checkRls(ctx, rel, users);
-  const reachable = publicUser(ctx, rel.schema, rel.publicGrants !== undefined).length > 0;
+  const reachable = publicUser(ctx, rel.schema, rel.owner, publicUsesRows(rel)).length > 0;
   // The exposure of a partition without RLS already names PUBLIC where it can use the schema.
   const direct = rel.parent !== undefined && !rel.rlsEnabled && reachable;
   if (rel.publicGrants !== undefined && !direct) {
@@ -1054,7 +1088,7 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
       reachable ? "error" : "warning",
       "AUDIT_PUBLIC_TABLE_GRANT",
       rel.qname,
-      `Table "${rel.qname}" has direct ${rel.publicGrants} privilege grants to PUBLIC${reachable ? "" : `; no inspected role can use schema "${rel.schema}" today`}.`,
+      `Table "${rel.qname}" has direct ${rel.publicGrants} privilege grants to PUBLIC${reachable ? "" : "; no inspected role can use or needs them today"}.`,
       revokeOwnGrants(rel, ["PUBLIC"]),
     );
   }
@@ -1136,10 +1170,10 @@ function checkViews(ctx: AuditContext): number {
     if (!ctx.isAudited(view.schema, view.name)) continue;
     audited += 1;
     const readers = [
-      ...publicUser(ctx, view.schema, view.hasPublicGrants === true),
+      ...publicUser(ctx, view.schema, view.owner, publicHolds(view, ROW_COMMANDS)),
       ...heldBack(ctx, view.schema, view.owner, [
-        ...keysWithFlag(view.selectByRole),
-        ...keysWithFlag(view.writeByRole),
+        ...actorsWithFlag(ctx, view.selectByRole),
+        ...actorsWithFlag(ctx, view.writeByRole),
       ]),
     ];
     if (readers.length === 0 && ctx.preset !== "supabase") continue;
@@ -1170,8 +1204,8 @@ function checkMatviews(ctx: AuditContext): number {
     if (!ctx.isAudited(mv.schema, mv.name)) continue;
     audited += 1;
     const readers = [
-      ...publicUser(ctx, mv.schema, mv.hasPublicGrants === true),
-      ...heldBack(ctx, mv.schema, mv.owner, keysWithFlag(mv.selectByRole)),
+      ...publicUser(ctx, mv.schema, mv.owner, publicHolds(mv, ["SELECT"])),
+      ...heldBack(ctx, mv.schema, mv.owner, actorsWithFlag(ctx, mv.selectByRole)),
     ];
     if (readers.length === 0) continue;
     const sources = copiedRlsTables(ctx, mv);
@@ -1457,9 +1491,21 @@ export function auditCatalogSnapshot(
   snapshot: CatalogSnapshot,
   options?: AuditCatalogOptions,
 ): AuditReport {
+  return auditAsRoles(snapshot, options?.runtimeRoles ?? snapshot.runtimeRoles, options);
+}
+
+/**
+ * `auditCatalogSnapshot` for the roles `runtime` that the application connects as, where the
+ * snapshot's own `runtimeRoles` also hold the roles that these can use.
+ */
+export function auditAsRoles(
+  snapshot: CatalogSnapshot,
+  runtime: readonly string[],
+  options: AuditCatalogOptions | undefined,
+): AuditReport {
   const failOn: AuditFailOn = options?.failOn ?? "error";
   const found: VerifyDiagnostic[] = [];
-  const ctx = buildContext(snapshot, options, found);
+  const ctx = buildContext(snapshot, options, runtime, found);
 
   checkDatabase(ctx);
   for (const rel of ctx.relations.values()) {

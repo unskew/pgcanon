@@ -177,6 +177,8 @@ export interface CatalogViewInfo {
   readonly owner: string;
   readonly reloptions: readonly string[];
   readonly definition?: string | undefined;
+  /** Every grant to a role other than the owner. */
+  readonly grants?: readonly CatalogGrantInfo[] | undefined;
   readonly hasPublicGrants?: boolean | undefined;
   readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
   /** Runtime roles holding INSERT, UPDATE, or DELETE privileges on this view. */
