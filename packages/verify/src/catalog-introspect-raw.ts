@@ -22,7 +22,14 @@ import {
   readPgCapabilities,
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
-import { introspectSchemaObjects, userSchemaPredicate } from "./catalog-queries-objects.js";
+import {
+  aclRowExprs,
+  emptyRoleMap,
+  granteesOf,
+  introspectSchemaObjects,
+  parseGrants,
+  userSchemaPredicate,
+} from "./catalog-queries-objects.js";
 import {
   type CatalogRoleMembershipInfo,
   type CatalogSnapshot,
@@ -124,10 +131,18 @@ export async function readRoleMemberships(
   const setOption = perGrant ? "am.set_option" : "true";
   const grantors = perGrant
     ? `COALESCE(
-              pg_catalog.array_agg(DISTINCT g.rolname) FILTER (WHERE am.inherit_option OR am.set_option),
+              pg_catalog.array_agg(DISTINCT g.rolname) FILTER (
+                WHERE am.inherit_option OR am.set_option OR NOT (m.rolcreaterole OR m.rolsuper)
+              ),
               pg_catalog.array_agg(DISTINCT g.rolname)
             )::text`
     : "NULL";
+  const passedOn = perGrant
+    ? `EXISTS (
+              SELECT 1 FROM pg_catalog.pg_auth_members d
+               WHERE d.roleid = am.roleid AND d.grantor = am.member
+            )`
+    : "false";
   const res = await conn.query<{
     readonly member: string;
     readonly granted: string;
@@ -135,13 +150,15 @@ export async function readRoleMemberships(
     readonly inherit_option: string;
     readonly set_option: string;
     readonly grantors: string | null;
+    readonly passed_on: string;
   }>(
     `SELECT m.rolname AS member,
             r.rolname AS granted,
             pg_catalog.bool_or(am.admin_option)::text AS admin_option,
             pg_catalog.bool_or(${inheritOption})::text AS inherit_option,
             pg_catalog.bool_or(${setOption})::text AS set_option,
-            ${grantors} AS grantors
+            ${grantors} AS grantors,
+            pg_catalog.bool_or(${passedOn})::text AS passed_on
        FROM pg_catalog.pg_auth_members am
        JOIN pg_catalog.pg_roles m ON m.oid = am.member
        JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
@@ -166,6 +183,7 @@ export async function readRoleMemberships(
     inheritOption: parsePgBool(m.inherit_option),
     setOption: parsePgBool(m.set_option),
     ...(m.grantors !== null ? { grantors: parsePgTextArray(m.grantors) } : {}),
+    passedOn: parsePgBool(m.passed_on),
   }));
 }
 
@@ -212,7 +230,7 @@ export async function runIntrospectionOnConn(
   const existingRuntime = runtime.filter((r) => existingTracked.includes(r));
   const existingRuntimeSet = new Set(existingRuntime);
 
-  const objects = await introspectSchemaObjects(conn, existingRuntime, caps);
+  const objects = await introspectSchemaObjects(conn, existingRuntime, existingTracked, caps);
 
   const dbSettingsRes = await conn.query<{ readonly db_settings: string | null }>(
     `SELECT s.setconfig::text AS db_settings
@@ -243,7 +261,7 @@ export async function runIntrospectionOnConn(
   const blockSize =
     Number.isInteger(parsedBlockSize) && parsedBlockSize >= 1024 ? parsedBlockSize : undefined;
   const tempRoleSet = new Set(parsePgTextArray(dbTempPrivRes.rows[0]?.temp_roles ?? null));
-  const tempByRole: Record<string, boolean> = {};
+  const tempByRole = emptyRoleMap<boolean>();
   for (const role of existingRuntime) {
     tempByRole[role] = tempRoleSet.has(role);
   }
@@ -260,6 +278,7 @@ export async function runIntrospectionOnConn(
     readonly nspname: string;
     readonly proname: string;
     readonly identity_args: string;
+    readonly procedure_args: string | null;
     readonly owner: string;
     readonly prosecdef: string;
     readonly prokind: string;
@@ -275,11 +294,14 @@ export async function runIntrospectionOnConn(
     readonly proconfig: string | null;
     readonly pub_exec: string;
     readonly exec_roles: string | null;
-    readonly non_owner_exec_grantees: string | null;
+    readonly execute_grants: string | null;
   }>(
     `SELECT n.nspname,
             p.proname,
             pg_catalog.oidvectortypes(p.proargtypes) AS identity_args,
+            CASE WHEN p.prokind = 'p'
+              THEN pg_catalog.pg_get_function_identity_arguments(p.oid)
+            END AS procedure_args,
             r.rolname AS owner,
             p.prosecdef::text AS prosecdef,
             p.prokind::text AS prokind,
@@ -303,16 +325,12 @@ export async function runIntrospectionOnConn(
                WHERE pg_catalog.has_function_privilege(rr, p.oid, 'EXECUTE')
             ) AS exec_roles,
             (
-              SELECT pg_catalog.array_agg(DISTINCT g ORDER BY g)::text
-                FROM (
-                  SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS g
-                    FROM pg_catalog.aclexplode(
-                      CASE WHEN pg_catalog.array_ndims(p.proacl) = 1 THEN p.proacl ELSE NULL::aclitem[] END
-                    ) a
-                   WHERE a.grantee <> p.proowner
-                     AND a.privilege_type = 'EXECUTE'
-                ) grantees
-            ) AS non_owner_exec_grantees
+              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(${aclRowExprs("a")}))::text
+                FROM pg_catalog.aclexplode(
+                  CASE WHEN pg_catalog.array_ndims(p.proacl) = 1 THEN p.proacl ELSE NULL::aclitem[] END
+                ) a
+               WHERE a.grantee <> p.proowner
+            ) AS execute_grants
        FROM pg_catalog.pg_proc p
        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
        JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
@@ -379,7 +397,7 @@ export async function runIntrospectionOnConn(
     [existingRuntime],
   );
 
-  const schemaCreate: Record<string, Record<string, boolean>> = {};
+  const schemaCreate = emptyRoleMap<Record<string, boolean>>();
   for (const row of schemaPrivRes.rows) {
     let bySchema = schemaCreate[row.role_name];
     if (bySchema === undefined) {
@@ -441,7 +459,7 @@ export async function runIntrospectionOnConn(
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        CROSS JOIN unnest($1::text[]) AS rr
       WHERE ${userNs}
-        AND c.relkind IN ('r', 'p', 'v', 'm')
+        AND (c.relkind IN ('r', 'p', 'v', 'm') OR (c.relkind = 'f' AND NOT c.relispartition))
         AND c.relpersistence <> 't'`,
     [existingTracked],
   );
@@ -451,7 +469,7 @@ export async function runIntrospectionOnConn(
   const columnPrivs: Record<string, Record<string, ColumnPrivilegeSets>> = {};
   for (const row of tablePrivRes.rows) {
     const key = qualifiedName(row.nspname, row.tablename);
-    const tMap = tablePrivs[key] ?? {};
+    const tMap = tablePrivs[key] ?? emptyRoleMap();
     tablePrivs[key] = tMap;
     tMap[row.role_name] = {
       SELECT: parsePgBool(row.can_select),
@@ -463,7 +481,7 @@ export async function runIntrospectionOnConn(
       TRIGGER: parsePgBool(row.can_trigger),
       MAINTAIN: parsePgBool(row.can_maintain),
     };
-    const aMap = anyColumnPrivs[key] ?? {};
+    const aMap = anyColumnPrivs[key] ?? emptyRoleMap();
     anyColumnPrivs[key] = aMap;
     aMap[row.role_name] = {
       SELECT: parsePgBool(row.any_col_select),
@@ -471,7 +489,7 @@ export async function runIntrospectionOnConn(
       UPDATE: parsePgBool(row.any_col_update),
       REFERENCES: parsePgBool(row.any_col_references),
     };
-    const cMap = columnPrivs[key] ?? {};
+    const cMap = columnPrivs[key] ?? emptyRoleMap();
     columnPrivs[key] = cMap;
     cMap[row.role_name] = {
       SELECT: parsePgTextArray(row.sel_cols),
@@ -508,12 +526,14 @@ export async function runIntrospectionOnConn(
     databaseTempPrivs,
     functions: functionsRes.rows.map((f) => {
       const execRoles = new Set(parsePgTextArray(f.exec_roles));
-      const executeByRole: Record<string, boolean> = {};
+      const executeByRole = emptyRoleMap<boolean>();
+      const executeGrants = parseGrants(f.execute_grants);
       for (const role of existingTracked) executeByRole[role] = execRoles.has(role);
       return {
         schema: f.nspname,
         name: f.proname,
         identityArgs: f.identity_args,
+        ...(f.procedure_args !== null ? { procedureArgs: f.procedure_args } : {}),
         owner: f.owner,
         securityDefiner: parsePgBool(f.prosecdef),
         kind: f.prokind === "p" ? "p" : f.prokind === "w" ? "w" : "f",
@@ -529,7 +549,8 @@ export async function runIntrospectionOnConn(
         proconfig: parsePgTextArray(f.proconfig),
         publicExecute: parsePgBool(f.pub_exec),
         executeByRole,
-        nonOwnerExecuteGrantees: parsePgTextArray(f.non_owner_exec_grantees),
+        nonOwnerExecuteGrantees: granteesOf(executeGrants),
+        executeGrants,
       };
     }),
     defaultAcls: defaultAclRes.rows.map((d) => ({

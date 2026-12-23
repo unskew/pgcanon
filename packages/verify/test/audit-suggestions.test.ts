@@ -156,7 +156,14 @@ const EVERY_RULE = `
   GRANT UPDATE (note) ON public.for_all_columns TO PUBLIC;
   CREATE TABLE public.inbox (id int);
   GRANT INSERT, TRUNCATE ON public.inbox TO anon;
-  CREATE UNLOGGED TABLE public.cache (id int);
+  CREATE UNLOGGED TABLE public.z_root (id int PRIMARY KEY);
+  CREATE UNLOGGED TABLE public.m_step (id int PRIMARY KEY REFERENCES public.z_root);
+  CREATE UNLOGGED TABLE public.cache (id int REFERENCES public.m_step, up int REFERENCES public.cache (id), UNIQUE (id));
+
+  CREATE FOREIGN DATA WRAPPER nowhere;
+  CREATE SERVER nowhere FOREIGN DATA WRAPPER nowhere;
+  CREATE FOREIGN TABLE public.remote (id int) SERVER nowhere;
+  GRANT SELECT ON public.remote TO ${GROUP}, PUBLIC;
 
   CREATE TABLE public.events (id int, tenant int) PARTITION BY RANGE (id);
   ALTER TABLE public.events ENABLE ROW LEVEL SECURITY;
@@ -172,14 +179,18 @@ const EVERY_RULE = `
   CREATE INDEX events_tenant ON ONLY public.events (tenant);
 
   CREATE VIEW public.v_wallets AS SELECT * FROM public.wallets;
-  CREATE VIEW public.v_outer WITH (security_invoker = on) AS SELECT * FROM public.v_wallets;
+  CREATE VIEW public.v_outer AS SELECT * FROM public.v_wallets;
   GRANT SELECT ON public.v_outer TO ${GROUP};
   CREATE MATERIALIZED VIEW public.mv_wallets AS SELECT * FROM public.wallets;
   GRANT SELECT ON public.mv_wallets TO ${GROUP};
+  CREATE VIEW public.v_copy AS SELECT * FROM public.mv_wallets;
+  GRANT SELECT ON public.v_copy TO ${WEB};
   CREATE MATERIALIZED VIEW public.mv_reports AS SELECT * FROM public.events_bare;
 
   CREATE FUNCTION public.unpinned(int) RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1';
   CREATE PROCEDURE public.proc(IN a int, INOUT b text) LANGUAGE sql SECURITY DEFINER AS 'SELECT b';
+  CREATE PROCEDURE public.twin(IN a int, OUT b text) LANGUAGE sql SECURITY DEFINER AS $$SELECT ''::text$$;
+  CREATE PROCEDURE public.twin(IN a int, IN b text) LANGUAGE sql SECURITY DEFINER AS $$SELECT 1$$;
   CREATE FUNCTION public.no_temp() RETURNS int LANGUAGE sql SECURITY DEFINER
     SET search_path = "$user", public AS 'SELECT 1';
   REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA public FROM PUBLIC;
@@ -212,6 +223,7 @@ describe("suggested SQL", () => {
       expect([...codes].sort()).toEqual([
         "AUDIT_ANON_WRITE_GRANT",
         "AUDIT_DATABASE_PUBLIC_TEMP",
+        "AUDIT_FOREIGN_TABLE_EXPOSURE",
         "AUDIT_INVALID_INDEX",
         "AUDIT_MATVIEW_EXPOSES_RLS_TABLE",
         "AUDIT_NON_SUPERUSER_BYPASSRLS",
@@ -252,7 +264,231 @@ describe("suggested SQL", () => {
   });
 });
 
+describe("revoking access", () => {
+  const holds = async (db: PgDriver, role: string, table: string, privilege: string) =>
+    (
+      await db.query<{ readonly v: string }>("SELECT has_table_privilege($1, $2, $3)::text AS v", [
+        role,
+        table,
+        privilege,
+      ])
+    ).rows[0]?.v === "true";
+
+  it("revokes as the role that granted, and with what was passed on", async () => {
+    await withDb("grantors", async (db) => {
+      await closeDefaults(db);
+      await db.query(`
+        CREATE TABLE public.via (v int); CREATE TABLE public.chain (v int);
+        GRANT INSERT, SELECT ON public.via TO ${OWNER} WITH GRANT OPTION;
+        GRANT DELETE ON public.chain TO anon WITH GRANT OPTION;
+        SET ROLE ${OWNER}; GRANT INSERT ON public.via TO ${GROUP} WITH GRANT OPTION;
+        SET ROLE ${GROUP}; GRANT INSERT ON public.via TO anon;
+        SET ROLE anon; GRANT DELETE ON public.chain TO ${WEB}; RESET ROLE;
+      `);
+      const before = await audit(db);
+      const via = find(before, "AUDIT_ANON_WRITE_GRANT", "public.via");
+      const chain = find(before, "AUDIT_ANON_WRITE_GRANT", "public.chain");
+      expect(via?.remediationSql).toBe(
+        `SET ROLE "${GROUP}"; REVOKE INSERT ON TABLE "public"."via" FROM "anon"; RESET ROLE;`,
+      );
+      expect(chain?.remediationSql).toBe(
+        'REVOKE DELETE ON TABLE "public"."chain" FROM "anon" CASCADE;',
+      );
+      await db.query(via?.remediationSql ?? "");
+      await db.query(chain?.remediationSql ?? "");
+      expect(await holds(db, "anon", "public.via", "INSERT")).toBe(false);
+      expect(await holds(db, GROUP, "public.via", "INSERT")).toBe(true);
+      expect(await holds(db, "anon", "public.chain", "DELETE")).toBe(false);
+      const after = await audit(db);
+      expect(after.diagnostics.filter((d) => d.code === "AUDIT_ANON_WRITE_GRANT")).toEqual([]);
+    });
+  });
+
+  it("names every way a role has a privilege, and says when there is none to revoke", async () => {
+    await withDb("ways", async (db) => {
+      await closeDefaults(db);
+      const database = `${P}_ways`;
+      await admin.query(`
+        GRANT pg_write_all_data TO ${SNEAKY}; GRANT ${OWNER} TO ${REPORTS};
+        ALTER DATABASE ${database} OWNER TO ${LOGIN_BYPASS}; ALTER ROLE ${LOGIN_BYPASS} NOBYPASSRLS;
+      `);
+      try {
+        await db.query(`
+          CREATE TABLE public.accounts (id int, balance int);
+          ALTER TABLE public.accounts OWNER TO ${OWNER};
+          GRANT SELECT ON public.accounts TO PUBLIC;
+          GRANT UPDATE (id, balance) ON public.accounts TO ${GROUP};
+          GRANT UPDATE ON public.accounts TO pg_database_owner;
+        `);
+        const sensitive = async () =>
+          find(await audit(db), "AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN", "public.accounts.balance");
+        const before = await sensitive();
+        for (const role of [SNEAKY, REPORTS, GROUP, WEB, LOGIN_BYPASS]) {
+          expect(before?.message).toContain(role);
+        }
+        expect(before?.remediationSql).toContain(`-- No grant gives ${LOGIN_BYPASS} this access`);
+        await db.query(before?.remediationSql ?? "");
+        for (const role of [SNEAKY, REPORTS, GROUP]) {
+          expect(await holds(db, role, "public.accounts", "UPDATE")).toBe(false);
+        }
+        // The other column's grant stays, and so does the grant to PUBLIC, which gives no UPDATE.
+        const kept = await db.query<{ readonly v: string }>(
+          "SELECT has_column_privilege($1, 'public.accounts', 'id', 'UPDATE')::text || has_table_privilege('public', 'public.accounts', 'SELECT')::text AS v",
+          [GROUP],
+        );
+        expect(kept.rows[0]?.v).toBe("truetrue");
+        expect((await sensitive())?.message).toMatch(new RegExp(`^${LOGIN_BYPASS} can UPDATE`));
+      } finally {
+        await admin.query(`
+          ALTER DATABASE ${database} OWNER TO CURRENT_USER; ALTER ROLE ${LOGIN_BYPASS} BYPASSRLS;
+          REVOKE pg_write_all_data FROM ${SNEAKY}; REVOKE ${OWNER} FROM ${REPORTS};
+        `);
+      }
+    });
+  });
+
+  it("revokes a membership that was passed on, and follows only what SET ROLE needs", async () => {
+    await withDb("memberships", async (db) => {
+      await closeDefaults(db);
+      await db.query("CREATE TABLE public.accounts (balance int)");
+      const bypass = async (role: string) =>
+        find(await audit(db, { trackedRoles: [role] }), "AUDIT_ROLE_CAN_BYPASS_RLS", role);
+      try {
+        await admin.query(`GRANT ${HIDDEN_BYPASS} TO ${REPORTS} WITH ADMIN OPTION`);
+        await admin.query(`SET ROLE ${REPORTS}; GRANT ${HIDDEN_BYPASS} TO ${WEB}; RESET ROLE`);
+        const reports = await bypass(REPORTS);
+        expect(reports?.remediationSql.endsWith(" CASCADE;")).toBe(pg16);
+        await admin.query(reports?.remediationSql ?? "");
+        expect(await bypass(REPORTS)).toBeUndefined();
+        await admin.query(`REVOKE ${HIDDEN_BYPASS} FROM ${WEB}`);
+
+        // ADMIN that comes with a group is enough: the member can grant the role to itself.
+        await admin.query(`GRANT ${HIDDEN_BYPASS} TO ${GROUP} WITH ADMIN OPTION`);
+        const web = await bypass(WEB);
+        expect(web?.remediationSql).toContain(`REVOKE "${GROUP}" FROM "${WEB}"`);
+        await admin.query(`REVOKE ${HIDDEN_BYPASS} FROM ${GROUP}`);
+        expect(await bypass(WEB)).toBeUndefined();
+
+        if (pg16) {
+          await admin.query(`GRANT ${HIDDEN_BYPASS} TO ${REPORTS} WITH INHERIT TRUE, SET FALSE`);
+          expect(await as(db, REPORTS, "SELECT '' AS v", HIDDEN_BYPASS)).toBe("42501");
+          expect(await bypass(REPORTS)).toBeUndefined();
+
+          await admin.query(`GRANT pg_write_all_data TO ${SNEAKY} WITH INHERIT FALSE`);
+          const balance = async () =>
+            find(
+              await audit(db, { trackedRoles: [SNEAKY] }),
+              "AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN",
+              "public.accounts.balance",
+            );
+          const bySetRole = await balance();
+          expect(bySetRole?.message).toMatch(/^pg_write_all_data can UPDATE/);
+          await db.query(bySetRole?.remediationSql ?? "");
+          expect(await balance()).toBeUndefined();
+        }
+      } finally {
+        await admin.query(
+          `RESET ROLE; REVOKE pg_write_all_data FROM ${SNEAKY}; REVOKE ${HIDDEN_BYPASS} FROM ${GROUP}, ${WEB}, ${REPORTS} CASCADE`,
+        );
+      }
+    });
+  });
+});
+
 describe("who can use what", () => {
+  it("ignores PUBLIC and anon grants in a schema nobody audited can use", async () => {
+    await withDb("unreachable", async (db) => {
+      await closeDefaults(db);
+      await db.query(`
+        CREATE SCHEMA hidden;
+        CREATE TABLE hidden.t (v int); ALTER TABLE hidden.t ENABLE ROW LEVEL SECURITY;
+        CREATE TABLE hidden.plain (v int);
+        CREATE TABLE hidden.parted (v int) PARTITION BY LIST (v);
+        CREATE TABLE hidden.part PARTITION OF hidden.parted DEFAULT;
+        CREATE VIEW hidden.view AS SELECT * FROM hidden.t;
+        CREATE MATERIALIZED VIEW hidden.copy AS SELECT * FROM hidden.t;
+        GRANT SELECT ON ALL TABLES IN SCHEMA hidden TO PUBLIC;
+        GRANT INSERT ON hidden.plain TO anon;
+      `);
+      expect(await as(db, WEB, "SELECT 1 AS v FROM hidden.view")).toBe("42501");
+      // anon is read, but not named as one of the application's roles.
+      const report = await audit(db, { runtimeRoles: [WEB] });
+      expect(report.errors).toEqual([]);
+      expect(find(report, "AUDIT_PUBLIC_TABLE_GRANT", "hidden.part")?.severity).toBe("warning");
+      expect(find(report, "AUDIT_ANON_WRITE_GRANT", "hidden.plain")?.message).toContain(
+        'cannot use schema "hidden"',
+      );
+
+      await db.query(`GRANT USAGE ON SCHEMA hidden TO ${WEB}`);
+      const opened = await audit(db, { runtimeRoles: [WEB] });
+      expect(opened.errors.map((d) => `${d.code} ${d.object}`).sort()).toEqual([
+        "AUDIT_MATVIEW_EXPOSES_RLS_TABLE hidden.copy",
+        "AUDIT_PARTITION_DIRECT_EXPOSURE hidden.part",
+        "AUDIT_PUBLIC_TABLE_GRANT hidden.parted",
+        "AUDIT_PUBLIC_TABLE_GRANT hidden.plain",
+        "AUDIT_PUBLIC_TABLE_GRANT hidden.t",
+        "AUDIT_RLS_DISABLED hidden.parted",
+        "AUDIT_RLS_DISABLED hidden.plain",
+        "AUDIT_VIEW_SECURITY_DEFINER hidden.view",
+      ]);
+    });
+  });
+
+  it("does not take maintenance rights for access to rows", async () => {
+    if (!pg18) return;
+    await withDb("maintain", async (db) => {
+      await closeDefaults(db);
+      await db.query(`
+        CREATE TABLE public.t (v text) PARTITION BY LIST (v);
+        CREATE TABLE public.part PARTITION OF public.t DEFAULT;
+        GRANT MAINTAIN ON public.t, public.part TO ${WEB};
+      `);
+      expect(await as(db, WEB, "SELECT v FROM public.part")).toBe("42501");
+      expect((await audit(db, { trackedRoles: [WEB] })).errors).toEqual([]);
+    });
+  });
+
+  it("finds rows that leave through a view of a materialized view", async () => {
+    await withDb("copies", async (db) => {
+      await closeDefaults(db);
+      await db.query(`
+        CREATE TABLE public.t (tenant int); INSERT INTO public.t VALUES (1), (2);
+        ALTER TABLE public.t ENABLE ROW LEVEL SECURITY; ALTER TABLE public.t FORCE ROW LEVEL SECURITY;
+        CREATE POLICY one ON public.t USING (tenant = 1);
+        CREATE MATERIALIZED VIEW public.copy AS SELECT * FROM public.t;
+        CREATE VIEW public.leak AS SELECT tenant AS v FROM public.copy;
+        CREATE VIEW public.inner_invoker WITH (security_invoker) AS SELECT tenant AS v FROM public.t;
+        CREATE VIEW public.over_invoker AS SELECT v FROM public.inner_invoker;
+        GRANT SELECT ON public.t, public.leak, public.inner_invoker, public.over_invoker TO ${WEB};
+      `);
+      const rows = (view: string) =>
+        as(db, WEB, `SELECT string_agg(v::text, '' ORDER BY v) AS v FROM public.${view}`);
+      expect([await rows("leak"), await rows("over_invoker")]).toEqual(["12", "1"]);
+      const report = await audit(db, { trackedRoles: [WEB] });
+      expect(report.errors.map((d) => `${d.code} ${d.object}`)).toEqual([
+        "AUDIT_VIEW_SECURITY_DEFINER public.leak",
+      ]);
+      expect(report.errors[0]?.message).toContain("public.t");
+      await db.query(report.errors[0]?.remediationSql ?? "");
+      expect(await rows("leak")).toBe("42501");
+      expect((await audit(db, { trackedRoles: [WEB] })).ok).toBe(true);
+    });
+  });
+
+  it("does not pass an application role that no policy limits", async () => {
+    await withDb("named", async (db) => {
+      await closeDefaults(db);
+      const superuser = new URL(inject("pgTestConfig").adminUrl).username;
+      for (const role of [superuser, LOGIN_BYPASS, HIDDEN_BYPASS]) {
+        const report = await audit(db, { runtimeRoles: [role] });
+        expect(report.errors.map((d) => [d.code, d.object])).toEqual([
+          ["AUDIT_RUNTIME_ROLE_BYPASSES_RLS", role],
+        ]);
+      }
+      expect((await audit(db)).ok).toBe(true);
+    });
+  });
+
   it("counts what a login reaches with SET ROLE, and an administrator's reach only for BYPASSRLS", async () => {
     await withDb("set_role", async (db) => {
       await closeDefaults(db);
@@ -485,6 +721,21 @@ describe("who can use what", () => {
 });
 
 describe("roles named on the command line", () => {
+  it("points to JSON for SQL that text output has to escape", async () => {
+    await withDb("escaped", async (db, url) => {
+      await closeDefaults(db);
+      await db.query(
+        "CREATE TABLE public.t (v text); ALTER TABLE public.t ADD CONSTRAINT c CHECK (v <> E'a\\rb') NOT VALID",
+      );
+      if (pg18) await db.query("ALTER TABLE public.t ADD CHECK (v <> E'c\\rd') NOT ENFORCED");
+      let output = "";
+      const io = { stdout: (chunk: string) => (output += chunk), stderr: () => {}, env: {} };
+      await runCli(["audit", "--url", url, "--tracked-roles", WEB], io);
+      expect(output).not.toContain("\r");
+      expect(output.includes("run it from --json output")).toBe(pg18);
+    });
+  });
+
   it("refuses a role that does not exist, and says when no application role was inspected", async () => {
     await withDb("roles", async (db, url) => {
       await closeDefaults(db);

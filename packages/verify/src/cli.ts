@@ -434,14 +434,20 @@ function count(n: number, noun: string): string {
 
 /** A report's findings as terminal text; suggested SQL keeps its own line breaks and tabs. */
 function diagnosticLines(diagnostics: readonly VerifyDiagnostic[]): readonly string[] {
-  return diagnostics.flatMap((d) => [
-    `[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${displayText(d.object)})`,
-    `  ${displayText(d.message)}`,
-    `  remediation: ${d.remediationSql
+  return diagnostics.flatMap((d) => {
+    const sql = d.remediationSql
       .split(/([\n\t])/)
       .map((part, i) => (i % 2 === 1 ? part : displayText(part)))
-      .join("")}`,
-  ]);
+      .join("");
+    return [
+      `[${d.severity.toUpperCase()}] [${d.category}] ${d.code} (${displayText(d.object)})`,
+      `  ${displayText(d.message)}`,
+      `  remediation: ${sql}`,
+      ...(sql === d.remediationSql
+        ? []
+        : ["  note: this SQL has characters that text output escapes; run it from --json output"]),
+    ];
+  });
 }
 
 async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<number> {

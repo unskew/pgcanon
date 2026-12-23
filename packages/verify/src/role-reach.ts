@@ -1,6 +1,6 @@
 /**
  * Core invariant: Pure role-membership reachability over a `CatalogSnapshot`'s
- * memberships: which roles a role can act as, directly or through others, and the
+ * memberships: which roles a role can be, whose privileges it can use, and the
  * exact `REVOKE` that removes a membership. Zero I/O or `pg` imports.
  */
 
@@ -42,9 +42,49 @@ export function rolesReachableFrom(
   return reached;
 }
 
+/** Memberships that give the member the granted role's privileges without `SET ROLE`. */
+export function inheritedMemberships(
+  memberships: readonly CatalogRoleMembershipInfo[],
+): readonly CatalogRoleMembershipInfo[] {
+  return memberships.filter((m) => m.inheritOption !== false);
+}
+
+export interface RoleReach {
+  /** The roles it can be: itself, those it can `SET ROLE` to, and those it can grant itself. */
+  readonly becomes: ReadonlySet<string>;
+  /** The roles whose privileges it can use: those it can be, and what each of them inherits. */
+  readonly uses: ReadonlySet<string>;
+}
+
 /**
- * The application's roles with every role they can act as. An administrator can reach every
- * role it created, by design, so what it reaches says nothing about the application.
+ * What the `starts` can do through usable `memberships`. As in PostgreSQL, a chain of SET
+ * options is what `SET ROLE` needs, a chain of INHERIT options is what passes privileges on,
+ * and ADMIN on a role, inherited or not, is enough to grant oneself that role.
+ */
+export function roleReach(
+  starts: Iterable<string>,
+  memberships: readonly CatalogRoleMembershipInfo[],
+  administrators: ReadonlySet<string>,
+): RoleReach {
+  const inherited = inheritedMemberships(memberships);
+  const becomes = new Set<string>(starts);
+  const uses = new Set<string>();
+  for (const role of becomes) {
+    const privileges = rolesReachableFrom([role], inherited);
+    for (const held of privileges) uses.add(held);
+    for (const m of memberships) {
+      const maySet = m.member === role && m.setOption !== false;
+      const mayGrant =
+        m.adminOption === true && privileges.has(m.member) && !administrators.has(m.member);
+      if (maySet || mayGrant) becomes.add(m.granted);
+    }
+  }
+  return { becomes, uses };
+}
+
+/**
+ * The application's roles with every role whose privileges they can use. An administrator can
+ * reach every role it created, by design, so what it reaches says nothing about the application.
  */
 export function expandRuntimeRoles(
   runtimeRoles: readonly string[],
@@ -52,12 +92,19 @@ export function expandRuntimeRoles(
   administrators: ReadonlySet<string>,
 ): readonly string[] {
   const starts = runtimeRoles.filter((role) => !administrators.has(role));
-  return [...new Set([...runtimeRoles, ...rolesReachableFrom(starts, memberships)])].sort();
+  const { uses } = roleReach(starts, memberships, administrators);
+  return [...new Set([...runtimeRoles, ...uses])].sort();
 }
 
-/** `REVOKE` statements for one membership; PG 16+ removes only the grant of the grantor it names. */
+/**
+ * `REVOKE` statements for one membership. PG 16+ removes only the grant of the grantor it
+ * names, and refuses that while the member's own grants of the role depend on it.
+ */
 export function revokeMembershipSql(m: CatalogRoleMembershipInfo): string {
   const revoke = `REVOKE ${quoteIdent(m.granted)} FROM ${quoteIdent(m.member)}`;
-  if (m.grantors === undefined || m.grantors.length === 0) return `${revoke};`;
-  return m.grantors.map((grantor) => `${revoke} GRANTED BY ${quoteIdent(grantor)};`).join(" ");
+  const cascade = m.passedOn === true ? " CASCADE" : "";
+  if (m.grantors === undefined || m.grantors.length === 0) return `${revoke}${cascade};`;
+  return m.grantors
+    .map((grantor) => `${revoke} GRANTED BY ${quoteIdent(grantor)}${cascade};`)
+    .join(" ");
 }

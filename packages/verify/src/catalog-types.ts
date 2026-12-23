@@ -21,6 +21,8 @@ export interface CatalogSchemaInfo {
   readonly hasPublicUsage: boolean;
   readonly hasPublicCreate: boolean;
   readonly usageByRole: Readonly<Record<string, boolean>>;
+  /** The same for every tracked role, which `usageByRole` leaves out. */
+  readonly usageByTrackedRole?: Readonly<Record<string, boolean>> | undefined;
 }
 
 export interface CatalogTableInfo {
@@ -43,6 +45,8 @@ export interface CatalogTableInfo {
   readonly inherits?: readonly string[] | undefined;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
   readonly nonOwnerGrantees?: readonly string[] | undefined;
+  /** Every table and column grant to a role other than the owner. */
+  readonly grants?: readonly CatalogGrantInfo[] | undefined;
   /** Table storage/autovacuum relation options from `pg_class.reloptions`. */
   readonly reloptions?: readonly string[] | undefined;
   /** Physical tuple descriptor attribute count (`pg_class.relnatts`, including dropped/virtual column slots). */
@@ -84,6 +88,30 @@ export interface CatalogPartitionInfo {
   readonly physicalAttCount?: number | undefined;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
   readonly nonOwnerGrantees?: readonly string[] | undefined;
+  /** Every table and column grant to a role other than the owner. */
+  readonly grants?: readonly CatalogGrantInfo[] | undefined;
+}
+
+/** One privilege that an object's ACL gives to a role other than its owner. */
+export interface CatalogGrantInfo {
+  /** The role, or `'PUBLIC'`. */
+  readonly grantee: string;
+  /** The role that gave it: a `REVOKE` takes away only what its own role granted. */
+  readonly grantor: string;
+  readonly privilege: string;
+  /** Set for a grant on one column. */
+  readonly column?: string | undefined;
+}
+
+/** A foreign table that is not a partition. PostgreSQL has no row-level security for these. */
+export interface CatalogForeignTableInfo {
+  readonly schema: string;
+  readonly name: string;
+  readonly owner: string;
+  readonly hasPublicGrants: boolean;
+  readonly hasPublicColumnGrants: boolean;
+  readonly nonOwnerGrantees: readonly string[];
+  readonly grants: readonly CatalogGrantInfo[];
 }
 
 export interface CatalogForeignChildInfo {
@@ -176,6 +204,8 @@ export interface CatalogMatviewInfo {
   readonly columns?: readonly CatalogColumnInfo[] | undefined;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding table or column grants. */
   readonly nonOwnerGrantees?: readonly string[] | undefined;
+  /** Every table and column grant to a role other than the owner. */
+  readonly grants?: readonly CatalogGrantInfo[] | undefined;
 }
 
 export interface CatalogColumnInfo {
@@ -384,9 +414,12 @@ export interface CatalogRoleMembershipInfo {
   readonly setOption?: boolean | undefined;
   /**
    * PG 16+: the roles that granted this membership, which `REVOKE ... GRANTED BY` must name.
-   * Grants that only carry ADMIN are left out when another one carries INHERIT or SET.
+   * For a CREATEROLE member, grants that only carry ADMIN are left out when another one
+   * carries INHERIT or SET.
    */
   readonly grantors?: readonly string[] | undefined;
+  /** PG 16+: the member has granted this role on, which a plain `REVOKE` refuses to undo. */
+  readonly passedOn?: boolean | undefined;
 }
 
 export interface CatalogDefaultAclInfo {
@@ -401,6 +434,8 @@ export interface CatalogFunctionInfo {
   readonly schema: string;
   readonly name: string;
   readonly identityArgs: string;
+  /** For a procedure, its arguments with their modes, which tell it from one with the same types. */
+  readonly procedureArgs?: string | undefined;
   readonly owner: string;
   readonly securityDefiner: boolean;
   readonly language: string;
@@ -411,6 +446,8 @@ export interface CatalogFunctionInfo {
   readonly executeByRole: Readonly<Record<string, boolean>>;
   /** Sorted distinct non-owner grantees (including `'PUBLIC'` and untracked roles) holding `EXECUTE`. */
   readonly nonOwnerExecuteGrantees?: readonly string[] | undefined;
+  /** Every `EXECUTE` grant to a role other than the owner; a routine never granted has none. */
+  readonly executeGrants?: readonly CatalogGrantInfo[] | undefined;
   readonly kind?: "f" | "p" | "w" | undefined;
   readonly leakproof?: boolean | undefined;
   readonly definition?: string | null | undefined;
@@ -463,6 +500,8 @@ export interface CatalogSnapshot {
   readonly partitions: readonly CatalogPartitionInfo[];
   /** Non-partition foreign tables (`relkind = 'f'`) attached to a parent table via `INHERITS`. */
   readonly foreignInheritanceChildren?: readonly CatalogForeignChildInfo[] | undefined;
+  /** Foreign tables that are not partitions, for the audit; `pgcanon diff` does not compare them. */
+  readonly foreignTables?: readonly CatalogForeignTableInfo[] | undefined;
   readonly views: readonly CatalogViewInfo[];
   readonly matviews: readonly CatalogMatviewInfo[];
   readonly columns: readonly CatalogColumnInfo[];

@@ -19,6 +19,8 @@ import {
   type CatalogEnumInfo,
   type CatalogExtensionInfo,
   type CatalogForeignChildInfo,
+  type CatalogForeignTableInfo,
+  type CatalogGrantInfo,
   type CatalogIndexInfo,
   type CatalogMatviewInfo,
   type CatalogPartitionInfo,
@@ -112,6 +114,7 @@ export interface CatalogObjectsPart {
   readonly tables: readonly CatalogTableInfo[];
   readonly partitions: readonly CatalogPartitionInfo[];
   readonly foreignInheritanceChildren: readonly CatalogForeignChildInfo[];
+  readonly foreignTables: readonly CatalogForeignTableInfo[];
   readonly views: readonly CatalogViewInfo[];
   readonly matviews: readonly CatalogMatviewInfo[];
   readonly columns: readonly CatalogColumnInfo[];
@@ -176,16 +179,23 @@ function classHasPublicColumnGrantsExpr(alias: string): string {
             )`;
 }
 
-function classNonOwnerGranteesExpr(alias: string): string {
-  const relAcl = `${alias}.relacl`;
+/** Select-list expressions for the grantee, grantor and privilege of an `aclexplode` row. */
+export function aclRowExprs(row: string): string {
+  return `CASE WHEN ${row}.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(${row}.grantee)::text END,
+                         pg_catalog.pg_get_userbyid(${row}.grantor)::text,
+                         ${row}.privilege_type`;
+}
+
+/** Every grant on a relation and its columns to a role other than its owner, for `parseGrants`. */
+function classGrantsExpr(alias: string): string {
   return `(
-              SELECT pg_catalog.array_agg(DISTINCT g ORDER BY g)::text
+              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(g.grantee, g.grantor, g.privilege, g.col))::text
                 FROM (
-                  SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END AS g
-                    FROM pg_catalog.aclexplode(${safeAclExpr(relAcl)}) a
+                  SELECT ${aclRowExprs("a")}, NULL::text
+                    FROM pg_catalog.aclexplode(${safeAclExpr(`${alias}.relacl`)}) a
                    WHERE a.grantee <> ${alias}.relowner
-                  UNION
-                  SELECT CASE WHEN ac.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(ac.grantee) END AS g
+                  UNION ALL
+                  SELECT ${aclRowExprs("ac")}, pa.attname::text
                     FROM pg_catalog.pg_attribute pa
                     CROSS JOIN LATERAL pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
                    WHERE pa.attrelid = ${alias}.oid
@@ -193,8 +203,29 @@ function classNonOwnerGranteesExpr(alias: string): string {
                      AND NOT pa.attisdropped
                      AND pa.attacl IS NOT NULL
                      AND ac.grantee <> ${alias}.relowner
-                ) grantees
+                ) g (grantee, grantor, privilege, col)
             )`;
+}
+
+/** Parses a JSON array of `[grantee, grantor, privilege, column | null]` rows. */
+export function parseGrants(raw: string | null): readonly CatalogGrantInfo[] {
+  if (raw === null) return [];
+  const rows = JSON.parse(raw) as readonly [string, string, string, (string | null)?][];
+  return rows.map(([grantee, grantor, privilege, column]) => ({
+    grantee,
+    grantor,
+    privilege,
+    ...(typeof column === "string" ? { column } : {}),
+  }));
+}
+
+export function granteesOf(grants: readonly CatalogGrantInfo[]): readonly string[] {
+  return [...new Set(grants.map((g) => g.grantee))].sort();
+}
+
+/** An empty map keyed by role name; without a prototype, no name can reach `Object.prototype`. */
+export function emptyRoleMap<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
 }
 
 function roleFlagMap(
@@ -202,7 +233,7 @@ function roleFlagMap(
   rawGranted: string | null,
 ): Readonly<Record<string, boolean>> {
   const granted = new Set(parsePgTextArray(rawGranted));
-  const out: Record<string, boolean> = {};
+  const out = emptyRoleMap<boolean>();
   for (const role of roles) {
     out[role] = granted.has(role);
   }
@@ -242,9 +273,18 @@ function mapIdentityKind(raw: string): "" | "a" | "d" {
   return raw === "a" || raw === "d" ? raw : "";
 }
 
+function grantInfo(raw: string | null): {
+  readonly nonOwnerGrantees: readonly string[];
+  readonly grants: readonly CatalogGrantInfo[];
+} {
+  const grants = parseGrants(raw);
+  return { nonOwnerGrantees: granteesOf(grants), grants };
+}
+
 export async function introspectSchemaObjects(
   conn: PgConnection,
   runtimeRoles: readonly string[],
+  trackedRoles: readonly string[],
   caps: PgServerCapabilities,
 ): Promise<CatalogObjectsPart> {
   const userNs = userSchemaPredicate("n");
@@ -275,7 +315,7 @@ export async function introspectSchemaObjects(
              AND d.deptype = 'e'
         )
       ORDER BY n.nspname`,
-    [runtimeRoles],
+    [trackedRoles],
   );
 
   // 1. User tables in every non-system schema (excluding extensions, temp tables, child partitions)
@@ -293,7 +333,7 @@ export async function introspectSchemaObjects(
     readonly persistence: string;
     readonly replica_identity: string;
     readonly inherits: string | null;
-    readonly non_owner_grantees: string | null;
+    readonly grants: string | null;
     readonly reloptions: string | null;
     readonly relnatts: string;
   }>(
@@ -319,7 +359,7 @@ export async function introspectSchemaObjects(
                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
                WHERE i.inhrelid = c.oid
             ) AS inherits,
-            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees,
+            ${classGrantsExpr("c")} AS grants,
             c.reloptions::text AS reloptions,
             c.relnatts::text AS relnatts
        FROM pg_catalog.pg_class c
@@ -347,7 +387,7 @@ export async function introspectSchemaObjects(
     readonly rls: string;
     readonly force_rls: string;
     readonly direct_grants: string | null;
-    readonly non_owner_grantees: string | null;
+    readonly grants: string | null;
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
     readonly partition_bound: string | null;
@@ -378,7 +418,7 @@ export async function introspectSchemaObjects(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
                      )
             ) AS direct_grants,
-            ${classNonOwnerGranteesExpr("c")} AS non_owner_grantees,
+            ${classGrantsExpr("c")} AS grants,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
@@ -485,7 +525,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly relispopulated: string;
     readonly reloptions: string | null;
-    readonly non_owner_grantees: string | null;
+    readonly grants: string | null;
     readonly ref_tables: string | null;
   }>(
     `WITH RECURSIVE deps(root, relid) AS (
@@ -517,7 +557,7 @@ export async function introspectSchemaObjects(
             ) AS select_roles,
             mv.relispopulated::text AS relispopulated,
             mv.reloptions::text AS reloptions,
-            ${classNonOwnerGranteesExpr("mv")} AS non_owner_grantees,
+            ${classGrantsExpr("mv")} AS grants,
             (
               SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
                 FROM deps d
@@ -1148,6 +1188,30 @@ export async function introspectSchemaObjects(
       ORDER BY n.nspname, c.relname, pn.nspname, p.relname`,
   );
 
+  const foreignTablesRes = await conn.query<{
+    readonly nspname: string;
+    readonly relname: string;
+    readonly owner: string;
+    readonly has_public_grants: string;
+    readonly has_public_col_grants: string;
+    readonly grants: string | null;
+  }>(
+    `SELECT n.nspname,
+            c.relname,
+            r.rolname AS owner,
+            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
+            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
+            ${classGrantsExpr("c")} AS grants
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE ${userNs}
+        AND c.relkind = 'f'
+        AND NOT c.relispartition
+        AND ${notExtensionMember("c")}
+      ORDER BY n.nspname, c.relname`,
+  );
+
   // 12. Internal constraint triggers (FK RI triggers & deferrable UNIQUE/PK recheck triggers)
   const constraintTriggersRes = await conn.query<{
     readonly trigger_schema: string;
@@ -1323,6 +1387,7 @@ export async function introspectSchemaObjects(
       hasPublicUsage: parsePgBool(s.has_public_usage),
       hasPublicCreate: parsePgBool(s.has_public_create),
       usageByRole: roleFlagMap(runtimeRoles, s.usage_roles),
+      usageByTrackedRole: roleFlagMap(trackedRoles, s.usage_roles),
     })),
     tables: tablesRes.rows.map((t) => ({
       schema: t.nspname,
@@ -1338,7 +1403,7 @@ export async function introspectSchemaObjects(
       persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
       replicaIdentity: mapReplicaIdentity(t.replica_identity),
       inherits: parsePgTextArray(t.inherits),
-      nonOwnerGrantees: parsePgTextArray(t.non_owner_grantees),
+      ...grantInfo(t.grants),
       reloptions: parsePgTextArray(t.reloptions),
       physicalAttCount: Number.parseInt(t.relnatts, 10),
     })),
@@ -1364,7 +1429,15 @@ export async function introspectSchemaObjects(
       replicaIdentity: mapReplicaIdentity(p.replica_identity),
       reloptions: parsePgTextArray(p.reloptions),
       physicalAttCount: Number.parseInt(p.relnatts, 10),
-      nonOwnerGrantees: parsePgTextArray(p.non_owner_grantees),
+      ...grantInfo(p.grants),
+    })),
+    foreignTables: foreignTablesRes.rows.map((f) => ({
+      schema: f.nspname,
+      name: f.relname,
+      owner: f.owner,
+      hasPublicGrants: parsePgBool(f.has_public_grants),
+      hasPublicColumnGrants: parsePgBool(f.has_public_col_grants),
+      ...grantInfo(f.grants),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1397,7 +1470,7 @@ export async function introspectSchemaObjects(
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
       reloptions: parsePgTextArray(m.reloptions),
       columns: matviewColumnsByRel.get(`${m.nspname}\0${m.relname}`) ?? [],
-      nonOwnerGrantees: parsePgTextArray(m.non_owner_grantees),
+      ...grantInfo(m.grants),
     })),
     columns: tableColumns,
     policies: policiesRes.rows.map((p) => ({

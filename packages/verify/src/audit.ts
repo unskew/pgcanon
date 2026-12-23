@@ -20,18 +20,16 @@ import {
   runIntrospectionOnConn,
   withCatalogSession,
 } from "./catalog-introspect-raw.js";
+import { userSchemaPredicate } from "./catalog-queries-objects.js";
 import { parsePgBool } from "./catalog-types.js";
 import { expandRuntimeRoles, rolesReachableFrom, usableMemberships } from "./role-reach.js";
 
 export interface AuditLiveDatabaseOptions extends AuditCatalogOptions {
-  /** Roles to read, with every role they can act as (default: all but PostgreSQL's own `pg_*`). */
-  readonly trackedRoles?: readonly string[] | undefined;
   /**
-   * The roles the application connects as (default: every tracked LOGIN role that is neither a
-   * superuser nor a hosting platform's own, plus `anon` and `authenticated`). Each is judged
-   * together with every role it can act as.
+   * Roles to read, with every role they can act as and the owners of what is audited
+   * (default: all but PostgreSQL's own `pg_*`).
    */
-  readonly runtimeRoles?: readonly string[] | undefined;
+  readonly trackedRoles?: readonly string[] | undefined;
   /** Permit running inside an already-open non-REPEATABLE-READ caller transaction. */
   readonly allowNonRepeatableSnapshot?: boolean | undefined;
 }
@@ -87,8 +85,18 @@ async function discoverRoles(
     administrators,
   );
   const runtime = expandRuntimeRoles(starts, memberships, administrators);
-  // What a role can act as decides whether it can bypass RLS, so those roles are read too.
-  return { tracked: [...rolesReachableFrom([...chosen, ...runtime], memberships)], runtime };
+  // What a role can act as decides whether it can bypass RLS, and who owns a view or table
+  // decides whether RLS applies to it, so those roles are read too.
+  const owners = await conn.query<{ readonly rolname: string }>(
+    `SELECT DISTINCT r.rolname
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE ${userSchemaPredicate("n")}
+        AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`,
+  );
+  const read = [...chosen, ...runtime, ...owners.rows.map((r) => r.rolname)];
+  return { tracked: [...rolesReachableFrom(read, memberships)], runtime };
 }
 
 /**

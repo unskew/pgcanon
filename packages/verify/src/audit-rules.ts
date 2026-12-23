@@ -6,7 +6,12 @@
  * printed for. Zero I/O or `pg` imports.
  */
 
-import type { VerifyCategory, VerifyDiagnostic, VerifySeverity } from "@pgcanon/core";
+import {
+  PgCanonInvariantError,
+  type VerifyCategory,
+  type VerifyDiagnostic,
+  type VerifySeverity,
+} from "@pgcanon/core";
 import {
   indexDropRemediation,
   normalizeTableSet,
@@ -15,11 +20,15 @@ import {
 } from "./catalog-diff-helpers.js";
 import {
   type CatalogColumnInfo,
+  type CatalogConstraintInfo,
   type CatalogFunctionInfo,
+  type CatalogGrantInfo,
+  type CatalogMatviewInfo,
   type CatalogPolicyInfo,
   type CatalogRoleMembershipInfo,
   type CatalogSnapshot,
   type CatalogViewInfo,
+  displayText,
   finishDiagnostics,
   isSecurityInvokerView,
   qualifiedName,
@@ -28,7 +37,10 @@ import {
 } from "./catalog-types.js";
 import {
   expandRuntimeRoles,
+  inheritedMemberships,
+  type RoleReach,
   revokeMembershipSql,
+  roleReach,
   rolesReachableFrom,
   usableMemberships,
 } from "./role-reach.js";
@@ -40,6 +52,13 @@ export type AuditFailOn = "error" | "warning";
 export interface AuditCatalogOptions {
   /** Audit rule preset: `"generic"` (default) or `"supabase"` (PostgREST / Supabase schema & role semantics). */
   readonly preset?: AuditPreset | undefined;
+  /**
+   * The roles the application connects as, each judged together with every role it can act as.
+   * Default: every tracked LOGIN role that is neither a superuser nor a hosting platform's own,
+   * plus `anon` and `authenticated`; for `auditCatalogSnapshot`, the snapshot's `runtimeRoles`,
+   * which must include any role named here.
+   */
+  readonly runtimeRoles?: readonly string[] | undefined;
   /** Threshold at or above which `report.ok` becomes `false` (default: `"error"`). */
   readonly failOn?: AuditFailOn | undefined;
   /** Additional user schemas to skip during audit. */
@@ -139,10 +158,21 @@ export const DEFAULT_SENSITIVE_COLUMN_PATTERNS: readonly RegExp[] = [
 ];
 
 /** Predefined roles that give their members data access no table's own grants show. */
-const PREDEFINED_DATA_ROLES: ReadonlySet<string> = new Set([
-  "pg_read_all_data",
-  "pg_write_all_data",
+const PREDEFINED_DATA_ROLES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["pg_read_all_data", ["SELECT"]],
+  ["pg_write_all_data", ["INSERT", "UPDATE", "DELETE"]],
 ]);
+
+/** Every table privilege on PG 15 and 16, in the order suggested SQL lists them. */
+const TABLE_PRIVILEGES: readonly string[] = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "TRUNCATE",
+  "REFERENCES",
+  "TRIGGER",
+];
 
 /**
  * The owner-only secret tables that `emitBootstrapSql` creates, with their owners. They
@@ -169,12 +199,16 @@ interface AuditRelation {
   readonly publicGrants: "table" | "column" | undefined;
   /** Every non-owner grantee in the ACLs, or `undefined` when the snapshot does not record them. */
   readonly grantees: readonly string[] | undefined;
+  readonly grants: readonly CatalogGrantInfo[] | undefined;
   readonly unlogged: boolean;
   readonly partitioned: boolean;
   readonly foreign: boolean;
   /** `tupleKey` of the partitioned table this is a partition of. */
   readonly parent: string | undefined;
-  /** For a partition, the runtime roles that can use it without going through its parent. */
+  /**
+   * For a partition, the runtime roles that can use it without going through its parent; the
+   * snapshot has no privilege flags for a foreign one.
+   */
   readonly directUsers: readonly string[];
 }
 
@@ -183,8 +217,10 @@ interface AuditContext {
   readonly preset: AuditPreset;
   readonly sensitivePatterns: readonly RegExp[];
   readonly isAudited: (schema: string, relation?: string) => boolean;
-  /** Application roles and every role they can act as. */
+  /** Application roles and every role whose privileges they can use. */
   readonly inspected: readonly string[];
+  /** Roles the caller named as the application's own, whatever they look like. */
+  readonly named: ReadonlySet<string>;
   /** Superusers and BYPASSRLS roles: policies and most grants never apply to them. */
   readonly aboveRls: ReadonlySet<string>;
   /** Superusers and CREATEROLE roles. */
@@ -194,11 +230,16 @@ interface AuditContext {
   readonly memberships: readonly CatalogRoleMembershipInfo[];
   /** The role and those whose privileges it has without `SET ROLE`. */
   readonly privilegesOf: (role: string) => ReadonlySet<string>;
+  readonly reachOf: (role: string) => RoleReach;
   readonly canUseSchema: (role: string, schema: string) => boolean;
   /** Every table and partition in the snapshot, audited or not, by `tupleKey(schema, name)`. */
   readonly relations: ReadonlyMap<string, AuditRelation>;
+  readonly matviews: ReadonlyMap<string, CatalogMatviewInfo>;
+  /** Qualified names of the tables that have RLS, themselves or through a table above them. */
+  readonly withRls: ReadonlySet<string>;
   readonly policies: ReadonlyMap<string, readonly CatalogPolicyInfo[]>;
   readonly columns: ReadonlyMap<string, readonly CatalogColumnInfo[]>;
+  readonly foreignKeys: ReadonlyMap<string, readonly CatalogConstraintInfo[]>;
   readonly secretTables: ReadonlySet<AuditRelation>;
   readonly report: (
     severity: VerifySeverity,
@@ -231,11 +272,31 @@ function auditRelations(snapshot: CatalogSnapshot): ReadonlyMap<string, AuditRel
           ? "column"
           : undefined,
       grantees: t.nonOwnerGrantees,
+      grants: t.grants,
       unlogged: t.persistence === "u",
       partitioned: t.isPartitioned === true,
       foreign: "isForeign" in t && t.isForeign === true,
       parent: "parentName" in t ? tupleKey(t.parentSchema, t.parentName) : undefined,
       directUsers: "directAppGrants" in t ? t.directAppGrants : [],
+    });
+  }
+  for (const f of snapshot.foreignTables ?? []) {
+    out.set(tupleKey(f.schema, f.name), {
+      schema: f.schema,
+      name: f.name,
+      qname: qualifiedName(f.schema, f.name),
+      quoted: qTable(f.schema, f.name),
+      owner: f.owner,
+      rlsEnabled: false,
+      rlsForced: false,
+      publicGrants: f.hasPublicGrants ? "table" : f.hasPublicColumnGrants ? "column" : undefined,
+      grantees: f.nonOwnerGrantees,
+      grants: f.grants,
+      unlogged: false,
+      partitioned: false,
+      foreign: true,
+      parent: undefined,
+      directUsers: [],
     });
   }
   return out;
@@ -292,11 +353,28 @@ function buildContext(
     snapshot.trackedMemberships ?? snapshot.runtimeMemberships,
     administrators,
   );
-  const inherited = memberships.filter((m) => m.inheritOption !== false);
-  const inspected = expandRuntimeRoles(snapshot.runtimeRoles, memberships, administrators);
+  const inherited = inheritedMemberships(memberships);
+  const named = new Set(options?.runtimeRoles ?? []);
+  const unread = [...named].filter((role) => !snapshot.runtimeRoles.includes(role));
+  if (unread.length > 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_AUDIT_UNKNOWN_ROLE",
+      `Role(s) ${unread.map((r) => JSON.stringify(r)).join(", ")} were not read as runtime roles of this snapshot; an audit of them would pass`,
+    );
+  }
+  const inspected = expandRuntimeRoles(
+    options?.runtimeRoles ?? snapshot.runtimeRoles,
+    memberships,
+    administrators,
+  );
   const logins = snapshot.roles.filter((r) => r.login && !administrators.has(r.name));
-  const usable = rolesReachableFrom([...inspected, ...logins.map((r) => r.name)], memberships);
+  const usable = roleReach(
+    [...inspected, ...logins.map((r) => r.name)],
+    memberships,
+    administrators,
+  ).uses;
   const privilegeCache = new Map<string, ReadonlySet<string>>();
+  const reachCache = new Map<string, RoleReach>();
   const usage = new Map((snapshot.schemaDetails ?? []).map((s) => [s.name, s]));
 
   const relations = auditRelations(snapshot);
@@ -310,6 +388,7 @@ function buildContext(
       auditedSchemas.has(schema) &&
       (relation === undefined || !ignoredTables.has(qualifiedName(schema, relation))),
     inspected,
+    named,
     aboveRls: new Set(snapshot.roles.filter((r) => r.superuser || r.bypassRls).map((r) => r.name)),
     administrators,
     dormant: new Set(
@@ -323,13 +402,26 @@ function buildContext(
       privilegeCache.set(role, reached);
       return reached;
     },
+    reachOf: (role) => {
+      const cached = reachCache.get(role);
+      if (cached !== undefined) return cached;
+      const reach = roleReach([role], memberships, administrators);
+      reachCache.set(role, reach);
+      return reach;
+    },
     canUseSchema: (role, schema) => {
       const info = usage.get(schema);
-      return info === undefined || info.hasPublicUsage || info.usageByRole[role] !== false;
+      if (info === undefined || info.hasPublicUsage) return true;
+      return (info.usageByTrackedRole ?? info.usageByRole)[role] !== false;
     },
     relations,
+    matviews: new Map(snapshot.matviews.map((mv) => [tupleKey(mv.schema, mv.name), mv])),
+    withRls: new Set(
+      [...relations.values()].filter((rel) => hasRlsAbove(relations, rel)).map((rel) => rel.qname),
+    ),
     policies: byTable(snapshot.policies),
     columns,
+    foreignKeys: byTable(snapshot.constraints.filter((con) => con.type === "f")),
     secretTables: new Set(
       [...relations]
         .filter(([key, rel]) => isPgcanonSecretTable(snapshot, rel, columns.get(key) ?? []))
@@ -357,22 +449,22 @@ function heldBack(
     .sort();
 }
 
-function rolesWithFlag(flags: Readonly<Record<string, boolean>> | undefined): readonly string[] {
-  return Object.keys(flags ?? {}).filter((role) => flags?.[role] === true);
+function keysWithFlag(flags: Readonly<Record<string, boolean>> | undefined): readonly string[] {
+  return Object.keys(flags ?? {}).filter((key) => flags?.[key] === true);
 }
 
-function holdsTablePrivilege(
-  ctx: AuditContext,
-  rel: AuditRelation,
-  role: string,
-  privilege: string | undefined,
-): boolean {
+/**
+ * The privileges a role has on a table, on all of it or on some column. `MAINTAIN` (PG 17+)
+ * is left out: it runs `VACUUM` and the like, and shows or changes no row.
+ */
+function tablePrivileges(ctx: AuditContext, rel: AuditRelation, role: string): readonly string[] {
   const { tablePrivs, anyColumnPrivs } = ctx.snapshot.privileges;
-  return [tablePrivs[rel.qname]?.[role], anyColumnPrivs[rel.qname]?.[role]].some((flags) =>
-    privilege === undefined
-      ? Object.values(flags ?? {}).some(Boolean)
-      : flags?.[privilege] === true,
-  );
+  const held = new Set([
+    ...keysWithFlag(tablePrivs[rel.qname]?.[role]),
+    ...keysWithFlag(anyColumnPrivs[rel.qname]?.[role]),
+  ]);
+  held.delete("MAINTAIN");
+  return [...held];
 }
 
 /**
@@ -381,8 +473,9 @@ function holdsTablePrivilege(
  * functions. Before the application's logins exist, those count too.
  */
 function tableUsers(ctx: AuditContext, rel: AuditRelation): readonly string[] {
-  const inspected = ctx.inspected.filter(
-    (role) => holdsTablePrivilege(ctx, rel, role, undefined) || rel.directUsers.includes(role),
+  const read = ctx.snapshot.privileges.tablePrivs[rel.qname] !== undefined;
+  const inspected = ctx.inspected.filter((role) =>
+    read ? tablePrivileges(ctx, rel, role).length > 0 : rel.directUsers.includes(role),
   );
   const others = (rel.grantees ?? []).filter(
     (g) =>
@@ -394,48 +487,139 @@ function tableUsers(ctx: AuditContext, rel: AuditRelation): readonly string[] {
   return heldBack(ctx, rel.schema, rel.owner, [...inspected, ...others]);
 }
 
-/** Whether any audited role can reach what `PUBLIC` holds in a schema. */
-function publicReaches(ctx: AuditContext, schema: string): boolean {
-  return ctx.inspected.length === 0 || ctx.inspected.some((r) => ctx.canUseSchema(r, schema));
+/** `["PUBLIC"]` when it holds a grant in a schema that some audited role can use. */
+function publicUser(
+  ctx: AuditContext,
+  schema: string,
+  hasPublicGrants: boolean,
+): readonly string[] {
+  const reachable =
+    ctx.inspected.length === 0 || ctx.inspected.some((r) => ctx.canUseSchema(r, schema));
+  return hasPublicGrants && reachable ? ["PUBLIC"] : [];
+}
+
+/** Something whose ACL a suggestion changes: `sql` is how `REVOKE ... ON` names it. */
+interface GrantTarget {
+  readonly sql: string;
+  readonly owner: string | undefined;
+  readonly grants: readonly CatalogGrantInfo[] | undefined;
+}
+
+function tableTarget(rel: AuditRelation): GrantTarget {
+  return { sql: `TABLE ${rel.quoted}`, owner: rel.owner, grants: rel.grants };
+}
+
+function roleSql(role: string): string {
+  return role === "PUBLIC" ? "PUBLIC" : quoteIdent(role);
+}
+
+/** How many grants lie between a grantor and the owner, whose own grants have none. */
+function grantDepth(target: GrantTarget, grantor: string, seen: readonly string[] = []): number {
+  if (grantor === target.owner || seen.includes(grantor)) return 0;
+  const above = (target.grants ?? []).filter((g) => g.grantee === grantor);
+  return 1 + Math.max(0, ...above.map((g) => grantDepth(target, g.grantor, [...seen, grantor])));
 }
 
 /**
- * The statements that take `privileges` on `target` away from `roles`, naming the roles that
- * hold the grant: a role that has access through a group or through `PUBLIC` has nothing of its
- * own to revoke, and one that has it through a predefined role loses that membership instead.
+ * The statements that remove exactly `grants` from `target`. PostgreSQL lets a role revoke only
+ * what it granted itself, so each grantor gets a statement of its own, those furthest from the
+ * owner first; `CASCADE` takes along what a grantee passed on, which would block the `REVOKE`.
+ * With `column`, a grant on that column is removed alone.
+ */
+function revokeGrantsSql(
+  target: GrantTarget,
+  grants: readonly CatalogGrantInfo[],
+  column?: string,
+): readonly string[] {
+  const byGrantor = new Map<string, Map<string, Set<string>>>();
+  for (const g of grants) {
+    const what =
+      column !== undefined && g.column !== undefined
+        ? `${g.privilege} (${quoteIdent(column)})`
+        : g.privilege;
+    const byGrantee = byGrantor.get(g.grantor) ?? new Map<string, Set<string>>();
+    byGrantor.set(g.grantor, byGrantee);
+    byGrantee.set(g.grantee, (byGrantee.get(g.grantee) ?? new Set()).add(what));
+  }
+  const rank = (what: string): number => {
+    const at = TABLE_PRIVILEGES.indexOf(what);
+    return at === -1 ? TABLE_PRIVILEGES.length : at;
+  };
+  const grantors = [...byGrantor]
+    .map(([grantor, byGrantee]) => ({ grantor, byGrantee, depth: grantDepth(target, grantor) }))
+    .sort((a, b) => b.depth - a.depth || (a.grantor < b.grantor ? -1 : 1));
+  return grantors.map(({ grantor, byGrantee }) => {
+    const granteesByPrivileges = new Map<string, string[]>();
+    for (const [grantee, held] of [...byGrantee].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const privileges = TABLE_PRIVILEGES.every((p) => held.has(p))
+        ? "ALL"
+        : [...held].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).join(", ");
+      const list = granteesByPrivileges.get(privileges) ?? [];
+      granteesByPrivileges.set(privileges, [...list, grantee]);
+    }
+    const statements = [...granteesByPrivileges].map(([privileges, grantees]) => {
+      const passedOn = (target.grants ?? []).some((g) => grantees.includes(g.grantor));
+      return `REVOKE ${privileges} ON ${target.sql} FROM ${grantees.map(roleSql).join(", ")}${passedOn ? " CASCADE" : ""};`;
+    });
+    return target.owner === undefined || grantor === target.owner
+      ? statements.join(" ")
+      : `SET ROLE ${quoteIdent(grantor)}; ${statements.join(" ")} RESET ROLE;`;
+  });
+}
+
+/**
+ * The statements that take the listed privileges on `target` away from each role (or
+ * `PUBLIC`), by every way it has them: its own grants, those of a group or of `PUBLIC`, and
+ * membership in the owner or in a predefined role. A role with none of these, such as the
+ * database's owner acting as `pg_database_owner`, is named in a comment.
  */
 function revokeSql(
   ctx: AuditContext,
-  privileges: string,
-  target: string,
-  grantees: readonly string[] | undefined,
-  roles: readonly string[],
-  fromPublic: boolean,
+  target: GrantTarget,
+  unwanted: ReadonlyMap<string, readonly string[]>,
+  column?: string,
 ): string {
-  const holders = new Set<string>(fromPublic ? ["PUBLIC"] : []);
+  const grants = new Set<CatalogGrantInfo>();
+  const memberships = new Set<CatalogRoleMembershipInfo>();
   const unexplained: string[] = [];
-  for (const role of roles) {
-    const granted =
-      grantees === undefined
-        ? [role]
-        : grantees.filter((g) => g === "PUBLIC" || ctx.privilegesOf(role).has(g));
-    if (granted.length === 0) unexplained.push(role);
-    for (const g of granted) holders.add(g);
+  for (const [role, privileges] of unwanted) {
+    const holds = role === "PUBLIC" ? new Set<string>() : ctx.privilegesOf(role);
+    for (const privilege of privileges) {
+      const matching = (target.grants ?? []).filter(
+        (g) =>
+          g.privilege === privilege &&
+          (g.grantee === "PUBLIC" || holds.has(g.grantee)) &&
+          (column === undefined || g.column === undefined || g.column === column),
+      );
+      const through = ctx.memberships.filter((m) => {
+        const givesIt = PREDEFINED_DATA_ROLES.get(m.granted)?.includes(privilege) === true;
+        // A predefined role that is used with SET ROLE is itself one of `unwanted`.
+        if (givesIt && m.granted === role) return ctx.inspected.includes(m.member);
+        return (
+          (givesIt || m.granted === target.owner) &&
+          m.inheritOption !== false &&
+          holds.has(m.member)
+        );
+      });
+      for (const g of matching) grants.add(g);
+      for (const m of through) memberships.add(m);
+      if (matching.length > 0 || through.length > 0) continue;
+      if (target.grants === undefined) {
+        grants.add({ grantee: role, grantor: target.owner ?? "", privilege });
+      } else if (!unexplained.includes(role)) {
+        unexplained.push(role);
+      }
+    }
   }
-  const predefined = ctx.memberships.filter(
-    (m) =>
-      PREDEFINED_DATA_ROLES.has(m.granted) &&
-      unexplained.some((r) => r === m.granted || ctx.privilegesOf(r).has(m.member)),
-  );
-  if (holders.size === 0 && predefined.length === 0) {
-    for (const role of roles) holders.add(role);
-  }
-  const statements = predefined.map(revokeMembershipSql);
-  if (holders.size > 0) {
-    const from = [...holders].sort().map((g) => (g === "PUBLIC" ? "PUBLIC" : quoteIdent(g)));
-    statements.unshift(`REVOKE ${privileges} ON ${target} FROM ${from.join(", ")};`);
-  }
-  return statements.join(" ");
+  return [
+    ...[...memberships].map(revokeMembershipSql),
+    ...revokeGrantsSql(target, [...grants], column),
+    ...(unexplained.length > 0
+      ? [
+          `-- No grant gives ${unexplained.map((r) => displayText(r)).join(", ")} this access (the database's owner has it as pg_database_owner); use another role for the application.`,
+        ]
+      : []),
+  ].join(" ");
 }
 
 // ---------------------------------------------------------------------------
@@ -581,40 +765,61 @@ function checkPolicies(ctx: AuditContext, rel: AuditRelation, users: readonly st
 // ---------------------------------------------------------------------------
 
 /** Whether the table, or a partitioned table above it, has RLS. */
-function hasRlsAbove(ctx: AuditContext, rel: AuditRelation): boolean {
+function hasRlsAbove(relations: ReadonlyMap<string, AuditRelation>, rel: AuditRelation): boolean {
   for (let at: AuditRelation | undefined = rel; at !== undefined; ) {
     if (at.rlsEnabled) return true;
-    at = at.parent === undefined ? undefined : ctx.relations.get(at.parent);
+    at = at.parent === undefined ? undefined : relations.get(at.parent);
   }
   return false;
 }
 
+/** Takes everything on a table away from `roles`. */
+function revokeAll(ctx: AuditContext, rel: AuditRelation, roles: readonly string[]): string {
+  return revokeSql(
+    ctx,
+    tableTarget(rel),
+    new Map(
+      roles.map((role) => {
+        // A role the snapshot did not read is known only by its grants.
+        const granted = (rel.grants ?? []).filter((g) => g.grantee === role);
+        const held = [...tablePrivileges(ctx, rel, role), ...granted.map((g) => g.privilege)];
+        return [role, held.length > 0 ? held : TABLE_PRIVILEGES];
+      }),
+    ),
+  );
+}
+
 function checkRls(ctx: AuditContext, rel: AuditRelation, users: readonly string[]): void {
-  const exposedTo = [...(rel.publicGrants !== undefined ? ["PUBLIC"] : []), ...users];
+  const exposedTo = [...publicUser(ctx, rel.schema, rel.publicGrants !== undefined), ...users];
   const enable = `ALTER TABLE ${rel.quoted} ENABLE ROW LEVEL SECURITY;`;
 
   if (rel.parent !== undefined) {
-    if (rel.rlsEnabled) return;
+    if (rel.rlsEnabled || exposedTo.length === 0) return;
     const parent = ctx.relations.get(rel.parent);
     const around =
-      parent !== undefined && hasRlsAbove(ctx, parent)
+      parent !== undefined && ctx.withRls.has(parent.qname)
         ? `, around the policies of "${parent.qname}"`
         : "";
-    const revoke = revokeSql(
-      ctx,
-      "ALL",
-      `TABLE ${rel.quoted}`,
-      rel.grantees,
-      users,
-      rel.publicGrants !== undefined,
-    );
+    const revoke = revokeAll(ctx, rel, exposedTo);
     ctx.report(
       "error",
       "AUDIT_PARTITION_DIRECT_EXPOSURE",
       rel.qname,
       `Partition "${rel.qname}" has no row-level security and can be used directly by ${exposedTo.join(", ")}${around}.`,
       // A foreign table cannot have RLS; revoking the direct grants is the whole fix.
-      rel.foreign ? revoke : `${revoke} ${enable}`,
+      rel.foreign ? revoke : `${enable} ${revoke}`,
+    );
+    return;
+  }
+
+  if (rel.foreign) {
+    if (exposedTo.length === 0) return;
+    ctx.report(
+      "error",
+      "AUDIT_FOREIGN_TABLE_EXPOSURE",
+      rel.qname,
+      `Foreign table "${rel.qname}" can be used by ${exposedTo.join(", ")}, and PostgreSQL has no row-level security for foreign tables.`,
+      revokeAll(ctx, rel, exposedTo),
     );
     return;
   }
@@ -639,9 +844,7 @@ function checkRls(ctx: AuditContext, rel: AuditRelation, users: readonly string[
   if (!rel.rlsForced) {
     const actors = ctx.inspected.filter(
       (role) =>
-        !ctx.aboveRls.has(role) &&
-        rel.owner !== undefined &&
-        rolesReachableFrom([role], ctx.memberships).has(rel.owner),
+        !ctx.aboveRls.has(role) && rel.owner !== undefined && ctx.reachOf(role).uses.has(rel.owner),
     );
     ctx.report(
       "warning",
@@ -663,9 +866,8 @@ function checkRls(ctx: AuditContext, rel: AuditRelation, users: readonly string[
 }
 
 function checkAnonWrites(ctx: AuditContext, rel: AuditRelation): void {
-  const held = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"].filter((privilege) =>
-    holdsTablePrivilege(ctx, rel, "anon", privilege),
-  );
+  const all = tablePrivileges(ctx, rel, "anon");
+  const held = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"].filter((p) => all.includes(p));
   if (held.length === 0) return;
   const reachable =
     ctx.canUseSchema("anon", rel.schema) &&
@@ -675,21 +877,25 @@ function checkAnonWrites(ctx: AuditContext, rel: AuditRelation): void {
     : !ctx.canUseSchema("anon", rel.schema)
       ? `; it cannot use schema "${rel.schema}" today, and these grants would apply the day it can`
       : held.includes("TRUNCATE")
-        ? "; RLS denies it rows, but TRUNCATE ignores RLS"
+        ? rel.rlsEnabled
+          ? "; RLS denies it rows, but TRUNCATE ignores RLS"
+          : "; TRUNCATE empties the whole table"
         : "; only RLS denies it rows";
   ctx.report(
     reachable ? "error" : "warning",
     "AUDIT_ANON_WRITE_GRANT",
     rel.qname,
     `Unauthenticated role "anon" holds ${held.join(", ")} privileges on table "${rel.qname}"${why}.`,
-    revokeSql(ctx, held.join(", "), `TABLE ${rel.quoted}`, rel.grantees, ["anon"], false),
+    revokeSql(ctx, tableTarget(rel), new Map([["anon", held]])),
   );
 }
 
 function checkSensitiveColumns(ctx: AuditContext, rel: AuditRelation): void {
   const { tablePrivs, columnPrivs } = ctx.snapshot.privileges;
   const writers = heldBack(ctx, rel.schema, rel.owner, ctx.inspected).filter(
-    (role) => !MANAGED_INFRA_ROLES.has(role) && policiesAllow(ctx, rel, role, "UPDATE"),
+    (role) =>
+      (ctx.named.has(role) || !MANAGED_INFRA_ROLES.has(role)) &&
+      policiesAllow(ctx, rel, role, "UPDATE"),
   );
   if (writers.length === 0) return;
   for (const col of ctx.columns.get(tupleKey(rel.schema, rel.name)) ?? []) {
@@ -703,11 +909,9 @@ function checkSensitiveColumns(ctx: AuditContext, rel: AuditRelation): void {
     if (roles.length === 0) continue;
     const revoke = revokeSql(
       ctx,
-      wholeTable.length > 0 ? "UPDATE" : `UPDATE (${quoteIdent(col.name)})`,
-      `TABLE ${rel.quoted}`,
-      rel.grantees,
-      roles,
-      false,
+      tableTarget(rel),
+      new Map(roles.map((role) => [role, ["UPDATE"]])),
+      col.name,
     );
     ctx.report(
       ctx.preset === "supabase" ? "error" : "warning",
@@ -719,6 +923,16 @@ function checkSensitiveColumns(ctx: AuditContext, rel: AuditRelation): void {
         : revoke,
     );
   }
+}
+
+/** Removes every grant that names one of `grantees`, whatever else gives them access. */
+function revokeOwnGrants(rel: AuditRelation, grantees: readonly string[]): string {
+  const grants =
+    rel.grants?.filter((g) => grantees.includes(g.grantee)) ??
+    grantees.flatMap((grantee) =>
+      TABLE_PRIVILEGES.map((privilege) => ({ grantee, grantor: rel.owner ?? "", privilege })),
+    );
+  return revokeGrantsSql(tableTarget(rel), grants).join(" ");
 }
 
 /** Reports what breaks the custody of a bootstrap secret table, each with the SQL that restores it. */
@@ -753,17 +967,14 @@ function checkPgcanonSecretTable(ctx: AuditContext, rel: AuditRelation): void {
       `ALTER TABLE ${rel.quoted} NO FORCE ROW LEVEL SECURITY;`,
     );
   }
-  const grantees = new Set([
-    ...(rel.publicGrants !== undefined ? ["PUBLIC"] : []),
-    ...(rel.grantees ?? []).filter((g) => g !== owner),
-  ]);
-  if (grantees.size > 0) {
-    const names = [...grantees].sort();
-    report(
-      "error",
-      `has grants to ${names.join(", ")}`,
-      `REVOKE ALL ON TABLE ${rel.quoted} FROM ${names.map((g) => (g === "PUBLIC" ? g : quoteIdent(g))).join(", ")};`,
-    );
+  const names = [
+    ...new Set([
+      ...(rel.publicGrants !== undefined ? ["PUBLIC"] : []),
+      ...(rel.grantees ?? []).filter((g) => g !== owner),
+    ]),
+  ].sort();
+  if (names.length > 0) {
+    report("error", `has grants to ${names.join(", ")}`, revokeOwnGrants(rel, names));
   }
   for (const pol of ctx.policies.get(tupleKey(rel.schema, rel.name)) ?? []) {
     report(
@@ -792,6 +1003,26 @@ function checkPgcanonSecretTable(ctx: AuditContext, rel: AuditRelation): void {
   }
 }
 
+/**
+ * The unlogged tables that `rel` references, directly or not, the furthest first: a logged
+ * table may not reference an unlogged one, so they have to become logged before it.
+ */
+function unloggedReferences(ctx: AuditContext, rel: AuditRelation): readonly AuditRelation[] {
+  const out = new Set<AuditRelation>();
+  const seen = new Set([rel]);
+  const visit = (from: AuditRelation): void => {
+    for (const con of ctx.foreignKeys.get(tupleKey(from.schema, from.name)) ?? []) {
+      const to = ctx.relations.get(tupleKey(con.refSchema ?? "", con.refTable ?? ""));
+      if (to === undefined || !to.unlogged || seen.has(to)) continue;
+      seen.add(to);
+      visit(to);
+      out.add(to);
+    }
+  };
+  visit(rel);
+  return [...out];
+}
+
 function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
   // A partitioned table has no storage of its own; its partitions are judged one by one.
   if (rel.unlogged && !rel.partitioned) {
@@ -800,7 +1031,9 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
       "AUDIT_UNLOGGED_TABLE",
       rel.qname,
       `Table "${rel.qname}" is UNLOGGED (automatically truncated after an unclean shutdown and excluded from replication).`,
-      `ALTER TABLE ${rel.quoted} SET LOGGED;`,
+      [...unloggedReferences(ctx, rel), rel]
+        .map((table) => `ALTER TABLE ${table.quoted} SET LOGGED;`)
+        .join(" "),
       "integrity",
     );
   }
@@ -813,14 +1046,16 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
   if (rel.parent !== undefined && users.length === 0 && rel.publicGrants === undefined) return;
 
   checkRls(ctx, rel, users);
-  if (rel.publicGrants !== undefined && (rel.parent === undefined || rel.rlsEnabled)) {
-    const reachable = publicReaches(ctx, rel.schema);
+  const reachable = publicUser(ctx, rel.schema, rel.publicGrants !== undefined).length > 0;
+  // The exposure of a partition without RLS already names PUBLIC where it can use the schema.
+  const direct = rel.parent !== undefined && !rel.rlsEnabled && reachable;
+  if (rel.publicGrants !== undefined && !direct) {
     ctx.report(
       reachable ? "error" : "warning",
       "AUDIT_PUBLIC_TABLE_GRANT",
       rel.qname,
       `Table "${rel.qname}" has direct ${rel.publicGrants} privilege grants to PUBLIC${reachable ? "" : `; no inspected role can use schema "${rel.schema}" today`}.`,
-      `REVOKE ALL ON TABLE ${rel.quoted} FROM PUBLIC;`,
+      revokeOwnGrants(rel, ["PUBLIC"]),
     );
   }
   checkAnonWrites(ctx, rel);
@@ -834,7 +1069,7 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
 
 /** Whether a view that reads `rel` as `owner` skips the row-level security on it. */
 function ownerReadsAroundRls(ctx: AuditContext, owner: string, rel: AuditRelation): boolean {
-  if (!hasRlsAbove(ctx, rel)) return false;
+  if (!ctx.withRls.has(rel.qname)) return false;
   // Only policies on the relation that is named apply, and never to an owner without FORCE.
   if (!rel.rlsEnabled || ctx.aboveRls.has(owner)) return true;
   if (!ctx.snapshot.roles.some((r) => r.name === owner)) return true;
@@ -843,7 +1078,9 @@ function ownerReadsAroundRls(ctx: AuditContext, owner: string, rel: AuditRelatio
 
 /**
  * The views through which reading `start` reads tables as a view's owner, each with those
- * tables. A `security_invoker` view inside another view reads as that view's owner.
+ * tables. A `security_invoker` view, even inside another view, reads as the current user, who
+ * must then have been granted what it reads. A materialized view hands on the rows it copied,
+ * whose policies nobody checks any more.
  */
 function tablesReadAsOwner(
   ctx: AuditContext,
@@ -852,29 +1089,40 @@ function tablesReadAsOwner(
 ): ReadonlyMap<CatalogViewInfo, ReadonlySet<string>> {
   const found = new Map<CatalogViewInfo, Set<string>>();
   const seen = new Set<string>();
-  const visit = (view: CatalogViewInfo, outer: CatalogViewInfo | undefined): void => {
-    const acting = isSecurityInvokerView(view.reloptions) ? outer : view;
-    const step = tupleKey(view.schema, view.name, acting?.schema ?? "", acting?.name ?? "");
+  const visit = (view: CatalogViewInfo): void => {
+    const step = tupleKey(view.schema, view.name);
     if (seen.has(step)) return;
     seen.add(step);
-    // A snapshot that does not record what a view reads cannot clear it.
-    if (acting !== undefined && view.reads === undefined) found.set(acting, new Set());
+    if (isSecurityInvokerView(view.reloptions)) return;
+    const tables = new Set<string>();
     for (const read of view.reads ?? []) {
       const key = tupleKey(read.schema, read.name);
       const nested = views.get(key);
-      if (nested !== undefined) visit(nested, acting);
+      if (nested !== undefined) visit(nested);
+      const copy = ctx.matviews.get(key);
+      if (copy !== undefined) {
+        for (const table of copiedRlsTables(ctx, copy)) tables.add(table);
+      }
       const rel = ctx.relations.get(key);
-      if (acting === undefined || rel === undefined) continue;
       // PostgREST serves views whatever their grants say today, and most Supabase tables are
       // meant to have RLS, so that preset asks for security_invoker on every view of a table.
-      if (ctx.preset !== "supabase" && !ownerReadsAroundRls(ctx, acting.owner, rel)) continue;
-      const tables = found.get(acting) ?? new Set<string>();
-      tables.add(rel.qname);
-      found.set(acting, tables);
+      if (
+        rel !== undefined &&
+        (ctx.preset === "supabase" || ownerReadsAroundRls(ctx, view.owner, rel))
+      ) {
+        tables.add(rel.qname);
+      }
     }
+    // A snapshot that does not record what a view reads cannot clear it.
+    if (tables.size > 0 || view.reads === undefined) found.set(view, tables);
   };
-  visit(start, undefined);
+  visit(start);
   return found;
+}
+
+/** The tables with RLS whose rows a materialized view holds a copy of. */
+function copiedRlsTables(ctx: AuditContext, mv: CatalogMatviewInfo): readonly string[] {
+  return mv.referencedTables.filter((table) => ctx.withRls.has(table));
 }
 
 function checkViews(ctx: AuditContext): number {
@@ -888,10 +1136,10 @@ function checkViews(ctx: AuditContext): number {
     if (!ctx.isAudited(view.schema, view.name)) continue;
     audited += 1;
     const readers = [
-      ...(view.hasPublicGrants === true ? ["PUBLIC"] : []),
+      ...publicUser(ctx, view.schema, view.hasPublicGrants === true),
       ...heldBack(ctx, view.schema, view.owner, [
-        ...rolesWithFlag(view.selectByRole),
-        ...rolesWithFlag(view.writeByRole),
+        ...keysWithFlag(view.selectByRole),
+        ...keysWithFlag(view.writeByRole),
       ]),
     ];
     if (readers.length === 0 && ctx.preset !== "supabase") continue;
@@ -917,31 +1165,27 @@ function checkViews(ctx: AuditContext): number {
 }
 
 function checkMatviews(ctx: AuditContext): number {
-  const withRls = new Set(
-    [...ctx.relations.values()].filter((rel) => hasRlsAbove(ctx, rel)).map((rel) => rel.qname),
-  );
   let audited = 0;
   for (const mv of ctx.snapshot.matviews) {
     if (!ctx.isAudited(mv.schema, mv.name)) continue;
     audited += 1;
-    const readers = heldBack(ctx, mv.schema, mv.owner, rolesWithFlag(mv.selectByRole));
-    const isPublic = mv.hasPublicGrants === true;
-    if (!isPublic && readers.length === 0) continue;
-    const sources = mv.referencedTables.filter((t) => withRls.has(t));
+    const readers = [
+      ...publicUser(ctx, mv.schema, mv.hasPublicGrants === true),
+      ...heldBack(ctx, mv.schema, mv.owner, keysWithFlag(mv.selectByRole)),
+    ];
+    if (readers.length === 0) continue;
+    const sources = copiedRlsTables(ctx, mv);
     if (sources.length === 0 && ctx.preset !== "supabase") continue;
     const qname = qualifiedName(mv.schema, mv.name);
     ctx.report(
       "error",
       "AUDIT_MATVIEW_EXPOSES_RLS_TABLE",
       qname,
-      `Materialized view "${qname}" is readable by ${[...(isPublic ? ["PUBLIC"] : []), ...readers].join(", ")} and cannot enforce RLS${sources.length > 0 ? ` (copies rows of: ${sources.join(", ")})` : ""}.`,
+      `Materialized view "${qname}" is readable by ${readers.join(", ")} and cannot enforce RLS${sources.length > 0 ? ` (copies rows of: ${sources.join(", ")})` : ""}.`,
       revokeSql(
         ctx,
-        "SELECT",
-        `TABLE ${qTable(mv.schema, mv.name)}`,
-        mv.nonOwnerGrantees,
-        readers,
-        isPublic,
+        { sql: `TABLE ${qTable(mv.schema, mv.name)}`, owner: mv.owner, grants: mv.grants },
+        new Map(readers.map((role) => [role, ["SELECT"]])),
       ),
     );
   }
@@ -953,7 +1197,7 @@ function checkMatviews(ctx: AuditContext): number {
 // ---------------------------------------------------------------------------
 
 function quotedSignature(fn: CatalogFunctionInfo): string {
-  return `${qTable(fn.schema, fn.name)}(${quoteTypeNames(fn.identityArgs)})`;
+  return `${qTable(fn.schema, fn.name)}(${quoteTypeNames(fn.procedureArgs ?? fn.identityArgs)})`;
 }
 
 function checkFunctions(ctx: AuditContext): number {
@@ -996,15 +1240,17 @@ function checkFunctions(ctx: AuditContext): number {
 
     const byAnon = fn.executeByRole["anon"] === true;
     if (fn.publicExecute || byAnon) {
+      // The ACL of a routine nobody has changed yet is empty, and PUBLIC may use the routine.
+      const byDefault = fn.publicExecute && fn.executeGrants?.length === 0;
+      const grants = byDefault
+        ? [{ grantee: "PUBLIC", grantor: fn.owner, privilege: "EXECUTE" }]
+        : fn.executeGrants;
       const callers = [...(fn.publicExecute ? ["PUBLIC"] : []), ...(byAnon ? ["anon"] : [])];
       const serious = ctx.preset === "supabase" || (byAnon && ctx.canUseSchema("anon", fn.schema));
       const revoke = revokeSql(
         ctx,
-        "EXECUTE",
-        `ROUTINE ${quoted}`,
-        fn.nonOwnerExecuteGrantees,
-        byAnon ? ["anon"] : [],
-        fn.publicExecute,
+        { sql: `ROUTINE ${quoted}`, owner: fn.owner, grants },
+        new Map(callers.map((role) => [role, ["EXECUTE"]])),
       );
       ctx.report(
         serious ? "error" : "warning",
@@ -1081,8 +1327,21 @@ function isBootstrapMigrator(ctx: AuditContext, role: CatalogSnapshot["roles"][n
 
 function checkBypassRls(ctx: AuditContext): void {
   for (const role of ctx.snapshot.roles) {
-    if (role.superuser || MANAGED_INFRA_ROLES.has(role.name)) continue;
-    if (!role.login && !SUPABASE_API_ROLES.has(role.name)) continue;
+    if (ctx.named.has(role.name) && ctx.aboveRls.has(role.name)) {
+      ctx.report(
+        "error",
+        "AUDIT_RUNTIME_ROLE_BYPASSES_RLS",
+        role.name,
+        `Role "${role.name}", named as one the application connects as, ${role.superuser ? "is a superuser: no grant or policy limits it" : "holds BYPASSRLS: no policy limits it"}, so this audit cannot say what the application may do.`,
+        "-- Connect the application as a LOGIN role without SUPERUSER or BYPASSRLS, and audit that role.",
+      );
+      continue;
+    }
+    if (role.superuser) continue;
+    if (!ctx.named.has(role.name)) {
+      if (MANAGED_INFRA_ROLES.has(role.name)) continue;
+      if (!role.login && !SUPABASE_API_ROLES.has(role.name)) continue;
+    }
     if (role.bypassRls) {
       if (isBootstrapMigrator(ctx, role)) continue;
       ctx.report(
@@ -1095,15 +1354,14 @@ function checkBypassRls(ctx: AuditContext): void {
       continue;
     }
     // BYPASSRLS and SUPERUSER are never inherited, but SET ROLE to their holder takes them on.
-    const leading = ctx.memberships.filter(
-      (m) =>
-        m.member === role.name &&
-        [...rolesReachableFrom([m.granted], ctx.memberships)].some((r) => ctx.aboveRls.has(r)),
-    );
-    if (leading.length === 0) continue;
-    const targets = [...rolesReachableFrom([role.name], ctx.memberships)]
-      .filter((r) => ctx.aboveRls.has(r))
-      .sort();
+    const targets = [...ctx.reachOf(role.name).becomes].filter((r) => ctx.aboveRls.has(r)).sort();
+    if (targets.length === 0) continue;
+    const others = ctx.memberships.filter((m) => m.member !== role.name);
+    const leading = ctx.memberships.filter((m) => {
+      if (m.member !== role.name) return false;
+      const { becomes } = roleReach([role.name], [...others, m], ctx.administrators);
+      return [...becomes].some((r) => ctx.aboveRls.has(r));
+    });
     ctx.report(
       "warning",
       "AUDIT_ROLE_CAN_BYPASS_RLS",
@@ -1233,7 +1491,9 @@ export function auditCatalogSnapshot(
     auditedSchemas: snapshot.schemas.filter((s) => ctx.isAudited(s)).sort(),
     inspectedRoles: ctx.inspected,
     summary: {
-      tablesAudited: snapshot.tables.filter((t) => ctx.isAudited(t.schema, t.name)).length,
+      tablesAudited: [...snapshot.tables, ...(snapshot.foreignTables ?? [])].filter((t) =>
+        ctx.isAudited(t.schema, t.name),
+      ).length,
       viewsAudited,
       matviewsAudited,
       functionsAudited,
