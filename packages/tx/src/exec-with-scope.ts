@@ -87,7 +87,11 @@ import {
   validateRetryAndLockTimeout,
   wrapTrackedConnection,
 } from "./tx-attempt.js";
-import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
+import {
+  classifyDispatchedCommitError,
+  isSessionLossBeforeCommit,
+  TxLeaseController,
+} from "./tx-lifecycle.js";
 import { assertNoEnclosingScope, createTxNesting } from "./tx-nesting.js";
 
 const REJECT_SIGNAL = Symbol("pgcanon/with-scope-reject");
@@ -1601,7 +1605,10 @@ export async function withScope<
 
           const connectionLost =
             findInCauseChain(error, (e) =>
-              isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
+              isFromThisConn(e) &&
+              (wasCommitDispatched ? isConnectionLossError(e) : isSessionLossBeforeCommit(e))
+                ? true
+                : undefined,
             ) === true;
           const commitOutcomeUnknownOnConn =
             connectionLost ||

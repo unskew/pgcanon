@@ -7,7 +7,11 @@
  * `PGCxx` security breach ALWAYS destroys the connection.
  */
 
-import { isCommitOutcomeUnknownError, isPgDatabaseError } from "@pgcanon/core";
+import {
+  isCommitOutcomeUnknownError,
+  isConnectionLossError,
+  isPgDatabaseError,
+} from "@pgcanon/core";
 import { isKnownPgSqlStateClass, isVerifiedPgServerError } from "@pgcanon/core/internal";
 import { findInCauseChain } from "./tx-attempt.js";
 
@@ -53,6 +57,23 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
     return "commit_unknown";
   }
   return "aborted_clean";
+}
+
+/**
+ * Whether an error raised before `COMMIT` was sent means the session is gone, so the
+ * operation may run again on a new connection. A server error raised at `ERROR` with a
+ * `routine` (PostgreSQL names the function that raised it) ended only the transaction,
+ * whatever its SQLSTATE: a bind parameter count mismatch is `08P01` at `ERROR`, and so is a
+ * `RAISE`. PgBouncer before 1.16 labels the disconnects it causes `ERROR` without a
+ * `routine`, so those still count as lost. `57P05` (`idle_session_timeout`) ends the
+ * session like `57P01`. After `COMMIT` was sent, `classifyDispatchedCommitError` decides.
+ */
+export function isSessionLossBeforeCommit(error: unknown): boolean {
+  if (isPgDatabaseError(error)) {
+    if (error.severity === "ERROR" && typeof error.routine === "string") return false;
+    if (error.code === "57P05") return error.severity !== "ERROR";
+  }
+  return isConnectionLossError(error);
 }
 
 export class TxLeaseController {

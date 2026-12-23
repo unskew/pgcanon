@@ -790,6 +790,89 @@ describe("nested transactions and tx.savepoint", () => {
     },
   );
 
+  it("runs the body once when a bind parameter mismatch raises 08P01 at ERROR, and keeps the connection", async () => {
+    // A coding mistake, not a network failure: the session is fine, so nothing may be re-run.
+    const pool = new pg.Pool({
+      connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 1,
+    });
+    pool.on("error", () => {});
+    let removed = 0;
+    pool.on("remove", () => {
+      removed += 1;
+    });
+    const driver = fromPgPool(pool);
+    const backendPid = async () =>
+      (await pool.query<{ readonly pid: number }>("SELECT pg_catalog.pg_backend_pid() AS pid"))
+        .rows[0]?.pid;
+    try {
+      const pidBefore = await backendPid();
+      let bodyRuns = 0;
+      const outcome = await withScope(driver, scope, { operation: "bind.mismatch" }, async (tx) => {
+        bodyRuns += 1;
+        await insertBatch(tx, "BIND-MISMATCH");
+        await tx.query("SELECT $1::int + $2::int", [1]);
+      }).catch((error: unknown) => error);
+      expect(outcome).toMatchObject({ code: "08P01", severity: "ERROR" });
+      expect([bodyRuns, removed]).toEqual([1, 0]);
+      expect(await backendPid()).toBe(pidBefore);
+      expect(await committed()).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("retries an operation whose first statement met a FATAL idle_session_timeout (57P05)", async () => {
+    // A pooled connection the server ended while it sat idle: like 57P01, nothing ran.
+    const idleTimedOutFirst = (base: PgDriver) => {
+      let connects = 0;
+      const driver: PgDriver = {
+        ...base,
+        async connect() {
+          connects += 1;
+          const conn = await base.connect();
+          if (connects > 1) return conn;
+          return {
+            async query() {
+              conn.release(true);
+              throw Object.assign(new Error("terminating connection due to idle-session timeout"), {
+                code: "57P05",
+                severity: "FATAL",
+                routine: "ProcessInterrupts",
+              });
+            },
+            release() {},
+          };
+        },
+      };
+      return { driver, connects: () => connects };
+    };
+    const scoped = idleTimedOutFirst(web);
+    let bodyRuns = 0;
+    const result = await withScope(
+      scoped.driver,
+      scope,
+      { operation: "idle.timeout" },
+      async (tx) => {
+        bodyRuns += 1;
+        await insertBatch(tx, "AFTER-IDLE-TIMEOUT");
+      },
+    );
+    expect(result).toMatchObject({ status: "applied" });
+    expect([bodyRuns, scoped.connects()]).toEqual([1, 2]);
+    expect(await committed()).toEqual(["AFTER-IDLE-TIMEOUT"]);
+
+    // This database has no jobs table: PostgreSQL's 42P01 shows the claim ran again.
+    const queued = idleTimedOutFirst(worker);
+    const claim = claimQueueBatch(queued.driver, queue, {
+      scope: asWorker("idle-worker"),
+      limit: 1,
+      leaseSeconds: 30,
+    });
+    await expect(claim).rejects.toMatchObject({ code: "42P01" });
+    expect(queued.connects()).toBe(2);
+  });
+
   it("retries a transient failure raised inside a savepoint from BEGIN", async () => {
     let attempts = 0;
     const res = await withScope(web, scope, { operation: "sp.retry" }, async (tx) => {

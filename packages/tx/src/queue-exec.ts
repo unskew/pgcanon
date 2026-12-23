@@ -10,7 +10,6 @@ import {
   type AnyScope,
   assertValidScope,
   classifyInsufficientPrivilege,
-  isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgDatabaseError,
   type OutputShapeSpec,
@@ -68,7 +67,11 @@ import {
   validateRetryAndLockTimeout,
   wrapTrackedConnection,
 } from "./tx-attempt.js";
-import { classifyDispatchedCommitError, TxLeaseController } from "./tx-lifecycle.js";
+import {
+  classifyDispatchedCommitError,
+  isSessionLossBeforeCommit,
+  TxLeaseController,
+} from "./tx-lifecycle.js";
 import { assertNoEnclosingScope } from "./tx-nesting.js";
 
 function isScopedTxQueryContext(
@@ -241,9 +244,10 @@ async function runQueueStatement<TRow, TOut>(
           lease.markPoisoned();
           throw breach;
         }
+        // Read only before COMMIT was sent; after it, the classification below decides.
         const connLost =
           findInCauseChain(error, (e) =>
-            isFromThisConn(e) && isConnectionLossError(e) ? true : undefined,
+            isFromThisConn(e) && isSessionLossBeforeCommit(e) ? true : undefined,
           ) === true;
         const pgError = findInCauseChain(error, (e) =>
           isFromThisConn(e) && isPgDatabaseError(e) ? e : undefined,
