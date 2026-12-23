@@ -245,35 +245,39 @@ export const serializableLane = markerLane(
   { expectOutcomes: ["applied", "commit_unknown"] },
 );
 
-export const savepointLane = markerLane(
-  "savepoint",
-  "web",
-  scopeRun("tenant", {}, async (tx, marker) => {
-    await tx.savepoint(() => insertMarker(tx, marker));
-    await tx
-      .savepoint(async () => {
-        await insertMarker(tx, `${marker}:undone`);
-        throw new Error("undo this savepoint");
-      })
-      .catch((error: unknown) => {
-        if (!(error instanceof Error) || error.message !== "undo this savepoint") throw error;
-      });
-  }),
-  {
-    expectOutcomes: ["applied", "commit_unknown"],
-    async extraJudge(ctx, reported) {
-      const v: string[] = [];
-      // The body catches the undone savepoint's error itself; it can never be why the
-      // operation failed (a lost connection must be reported as one).
-      if (reported.kind === "threw" && reported.message === "undo this savepoint") {
-        v.push("withScope reported the savepoint error the body had already caught");
-      }
-      const undone = await countMarkers(ctx.env, `${ctx.id}:undone`);
-      if (undone !== 0) v.push(`a rolled-back savepoint's write committed (${undone} rows)`);
-      return v;
+export const savepointLane: Lane = {
+  ...markerLane(
+    "savepoint",
+    "web",
+    scopeRun("tenant", {}, async (tx, marker) => {
+      await tx.savepoint(() => insertMarker(tx, marker));
+      await tx
+        .savepoint(async () => {
+          await insertMarker(tx, `${marker}:undone`);
+          throw new Error("undo this savepoint");
+        })
+        .catch((error: unknown) => {
+          if (!(error instanceof Error) || error.message !== "undo this savepoint") throw error;
+        });
+    }),
+    {
+      expectOutcomes: ["applied", "commit_unknown"],
+      async extraJudge(ctx, reported) {
+        const v: string[] = [];
+        // The body catches the undone savepoint's error itself; it can never be why the
+        // operation failed (a lost connection or timeout must be reported as one).
+        if (reported.kind === "threw" && reported.message === "undo this savepoint") {
+          v.push("withScope reported the savepoint error the body had already caught");
+        }
+        const undone = await countMarkers(ctx.env, `${ctx.id}:undone`);
+        if (undone !== 0) v.push(`a rolled-back savepoint's write committed (${undone} rows)`);
+        return v;
+      },
     },
-  },
-);
+  ),
+  // A client read timeout on ROLLBACK TO SAVEPOINT must not surface as the body's error.
+  stallEverySync: true,
+};
 
 export const previewLane = markerLane(
   "preview",
