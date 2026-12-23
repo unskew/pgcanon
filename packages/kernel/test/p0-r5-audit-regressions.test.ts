@@ -76,21 +76,13 @@ import {
   verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { expectInvariant } from "./expect-invariant.js";
 import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019d0000-0000-7000-8000-000000000001";
 const USER_A = "019d0000-0000-7000-8000-000000000011";
 const JOB_1 = "019d0000-0000-7000-8000-000000000101";
 const JOB_2 = "019d0000-0000-7000-8000-000000000102";
-
-async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 describe("Round 5 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () => {
   let tpl: TemplateDatabaseHandle | undefined;

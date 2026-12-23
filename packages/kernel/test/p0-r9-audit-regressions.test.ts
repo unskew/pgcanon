@@ -36,7 +36,6 @@ import {
   codecs,
   createPgDriver,
   defineCodec,
-  isPgCanonInvariantError,
   nullableField,
   outputShape,
   PgCanonInvariantError,
@@ -62,19 +61,11 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { expectInvariant } from "./expect-invariant.js";
 import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019e0000-0000-7000-8000-0000000009a1";
 const USER_A = "019e0000-0000-7000-8000-0000000009b1";
-
-async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 describe("Round 9 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () => {
   const { adminUrl } = inject("pgTestConfig");

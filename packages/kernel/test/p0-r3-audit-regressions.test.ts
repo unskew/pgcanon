@@ -49,7 +49,6 @@ import {
   asUser,
   codecs,
   createPgDriver,
-  isPgCanonInvariantError,
   isPgDatabaseError,
   nullableField,
   outputShape,
@@ -85,6 +84,7 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { expectInvariant } from "./expect-invariant.js";
 
 const execFile = promisify(execFileCb);
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
@@ -111,15 +111,6 @@ const ALL_LOCK_STRENGTHS: readonly OverlayLockStrength[] = [
   "FOR SHARE NOWAIT",
   "FOR KEY SHARE NOWAIT",
 ];
-
-async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 async function expectPgError(fn: () => unknown, sqlstate: string): Promise<void> {
   try {

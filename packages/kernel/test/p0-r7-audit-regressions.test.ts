@@ -41,7 +41,6 @@ import {
   codecs,
   createPgDriver,
   fromPgPool,
-  isPgCanonInvariantError,
   nullableField,
   outputShape,
   type PgConnection,
@@ -69,20 +68,12 @@ import {
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { expectInvariant } from "./expect-invariant.js";
 import { itOnPg } from "./pg-major.js";
 
 const TENANT_A = "019e0000-0000-7000-8000-000000000001";
 const USER_A = "019e0000-0000-7000-8000-000000000011";
 const RECEIPT_ID = "019e0000-0000-7000-8000-000000000901";
-
-async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 function makeCommitLossDriver(lookupErr: Error & { code?: string }, triggerLoss = true): PgDriver {
   let connectCount = 0;

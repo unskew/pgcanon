@@ -39,7 +39,6 @@ import {
   canonicalJsonStringify,
   codecs,
   createPgDriver,
-  isPgCanonInvariantError,
   outputShape,
   type PgConnection,
   type PgDriver,
@@ -73,6 +72,7 @@ import {
   verifyRuntimeContract,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { expectInvariant } from "./expect-invariant.js";
 
 const execFile = promisify(execFileCb);
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
@@ -83,15 +83,6 @@ const USER_A = "019a0000-0000-7000-8000-000000000011";
 const USER_B = "019a0000-0000-7000-8000-000000000012";
 const ROW_1 = "019a0000-0000-7000-8000-000000000101";
 const ROW_2 = "019a0000-0000-7000-8000-000000000102";
-
-async function expectInvariant(fn: () => unknown, code: string): Promise<void> {
-  try {
-    await fn();
-    expect.unreachable(`Expected PgCanonInvariantError(${code})`);
-  } catch (err) {
-    expect(isPgCanonInvariantError(err) && err.code === code, `Got: ${String(err)}`).toBe(true);
-  }
-}
 
 describe("Round 2 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () => {
   let tpl: TemplateDatabaseHandle | undefined;
