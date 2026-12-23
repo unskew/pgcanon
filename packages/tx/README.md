@@ -214,9 +214,9 @@ These were counted on the wire against PostgreSQL 18.7. `lockTimeoutMs` and `app
 
 Every result reports its own counts in `metrics`: `envelopeRoundTrips` for the transaction and scope, and `bodyRoundTrips` for your queries, savepoints, and the receipt lookup and insert. `onTrace` receives an event for each statement sent, including the receipt queries, whose parameters are always redacted.
 
-## Scope → PostgreSQL Entrypoint Matrix (`0.1.0`)
+## Scope → PostgreSQL Entrypoint Matrix
 
-`0.1.0` assumes `uuid` principal, actor, and tenant IDs.
+Principal, actor, and tenant IDs must be `uuid`.
 
 | Scope Helper                                                           | PostgreSQL Function(s) Called                                                                  | Provisioned By                                                                                             |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |

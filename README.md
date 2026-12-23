@@ -25,6 +25,7 @@ Each one works on its own, so you can start with whichever problem you have:
 |---|---|---|
 | You want to test what happens when two transactions race, without sleeps or mocks | `@pgcanon/pgtest` | PostgreSQL installed locally, or a test server URL |
 | You want CI to fail when the production schema, policies, or grants differ from your migrations | `@pgcanon/verify` | Your SQL migrations, or a migrated reference database |
+| You want to know what is unsafe in a database you already run: missing RLS, open grants, invalid indexes | `@pgcanon/verify` (`pgcanon audit`) | Its connection URL |
 | You want tenant-scoped transactions, ordered locks, job queues, and safely repeatable requests | `@pgcanon/tx` | The roles and functions from `pgcanon bootstrap` |
 
 `@pgcanon/core` holds the driver, codecs, and types the other three share. You rarely need to install it yourself.
@@ -91,9 +92,16 @@ await withPgCluster(async (cluster) => {
 });
 ```
 
-### 2. `@pgcanon/verify` — Catch Schema and Policy Drift in CI
+### 2. `@pgcanon/verify` — Audit a Live Database, Then Catch Drift in CI
 
-Compare a live database with a reference database built from your migrations (`--ref-url`, or a folder of ordered `.sql` files). An overlay adds checks for tenant scoping, append-only tables, and queues.
+`pgcanon audit` needs only a URL. It reads the catalog in one read-only transaction and reports problems such as tables without row-level security, writable tables granted to everyone, and `SECURITY DEFINER` functions anyone can call:
+
+```bash
+pnpm add -D @pgcanon/verify
+pnpm exec pgcanon audit --url "$DATABASE_URL"                    # or --preset supabase
+```
+
+`pgcanon diff` goes further: it compares a live database with a reference database built from your migrations (`--ref-url`, or a folder of ordered `.sql` files). An overlay adds checks for tenant scoping, append-only tables, and queues.
 
 The comparison covers the PostgreSQL catalog (schemas, extensions, tables & partitions, enums, columns, constraints & constraint triggers, indexes, triggers & rewrite rules, views & materialized views, RLS policies + `pg_depend` proof functions, privileges, roles, DB/role settings, default ACLs, and `pg_get_functiondef` SHA-256 digests):
 
@@ -220,9 +228,9 @@ if (result.status === "commit_unknown") {
 
 - **[Drizzle Custody Starter](examples/drizzle-starter/README.md)** — Standalone `Graph`-free Drizzle ORM + plain SQL migrations billing example using `@pgcanon/tx`, `@pgcanon/verify`, and `@pgcanon/pgtest`.
 - **[Kysely & `sqlc-gen-ts` Recipes](examples/kysely-sqlc/README.md)** — Live-tested copy-paste Kysely `Driver` adapter, zero-cast `sqlc-gen-ts` passthrough, `emitOverlayPolicyStubs` / `pgcanon stubs`, `createTxRunner`, typed locks/queues, and `shareResourceId`.
-- **[Publishability Checklist](docs/PUBLISH-CHECKLIST.md)** — Tracked `0.1.0` readiness gates and post-`0.1.0` roadmap.
-- **[Changelog](CHANGELOG.md)** — Release notes and known `0.1.0` limitations.
-- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Aurora, Cloud SQL, Neon), and incremental adoption.
+- **[Changelog](CHANGELOG.md)** — Release notes, upgrade steps, and known limitations.
+- **[CLI & Managed PostgreSQL Guide](docs/MANAGED-PG-AND-CLI.md)** — `pgcanon audit` / `diff` / `bootstrap` / `stubs`, managed-host profiles (RDS, Aurora, Cloud SQL, Neon), and incremental adoption.
+- **[Releasing](docs/RELEASING.md)** — How the four packages are versioned, checked, and published.
 - **[Internal kernel](docs/ARCHITECTURE-DECISIONS.md)** — `@pgcanon/kernel` is a private workspace package used to develop and check the public ones. It will not be published (ADR-007).
 - **[Architecture Decisions (ADRs)](docs/ARCHITECTURE-DECISIONS.md)** — Binding ADR-001 through ADR-007.
 - **[House Style](docs/HOUSE-STYLE.md)** — Pure core boundaries, physical package constraints, fail-closed assertions, and real-PostgreSQL testing discipline.

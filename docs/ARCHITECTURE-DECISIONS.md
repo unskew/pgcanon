@@ -192,7 +192,7 @@ The 18+ floor kept the design focused until the first release. It also excluded 
 After unbundling `@pgcanon/{core,pgtest,tx,verify}` (ADR-005), `@pgcanon/kernel` holds ~59% of the workspace's implementation lines — dominated by the full-`Graph` `Transition` compiler, `atomic`, `verifySchema`, `emitCatalogGuards`, `scaffoldGraph`, and frozen `@pgcanon/kernel/projection` / `sql-fragment-check.ts` surfaces (ADR-001 through ADR-003). External PostgreSQL teams adopting `pgcanon` alongside Drizzle, Kysely, `sqlc`, or raw `pg` need the lean composable toolkit (`@pgcanon/{core,pgtest,tx,verify}`), not a second full schema-mirroring ORM surface.
 
 ### Decision
-1. **Publish only `@pgcanon/core`, `@pgcanon/pgtest`, `@pgcanon/tx`, and `@pgcanon/verify`** in lockstep `0.1.x` releases.
+1. **Publish only `@pgcanon/core`, `@pgcanon/pgtest`, `@pgcanon/tx`, and `@pgcanon/verify`** in lockstep, always at the same version ([RELEASING.md](RELEASING.md)).
 2. **Keep `@pgcanon/kernel` permanently `"private": true`** as an internal monorepo reference and verification suite (alongside `examples/*` and `rosetta/suite`), enforced by `scripts/release.mjs`.
 3. **Keep public READMEs, CLI help, and published package manifests free of pointers directing external users to `@pgcanon/kernel` or `pgcanon-kernel`.**
 4. Revisit publishing any subset of `@pgcanon/kernel` only if concrete external demand emerges for full-`Graph` `Transition`s.

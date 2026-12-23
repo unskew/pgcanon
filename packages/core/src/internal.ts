@@ -3,8 +3,8 @@
  * `@pgcanon/tx`, `@pgcanon/verify`, `@pgcanon/pgtest`, and `@pgcanon/kernel`.
  *
  * Stability note: symbols here are intentionally omitted from the top-level
- * public API docs, but are kept backwards-compatible across `0.1.x` patch
- * releases so caret-ranged sibling packages (`^0.1.0`) never break on upgrades.
+ * public API docs, but patch releases never remove or change them, so a sibling
+ * package from an earlier patch (`^0.x.y`) keeps working with a newer core.
  */
 
 export {
