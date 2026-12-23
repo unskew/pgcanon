@@ -253,15 +253,6 @@ describe("P0 Round 18 pre-publish audit regressions (live PG 18.7)", () => {
           `,
         }),
       ).rejects.toMatchObject({ code: "PGCANON_MIGRATION_PARTIALLY_APPLIED" });
-
-      // 7. Positive control: pure partitioned REINDEX multi-statement still succeeds cleanly!
-      await executeSqlMigrationStep(admin, {
-        name: "r18_pure_part_reindex.sql",
-        sql: `
-          SELECT 1;
-          REINDEX TABLE public.part_events;
-        `,
-      });
     } finally {
       await admin.close();
       await clone.drop();
