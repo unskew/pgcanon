@@ -311,12 +311,12 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
         ),
       ).toBe(true);
 
-      // --- Astra M4 live: multi-statement migration with partitioned REINDEX TABLE & INDEX succeeds ---
+      // --- Astra M4 live: a multi-statement migration whose only partitioned target is an
+      //     index (relkind 'I') is split and succeeds (p0-r17/r18/r20 cover REINDEX TABLE) ---
       await executeSqlMigrationStep(liveAdmin, {
         name: "r16_partitioned_reindex.sql",
         sql: `
           SELECT 1;
-          REINDEX TABLE public.part_events;
           REINDEX INDEX public.idx_part_events_ts;
         `,
       });
