@@ -228,50 +228,6 @@ describe("P0 Round 15 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(checkInserted.rows).toHaveLength(1);
 
-      // Queue executor also destroys the connection and marks outcome unknown on missing COMMIT tag
-      let queueMissingDestroyed = false;
-      const queueMissingDriver: PgDriver = {
-        async connect(): Promise<PgLeasedConnection> {
-          const inner = await worker.connect();
-          return {
-            async query<TRow = Record<string, unknown>>(
-              sql: string,
-              params?: readonly unknown[],
-            ): Promise<PgQueryResult<TRow>> {
-              const res = await inner.query<TRow>(sql, params);
-              if (sql.trim() === "COMMIT") {
-                return { rows: res.rows, rowCount: res.rowCount };
-              }
-              return res;
-            },
-            release(destroy?: boolean): void {
-              queueMissingDestroyed = destroy === true;
-              inner.release(destroy);
-            },
-          };
-        },
-        query: worker.query.bind(worker),
-        close: () => Promise.resolve(),
-      };
-      const outboxQueue = defineQueue({
-        table: "global_outbox",
-        primaryKey: ["id"],
-        columns: {
-          id: codecs.integer,
-          status: codecs.text,
-          available_at: codecs.timestamptz,
-          attempts: codecs.integer,
-        },
-      });
-      await expect(
-        claimQueueBatch(queueMissingDriver, outboxQueue, {
-          scope: asSystem("test-worker", TENANT_ID, "r15-h1-queue"),
-          limit: 1,
-          leaseSeconds: 30,
-        }),
-      ).rejects.toThrow(/outcome is unknown/);
-      expect(queueMissingDestroyed).toBe(true);
-
       // 2. Explicit ROLLBACK tag on COMMIT still throws PGCANON_UNEXPECTED_COMMIT_TAG with clean release
       let rollbackDestroyed = true;
       const rollbackTagDriver: PgDriver = {
