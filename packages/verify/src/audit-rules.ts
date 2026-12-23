@@ -146,6 +146,53 @@ function normalizeExpr(raw: string | null): string {
 }
 
 /** Returns true when a deparsed PostgreSQL policy predicate is an unconditional tautology. */
+/**
+ * The owner-only secret tables that `emitBootstrapSql` creates, with their owners. They
+ * enable RLS with no policies and no FORCE on purpose: only their owner's `SECURITY DEFINER`
+ * functions read them, and RLS denies every other role a second time. They are recognised
+ * only in that exact shape (schema, name, owner, columns, RLS, policies, grants), so a
+ * changed or copied table is audited like any other.
+ */
+const PGCANON_SECRET_TABLES: ReadonlyMap<string, string> = new Map([
+  ["app._scope_secret", "invariant_owner"],
+  ["app._system_audit_secret", "audit_writer"],
+]);
+
+function isPgcanonSecretTable(
+  snapshot: CatalogSnapshot,
+  table: CatalogTableInfo,
+  policyCount: number,
+): boolean {
+  const qname = qualifiedName(table.schema, table.name);
+  const owner = PGCANON_SECRET_TABLES.get(qname);
+  if (owner === undefined || table.owner !== owner) return false;
+  if (!table.rlsEnabled || table.rlsForced || policyCount !== 0) return false;
+  if (table.isPartitioned || (table.inherits?.length ?? 0) > 0) return false;
+  if (table.persistence !== undefined && table.persistence !== "p") return false;
+  if (table.hasPublicGrants || table.hasPublicColumnGrants !== false) return false;
+  if (table.nonOwnerGrantees === undefined || table.nonOwnerGrantees.length > 0) return false;
+  const superusers = new Set(snapshot.roles.filter((r) => r.superuser).map((r) => r.name));
+  for (const privs of [
+    snapshot.privileges.tablePrivs[qname],
+    snapshot.privileges.anyColumnPrivs[qname],
+  ]) {
+    for (const [role, flags] of Object.entries(privs ?? {})) {
+      // A superuser can read every table whatever its grants; the ACL itself is checked above.
+      if (role === owner || superusers.has(role)) continue;
+      if (Object.values(flags).some(Boolean)) return false;
+    }
+  }
+  const columns = snapshot.columns
+    .filter((c) => c.schema === table.schema && c.table === table.name)
+    .map((c) => `${c.name}:${c.pgType}:${c.notNull}:${c.hasDefault}:${c.generated}`)
+    .sort();
+  return (
+    columns.length === 2 &&
+    columns[0] === "id:smallint:true:false:false" &&
+    columns[1] === "secret:bytea:true:false:false"
+  );
+}
+
 export function isTautologyPredicate(expr: string | null): boolean {
   const norm = normalizeExpr(expr);
   if (norm === "") return false;
@@ -340,6 +387,7 @@ export function auditCatalogSnapshot(
     columnsByTable.set(key, list);
   }
 
+  let pgcanonBootstrapTables = 0;
   const rlsEnabledTables = new Set<string>();
   const auditedTables: CatalogTableInfo[] = [];
 
@@ -376,6 +424,9 @@ export function auditCatalogSnapshot(
         message: `Table "${qname}" does not have Row Level Security enabled${exposureDesc}.`,
         remediationSql: `ALTER TABLE ${quoted} ENABLE ROW LEVEL SECURITY;`,
       });
+    } else if (isPgcanonSecretTable(snapshot, table, (policiesByTable.get(qname) ?? []).length)) {
+      // pgcanon's own owner-only secret table, exactly as bootstrapped: intended.
+      pgcanonBootstrapTables += 1;
     } else {
       // 4. RLS enabled without FORCE
       if (!table.rlsForced) {
@@ -397,8 +448,8 @@ export function auditCatalogSnapshot(
           category: "security",
           code: "AUDIT_RLS_NO_POLICIES",
           object: qname,
-          message: `Table "${qname}" has RLS enabled but defines zero policies (all non-owner, non-BYPASSRLS access is denied by default).`,
-          remediationSql: `-- Add least-privilege policies on ${quoted}, e.g.:\nCREATE POLICY "${table.name}_owner_select" ON ${quoted} FOR SELECT TO authenticated USING (user_id = auth.uid());`,
+          message: `Table "${qname}" has RLS enabled but no policies, so every role except its owner and BYPASSRLS roles is denied; this may be intended.`,
+          remediationSql: `-- Intended if only the owner and BYPASSRLS roles may use ${quoted}. Otherwise add policies that grant exactly the access each role needs.`,
         });
       }
     }
@@ -696,6 +747,17 @@ export function auditCatalogSnapshot(
   for (const role of snapshot.roles) {
     if (role.superuser || !role.login || !role.bypassRls) continue;
     if (MANAGED_INFRA_ROLES.has(role.name)) continue;
+    // The bootstrap's `migrator` (LOGIN BYPASSRLS, nothing more) where both of its secret
+    // tables are present exactly as bootstrapped. Any further right is still reported.
+    if (
+      role.name === "migrator" &&
+      pgcanonBootstrapTables === PGCANON_SECRET_TABLES.size &&
+      !role.createRole &&
+      !role.createDb &&
+      !role.replication
+    ) {
+      continue;
+    }
     diagnostics.push({
       severity: "warning",
       category: "security",

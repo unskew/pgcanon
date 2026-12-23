@@ -15,6 +15,7 @@ import {
   auditCatalogSnapshot,
   auditLiveDatabase,
   type CatalogSnapshot,
+  emitBootstrapSql,
   formatAuditSarif,
   isTautologyPredicate,
 } from "../src/index.js";
@@ -800,5 +801,120 @@ describe("auditLiveDatabase & pgcanon audit CLI — live PostgreSQL end-to-end",
       await adminDriver.query(`DROP DATABASE IF EXISTS "${cleanDb}" WITH (FORCE)`).catch(() => {});
       await adminDriver.close();
     }
+  });
+});
+
+describe("pgcanon audit on pgcanon's own bootstrap", () => {
+  const PLATFORM_WORDS = /authenticated|auth\.uid|\banon\b|supabase|postgrest|user_id/i;
+
+  async function withBootstrappedDb(
+    name: string,
+    fn: (url: string, admin: ReturnType<typeof createPgDriver>) => Promise<void>,
+  ): Promise<void> {
+    const cfg = inject("pgTestConfig");
+    const db = `pgc_audit_${name}_${process.pid}`;
+    const admin = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS "${db}" WITH (FORCE)`);
+      await admin.query(`CREATE DATABASE "${db}"`);
+      const url = dbUrlFor(cfg.adminUrl, db);
+      const driver = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await driver.query(
+          emitBootstrapSql({
+            createRoles: true,
+            pinRoleSettings: false,
+            includeSystemTables: false,
+            passwords: {
+              appWeb: "pgcanon_app_web",
+              appWorker: "pgcanon_app_worker",
+              migrator: "pgcanon_migrator",
+            },
+          }),
+        );
+      } finally {
+        await driver.close();
+      }
+      await fn(url, admin);
+    } finally {
+      await admin.query(`DROP DATABASE IF EXISTS "${db}" WITH (FORCE)`).catch(() => {});
+      await admin.close();
+    }
+  }
+
+  async function auditJson(url: string): Promise<readonly { code: string; object: string }[]> {
+    const { stdout } = await execVerifyCli(["audit", "--url", url, "--json"]);
+    return (JSON.parse(stdout) as { diagnostics: { code: string; object: string }[] }).diagnostics;
+  }
+
+  async function migratorHasOnlyDocumentedRights(
+    admin: ReturnType<typeof createPgDriver>,
+  ): Promise<boolean> {
+    // The pgcanon driver returns raw text: booleans arrive as "t" / "f".
+    const res = await admin.query<{ readonly plain: string }>(
+      "SELECT (rolcanlogin AND rolbypassrls AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication)::text AS plain FROM pg_catalog.pg_roles WHERE rolname = 'migrator'",
+    );
+    return res.rows[0]?.plain === "true";
+  }
+
+  it("reports nothing about the bootstrap's own secret tables and migrator", async () => {
+    await withBootstrappedDb("boot", async (url, admin) => {
+      const diags = await auditJson(url);
+      const ours = diags.filter(
+        (d) => d.object === "app._scope_secret" || d.object === "app._system_audit_secret",
+      );
+      expect(ours).toEqual([]);
+      const migrator = diags.filter(
+        (d) => d.code === "AUDIT_NON_SUPERUSER_BYPASSRLS" && d.object === "migrator",
+      );
+      expect(migrator).toHaveLength((await migratorHasOnlyDocumentedRights(admin)) ? 0 : 1);
+    });
+  });
+
+  it("still reports a tampered secret table, a copy of one, and the migrator then", async () => {
+    await withBootstrappedDb("tampered", async (url) => {
+      const driver = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await driver.query(`
+          GRANT SELECT ON app._scope_secret TO app_web;
+          CREATE TABLE public._system_audit_secret (id smallint PRIMARY KEY, secret bytea NOT NULL);
+          ALTER TABLE public._system_audit_secret ENABLE ROW LEVEL SECURITY;
+        `);
+      } finally {
+        await driver.close();
+      }
+      const diags = await auditJson(url);
+      const codesFor = (object: string) =>
+        diags.filter((d) => d.object === object).map((d) => d.code);
+      expect(codesFor("app._scope_secret")).toContain("AUDIT_RLS_NO_POLICIES");
+      expect(codesFor("public._system_audit_secret")).toContain("AUDIT_RLS_NO_POLICIES");
+      // One of the two secret tables no longer matches, so the bootstrap is not recognised.
+      expect(
+        diags.some((d) => d.code === "AUDIT_NON_SUPERUSER_BYPASSRLS" && d.object === "migrator"),
+      ).toBe(true);
+    });
+  });
+
+  it("never shows platform-specific advice under the generic preset, in text or SARIF", async () => {
+    await withBootstrappedDb("generic", async (url) => {
+      const driver = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await driver.query(`
+          CREATE TABLE public.notes (id integer PRIMARY KEY, body text);
+          ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+          GRANT SELECT ON public.notes TO app_web;
+        `);
+      } finally {
+        await driver.close();
+      }
+      const text = await execVerifyCli(["audit", "--url", url]);
+      const sarif = await execVerifyCli(["audit", "--url", url, "--format", "sarif"]);
+      expect(text.stdout).toContain("AUDIT_RLS_NO_POLICIES");
+      expect(sarif.stdout).toContain("AUDIT_RLS_NO_POLICIES");
+      expect(text.stdout).not.toMatch(PLATFORM_WORDS);
+      expect(sarif.stdout).not.toMatch(PLATFORM_WORDS);
+      expect(text.stdout).not.toContain("CREATE POLICY");
+      expect(sarif.stdout).not.toContain("CREATE POLICY");
+    });
   });
 });
