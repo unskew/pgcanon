@@ -68,16 +68,26 @@ function classifyStatementTxBoundary(stmt: string): StatementTxBoundaryKind {
   return "other";
 }
 
+/** SQLSTATE classes that `COMMIT` raises only as an `ERROR`, before the commit record. */
+const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
+
 /**
- * Whether an error answering `COMMIT` leaves its outcome unknown. Only a server error raised
- * at an untranslated `ERROR` severity proves the transaction rolled back, as do `25P03` and
- * `25P04` (the session timed out before `COMMIT` ran). A lost connection, a client read
- * timeout, or a session that ended while handling `COMMIT` may follow a durable commit.
+ * Whether a failed statement got no answer that settles whether it committed: no server
+ * error at all (a lost connection, a client read timeout), or a session that ended
+ * (`08xxx`, `57P01`-`57P03`, `FATAL`, `PANIC`), except by `25P03`/`25P04`, which fire before
+ * anything commits. For a `COMMIT`, a severity other than an untranslated `ERROR` is unknown
+ * too (pg passes on only the translated text, which may hide a `FATAL`), unless its SQLSTATE
+ * is one that `COMMIT` raises only as an `ERROR`.
  */
-function commitReplyInconclusive(error: unknown): boolean {
+function outcomeUnknown(error: unknown, isCommit: boolean): boolean {
   if (isCommitOutcomeUnknownError(error) || !isPgDatabaseError(error)) return true;
   if (error.code === "25P03" || error.code === "25P04") return false;
-  return error.severity !== "ERROR";
+  if (error.severity === "FATAL" || error.severity === "PANIC") return true;
+  return (
+    isCommit &&
+    error.severity !== "ERROR" &&
+    !ERROR_ONLY_COMMIT_CLASSES.has((error.code ?? "").slice(0, 2).toUpperCase())
+  );
 }
 
 async function probeMigrationCatalogContext(
@@ -160,8 +170,10 @@ async function probeMigrationCatalogContext(
  * Always verifies PostgreSQL is back in the idle (`ReadyForQuery` `'I'`) state, from the
  * driver's last `ReadyForQuery` status when it reports one and otherwise via `SAVEPOINT` ->
  * `25P01` (`PGCANON_MIGRATION_UNCOMMITTED_TX`), and always destroys the dedicated migration
- * connection so session state never leaks back to a pool. Statement-by-statement, a
- * `COMMIT` that gets no conclusive answer throws `PgCanonCommitUnknownError`.
+ * connection so session state never leaks back to a pool. A script, a `COMMIT`, or a
+ * statement running in autocommit that gets no conclusive answer (see `outcomeUnknown`)
+ * throws `PgCanonCommitUnknownError`; statements of an explicit block count as committed
+ * only once its `COMMIT` succeeds.
  */
 export async function executeSqlMigrationStep(
   driver: PgDriver,
@@ -242,6 +254,8 @@ export async function executeSqlMigrationStep(
       const stmts = plan.statements;
       let inExplicitTx = false;
       let committedStatements = 0;
+      // Statements run inside the open explicit block: committed only once its COMMIT is.
+      let pendingInBlock = 0;
       for (let i = 0; i < stmts.length; i += 1) {
         const stmt = stmts[i];
         if (stmt === undefined) continue;
@@ -249,9 +263,13 @@ export async function executeSqlMigrationStep(
         try {
           await conn.query(stmt);
         } catch (stmtErr) {
+          const reason = stmtErr instanceof Error ? stmtErr.message : String(stmtErr);
+          // Only a COMMIT, or a statement running in autocommit, can have committed before
+          // its reply was lost; BEGIN, ROLLBACK and statements inside an open block cannot.
+          const isCommit = txKind === "commit" || txKind === "commit_and_chain";
           if (
-            (txKind === "commit" || txKind === "commit_and_chain") &&
-            commitReplyInconclusive(stmtErr)
+            (isCommit || (txKind === "other" && !inExplicitTx)) &&
+            outcomeUnknown(stmtErr, isCommit)
           ) {
             const known =
               committedStatements > 0
@@ -259,7 +277,7 @@ export async function executeSqlMigrationStep(
                 : "";
             throw new PgCanonCommitUnknownError(
               stepName,
-              `Migration "${stepName}" got no conclusive answer to the COMMIT at statement ${i + 1}/${stmts.length}, so whether its explicit transaction committed is unknown.${known} Check the database before running it again: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              `Migration "${stepName}" got no conclusive answer to ${isCommit ? "the COMMIT at " : ""}statement ${i + 1}/${stmts.length}, so whether it committed is unknown.${known} Check the database before running it again: ${reason}`,
               { cause: stmtErr },
             );
           }
@@ -267,30 +285,26 @@ export async function executeSqlMigrationStep(
             const txNote = inExplicitTx ? " (the active explicit transaction was rolled back)" : "";
             throw new PgCanonInvariantError(
               "PGCANON_MIGRATION_PARTIALLY_APPLIED",
-              `Migration "${stepName}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              `Migration "${stepName}" failed on statement ${i + 1}/${stmts.length} during statement-by-statement execution after ${committedStatements} prior statement(s) already committed${txNote}: ${reason}`,
               { cause: stmtErr },
             );
           }
           throw stmtErr;
         }
         const serverTxStatus = conn.txStatus?.();
-        if (txKind === "commit_and_chain") {
-          if (inExplicitTx) committedStatements += 1;
-          inExplicitTx = true;
-        } else if (txKind === "rollback_and_chain") {
-          inExplicitTx = true;
-        } else if (txKind === "commit") {
-          if (inExplicitTx) committedStatements += 1;
-          inExplicitTx = false;
-        } else if (txKind === "rollback") {
-          inExplicitTx = false;
+        if (txKind === "commit" || txKind === "commit_and_chain") {
+          committedStatements += pendingInBlock;
+          pendingInBlock = 0;
+          inExplicitTx = txKind === "commit_and_chain";
+        } else if (txKind === "rollback" || txKind === "rollback_and_chain") {
+          pendingInBlock = 0;
+          inExplicitTx = txKind === "rollback_and_chain";
         } else if (txKind === "begin") {
+          pendingInBlock = 0;
           inExplicitTx = true;
-        } else if (serverTxStatus !== undefined) {
-          if (serverTxStatus === "I") {
-            committedStatements += 1;
-          }
-        } else if (!inExplicitTx) {
+        } else if (serverTxStatus !== undefined ? serverTxStatus !== "I" : inExplicitTx) {
+          pendingInBlock += 1;
+        } else {
           committedStatements += 1;
         }
         if (serverTxStatus !== undefined) {
@@ -301,6 +315,14 @@ export async function executeSqlMigrationStep(
       try {
         await conn.query(stepSql);
       } catch (err) {
+        // The whole script is one request: with no conclusive answer it may have committed.
+        if (outcomeUnknown(err, false)) {
+          throw new PgCanonCommitUnknownError(
+            stepName,
+            `Migration "${stepName}" got no conclusive answer to its script, so whether it committed is unknown. Check the database before running it again: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
         if (isPgDatabaseError(err) && err.code === "25001" && !err.hint) {
           try {
             Object.defineProperty(err, "hint", {

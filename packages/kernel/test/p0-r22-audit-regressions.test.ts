@@ -426,6 +426,7 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
           executionMode: "statement-by-statement",
           sql: `
             BEGIN;
+            INSERT INTO public.items (id) VALUES (600);
             INSERT INTO public.items (id) VALUES (601);
             COMMIT AND CHAIN;
             INSERT INTO public.items (id) VALUES (602);
@@ -437,13 +438,13 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
         (err: unknown) =>
           isPgCanonInvariantError(err) &&
           err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
-          err.message.includes("after 1 prior statement(s) already committed") &&
+          err.message.includes("after 2 prior statement(s) already committed") &&
           err.message.includes("the active explicit transaction was rolled back"),
       );
       const remainingRows = await admin.query<{ readonly id: string }>(
         "SELECT id::text AS id FROM public.items ORDER BY id",
       );
-      expect(remainingRows.rows.map((r) => r.id)).toEqual(["601"]);
+      expect(remainingRows.rows.map((r) => r.id)).toEqual(["600", "601"]);
     } finally {
       await admin.close();
       await clone.drop();
@@ -941,6 +942,40 @@ describe("P0 Round 22 pre-publish audit regressions (live PG 18.7)", () => {
       "CREATE TABLE public.t4 (x int);",
       "SAVEPOINT _pgcanon_migration_idle_check",
     ]);
+
+    // A lost reply to a statement running in autocommit, or to a whole one-shot script, is
+    // unknown too; inside an open block it cannot have committed.
+    const autocommitLost = await run(
+      split,
+      new Map([["INDEX CONCURRENTLY", () => new Error("Query read timeout")]]),
+    );
+    expect(isPgCanonCommitUnknownError(autocommitLost.error)).toBe(true);
+    const inBlockLost = await run(
+      split,
+      new Map([["INSERT", () => new Error("Connection terminated unexpectedly")]]),
+    );
+    expect(isPgCanonCommitUnknownError(inBlockLost.error)).toBe(false);
+    expect(inBlockLost.error).toMatchObject({ code: "PGCANON_MIGRATION_PARTIALLY_APPLIED" });
+    const scriptLost = await run(
+      "CREATE TABLE public.t6 (x int); CREATE TABLE public.t7 (x int);",
+      new Map([["CREATE TABLE", () => new Error("Connection terminated unexpectedly")]]),
+    );
+    expect(isPgCanonCommitUnknownError(scriptLost.error)).toBe(true);
+    // A SQL error with a translated severity is still the SQL error, not an unknown outcome.
+    const translated = await run(
+      "CREATE TABLE public.t8 (x int); CREATE TABLE public.t9 (x int);",
+      new Map([
+        [
+          "CREATE TABLE",
+          () =>
+            Object.assign(new Error("Relation existiert bereits"), {
+              code: "42P07",
+              severity: "FEHLER",
+            }),
+        ],
+      ]),
+    );
+    expect(translated.error).toMatchObject({ code: "42P07" });
 
     // A statement that fails is not followed by a ROLLBACK the session may never answer.
     const failed = await run(
