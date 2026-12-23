@@ -16,6 +16,7 @@ Changes since the `0.1.0` published to npm on 2026-12-21. They were first writte
 - **Migration errors (`@pgcanon/pgtest`, `@pgcanon/verify`):** both replay migrations through the same code now. A failed reference migration is `PGCANON_MIGRATION_FAILED`, as it already was for templates, instead of `PGCANON_REFERENCE_MIGRATION_FAILED`. A step whose `runAs` or `executionMode` is not one of the documented values fails with `PGCANON_INVALID_MIGRATION_STEP`; a misspelled `runAs` used to run the step as the administrator.
 - **Identifiers (`@pgcanon/pgtest`, `@pgcanon/verify`):** an invalid database, role, or table name is `PGCANON_INVALID_IDENTIFIER` (or `PGCANON_ALIAS_TOO_LONG`) everywhere, instead of `PGCANON_INVALID_IDENT` in some places. Mixed-case database and role names are accepted; they were always quoted.
 - **`@pgcanon/core` — `isConnectionLossError`:** `57P05` (`idle_session_timeout`) counts as a lost connection, as it already did for `withScope`.
+- **`@pgcanon/core/internal`:** helpers that no other package used are no longer exported.
 - **`@pgcanon/verify` — renamed export:** `assertPg18Server` is `assertSupportedPgServer`, which accepts PostgreSQL 15 and later.
 
 ### Added

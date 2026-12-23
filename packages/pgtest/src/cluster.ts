@@ -119,7 +119,7 @@ function pgBin(binDir: string, tool: string): string {
   return binDir === "" ? tool : join(binDir, tool);
 }
 
-async function reserveEphemeralPort(): Promise<number> {
+export async function reserveLoopbackPort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const server = createServer();
     server.unref();
@@ -200,7 +200,7 @@ export async function ensurePgCluster(): Promise<PgClusterHandle> {
     // Let initdb execution below produce the standard PGCANON_PG_BOOT diagnostic if binary is missing.
   }
 
-  const port = await reserveEphemeralPort();
+  const port = await reserveLoopbackPort();
   const rootDir = await mkdtemp(join(tmpdir(), "pgcanon-pg-"));
   const dataDir = join(rootDir, "data");
   const logFile = join(rootDir, "postgres.log");

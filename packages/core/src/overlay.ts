@@ -319,7 +319,6 @@ export function validateOverlayInvariant(
   index: number,
   defaultSchema: string,
   tables: ReadonlyMap<string, OverlayTableSpec> | undefined,
-  options?: { readonly allowKernelOnlyKinds?: boolean | undefined },
 ): void {
   if (typeof inv !== "object" || inv === null) {
     throw new PgCanonInvariantError(
@@ -434,25 +433,6 @@ export function validateOverlayInvariant(
         "PGCANON_INVALID_OVERLAY_INVARIANT",
         `Overlay set-invariant "${name}" must declare a non-empty triggerName or at least one constraintName`,
       );
-    }
-    return;
-  }
-  if (kind === "footprint" && options?.allowKernelOnlyKinds === true) {
-    const fp = inv as {
-      readonly name?: unknown;
-      readonly anchor?: unknown;
-      readonly covers?: unknown;
-    };
-    const name = assertNonEmptyInvariantField(fp.name, `invariants[${index}].name`);
-    assertNonEmptyInvariantField(fp.anchor, `invariants[${name}].anchor`);
-    if (!Array.isArray(fp.covers) || fp.covers.length === 0) {
-      throw new PgCanonInvariantError(
-        "PGCANON_INVALID_OVERLAY_INVARIANT",
-        `Overlay footprint invariant "${name}" must cover at least one table`,
-      );
-    }
-    for (let j = 0; j < fp.covers.length; j += 1) {
-      assertNonEmptyInvariantField(fp.covers[j], `invariants[${name}].covers[${j}]`);
     }
     return;
   }

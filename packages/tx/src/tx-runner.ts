@@ -58,7 +58,7 @@ export interface TxRunnerDefaults<
   readonly receipts?: ReceiptStoreSpec | undefined;
   /** Default `SET LOCAL application_name` (`true` -> `pgcanon:<operation>`). */
   readonly applicationName?: string | boolean | undefined;
-  /** Default bounded retry count on 40001/40P01/55P03/receipt-23505. */
+  /** Default `maxRetries` of every operation (see `WithScopeOptions.maxRetries`). */
   readonly maxRetries?: number | undefined;
   /** Default transaction isolation level. */
   readonly isolation?: TxIsolation | undefined;

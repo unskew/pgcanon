@@ -360,7 +360,7 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
     ).toThrowError(expect.objectContaining({ code: "PGCANON_NOT_COALESCING_QUEUE" }));
   });
 
-  it("rejects mismatched table names and wrong completion options before touching the DB", async () => {
+  it("rejects wrong completion options before touching the DB", async () => {
     const standardDesc = queueFromOverlay(queueOverlay, "email_outbox", {
       primaryKey: ["id"],
       columns: emailQueueColumns,
@@ -370,17 +370,6 @@ describe("defineQueue & queueFromOverlay pure validation", () => {
       columns: tileQueueColumns,
     });
     const scope = asWorker("unit-worker");
-
-    await expect(
-      claimQueueBatch(unusedDriver, standardDesc, {
-        table: "other_outbox",
-        scope,
-        limit: 1,
-        leaseSeconds: 30,
-      } as never),
-    ).rejects.toSatisfy(
-      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_QUEUE_TABLE_MISMATCH",
-    );
 
     await expect(
       completeQueueItem(unusedDriver, coalescingDesc, {

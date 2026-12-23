@@ -7,11 +7,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPgDriver, PgCanonInvariantError, type PgLeasedConnection } from "@pgcanon/core";
 import { rewritePgConnectionString, safeReleaseConnection } from "@pgcanon/core/internal";
+import { reserveLoopbackPort } from "./cluster.js";
 
 export interface PgBouncerUserEntry {
   readonly username: string;
@@ -63,30 +63,6 @@ export function findPgBouncerBinary(): string | undefined {
     }
   }
   return undefined;
-}
-
-async function reserveLoopbackPort(): Promise<number> {
-  return await new Promise<number>((resolve, reject) => {
-    const server = createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (addr === null || typeof addr === "string") {
-        server.close();
-        reject(new Error("Failed to reserve ephemeral port for PgBouncer"));
-        return;
-      }
-      const { port } = addr;
-      server.close((err) => {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(port);
-        }
-      });
-    });
-  });
 }
 
 const INI_SAFE_TOKEN_RE = /^[A-Za-z0-9._:/-]+$/;

@@ -84,19 +84,6 @@ function isScopedTxQueryContext(
   );
 }
 
-function assertNoMismatchedTableOption(queue: QueueTableDescriptor, options: object): void {
-  if (!("table" in options)) return;
-  const provided = (options as { readonly table?: unknown }).table;
-  if (provided === undefined) return;
-  const qualified = `${queue.schema}.${queue.name}`;
-  if (provided !== queue.name && provided !== qualified) {
-    throw new PgCanonInvariantError(
-      "PGCANON_QUEUE_TABLE_MISMATCH",
-      `Queue options table "${String(provided)}" does not match descriptor "${qualified}"`,
-    );
-  }
-}
-
 function assertQueueDescriptorTarget(target: unknown): asserts target is QueueTableDescriptor {
   if (!isQueueTableDescriptor(target)) {
     throw new PgCanonInvariantError(
@@ -355,7 +342,6 @@ export async function claimQueueBatch<
   readonly metrics: RoundTripMetrics;
 }> {
   assertQueueDescriptorTarget(queue);
-  assertNoMismatchedTableOption(queue, options);
   const validScope = assertValidScope(options.scope);
   const compiled = compileClaimQueueBatch(queue, {
     limit: options.limit,
@@ -465,7 +451,6 @@ export async function completeQueueItem<
     | CompleteCoalescingQueueInTxOptions<TCols, TPk, InTxStaleLeasePolicy>,
 ): Promise<CompleteQueueResult | CompleteCoalescingResult> {
   assertQueueDescriptorTarget(queue);
-  assertNoMismatchedTableOption(queue, options);
   const inTx = isScopedTxQueryContext(driverOrTx);
   const compiled =
     queue.lifecycle.mode === "coalescing"

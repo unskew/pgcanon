@@ -1081,23 +1081,6 @@ export function containsPreparedTxControl(sql: string): boolean {
 }
 
 /**
- * Classifies a SQL migration script for transaction-scoped / catalog-dependent
- * utility detection in `executeSqlMigrationStep`.
- */
-export function analyzeMigrationRetrySafety(sql: string): {
-  readonly hasCatalogDependentNonTxCandidate: boolean;
-  readonly hasTransactionScopedOrAdvisorySql: boolean;
-  readonly hasExplicitTxControl: boolean;
-} {
-  const plan = planMigrationStatements(sql);
-  return {
-    hasCatalogDependentNonTxCandidate: plan.catalogDependentTargets.length > 0,
-    hasTransactionScopedOrAdvisorySql: plan.hasTransactionScopedOrAdvisorySql,
-    hasExplicitTxControl: plan.hasExplicitTxControl,
-  };
-}
-
-/**
  * Returns true if the SQL script contains a top-level statement that PostgreSQL
  * forbids inside an implicit multi-statement transaction block (such as
  * `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`,
