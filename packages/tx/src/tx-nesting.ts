@@ -58,7 +58,6 @@ export interface TxNesting {
   savepoint<T>(
     execute: (sql: string) => Promise<unknown>,
     onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
-    sessionEnded: (error: unknown) => boolean,
     body: () => Promise<T>,
   ): Promise<T>;
 }
@@ -106,7 +105,6 @@ export function createTxNesting(operation: string): TxNesting {
     async savepoint<T>(
       execute: (sql: string) => Promise<unknown>,
       onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
-      sessionEnded: (error: unknown) => boolean,
       body: () => Promise<T>,
     ): Promise<T> {
       assertQueryInOpenSavepoint();
@@ -122,12 +120,6 @@ export function createTxNesting(operation: string): TxNesting {
             await execute(`RELEASE SAVEPOINT ${savepoint.name}`);
             return value;
           } catch (bodyError) {
-            if (sessionEnded(bodyError)) {
-              // This connection's session is gone: no rollback can succeed, and SQL queued
-              // behind it waits forever if its close never arrives.
-              onRollbackFailed(bodyError, bodyError);
-              throw bodyError;
-            }
             try {
               await execute(`ROLLBACK TO SAVEPOINT ${savepoint.name}`);
               await execute(`RELEASE SAVEPOINT ${savepoint.name}`);

@@ -26,6 +26,7 @@ import {
   type ClonedDatabaseHandle,
   cloneTemplateDatabase,
   startWireProxy,
+  type WireMessage,
 } from "../src/testing/index.js";
 
 declare module "vitest" {
@@ -474,12 +475,42 @@ describe("nested transactions and tx.savepoint", () => {
   // Seed (wire-fault campaign under full-suite load, PgBouncer -> PostgreSQL route,
   // savepoint lane, `c1 backend#42 Z(T) cut-after`): PgBouncer's 08P01 reached the client
   // but its close did not, and the savepoint's ROLLBACK TO waited behind the dead
-  // connection forever. The outer error path sent a plain ROLLBACK the same way. Here
-  // PostgreSQL's own 57P01 arrives and the close never does.
+  // connection forever. Here PostgreSQL's own 57P01 arrives and the close never does:
+  // whatever the body does next, nothing may wait for an answer on that connection.
+  const endOwnSession = (tx: ScopedTxQueryContext) =>
+    tx.query("SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())");
   it.each([
-    ["ROLLBACK TO SAVEPOINT", true],
-    ["ROLLBACK", false],
-  ] as const)("sends no %s on a connection that reported its own end", async (_, inSavepoint) => {
+    ["a statement that ended the session", (tx: ScopedTxQueryContext) => endOwnSession(tx)],
+    [
+      "a savepoint whose body ended the session",
+      (tx: ScopedTxQueryContext) => tx.savepoint(() => endOwnSession(tx)),
+    ],
+    [
+      "a savepoint whose body wraps that error",
+      (tx: ScopedTxQueryContext) =>
+        tx.savepoint(async () => {
+          try {
+            await endOwnSession(tx);
+          } catch (error) {
+            throw new Error("step failed", { cause: error });
+          }
+        }),
+    ],
+    [
+      "a caller that catches that savepoint's error and continues",
+      async (tx: ScopedTxQueryContext) => {
+        await tx.savepoint(() => endOwnSession(tx)).catch(() => undefined);
+        await tx.query("SELECT 1");
+      },
+    ],
+    [
+      "an outer savepoint whose body catches the inner one's error",
+      (tx: ScopedTxQueryContext) =>
+        tx.savepoint(async () => {
+          await tx.savepoint(() => endOwnSession(tx)).catch(() => undefined);
+        }),
+    ],
+  ] as const)("sends nothing more after %s", async (_, body) => {
     const target = new URL(clone.urlFor("app_web", "pgcanon_app_web"));
     const proxy = await startWireProxy({
       targetHost: target.hostname,
@@ -494,10 +525,9 @@ describe("nested transactions and tx.savepoint", () => {
       const driver = createPgDriver({ connectionString: proxy.urlFor(target.toString()), max: 1 });
       try {
         return await bounded(
-          withScope(driver, scope, { operation: "sp.session-ended", maxRetries: 0 }, (tx) => {
-            const endOwnSession = () =>
-              tx.query("SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid())");
-            return inSavepoint ? tx.savepoint(endOwnSession) : endOwnSession();
+          withScope(driver, scope, { operation: "sp.session-ended", maxRetries: 0 }, async (tx) => {
+            await insertBatch(tx, "SESSION-ENDED");
+            await body(tx);
           }),
           5_000,
         );
@@ -505,12 +535,12 @@ describe("nested transactions and tx.savepoint", () => {
         await bounded(driver.close(), 2_000);
       }
     };
+    const isFatal = (m: WireMessage) =>
+      m.direction === "backend" && m.type === "E" && m.detail === "57P01";
     try {
       proxy.reset();
       expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
-      const fatal = proxy
-        .messages()
-        .find((m) => m.direction === "backend" && m.type === "E" && m.detail === "57P01");
+      const fatal = proxy.messages().find(isFatal);
       if (fatal === undefined) throw new Error("the recorded run never saw 57P01");
       // A frame of the recorded connection that arrives after `reset()` would renumber it
       // into the next run, so let every recorded connection close first.
@@ -529,10 +559,43 @@ describe("nested transactions and tx.savepoint", () => {
       ]);
       expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
       expect(proxy.firedFaults()).toHaveLength(1);
+      // The stall held the connection right after PostgreSQL's 57P01, as recorded.
+      const stalledOn = proxy
+        .messages()
+        .find(
+          (m) =>
+            m.connection === fatal.connection &&
+            m.direction === "backend" &&
+            m.index === fatal.index,
+        );
+      expect(stalledOn !== undefined && isFatal(stalledOn)).toBe(true);
       expect(await committed()).toEqual([]);
     } finally {
       await proxy.stop();
     }
+  });
+
+  it("rolls a savepoint back after a connection-class error that leaves the session alive", async () => {
+    // 08xxx at ERROR (a bind mismatch, a remote server in postgres_fdw) is not a lost
+    // session: the caller may catch it and go on.
+    const result = await withScope(
+      web,
+      scope,
+      { operation: "sp.08-error", maxRetries: 0 },
+      async (tx) => {
+        await tx
+          .savepoint(async () => {
+            await insertBatch(tx, "SP-08-UNDONE");
+            await tx.query(
+              "DO $$ BEGIN RAISE EXCEPTION 'remote server went away' USING ERRCODE = '08P01'; END $$",
+            );
+          })
+          .catch(() => undefined);
+        await insertBatch(tx, "SP-08-KEPT");
+      },
+    );
+    expect(result).toMatchObject({ status: "applied" });
+    expect(await committed()).toEqual(["SP-08-KEPT"]);
   });
 
   it("retries a transient failure raised inside a savepoint from BEGIN", async () => {

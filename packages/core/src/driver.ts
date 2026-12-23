@@ -10,7 +10,12 @@
 
 import pg from "pg";
 import { normalizePgConnectionString } from "./conn-url.js";
-import { isPgDatabaseError, markPgServerError, PgCanonInvariantError } from "./errors.js";
+import {
+  isPgDatabaseError,
+  isVerifiedPgServerError,
+  markPgServerError,
+  PgCanonInvariantError,
+} from "./errors.js";
 
 export type { AsPgClientOptions, PgClientLike } from "./pg-client.js";
 export { asPgClient } from "./pg-client.js";
@@ -349,6 +354,33 @@ function tagIfPgWireError(error: unknown): void {
   }
 }
 
+/** SQLSTATEs PostgreSQL raises only while ending the session. */
+const SESSION_ENDING_SQLSTATES: ReadonlySet<string> = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "25P03",
+  "25P04",
+]);
+
+/**
+ * True when a server `ErrorResponse` ended this session: it was raised at `FATAL` or
+ * `PANIC` (PgBouncer's `08P01` when it drops a client, a protocol violation), or carries a
+ * SQLSTATE PostgreSQL raises only while ending a session (which also covers servers whose
+ * `lc_messages` translates the severity). Nothing can run on the connection afterwards,
+ * and node-postgres would queue a later statement until the socket closes, so if that
+ * close never arrives the statement waits forever. An `08xxx` raised at `ERROR` (a bind
+ * parameter mismatch, a remote server in `postgres_fdw`) leaves the session usable.
+ */
+function endsSession(error: unknown): boolean {
+  if (!isVerifiedPgServerError(error)) return false;
+  return (
+    error.severity === "FATAL" ||
+    error.severity === "PANIC" ||
+    SESSION_ENDING_SQLSTATES.has(error.code ?? "")
+  );
+}
+
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
   assertNoBinaryMode((pool as { readonly options?: unknown }).options, "pg.Pool");
   const connect = async (): Promise<PgLeasedConnection> => {
@@ -417,6 +449,10 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         return await fn();
       } catch (error) {
         tagIfPgWireError(error);
+        if (asyncFatalError === undefined && error instanceof Error && endsSession(error)) {
+          // Every later statement on this connection now fails at once with this error.
+          asyncFatalError = error;
+        }
         if (asyncFatalError !== undefined) {
           throw asyncFatalError;
         }
