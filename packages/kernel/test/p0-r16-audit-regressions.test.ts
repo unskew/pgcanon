@@ -17,8 +17,8 @@
  * - Astra M4: `executeSqlMigrationStep` resolves partitioned `REINDEX TABLE`/`INDEX` targets via
  *   `pg_class` so multi-statement migrations with partitioned `REINDEX` succeed while ordinary
  *   `REINDEX` stays atomic.
- * - Astra L1: Trigger `WHEN (false)` neutering uses structured `pg_trigger.tgqual` (`whenClause`)
- *   so triggers receiving literal argument `'WHEN (false)'` are never falsely flagged.
+ * - Astra L1 (a literal `'WHEN (false)'` trigger argument is not a `WHEN (false)` clause) is
+ *   checked by p0-r17's trigger cases.
  * - Astra L3 & L5: `withScope` traverses deeply wrapped cause chains (>5 wrappers) with cycle
  *   safety for retry/rejection mapping and uses snapshotted `operation` on every rollback/error path.
  * - Astra L4: `startPgBouncer` aggregates teardown/cleanup errors with startup errors instead of
@@ -98,23 +98,6 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
       ALTER TABLE public.items FORCE ROW LEVEL SECURITY;
       REVOKE ALL ON TABLE public.items FROM PUBLIC;
 
-      -- Constraint triggers: one receiving literal arg 'WHEN (false)' (NO WHEN clause!), one genuinely WHEN (false)
-      CREATE OR REPLACE FUNCTION public.noop_guard_with_arg() RETURNS trigger
-        LANGUAGE plpgsql AS $$
-      BEGIN
-        RETURN NEW;
-      END;
-      $$;
-      CREATE CONSTRAINT TRIGGER trg_items_arg_literal
-        AFTER INSERT OR UPDATE ON public.items
-        FOR EACH ROW
-        EXECUTE FUNCTION public.noop_guard_with_arg('WHEN (false)');
-      CREATE CONSTRAINT TRIGGER trg_items_really_neutered
-        AFTER INSERT OR UPDATE ON public.items
-        FOR EACH ROW
-        WHEN (false)
-        EXECUTE FUNCTION public.noop_guard_with_arg();
-
       -- Queue table whose lease_epoch is a GENERATED ALWAYS STORED column (non-writable!)
       CREATE TABLE public.bad_gen_queue (
         id integer PRIMARY KEY,
@@ -168,7 +151,7 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
     await template?.drop();
   });
 
-  it("Astra H1, H2, M1, L1 & Opus L1: receipt typmod/identity checks, STORAGE PLAIN additive defaults, writable queue columns, tgqual trigger args, and empty search_path round-trip", async () => {
+  it("Astra H1, H2, M1 & Opus L1: receipt typmod/identity checks, STORAGE PLAIN additive defaults, writable queue columns, and empty search_path round-trip", async () => {
     // --- Opus L1 unit checks on formatPgGucSetValue ---
     expect(formatPgGucSetValue("search_path", '""')).toBe("''");
     expect(formatPgGucSetValue("search_path", "")).toBe("''");
@@ -325,42 +308,6 @@ describe("P0 Round 16 pre-publish audit regressions (live PG 18.7)", () => {
           (e) =>
             e.code === "INVALID_QUEUE_COLUMN" &&
             e.object === "column:public.bad_gen_queue.lease_epoch",
-        ),
-      ).toBe(true);
-
-      // --- Astra L1 live: trigger receiving literal arg 'WHEN (false)' is NOT flagged, while genuine WHEN (false) IS flagged ---
-      const l1Overlay = defineOverlay({
-        tables: {
-          items: { scope: { kind: "global", public: false } },
-        },
-        invariants: [
-          {
-            kind: "setInvariant",
-            name: "items_guard_arg",
-            table: "items",
-            triggerName: "trg_items_arg_literal",
-            constraintNames: ["trg_items_arg_literal"],
-            deferred: false,
-          },
-          {
-            kind: "setInvariant",
-            name: "items_guard_neutered",
-            table: "items",
-            triggerName: "trg_items_really_neutered",
-            constraintNames: ["trg_items_really_neutered"],
-            deferred: false,
-          },
-        ],
-      });
-      const l1Report = verifyOverlay(refSnap, l1Overlay);
-      expect(
-        l1Report.errors.some((e) => e.object === "trigger:public.items.trg_items_arg_literal"),
-      ).toBe(false);
-      expect(
-        l1Report.errors.some(
-          (e) =>
-            e.code === "NEUTERED_TRIGGER" &&
-            e.object === "trigger:public.items.trg_items_really_neutered",
         ),
       ).toBe(true);
 
