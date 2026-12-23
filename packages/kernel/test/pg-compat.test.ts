@@ -4,8 +4,10 @@
  * lacks a feature. Runs on 18 in `pnpm test` and on the others in `pnpm test:compat`.
  */
 
+import { isPgCanonCommitUnknownError } from "@pgcanon/core";
 import {
   assertSamePgMajor,
+  executeSqlMigrationStep,
   readPgCapabilities,
   resolvePgCapabilities,
 } from "@pgcanon/core/internal";
@@ -14,6 +16,7 @@ import {
   cloneTemplateDatabase,
   createPgDriver,
   type PgDriver,
+  startWireProxy,
 } from "@pgcanon/pgtest";
 import {
   type CatalogSnapshot,
@@ -227,6 +230,47 @@ describe(`published packages on PostgreSQL ${cfg.serverVersion}`, () => {
     expect(diffCatalogSnapshots(doesNot, inherits).diagnostics.map((d) => d.code)).toContain(
       "ROLE_MEMBERSHIP_OPTION_DRIFT",
     );
+  });
+
+  it("calls a migration unknown only if its script was sent before the connection was lost", async () => {
+    const url = new URL(live.urlFor("postgres"));
+    const proxy = await startWireProxy({ targetHost: url.hostname, targetPort: Number(url.port) });
+    // REINDEX TABLE makes the executor look the table up first: one Parse, before the script.
+    const step = {
+      name: "0001.sql",
+      sql: "CREATE TABLE public.cut_demo (i int); CREATE INDEX ON public.cut_demo (i); REINDEX TABLE public.cut_demo;",
+    };
+    const errorWhenCutAt = async (type: string): Promise<unknown> => {
+      const run = async (): Promise<unknown> => {
+        const driver = createPgDriver({ connectionString: proxy.urlFor(url.toString()), max: 1 });
+        try {
+          return await executeSqlMigrationStep(driver, step).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        } finally {
+          await driver.close();
+          await liveAdmin.query("DROP TABLE IF EXISTS public.cut_demo");
+        }
+      };
+      proxy.reset();
+      expect(await run()).toBeUndefined();
+      const target = proxy.messages().find((m) => m.direction === "frontend" && m.type === type);
+      if (target === undefined) throw new Error(`the migration sent no ${type} message`);
+      const { index } = target;
+      proxy.reset([{ direction: "frontend", index, action: { kind: "cut", when: "before" } }]);
+      const error = await run();
+      expect(proxy.firedFaults()).toHaveLength(1);
+      return error;
+    };
+    try {
+      const beforeScript = await errorWhenCutAt("P");
+      expect(beforeScript).toBeInstanceOf(Error);
+      expect(isPgCanonCommitUnknownError(beforeScript)).toBe(false);
+      expect(isPgCanonCommitUnknownError(await errorWhenCutAt("Q"))).toBe(true);
+    } finally {
+      await proxy.stop();
+    }
   });
 
   it("refuses to diff snapshots from different majors", async () => {

@@ -3,7 +3,12 @@
  * (ephemeral reference DBs) and `@pgcanon/pgtest` (template DB preparation).
  */
 
-import { type PgDriver, type PgLeasedConnection, safeReleaseConnection } from "./driver.js";
+import {
+  type PgDriver,
+  type PgLeasedConnection,
+  safeReleaseConnection,
+  sessionEndedError,
+} from "./driver.js";
 import {
   isCommitOutcomeUnknownError,
   isPgDatabaseError,
@@ -152,6 +157,15 @@ async function probeMigrationCatalogContext(
 }
 
 /**
+ * Throws when the driver already knows the session has ended: it would refuse to send the
+ * next statement, so that statement did not run and its outcome is not unknown.
+ */
+function assertSessionOpen(conn: PgLeasedConnection): void {
+  const ended = sessionEndedError(conn);
+  if (ended !== undefined) throw ended;
+}
+
+/**
  * Executes a single SQL migration script on ONE leased connection in a single
  * pass (NEVER replaying after executing any prefix, so non-transactional side
  * effects such as sequence `nextval`/identity advances or `PREPARE` can never
@@ -182,7 +196,7 @@ async function probeMigrationCatalogContext(
  * connection so session state never leaks back to a pool. A script, a `COMMIT`, or a
  * statement running in autocommit that gets no conclusive answer (see `outcomeUnknown`)
  * throws `PgCanonCommitUnknownError`; statements of an explicit block count as committed
- * only once its `COMMIT` succeeds.
+ * only once its `COMMIT` succeeds (including any that a `ROLLBACK TO SAVEPOINT` undid).
  */
 export async function executeSqlMigrationStep(
   driver: PgDriver,
@@ -269,7 +283,10 @@ export async function executeSqlMigrationStep(
         const stmt = stmts[i];
         if (stmt === undefined) continue;
         const txKind = classifyStatementTxBoundary(stmt);
+        let sent = false;
         try {
+          assertSessionOpen(conn);
+          sent = true;
           await conn.query(stmt);
         } catch (stmtErr) {
           const reason = stmtErr instanceof Error ? stmtErr.message : String(stmtErr);
@@ -277,6 +294,7 @@ export async function executeSqlMigrationStep(
           // its reply was lost; BEGIN, ROLLBACK and statements inside an open block cannot.
           const isCommit = txKind === "commit" || txKind === "commit_and_chain";
           if (
+            sent &&
             (isCommit || (txKind === "other" && !inExplicitTx)) &&
             outcomeUnknown(stmtErr, isCommit)
           ) {
@@ -322,6 +340,7 @@ export async function executeSqlMigrationStep(
         }
       }
     } else {
+      assertSessionOpen(conn);
       try {
         await conn.query(stepSql);
       } catch (err) {
