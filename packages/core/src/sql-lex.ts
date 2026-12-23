@@ -1098,25 +1098,6 @@ export function analyzeMigrationRetrySafety(sql: string): {
 }
 
 /**
- * Extracts target relation/index names from top-level catalog-dependent utility
- * commands (`REINDEX [(opts)] TABLE|INDEX <target>` and `CLUSTER [(opts)] <target>`).
- */
-export function extractCatalogDependentNonTxTargets(sql: string): readonly string[] {
-  const plan = planMigrationStatements(sql);
-  return [...new Set(plan.catalogDependentTargets.map((t) => t.target))];
-}
-
-/**
- * Returns `true` if any top-level statement in `sql` begins with explicit SQL
- * transaction control (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`,
- * `ABORT`, or `PREPARE TRANSACTION`). Does not match `DO $$ BEGIN ... END $$`
- * or `CREATE FUNCTION ... BEGIN ATOMIC`.
- */
-export function hasExplicitTransactionControl(sql: string): boolean {
-  return analyzeMigrationRetrySafety(sql).hasExplicitTxControl;
-}
-
-/**
  * Returns true if the SQL script contains a top-level statement that PostgreSQL
  * forbids inside an implicit multi-statement transaction block (such as
  * `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX [(CONCURRENTLY)] ...`,
