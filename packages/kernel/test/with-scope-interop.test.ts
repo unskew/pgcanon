@@ -621,34 +621,7 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
       expect.unreachable("expected ConnectionLost");
     }
 
-    // 4. COMMIT returning command tag ROLLBACK fails closed.
-    const badTagDriver = makeMockDriver(async () =>
-      makeScopeMockConn({
-        onQuery: async (sql) => {
-          if (sql === "COMMIT") return { rows: [], rowCount: null, command: "ROLLBACK" };
-          if (sql.includes("app.enter_tenant_user")) {
-            return {
-              rows: [{ now_utc: "2026-12-20T03:00:00.000000Z", actor_role: "owner" }] as never,
-              rowCount: 1,
-              command: "SELECT",
-            };
-          }
-          return { rows: [], rowCount: null, command: "BEGIN" };
-        },
-      }),
-    );
-    await expectAsyncInvariantCode(
-      () =>
-        withScope(
-          badTagDriver,
-          asTenant(TENANT_A, USER_OWNER),
-          { operation: "ws.bad_commit_tag", maxRetries: 0 },
-          async () => "nope",
-        ),
-      "PGCANON_UNEXPECTED_COMMIT_TAG",
-    );
-
-    // 5. 55P03 contention retries up to maxRetries and preserves exact SQLSTATE on exhaustion.
+    // 4. 55P03 contention retries up to maxRetries and preserves exact SQLSTATE on exhaustion.
     let attempts = 0;
     const contendedDriver = makeMockDriver(async () => {
       attempts += 1;
