@@ -1104,6 +1104,20 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     expect(classifyDispatchedCommitError(serverError("25P04", "FATAL"))).toBe("aborted_fatal");
     expect(classifyDispatchedCommitError(serverError("23505", "ERROR"))).toBe("aborted_clean");
     expect(classifyDispatchedCommitError(serverError("40001", "ERROR"))).toBe("aborted_clean");
+    // pg passes on the severity text as the server's lc_messages translated it (German:
+    // PANIK, FEHLER). An unrecognised severity is unknown, except for the SQLSTATEs that
+    // PostgreSQL raises at COMMIT only as an ERROR before writing the commit record.
+    expect(classifyDispatchedCommitError(serverError("58030", "PANIK"))).toBe("commit_unknown");
+    expect(classifyDispatchedCommitError(serverError("XX000", "FEHLER"))).toBe("commit_unknown");
+    expect(classifyDispatchedCommitError(serverError("40001", "FEHLER"))).toBe("aborted_clean");
+    expect(classifyDispatchedCommitError(serverError("23503", "FEHLER"))).toBe("aborted_clean");
+    expect(classifyDispatchedCommitError(serverError("P0001", "FEHLER"))).toBe("aborted_clean");
+    // A wrapper that copies the SQLSTATE but not the severity must not hide the PANIC.
+    const wrappedPanic = Object.assign(
+      new Error("db error", { cause: serverError("58030", "PANIC") }),
+      { code: "58030" },
+    );
+    expect(classifyDispatchedCommitError(wrappedPanic)).toBe("commit_unknown");
 
     let rolledBack = false;
     let destroyed: boolean | undefined;

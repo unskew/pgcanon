@@ -11,6 +11,7 @@ import {
   isCommitOutcomeUnknownError,
   isConnectionLossError,
   isPgDatabaseError,
+  type PgDatabaseError,
 } from "@pgcanon/core";
 import { isKnownPgSqlStateClass, isVerifiedPgServerError } from "@pgcanon/core/internal";
 import { findInCauseChain } from "./tx-attempt.js";
@@ -31,10 +32,12 @@ export type CommitErrorClassification = "commit_unknown" | "aborted_fatal" | "ab
  *   unverified custom 5-char driver codes (such as `"DBERR"` without PG wire
  *   provenance), or non-PG transport errors -> `"commit_unknown"`
  * - Fatal PG timeout SQLSTATEs (`25P03`/`25P04`) -> `"aborted_fatal"`
- * - Any other server error raised at `FATAL` or `PANIC` -> `"commit_unknown"`: the
- *   backend died while handling COMMIT, possibly after its commit record reached disk
- *   (a failed WAL flush is a `PANIC`). pg exposes only the localizable severity text, so
- *   a server whose `lc_messages` translates it is classified by SQLSTATE alone.
+ * - Any other server error raised at `FATAL` or `PANIC`, anywhere in the cause chain ->
+ *   `"commit_unknown"`: the backend died while handling COMMIT, possibly after its commit
+ *   record reached disk (a failed WAL flush is a `PANIC`). pg passes on only the severity
+ *   text as `lc_messages` translated it (a German server sends `PANIK`), so a severity
+ *   other than `ERROR`, `FATAL` or `PANIC` is unknown too, unless its SQLSTATE is one that
+ *   COMMIT raises only as an `ERROR` before the commit record (classes 23, 40 and P0).
  * - Verified PostgreSQL server errors or official PostgreSQL 18 SQLSTATE classes
  *   (e.g. `40001`, deferred `23503`) -> `"aborted_clean"` (definitive server-side rollback).
  */
@@ -53,10 +56,20 @@ export function classifyDispatchedCommitError(error: unknown): CommitErrorClassi
   if (pgErr.code === "25P03" || pgErr.code === "25P04") {
     return "aborted_fatal";
   }
-  if (pgErr.severity === "FATAL" || pgErr.severity === "PANIC") {
-    return "commit_unknown";
-  }
-  return "aborted_clean";
+  const backendMayHaveDied = findInCauseChain(error, (e) =>
+    isPgDatabaseError(e) && mayHaveEndedBackend(e) ? true : undefined,
+  );
+  return backendMayHaveDied === true ? "commit_unknown" : "aborted_clean";
+}
+
+/** SQLSTATE classes that `COMMIT` raises only as an `ERROR`, before the commit record. */
+const ERROR_ONLY_COMMIT_CLASSES: ReadonlySet<string> = new Set(["23", "40", "P0"]);
+
+function mayHaveEndedBackend(error: PgDatabaseError): boolean {
+  const severity = error.severity;
+  if (severity === undefined || severity === "ERROR") return false;
+  if (severity === "FATAL" || severity === "PANIC") return true;
+  return !ERROR_ONLY_COMMIT_CLASSES.has((error.code ?? "").slice(0, 2).toUpperCase());
 }
 
 /**

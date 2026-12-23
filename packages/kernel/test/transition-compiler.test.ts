@@ -1339,6 +1339,27 @@ describe("Audit remediation: connection poisoning, COMMIT tag, connection-loss c
       },
     ],
     [
+      "a PANIC whose severity the server translated",
+      () => {
+        throw Object.assign(new Error("konnte Datei nicht fsyncen"), {
+          code: "58030",
+          severity: "PANIK",
+          length: 100,
+        });
+      },
+    ],
+    [
+      "a PANIC inside a wrapper that copied only its SQLSTATE",
+      () => {
+        const panic = Object.assign(new Error("could not fsync file"), {
+          code: "58030",
+          severity: "PANIC",
+          length: 100,
+        });
+        throw Object.assign(new Error("db error", { cause: panic }), { code: "58030" });
+      },
+    ],
+    [
       "a reply with no command tag",
       // Overrides the fake's inferred tag with none, as a driver that omits it would.
       () => ({ rows: [], rowCount: 0, command: undefined }) as unknown as FakeQueryResult,
