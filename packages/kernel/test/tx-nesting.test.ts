@@ -648,15 +648,25 @@ describe("nested transactions and tx.savepoint", () => {
         raw = client;
       });
       const driver = fromPgPool(pool);
+      let waiter: Promise<string> | undefined;
       try {
-        return await bounded(
+        const result = await bounded(
           withScope(driver, scope, { operation: "sp.session-ended", maxRetries: 0 }, async (tx) => {
             await insertBatch(tx, "SESSION-ENDED");
-            if (raw === undefined) throw new Error("no pooled client was acquired");
-            await body(tx, raw);
+            const client = raw;
+            if (client === undefined) throw new Error("no pooled client was acquired");
+            // A second caller queued on this one-connection pool must get a connection
+            // once the dead one is released.
+            waiter = pool.query("SELECT 1").then(
+              () => "served",
+              (error: unknown) => `failed: ${String(error)}`,
+            );
+            await body(tx, client);
           }),
           5_000,
         );
+        const served = waiter === undefined ? "no waiter" : await bounded(waiter, 3_000);
+        return { result, served };
       } finally {
         await bounded(pool.end(), 2_000);
       }
@@ -665,7 +675,10 @@ describe("nested transactions and tx.savepoint", () => {
       m.direction === "backend" && m.type === "E" && m.detail === code;
     try {
       proxy.reset();
-      expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+      expect(await run()).toMatchObject({
+        result: { status: "rejected", reason: { kind: "ConnectionLost" } },
+        served: "served",
+      });
       const fatal = proxy.messages().find(isFatal);
       if (fatal === undefined) throw new Error(`the recorded run never saw ${code}`);
       // A frame of the recorded connection that arrives after `reset()` would renumber it
@@ -683,7 +696,10 @@ describe("nested transactions and tx.savepoint", () => {
           action: { kind: "stall", when: "after" },
         },
       ]);
-      expect(await run()).toMatchObject({ status: "rejected", reason: { kind: "ConnectionLost" } });
+      expect(await run()).toMatchObject({
+        result: { status: "rejected", reason: { kind: "ConnectionLost" } },
+        served: "served",
+      });
       expect(proxy.firedFaults()).toHaveLength(1);
       // The stall held the connection right after that ErrorResponse, as recorded.
       const stalledOn = proxy
@@ -703,7 +719,7 @@ describe("nested transactions and tx.savepoint", () => {
 
   // These SQLSTATEs at ERROR (RAISE, a parallel worker, a foreign server, a bind mismatch)
   // end nothing: the caller may catch the savepoint's error and go on.
-  it.each(["08P01", "57P01"])(
+  it.each(["08P01", "08001", "57P01"])(
     "rolls a savepoint back after %s raised at ERROR and lets the caller go on",
     async (code) => {
       let caught: unknown;
