@@ -37,7 +37,7 @@ export interface WireMessage {
  * How a cut closes the two sockets.
  * - `close` (default): half-close both peers with FIN after the bytes already forwarded,
  *   so the server deterministically reads everything forwarded before seeing EOF.
- * - `reset`: abort both sockets with RST; the server may discard bytes it has not read yet.
+ * - `reset`: abort both sockets with RST, a few milliseconds after the bytes already forwarded.
  */
 export type WireCutMode = "close" | "reset";
 
@@ -159,6 +159,12 @@ const MAX_FRAME_BYTES = 1 << 30;
 const MAX_DELAY_MS = 2_147_483_647;
 /** Pause between the two halves of a split frame (long enough for the receiver to read the first). */
 const SPLIT_PAUSE_MS = 3;
+/**
+ * Pause between the last forwarded byte and an RST. Without it macOS drops about half of the
+ * RSTs, and the client is left on a connection it believes is open; from 2 ms on none were lost.
+ * It also lets the receiver read what was forwarded, which an RST would discard.
+ */
+const RESET_PAUSE_MS = 20;
 
 interface MutableConnState {
   connection: number;
@@ -497,12 +503,15 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       // A held frame is dropped now, so its timer must not keep the process alive.
       for (const wake of [...sleepers]) wake();
       if (mode === "reset") {
-        client.resetAndDestroy();
-        if (server.connecting) {
-          server.destroy();
-        } else {
-          server.resetAndDestroy();
-        }
+        setTimeout(() => {
+          if (!client.destroyed) client.resetAndDestroy();
+          if (server.destroyed) return;
+          if (server.connecting) {
+            server.destroy();
+          } else {
+            server.resetAndDestroy();
+          }
+        }, RESET_PAUSE_MS);
         return;
       }
       if (!client.destroyed) {
