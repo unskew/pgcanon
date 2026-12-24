@@ -418,6 +418,12 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     wireConn?.on?.("parameterStatus", onParamStatus);
     wireConn?.on?.("readyForQuery", onReadyForQuery);
 
+    /**
+     * Whether the last statement failed without PostgreSQL's answer, as after a client-side
+     * `query_timeout`. The server may still be working on it, so nobody else can use the
+     * connection, unless a later answer shows that this one was read too.
+     */
+    let unanswered = false;
     let released = false;
     const assertUsable = (action: string): void => {
       if (released) {
@@ -433,9 +439,12 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     const runLeasedOp = async <T>(action: string, fn: () => Promise<T>): Promise<T> => {
       assertUsable(action);
       try {
-        return await fn();
+        const result = await fn();
+        unanswered = false;
+        return result;
       } catch (error) {
         tagIfPgWireError(error);
+        unanswered = !isPgDatabaseError(error) && !(error instanceof PgCanonInvariantError);
         if (
           asyncFatalError === undefined &&
           error instanceof Error &&
@@ -559,7 +568,8 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         const sessionGucPoisoned =
           reportedStandardConformingStrings !== undefined &&
           reportedStandardConformingStrings !== "on";
-        const shouldDestroy = destroy || asyncFatalError !== undefined || sessionGucPoisoned;
+        const shouldDestroy =
+          destroy || unanswered || asyncFatalError !== undefined || sessionGucPoisoned;
         try {
           client.release(shouldDestroy);
         } catch (releaseErr) {

@@ -8,6 +8,7 @@
 
 import {
   type AnyScope,
+  isPgDatabaseError,
   PgCanonCommitUnknownError,
   PgCanonInvariantError,
   type PgConnection,
@@ -282,6 +283,12 @@ export async function openScopedTransaction(opts: OpenScopedTxOptions): Promise<
     ticket: opts.ticket,
     onEnvelopeQuery: opts.onEnvelope,
     onTrace: opts.onTrace,
+  }).catch((error: unknown) => {
+    // Without PostgreSQL's answer the audit statement may still be running on this connection.
+    if (findInCauseChain(error, (e) => (isPgDatabaseError(e) ? e : undefined)) === undefined) {
+      opts.lease.markPoisoned();
+    }
+    throw error;
   });
   if (plan.ticket !== undefined) {
     opts.onTicketIssued?.(plan.ticket);

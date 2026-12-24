@@ -2,8 +2,8 @@
  * Core invariant: Explicit transaction-connection lifecycle state machine
  * separating logical operation outcomes from physical PostgreSQL connection
  * hygiene. A leased connection is ONLY returned reusable (`release(false)`) in
- * proven `"clean"` or `"ended"` states; an unacknowledged `BEGIN` (e.g. client-
- * side `query_timeout`), unknown `COMMIT`, failed cleanup `ROLLBACK`, or
+ * proven `"clean"` or `"ended"` states; an unacknowledged audit statement or
+ * `BEGIN` (e.g. client-side `query_timeout`), unknown `COMMIT`, failed cleanup `ROLLBACK`, or
  * `PGCxx` security breach ALWAYS destroys the connection.
  */
 

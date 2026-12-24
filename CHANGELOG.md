@@ -49,6 +49,7 @@ PostgreSQL 15, 16, and 17, a security audit that needs only a connection URL (`p
 
 ### Fixed
 
+- **`@pgcanon/core`, `@pgcanon/tx` — connections PostgreSQL never answered:** a leased connection whose last statement failed without an answer from PostgreSQL, such as after `pg`'s client-side `query_timeout`, is closed instead of going back to the pool. The audit statement that `asSystem` sends before `BEGIN` could return a dead connection, which then failed every later `asSystem` operation that received it.
 - **`@pgcanon/verify` — `verifyRuntimeContract`:** a trigger or rewrite rule on `app._scope_secret` or `app._system_audit_secret` is reported (`KERNEL_SECRET_TABLE_EXPOSED`); it could copy the secret out when it rotates.
 - **`@pgcanon/verify` — suggested SQL and names:** object names that contain line breaks or other unprintable characters are written as `U&"..."` in suggested SQL and escaped in messages, so a name can no longer add a line of SQL to a suggestion.
 - **`@pgcanon/verify` — `security_invoker`:** every spelling PostgreSQL accepts for the option (`on`, `yes`, `1`, a bare name) counts as enabled.
