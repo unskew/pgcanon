@@ -189,6 +189,79 @@ describe("wire proxy", () => {
     client.destroy();
   });
 
+  it.each([
+    [
+      "its client says goodbye",
+      (old: Socket) => {
+        old.end(typedFrame("X", ""));
+      },
+    ],
+    [
+      "the server drops it while idle",
+      (_old: Socket, upstream: Socket | undefined) => {
+        upstream?.end(typedFrame("E", "SFATAL\0C57P01\0\0"));
+      },
+    ],
+  ])("a connection from before reset() takes no number when %s", async (_how, close) => {
+    server = await fakeServer((socket) => {
+      socket.once("data", () => socket.write(typedFrame("Z", "I")));
+    });
+    proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: server.port });
+    const old = await connectClient(proxy.port);
+    const ready = new Promise((resolve) => old.once("data", resolve));
+    old.write(startupFrame());
+    await ready;
+
+    const fault: WireFault = {
+      connection: 0,
+      direction: "frontend",
+      index: 1,
+      action: { kind: "cut", when: "before" },
+    };
+    proxy.reset([fault]);
+    const received: Buffer[] = [];
+    old.on("data", (chunk: Buffer) => received.push(chunk));
+    close(old, server.sockets[0]);
+    await closed(old);
+    await server.ended[0];
+    // The goodbye itself still crosses the proxy.
+    const goodbye = Buffer.concat([bytes(server.reads[0]), bytes(received)]);
+    expect(goodbye.length).toBeGreaterThan(startupFrame().length);
+    expect(proxy.messages()).toEqual([]);
+    expect(proxy.connections()).toEqual([]);
+
+    const next = await connectClient(proxy.port);
+    next.write(Buffer.concat([startupFrame(), queryFrame("SELECT 1")]));
+    await closed(next);
+    expect(proxy.firedFaults()).toEqual([fault]);
+    expect(proxy.failures()).toEqual([]);
+  });
+
+  it("a connection from before reset() takes the next number when it is used again", async () => {
+    server = await fakeServer((socket) => {
+      socket.on("data", () => socket.write(typedFrame("Z", "I")));
+    });
+    proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: server.port });
+    const old = await connectClient(proxy.port);
+    const ready = new Promise((resolve) => old.once("data", resolve));
+    old.write(startupFrame());
+    await ready;
+
+    const fault: WireFault = {
+      direction: "backend",
+      index: 0,
+      action: { kind: "cut", when: "before" },
+    };
+    proxy.reset([fault]);
+    old.write(queryFrame("SELECT 1"));
+    await closed(old);
+    expect(proxy.messages().map((m) => [m.connection, m.direction, m.index, m.type])).toEqual([
+      [0, "frontend", 0, "Q"],
+      [0, "backend", 0, "Z"],
+    ]);
+    expect(proxy.firedFaults()).toEqual([fault]);
+  });
+
   it("reports an intercept that throws instead of passing it off as a cut", async () => {
     server = await fakeServer();
     proxy = await startWireProxy({

@@ -13,9 +13,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 ### Changed
 
 - **`@pgcanon/verify` — `AUDIT_RLS_DISABLED`:** when the table has no policies, the suggested SQL says that enabling row-level security hides every row from all roles but the owner and `BYPASSRLS` roles until policies exist.
+- **`@pgcanon/pgtest` — `getBackendPid`:** it accepts any single connection with a promise-based `query`, so a `pg.PoolClient`, `pg.Client`, or `tx.pgClient` works without a cast.
 
 ### Fixed
 
+- **`@pgcanon/pgtest` — `startWireProxy` faults that never fired:** a connection from before `reset()` that only closed afterwards, such as a pool ending late or an idle connection the server dropped, became connection `0` of the new plan. A fault on connection `0` then never fired, and the test passed without it. Such a connection no longer takes a number. The README now says to check `firedFaults()`.
 - **`@pgcanon/verify` — `pgcanon bootstrap` on an existing database:** the tables passed as `--tenants-table`, `--actors-table`, `--users-table`, and `--members-table` no longer have to belong to `migrator`. Bootstrap acts as the role that owns each table and schema, so a database whose tables belong to the application's own role needs one run and no grants by hand. It used to fail with `permission denied` or `must be owner`. A non-superuser admin must be a member of the owning role; if it is not, the error names the missing `GRANT`. A schema `app` that belongs to another role works for such an admin too.
 - **`@pgcanon/verify` — `--no-manage-public` with a locked-down `public`:** `invariant_owner` and `audit_writer` get `USAGE` on `public` when a table named in the options is there and they lack it. Without it, the first scope entry failed. Nothing else in `public` changes, and nothing at all where `PUBLIC` has `USAGE`.
 - **`@pgcanon/verify` — table names already taken:** when the application has its own `system_access_log` or `command_receipts` in the target schema, bootstrap stops before it creates anything and suggests `--table-schema`.

@@ -54,10 +54,19 @@ export function createBarrier(parties: number): SyncBarrier {
   };
 }
 
-export async function getBackendPid(conn: PgConnection): Promise<number> {
-  const result = await conn.query<{ readonly pid: string }>("SELECT pg_backend_pid()::text AS pid");
-  const raw = result.rows[0]?.pid;
-  const pid = raw === undefined ? Number.NaN : Number.parseInt(raw, 10);
+/** One connection that runs SQL: a `PgConnection`, `pg.PoolClient`, `pg.Client`, or `tx.pgClient`. */
+export interface BackendPidConnection {
+  query(sql: string): Promise<{ readonly rows: readonly unknown[] }>;
+}
+
+/**
+ * Reads the backend PID of `conn`. Pass the connection itself: a pool or driver answers with
+ * the PID of whichever connection it happens to use.
+ */
+export async function getBackendPid(conn: BackendPidConnection): Promise<number> {
+  const result = await conn.query("SELECT pg_backend_pid()::text AS pid");
+  const raw = (result.rows[0] as { readonly pid?: unknown } | undefined)?.pid;
+  const pid = typeof raw === "string" ? Number.parseInt(raw, 10) : Number.NaN;
   if (!Number.isInteger(pid)) {
     throw new PgCanonInvariantError(
       "PGCANON_PID_READ",

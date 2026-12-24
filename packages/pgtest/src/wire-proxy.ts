@@ -131,9 +131,11 @@ export interface WireProxyHandle {
   urlFor(url: string): string;
   /**
    * Replaces the fault plan, restarts connection ordinals at `0`, and clears the log.
-   * A connection that is still open is re-armed when it next carries a frame: it takes
-   * the next ordinal and counts frames from zero again, so pooled connections (such as
-   * PgBouncer server connections) can be targeted per test.
+   * A connection that is still open is re-armed when it is next used: it takes the next
+   * ordinal and counts frames from zero again, so pooled connections (such as PgBouncer
+   * server connections) can be targeted per test. One that only closes, because its client
+   * sends `Terminate` or the server drops it while idle, takes no ordinal and is not
+   * logged, so a pool that closes late does not become connection `0` of the next plan.
    */
   reset(faults?: readonly WireFault[]): void;
   /** Frames recorded since the last `reset()`. */
@@ -142,7 +144,10 @@ export interface WireProxyHandle {
   connections(): readonly WireConnectionState[];
   /** Looks up the connection whose client socket uses `clientPort` as its local port. */
   connectionByClientPort(clientPort: number): WireConnectionState | undefined;
-  /** Faults that matched a frame since the last `reset()`. */
+  /**
+   * Faults that matched a frame since the last `reset()`. A fault whose frame never came is
+   * in neither this list nor `failures()`, so a test should check that its fault is here.
+   */
   firedFaults(): readonly WireFault[];
   /** Faults that could not do what they say (and proxy errors) since the last `reset()`. */
   failures(): readonly WireProxyFailure[];
@@ -535,8 +540,17 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     };
     liveKillers.add(kill);
 
-    const observe = (direction: WireDirection, type: string, frame: Buffer): WireMessage => {
+    /** Numbers and logs a frame, or returns `undefined` for one outside the current plan. */
+    const observe = (
+      direction: WireDirection,
+      type: string,
+      frame: Buffer,
+    ): WireMessage | undefined => {
       if (connEpoch !== epoch) {
+        // Left over from before `reset()`: a goodbye, or something the server says to an idle
+        // client (such as why it is closing the connection), does not put it back in use.
+        const idle = state.lastReadyStatus !== undefined && state.unansweredSyncs === 0;
+        if (direction === "frontend" ? type === "X" : idle) return undefined;
         // A connection that outlived `reset()` (for example a PgBouncer server connection)
         // is re-armed: it takes the next ordinal and counts frames from zero again.
         connEpoch = epoch;
@@ -586,6 +600,12 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
           const next = queue.shift();
           if (next === undefined) break;
           const message = observe(direction, next.type, next.frame);
+          if (message === undefined) {
+            if (await writeTo(direction, next.frame)) {
+              noteForwarded(direction, next.type, next.frame);
+            }
+            continue;
+          }
           if (message.type === "ssl-response" && message.detail !== "N") {
             fail(
               undefined,

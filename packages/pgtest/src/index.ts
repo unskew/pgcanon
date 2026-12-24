@@ -23,6 +23,7 @@ export {
 } from "./cluster.js";
 export type {
   ActiveLockRow,
+  BackendPidConnection,
   SyncBarrier,
   TwoConnectionsContext,
   WaitBlockedOptions,

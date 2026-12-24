@@ -47,6 +47,7 @@ import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/
 import {
   buildConnectionUrl,
   ensurePgCluster,
+  getBackendPid,
   inspectActiveLocks,
   type PgClusterHandle,
   waitUntilBlockedBy,
@@ -61,6 +62,7 @@ import {
   introspectCatalogRaw,
   verifyOverlay,
 } from "@pgcanon/verify";
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const PARENT_DEFAULT = "01960000-0000-7000-8000-000000000000";
@@ -252,6 +254,18 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
               await c1.query("COMMIT");
               await racer;
             });
+
+            // getBackendPid takes plain pg connections too.
+            const pool = new pg.Pool({ connectionString: cluster.adminUrl, max: 1 });
+            pool.on("error", () => {});
+            const client = await pool.connect();
+            try {
+              const own = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+              expect(await getBackendPid(client)).toBe(own.rows[0]?.pid);
+            } finally {
+              client.release();
+              await pool.end();
+            }
 
             // Error path inside withTwoConnections must rollback c1, settle tracked c2 racer, and preserve original error!
             await expect(

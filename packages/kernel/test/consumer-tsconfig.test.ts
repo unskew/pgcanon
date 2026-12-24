@@ -767,6 +767,9 @@ async function runExample(pool: pg.Pool, tenantId: string, userId: string, fromI
         void _badRequiredShard;
       }
       const client: pg.PoolClient = tx.pgClient;
+      const pids = (direct: pg.Client): Promise<number>[] =>
+        [client, direct, tx.conn].map((conn) => getBackendPid(conn));
+      void pids;
       const rows = await client.query<{ id: string }>("SELECT id FROM wallets");
       return rows.rows.length;
     },
