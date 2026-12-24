@@ -5,8 +5,7 @@
  */
 
 import { createPgDriver, type PgDriver } from "@pgcanon/core";
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { runCli } from "../src/cli.js";
+import { ensurePgCluster, type PgClusterHandle } from "@pgcanon/pgtest";
 import {
   type AuditLiveDatabaseOptions,
   type AuditReport,
@@ -14,18 +13,9 @@ import {
   emitBootstrapSql,
   type VerifyDiagnostic,
   verifyRuntimeContract,
-} from "../src/index.js";
-
-declare module "vitest" {
-  export interface ProvidedContext {
-    pgTestConfig: {
-      readonly adminUrl: string;
-      readonly templateName: string;
-      readonly serverVersion: string;
-      readonly serverVersionNum: number;
-    };
-  }
-}
+} from "@pgcanon/verify";
+import { runCli } from "@pgcanon/verify/cli";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const P = `pgcs${process.pid}`;
 const WEB = `${P}_web`;
@@ -39,18 +29,37 @@ const REPORTS = `${P}_reports`;
 const OWNER = `${P}_owner`;
 const ADMIN = `${P}_admin`;
 const ROLES = [WEB, GROUP, STEP, SNEAKY, HOP, HIDDEN_BYPASS, LOGIN_BYPASS, REPORTS, OWNER, ADMIN];
+const KERNEL_ROLES = [
+  "migrator",
+  "app_web",
+  "app_worker",
+  "invariant_owner",
+  "audit_writer",
+  "retention_owner",
+  "purge_owner",
+  "search_owner",
+];
 
+// Roles are cluster-wide. These tests commit grants (`pg_read_all_data`, `invariant_owner`) that
+// fail the runtime contract and the catalog diff of every other database on the server, so they
+// need a cluster of their own: one they boot, or one that `pnpm test:compat` runs them on alone.
+const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
+const describeAlone = describe.skipIf(
+  external && process.env["PGCANON_TEST_PRISTINE"] === undefined,
+);
+
+let cluster: PgClusterHandle;
 let admin: PgDriver;
 let pg16: boolean;
 let pg18: boolean;
 
 beforeAll(async () => {
-  const cfg = inject("pgTestConfig");
-  pg16 = cfg.serverVersionNum >= 160000;
-  pg18 = cfg.serverVersionNum >= 180000;
-  admin = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+  cluster = await ensurePgCluster();
+  pg16 = cluster.serverVersionNum >= 160000;
+  pg18 = cluster.serverVersionNum >= 180000;
+  admin = createPgDriver({ connectionString: cluster.adminUrl, max: 1 });
   await admin.query(`
-    DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN END $$;
+    CREATE ROLE anon NOLOGIN;
     CREATE ROLE ${WEB} LOGIN;
     CREATE ROLE ${GROUP} NOLOGIN;
     CREATE ROLE ${STEP} NOLOGIN;
@@ -70,14 +79,15 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await admin.query(`DROP ROLE IF EXISTS ${ROLES.join(", ")}`);
+  await admin.query(`DROP ROLE IF EXISTS ${[...ROLES, "anon", ...KERNEL_ROLES].join(", ")}`);
   await admin.close();
+  await cluster.stop();
 });
 
 async function withDb(name: string, fn: (db: PgDriver, url: string) => Promise<void>) {
   const database = `${P}_${name}`;
   await admin.query(`CREATE DATABASE ${database}`);
-  const url = new URL(inject("pgTestConfig").adminUrl);
+  const url = new URL(cluster.adminUrl);
   url.pathname = `/${database}`;
   const db = createPgDriver({ connectionString: url.toString(), max: 1 });
   try {
@@ -209,7 +219,7 @@ const NOT_ENFORCED = `
   CREATE TABLE public.lines (order_id int CONSTRAINT to_order REFERENCES public.orders (id) NOT ENFORCED);
 `;
 
-describe("suggested SQL", () => {
+describeAlone("suggested SQL", () => {
   it("runs exactly as printed and clears its own finding, for every rule", async () => {
     await withDb("every_rule", async (db) => {
       await db.query(EVERY_RULE);
@@ -264,7 +274,7 @@ describe("suggested SQL", () => {
   });
 });
 
-describe("revoking access", () => {
+describeAlone("revoking access", () => {
   const holds = async (db: PgDriver, role: string, table: string, privilege: string) =>
     (
       await db.query<{ readonly v: string }>("SELECT has_table_privilege($1, $2, $3)::text AS v", [
@@ -395,7 +405,7 @@ describe("revoking access", () => {
   });
 });
 
-describe("who can use what", () => {
+describeAlone("who can use what", () => {
   it("ignores PUBLIC and anon grants in a schema nobody audited can use", async () => {
     await withDb("unreachable", async (db) => {
       await closeDefaults(db);
@@ -504,7 +514,7 @@ describe("who can use what", () => {
   it("does not pass an application role that no policy limits", async () => {
     await withDb("named", async (db) => {
       await closeDefaults(db);
-      const superuser = new URL(inject("pgTestConfig").adminUrl).username;
+      const superuser = new URL(cluster.adminUrl).username;
       for (const role of [superuser, LOGIN_BYPASS, HIDDEN_BYPASS]) {
         const report = await audit(db, { runtimeRoles: [role] });
         expect(report.errors.map((d) => [d.code, d.object])).toEqual([
@@ -573,7 +583,7 @@ describe("who can use what", () => {
       expect(await definerOnly()).toBe("error");
       await admin.query(`REVOKE ${OWNER} FROM ${SNEAKY}`);
 
-      const superuser = new URL(inject("pgTestConfig").adminUrl).username;
+      const superuser = new URL(cluster.adminUrl).username;
       const bySuperuser = await audit(db, { trackedRoles: [superuser], runtimeRoles: [superuser] });
       expect(find(bySuperuser, "AUDIT_RLS_DISABLED", "public.idle")?.severity).toBe("warning");
 
@@ -746,7 +756,7 @@ describe("who can use what", () => {
   });
 });
 
-describe("roles named on the command line", () => {
+describeAlone("roles named on the command line", () => {
   it("points to JSON for SQL that text output has to escape", async () => {
     await withDb("escaped", async (db, url) => {
       await closeDefaults(db);
@@ -792,7 +802,7 @@ describe("roles named on the command line", () => {
   });
 });
 
-describe("pgcanon's own secret tables", () => {
+describeAlone("pgcanon's own secret tables", () => {
   const SECRET = "app._scope_secret";
 
   it("reports each break of their custody with the SQL that restores it", async () => {

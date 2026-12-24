@@ -89,9 +89,12 @@ function runVitest(label, server, args, env) {
 
 async function runSuite(server, other) {
   const maxWorkers = Math.max(1, Math.floor(availableParallelism() / majors.length));
-  // Kernel roles are cluster-wide, so tests that create them run first, on the untouched server.
+  // Roles are cluster-wide, so tests that create or grant the kernel roles run first, on the
+  // untouched server, one file at a time. Only the variable limits that everywhere: where it is
+  // already set, it overrides both the Vitest config and `--maxWorkers`.
   const pristine = await runVitest("(untouched server)", server, [], {
     PGCANON_TEST_PRISTINE: "1",
+    VITEST_MAX_WORKERS: "1",
   });
   const suite = await runVitest(
     "(suite)",

@@ -10,6 +10,7 @@ import { defineConfig } from "vitest/config";
  * PostgreSQL 15, 16, 17 and 19 unless its new file is listed here too.
  */
 const PRISTINE_ONLY = [
+  "packages/kernel/test/audit-suggestions.test.ts",
   "packages/kernel/test/managed-admin-bootstrap.test.ts",
   "packages/kernel/test/non-superuser-cleanup.test.ts",
 ];
