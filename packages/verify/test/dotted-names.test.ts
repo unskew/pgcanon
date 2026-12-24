@@ -79,6 +79,9 @@ describe("names that contain dots", () => {
       const ignored = await auditLiveDatabase(db, { ...roles, ignoreTables: [open] });
       const left = ignored.diagnostics.filter((d) => d.code === "AUDIT_RLS_DISABLED");
       expect(left.map((d) => d.object)).toEqual([closed]);
+
+      const both = await auditLiveDatabase(db, { ...roles, ignoreTables: ["a.b.c"] });
+      expect(both.diagnostics.filter((d) => d.code === "AUDIT_RLS_DISABLED")).toEqual([]);
     });
   });
 
@@ -139,7 +142,7 @@ describe("names that contain dots", () => {
     expect(read('app."Jobs"')).toEqual(["app.Jobs"]);
     expect(read('"v1.jobs"')).toEqual(['public."v1.jobs"']);
     expect(read('app."v1.jobs"')).toEqual(['app."v1.jobs"']);
-    // Could mean either table, so it matches neither.
-    expect(read("a.b.c")).toEqual(["a.b.c"]);
+    // Without quotes it could mean either table, so it stands for both.
+    expect(read("a.b.c")).toEqual(['a."b.c"', '"a.b".c']);
   });
 });

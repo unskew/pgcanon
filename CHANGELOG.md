@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ### Fixed
 
-- **`@pgcanon/verify` — names that contain dots:** `a."b.c"` and `"a.b".c` are no longer taken for the same table. `pgcanon audit` and `pgcanon diff` could judge one by the grants of the other, so an open table could be reported as unused and the audit could pass. Reports now quote a schema or object name that contains a dot or a double quote (`table:a."b.c"`). Names in `--ignore-table` and `ignoreTables` may be quoted the same way, and a name that contains a dot must be: an unquoted `a.b.c` no longer matches anything. All other names are written as before.
+- **`@pgcanon/verify` — names that contain dots:** `a."b.c"` and `"a.b".c` are no longer taken for the same table. `pgcanon audit` and `pgcanon diff` could judge one by the grants of the other, so an open table could be reported as unused and the audit could pass. Reports now quote a schema or object name that contains a dot or a double quote (`table:a."b.c"`). Table lists such as `--ignore-table` and `protectedTables` accept names quoted the same way, to pick exactly one table; an unquoted `a.b.c` still stands for every table it could mean. All other names are written as before.
 
 ## [0.2.0] - 2026-12-23
 

@@ -65,7 +65,8 @@ export interface AuditCatalogOptions {
   readonly ignoreSchemas?: readonly string[] | undefined;
   /**
    * Tables, views and materialized views to skip, as `schema.name`; a bare `name` means
-   * `public.name`. Quote a name that contains a dot: `app."v1.orders"`.
+   * `public.name`. Quote a name that contains a dot (`app."v1.orders"`); without quotes, every
+   * table it could mean is skipped.
    */
   readonly ignoreTables?: readonly string[] | undefined;
   /**

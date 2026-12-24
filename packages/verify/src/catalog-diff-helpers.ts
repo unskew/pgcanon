@@ -72,7 +72,8 @@ export function parsePgQualifiedIdent(raw: string): readonly [string, string] | 
 
 /**
  * Table names from an option such as `ignoreTables`, as `qualifiedName` writes them. A bare name
- * means `defaultSchema`; a name that contains a dot must be quoted (`app."v1.orders"`).
+ * means `defaultSchema`. A name that contains a dot should be quoted (`app."v1.orders"`): without
+ * quotes, `app.v1.orders` stands for every table it could mean.
  */
 export function normalizeTableSet(
   entries: readonly string[] | undefined,
@@ -80,11 +81,14 @@ export function normalizeTableSet(
 ): Set<string> {
   const names = (entries ?? []).map((raw) => raw.trim()).filter((raw) => raw !== "");
   return new Set(
-    names.map((raw) => {
+    names.flatMap((raw) => {
       const qualified = parsePgQualifiedIdent(raw);
       if (qualified !== undefined) return qualifiedName(...qualified);
       const bare = readPgIdentSegment(raw, 0);
-      return bare?.nextIndex === raw.length ? qualifiedName(defaultSchema, bare.ident) : raw;
+      if (bare?.nextIndex === raw.length) return qualifiedName(defaultSchema, bare.ident);
+      return [...raw.matchAll(/\./g)].map((dot) =>
+        qualifiedName(raw.slice(0, dot.index), raw.slice(dot.index + 1)),
+      );
     }),
   );
 }
