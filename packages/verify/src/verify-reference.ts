@@ -50,7 +50,12 @@ import {
   withCatalogSession,
 } from "./catalog-introspect-raw.js";
 import { collectDescendantRelations } from "./catalog-relations.js";
-import { assertVerifyMode, type CatalogSnapshot, finishDiagnostics } from "./catalog-types.js";
+import {
+  assertVerifyMode,
+  type CatalogSnapshot,
+  finishDiagnostics,
+  qualifiedName,
+} from "./catalog-types.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 import {
   type VerifyRuntimeContractOptions,
@@ -784,8 +789,8 @@ export async function verifyAgainstReference(
         : []),
     ]);
     for (const sc of protectedSysSchemas) {
-      baseProtectedTables.add(`${sc}.command_receipts`);
-      baseProtectedTables.add(`${sc}.system_access_log`);
+      baseProtectedTables.add(qualifiedName(sc, "command_receipts"));
+      baseProtectedTables.add(qualifiedName(sc, "system_access_log"));
     }
   }
   const protectedTables = collectDescendantRelations(baseProtectedTables, [

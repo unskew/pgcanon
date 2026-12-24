@@ -63,7 +63,10 @@ export interface AuditCatalogOptions {
   readonly failOn?: AuditFailOn | undefined;
   /** Additional user schemas to skip during audit. */
   readonly ignoreSchemas?: readonly string[] | undefined;
-  /** Tables, views and materialized views to skip, as `schema.name`; a bare `name` means `public.name`. */
+  /**
+   * Tables, views and materialized views to skip, as `schema.name`; a bare `name` means
+   * `public.name`. Quote a name that contains a dot: `app."v1.orders"`.
+   */
   readonly ignoreTables?: readonly string[] | undefined;
   /**
    * Names of columns a role must not set on its own rows (balances, plans, roles, admin flags).

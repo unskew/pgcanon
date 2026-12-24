@@ -26,7 +26,7 @@ import {
   sqlSchemaIdent,
 } from "./bootstrap-sql.js";
 import { withCatalogSession } from "./catalog-introspect-raw.js";
-import { parsePgBool, parsePgTextArray, quoteIdent } from "./catalog-types.js";
+import { parsePgBool, parsePgTextArray, qualifiedNameSql, quoteIdent } from "./catalog-types.js";
 import { parsePinnedSearchPath, searchesTempLast } from "./search-path.js";
 
 export interface VerifyRuntimeContractOptions {
@@ -1278,7 +1278,7 @@ export async function verifyRuntimeContractOnConn(
                 p.polqual::text AS qual_tree,
                 p.polwithcheck::text AS with_check_tree,
                 (
-                  SELECT pg_catalog.array_agg(DISTINCT pn.nspname || '.' || pr.proname ORDER BY pn.nspname || '.' || pr.proname)::text
+                  SELECT pg_catalog.array_agg(DISTINCT ${qualifiedNameSql("pn.nspname", "pr.proname")} ORDER BY ${qualifiedNameSql("pn.nspname", "pr.proname")})::text
                     FROM pg_catalog.pg_depend d
                     JOIN pg_catalog.pg_proc pr ON pr.oid = d.refobjid
                     JOIN pg_catalog.pg_namespace pn ON pn.oid = pr.pronamespace

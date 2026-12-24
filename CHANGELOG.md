@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+### Fixed
+
+- **`@pgcanon/verify` — names that contain dots:** `a."b.c"` and `"a.b".c` are no longer taken for the same table. `pgcanon audit` and `pgcanon diff` could judge one by the grants of the other, so an open table could be reported as unused and the audit could pass. Reports now quote a schema or object name that contains a dot or a double quote (`table:a."b.c"`). Names in `--ignore-table` and `ignoreTables` may be quoted the same way, and a name that contains a dot must be: an unquoted `a.b.c` no longer matches anything. All other names are written as before.
+
 ## [0.2.0] - 2026-12-23
 
 PostgreSQL 15, 16, and 17, a security audit that needs only a connection URL (`pgcanon audit`), savepoints, and clearer outcomes when a connection is lost.

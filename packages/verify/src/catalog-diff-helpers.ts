@@ -31,13 +31,62 @@ export function qTable(schema: string, name: string): string {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`;
 }
 
-/** Table names from an option such as `ignoreTables`; a bare name means `defaultSchema`. */
+function readPgIdentSegment(
+  raw: string,
+  start: number,
+): { readonly ident: string; readonly nextIndex: number } | undefined {
+  if (start >= raw.length) return undefined;
+  if (raw[start] === '"') {
+    let out = "";
+    let i = start + 1;
+    while (i < raw.length) {
+      if (raw[i] === '"') {
+        if (raw[i + 1] === '"') {
+          out += '"';
+          i += 2;
+          continue;
+        }
+        return { ident: out, nextIndex: i + 1 };
+      }
+      out += raw[i];
+      i += 1;
+    }
+    return undefined;
+  }
+  let i = start;
+  while (i < raw.length && raw[i] !== ".") {
+    i += 1;
+  }
+  if (i === start) return undefined;
+  return { ident: raw.slice(start, i), nextIndex: i };
+}
+
+/** Splits `schema.name`, where either part may be double-quoted. */
+export function parsePgQualifiedIdent(raw: string): readonly [string, string] | undefined {
+  const first = readPgIdentSegment(raw, 0);
+  if (first === undefined || raw[first.nextIndex] !== ".") return undefined;
+  const second = readPgIdentSegment(raw, first.nextIndex + 1);
+  if (second === undefined || second.nextIndex !== raw.length) return undefined;
+  return [first.ident, second.ident];
+}
+
+/**
+ * Table names from an option such as `ignoreTables`, as `qualifiedName` writes them. A bare name
+ * means `defaultSchema`; a name that contains a dot must be quoted (`app."v1.orders"`).
+ */
 export function normalizeTableSet(
   entries: readonly string[] | undefined,
   defaultSchema: string,
 ): Set<string> {
   const names = (entries ?? []).map((raw) => raw.trim()).filter((raw) => raw !== "");
-  return new Set(names.map((raw) => (raw.includes(".") ? raw : qualifiedName(defaultSchema, raw))));
+  return new Set(
+    names.map((raw) => {
+      const qualified = parsePgQualifiedIdent(raw);
+      if (qualified !== undefined) return qualifiedName(...qualified);
+      const bare = readPgIdentSegment(raw, 0);
+      return bare?.nextIndex === raw.length ? qualifiedName(defaultSchema, bare.ident) : raw;
+    }),
+  );
 }
 
 export function triggerEnableClause(enabled: string): string {

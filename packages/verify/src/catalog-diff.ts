@@ -15,6 +15,7 @@ import {
   isExpressionIndex,
   isPartialIndex,
   normalizeTableSet,
+  parsePgQualifiedIdent,
   qTable,
   sameStringArray,
   sameStringSet,
@@ -26,7 +27,6 @@ import {
   compareExtraPartitionsOfMatchedRoots,
   compareInheritanceChildren,
   comparePartitions,
-  parsePgQualifiedIdent,
 } from "./catalog-partitions.js";
 import {
   comparePrivileges,
@@ -122,7 +122,7 @@ function buildDiffReport(mode: VerifyMode, diagnostics: VerifyDiagnostic[]): Cat
 }
 
 function fnKey(fn: CatalogFunctionInfo): string {
-  return `${fn.schema}.${fn.name}(${fn.identityArgs})`;
+  return `${qualifiedName(fn.schema, fn.name)}(${fn.identityArgs})`;
 }
 
 function compareSchemas(

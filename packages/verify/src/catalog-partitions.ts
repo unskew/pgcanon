@@ -12,6 +12,7 @@ import {
   isExpressionIndex,
   isPartialIndex,
   PG_IDENT_PART,
+  parsePgQualifiedIdent,
   qTable,
   sameStringSet,
   triggerEnableClause,
@@ -450,44 +451,6 @@ function parseHashPartitionBound(
     return undefined;
   }
   return { modulus, remainder };
-}
-
-function readPgIdentSegment(
-  raw: string,
-  start: number,
-): { readonly ident: string; readonly nextIndex: number } | undefined {
-  if (start >= raw.length) return undefined;
-  if (raw[start] === '"') {
-    let out = "";
-    let i = start + 1;
-    while (i < raw.length) {
-      if (raw[i] === '"') {
-        if (raw[i + 1] === '"') {
-          out += '"';
-          i += 2;
-          continue;
-        }
-        return { ident: out, nextIndex: i + 1 };
-      }
-      out += raw[i];
-      i += 1;
-    }
-    return undefined;
-  }
-  let i = start;
-  while (i < raw.length && raw[i] !== ".") {
-    i += 1;
-  }
-  if (i === start) return undefined;
-  return { ident: raw.slice(start, i), nextIndex: i };
-}
-
-export function parsePgQualifiedIdent(raw: string): readonly [string, string] | undefined {
-  const first = readPgIdentSegment(raw, 0);
-  if (first === undefined || raw[first.nextIndex] !== ".") return undefined;
-  const second = readPgIdentSegment(raw, first.nextIndex + 1);
-  if (second === undefined || second.nextIndex !== raw.length) return undefined;
-  return [first.ident, second.ident];
 }
 
 /**

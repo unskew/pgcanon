@@ -531,9 +531,23 @@ export interface CatalogSnapshot {
   readonly privileges: CatalogPrivilegeMatrix;
 }
 
-/** Schema-qualified relation key used by every snapshot lookup map. */
+/**
+ * Schema-qualified name, used in messages and as the key of every snapshot lookup map.
+ * A part that contains a dot or a double quote is quoted, so `a."b.c"` and `"a.b".c` differ.
+ */
 export function qualifiedName(schema: string, name: string): string {
-  return `${schema}.${name}`;
+  return `${qualifiedNamePart(schema)}.${qualifiedNamePart(name)}`;
+}
+
+function qualifiedNamePart(part: string): string {
+  return /[."]/.test(part) ? `"${part.replaceAll('"', '""')}"` : part;
+}
+
+/** SQL for the text `qualifiedName` builds, from two SQL expressions of type `name`. */
+export function qualifiedNameSql(schema: string, name: string): string {
+  const part = (expr: string): string =>
+    `CASE WHEN ${expr} ~ '[."]' THEN '"' || pg_catalog.replace(${expr}::text, '"', '""') || '"' ELSE ${expr}::text END`;
+  return `(${part(schema)} || '.' || ${part(name)})`;
 }
 
 /** Line breaks, terminal escapes, and invisible or direction-changing characters. */

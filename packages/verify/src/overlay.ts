@@ -31,6 +31,7 @@ import {
   validateReceiptTableColumns,
 } from "@pgcanon/core/internal";
 import type { CatalogDiffReport } from "./catalog-diff.js";
+import { normalizeTableSet, parsePgQualifiedIdent, qTable } from "./catalog-diff-helpers.js";
 import {
   assertVerifyMode,
   type CatalogColumnInfo,
@@ -226,9 +227,8 @@ function requiredCeilingProofForScope(
 }
 
 function qTableKey(key: string): string {
-  const dot = key.indexOf(".");
-  if (dot === -1) return quoteIdent(key);
-  return `${quoteIdent(key.slice(0, dot))}.${quoteIdent(key.slice(dot + 1))}`;
+  const parts = parsePgQualifiedIdent(key);
+  return parts === undefined ? quoteIdent(key) : qTable(...parts);
 }
 
 function resolveTableKey(name: string, overlay: SemanticOverlay): string {
@@ -386,7 +386,7 @@ function checkInvariantConstraint(
         severity: "error",
         category: "security",
         code: "DISABLED_TRIGGER",
-        object: `trigger:${conTrig.schema}.${conTrig.table}.${conTrig.name}`,
+        object: `trigger:${qualifiedName(conTrig.schema, conTrig.table)}.${conTrig.name}`,
         message: `Constraint trigger ${conTrig.name} has tgenabled='${conTrig.enabled}' (expected 'O' or 'A')`,
         remediationSql: `ALTER TABLE ${quoteIdent(conTrig.schema)}.${quoteIdent(conTrig.table)} ENABLE TRIGGER ${quoteIdent(conTrig.name)};`,
       });
@@ -395,7 +395,7 @@ function checkInvariantConstraint(
         severity: "error",
         category: "security",
         code: "NEUTERED_TRIGGER",
-        object: `trigger:${conTrig.schema}.${conTrig.table}.${conTrig.name}`,
+        object: `trigger:${qualifiedName(conTrig.schema, conTrig.table)}.${conTrig.name}`,
         message: `Constraint trigger ${conTrig.name} has a neutered WHEN (false) predicate`,
         remediationSql: `-- Recreate constraint trigger ${quoteIdent(conTrig.name)} on ${quoteIdent(conTrig.schema)}.${quoteIdent(conTrig.table)} without WHEN (false)`,
       });
@@ -475,13 +475,11 @@ export function verifyOverlay(
       (s) => s !== "app",
     ),
   );
-  const extraIgnoredTables = new Set<string>();
-  for (const raw of options?.ignoreTables ?? []) {
-    const qualified = raw.includes(".") ? raw : qualifiedName(defaultSchema, raw);
-    if (!BOOTSTRAP_SECRET_TABLES.has(qualified)) {
-      extraIgnoredTables.add(qualified);
-    }
-  }
+  const extraIgnoredTables = new Set(
+    [...normalizeTableSet(options?.ignoreTables, defaultSchema)].filter(
+      (t) => !BOOTSTRAP_SECRET_TABLES.has(t),
+    ),
+  );
   const verifiedSystemTables = new Set<string>();
   if (
     options?.verifiedSystemTableSchema !== undefined &&

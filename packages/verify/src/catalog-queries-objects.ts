@@ -34,6 +34,7 @@ import {
   mapPgPolicyCmd,
   parsePgBool,
   parsePgTextArray,
+  qualifiedNameSql,
 } from "./catalog-types.js";
 
 /**
@@ -561,7 +562,7 @@ export async function introspectSchemaObjects(
             mv.reloptions::text AS reloptions,
             ${classGrantsExpr("mv")} AS grants,
             (
-              SELECT pg_catalog.array_agg(DISTINCT refn.nspname || '.' || refc.relname)::text
+              SELECT pg_catalog.array_agg(DISTINCT ${qualifiedNameSql("refn.nspname", "refc.relname")})::text
                 FROM deps d
                 JOIN pg_catalog.pg_class refc ON refc.oid = d.relid
                 JOIN pg_catalog.pg_namespace refn ON refn.oid = refc.relnamespace
@@ -828,8 +829,8 @@ export async function introspectSchemaObjects(
             pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) AS with_check,
             (
               SELECT pg_catalog.array_agg(
-                DISTINCT fn.nspname || '.' || pr.proname
-                ORDER BY fn.nspname || '.' || pr.proname
+                DISTINCT ${qualifiedNameSql("fn.nspname", "pr.proname")}
+                ORDER BY ${qualifiedNameSql("fn.nspname", "pr.proname")}
               )::text
                 FROM pg_catalog.pg_depend dep
                 JOIN pg_catalog.pg_proc pr ON pr.oid = dep.refobjid
@@ -1094,7 +1095,7 @@ export async function introspectSchemaObjects(
             (t.tgconstraint <> 0)::text AS is_constraint,
             t.tgnewtable::text AS tgnewtable,
             t.tgoldtable::text AS tgoldtable,
-            fn.nspname || '.' || p.proname AS func_name,
+            ${qualifiedNameSql("fn.nspname", "p.proname")} AS func_name,
             pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
             (t.tgqual IS NOT NULL)::text AS has_when_clause,
             (t.tgparentid <> 0)::text AS is_partition_inherited,
@@ -1246,7 +1247,7 @@ export async function introspectSchemaObjects(
             t.tgtype::int4::text AS tgtype,
             t.tgdeferrable::text AS tgdeferrable,
             t.tginitdeferred::text AS tginitdeferred,
-            fn.nspname || '.' || p.proname AS func_name
+            ${qualifiedNameSql("fn.nspname", "p.proname")} AS func_name
        FROM pg_catalog.pg_trigger t
        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -1265,7 +1266,7 @@ export async function introspectSchemaObjects(
         AND t.tgisinternal
         AND t.tgconstraint <> 0
       ORDER BY n.nspname, c.relname, cn.nspname, cc.relname, con.conname,
-               fn.nspname || '.' || p.proname, t.tgtype, t.tgenabled,
+               ${qualifiedNameSql("fn.nspname", "p.proname")}, t.tgtype, t.tgenabled,
                t.tgdeferrable, t.tginitdeferred`,
   );
 

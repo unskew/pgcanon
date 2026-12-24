@@ -109,7 +109,7 @@ function findTriggerFunction(
   qualified: string,
 ): CatalogFunctionInfo | undefined {
   return snap.functions.find(
-    (f) => `${f.schema}.${f.name}` === qualified && f.identityArgs.trim() === "",
+    (f) => qualifiedName(f.schema, f.name) === qualified && f.identityArgs.trim() === "",
   );
 }
 

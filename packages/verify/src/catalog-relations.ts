@@ -5,7 +5,7 @@
  * or incur quadratic fixpoint loops.
  */
 
-import type { CatalogPartitionInfo } from "./catalog-types.js";
+import { type CatalogPartitionInfo, qualifiedName } from "./catalog-types.js";
 
 /**
  * Computes the transitive closure of `roots` across `partitions` (and optional
@@ -19,7 +19,7 @@ export function collectDescendantRelations(
     readonly extraEdges?: readonly (readonly [parentKey: string, childKey: string])[];
   },
 ): Set<string> {
-  const keyOf = options?.keyOf ?? ((schema: string, name: string) => `${schema}.${name}`);
+  const keyOf = options?.keyOf ?? qualifiedName;
   const childrenByParent = new Map<string, string[]>();
   const addEdge = (parentKey: string, childKey: string): void => {
     let list = childrenByParent.get(parentKey);
