@@ -11,6 +11,7 @@ import { defineConfig } from "vitest/config";
  */
 const PRISTINE_ONLY = [
   "packages/kernel/test/audit-suggestions.test.ts",
+  "packages/kernel/test/existing-database-bootstrap.test.ts",
   "packages/kernel/test/managed-admin-bootstrap.test.ts",
   "packages/kernel/test/non-superuser-cleanup.test.ts",
 ];

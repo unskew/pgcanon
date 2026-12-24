@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+### Fixed
+
+- **`@pgcanon/verify` — `pgcanon bootstrap` on an existing database:** the tables passed as `--tenants-table`, `--actors-table`, `--users-table`, and `--members-table` no longer have to belong to `migrator`. Bootstrap acts as the role that owns each table and schema, so a database whose tables belong to the application's own role needs one run and no grants by hand. It used to fail with `permission denied` or `must be owner`. A non-superuser admin must be a member of the owning role; if it is not, the error names the missing `GRANT`. A schema `app` that belongs to another role works for such an admin too.
+- **`@pgcanon/verify` — `--no-manage-public` with a locked-down `public`:** `invariant_owner` and `audit_writer` get `USAGE` on `public` when a table named in the options is there and they lack it. Without it, the first scope entry failed. Nothing else in `public` changes, and nothing at all where `PUBLIC` has `USAGE`.
+- **`@pgcanon/verify` — table names already taken:** when the application has its own `system_access_log` or `command_receipts` in the target schema, bootstrap stops before it creates anything and suggests `--table-schema`.
+- **`@pgcanon/verify` — owner of `app.enter_worker`:** with a tenants or actors table outside `public` and `app`, `app.enter_worker(text)` ended up owned by the admin that ran the bootstrap, and `verifyRuntimeContract` reported `KERNEL_FUNCTION_SECURITY`. It belongs to `migrator` now. Running the bootstrap again repairs a database that has the problem.
+
 ## [0.2.2] - 2026-12-24
 
 ### Fixed

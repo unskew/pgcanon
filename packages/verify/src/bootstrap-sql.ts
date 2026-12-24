@@ -44,7 +44,11 @@ export interface BootstrapOptions {
   readonly includeSystemTables?: boolean;
   /** Grant `search_owner` `NOLOGIN BYPASSRLS` (default `true`; false keeps it `NOBYPASSRLS`). */
   readonly allowSearchOwnerBypassRls?: boolean;
-  /** Manage ownership, `PUBLIC` revokes, and `migrator` `CREATE` on schema `public` (default `true`). */
+  /**
+   * Manage ownership, `PUBLIC` revokes, and `migrator` `CREATE` on schema `public` (default
+   * `true`). With `false`, the only change ever made to `public` is `USAGE` for the roles
+   * that need a table named in these options, and only where they lack it.
+   */
   readonly managePublicSchema?: boolean;
   /** Revoke database-level `TEMPORARY` privilege from `PUBLIC`, `app_web`, and `app_worker` (default `true`). */
   readonly manageDatabaseTempAcl?: boolean;
@@ -330,6 +334,20 @@ function roleSettingEnsureSql(
   ].join("\n");
 }
 
+/** PL/pgSQL statement that adds a policy unless one with that name exists. */
+function policyIfMissingSql(
+  schema: string,
+  table: string,
+  name: string,
+  policyBody: string,
+): readonly string[] {
+  return [
+    `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = ${sqlLit(schema)} AND tablename = ${sqlLit(table)} AND policyname = ${sqlLit(name)}) THEN`,
+    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlSchemaIdent(schema)}.${sqlTableIdent(table)} ${policyBody};`,
+    "  END IF;",
+  ];
+}
+
 function createPolicyIfNotExistsSql(
   schema: string,
   table: string,
@@ -339,12 +357,121 @@ function createPolicyIfNotExistsSql(
   return [
     "DO $$",
     "BEGIN",
-    `  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies WHERE schemaname = ${sqlLit(schema)} AND tablename = ${sqlLit(table)} AND policyname = ${sqlLit(name)}) THEN`,
-    `    CREATE POLICY ${sqlIdent(name)} ON ${sqlSchemaIdent(schema)}.${sqlTableIdent(table)} ${policyBody};`,
-    "  END IF;",
+    ...policyIfMissingSql(schema, table, name, policyBody),
     "END",
     "$$;",
   ].join("\n");
+}
+
+function splitQualified(fq: string): readonly [schema: string, name: string] {
+  const dot = fq.indexOf(".");
+  return [fq.slice(0, dot), fq.slice(dot + 1)];
+}
+
+/** PL/pgSQL that switches to `v_owner`, or says which membership the admin is missing. */
+function becomeOwnerSql(object: string): readonly string[] {
+  return [
+    "  IF NOT pg_catalog.pg_has_role(session_user, v_owner, 'MEMBER') THEN",
+    `    RAISE EXCEPTION 'pgcanon bootstrap must act as role %, which owns %, but % is not a member of it', pg_catalog.quote_ident(v_owner), ${sqlLit(object)}, pg_catalog.quote_ident(session_user)`,
+    "      USING ERRCODE = '42501',",
+    "            HINT = pg_catalog.format('Run GRANT %I TO %I, or run the bootstrap as a superuser.', v_owner, session_user);",
+    "  END IF;",
+    "  EXECUTE pg_catalog.format('SET ROLE %I', v_owner);",
+  ];
+}
+
+/**
+ * Runs `statements` as whichever role owns the application's table. Only the owner may
+ * grant on a table or add a policy to it, and in a database that existed before pgcanon
+ * that is rarely `migrator`. Leaves the session as `migrator`.
+ */
+function asTableOwnerSql(fq: string, statements: readonly string[]): string {
+  const [schema, table] = splitQualified(fq);
+  return [
+    "DO $pgcanon_do$",
+    "DECLARE",
+    "  v_owner name;",
+    "BEGIN",
+    "  SELECT pg_catalog.pg_get_userbyid(c.relowner)",
+    "    INTO v_owner",
+    "    FROM pg_catalog.pg_class c",
+    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+    `   WHERE n.nspname = ${sqlLit(schema)} AND c.relname = ${sqlLit(table)};`,
+    "  IF NOT FOUND THEN",
+    `    RAISE EXCEPTION 'Table % does not exist', ${sqlLit(fq)}`,
+    "      USING ERRCODE = '42P01', HINT = 'Create the application tables named in the bootstrap options first.';",
+    "  END IF;",
+    ...becomeOwnerSql(`table ${fq}`),
+    ...statements,
+    "  EXECUTE 'SET ROLE migrator';",
+    "END",
+    "$pgcanon_do$;",
+  ].join("\n");
+}
+
+/**
+ * Gives `roles` `USAGE` on a schema holding the application's tables, as the schema's
+ * owner. `public` is granted only where it is missing: normally `PUBLIC` has it, or the
+ * bootstrap manages the schema. Leaves the session as `migrator`.
+ */
+function schemaUsageSql(schema: string, roles: Iterable<string>): string {
+  const names = [...roles].sort();
+  const grant = `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(schema)} TO ${names.join(", ")};`;
+  const present = names
+    .map((role) => `pg_catalog.has_schema_privilege('${role}', v_schema, 'USAGE')`)
+    .join(" AND ");
+  return [
+    "DO $pgcanon_do$",
+    "DECLARE",
+    `  v_schema oid := ${sqlLit(sqlSchemaIdent(schema))}::pg_catalog.regnamespace;`,
+    "  v_owner name;",
+    "BEGIN",
+    ...(schema === "public" ? [`  IF ${present} THEN`, "    RETURN;", "  END IF;"] : []),
+    "  SELECT pg_catalog.pg_get_userbyid(n.nspowner) INTO v_owner",
+    "    FROM pg_catalog.pg_namespace n WHERE n.oid = v_schema;",
+    ...becomeOwnerSql(`schema ${schema}`),
+    `  ${grant}`,
+    "  EXECUTE 'SET ROLE migrator';",
+    "END",
+    "$pgcanon_do$;",
+  ].join("\n");
+}
+
+/** One `schemaUsageSql` per schema that holds a named table, leaving out `exceptSchemas`. */
+function tableSchemaUsageSql(
+  tables: ReadonlyArray<readonly [fq: string | undefined, roles: readonly string[]]>,
+  exceptSchemas: readonly string[],
+): readonly string[] {
+  const rolesBySchema = new Map<string, Set<string>>();
+  for (const [fq, roles] of tables) {
+    if (fq === undefined) continue;
+    const [schema] = splitQualified(fq);
+    if (exceptSchemas.includes(schema)) continue;
+    const set = rolesBySchema.get(schema) ?? new Set<string>();
+    for (const role of roles) set.add(role);
+    rolesBySchema.set(schema, set);
+  }
+  return [...rolesBySchema.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([schema, roles]) => schemaUsageSql(schema, roles));
+}
+
+/** `SELECT` for a definer owner on an application table: the grant plus its RLS policy. */
+function ownerSelectSql(
+  fq: string,
+  role: "invariant_owner" | "audit_writer",
+  policySuffix: "invariant_select" | "audit_select",
+): readonly string[] {
+  const [schema, table] = splitQualified(fq);
+  return [
+    `  GRANT SELECT ON TABLE ${sqlQualifiedTable(fq)} TO ${role};`,
+    ...policyIfMissingSql(
+      schema,
+      table,
+      boundedBootstrapPolicyName(table, policySuffix),
+      `AS PERMISSIVE FOR SELECT TO ${role} USING (true)`,
+    ),
+  ];
 }
 
 /**
@@ -398,11 +525,11 @@ function replaceOwnedFunctionSql(
     createFnSql,
     "    $pgcanon_fn$;",
     "    IF v_owner <> 'migrator' THEN",
-    `      EXECUTE 'GRANT CREATE ON SCHEMA ${schema} TO ${owner}';`,
     "      RESET ROLE;",
+    `      EXECUTE 'GRANT CREATE ON SCHEMA ${schema} TO ${owner}';`,
     `      EXECUTE 'ALTER FUNCTION ${qualifiedSig} OWNER TO ${owner}';`,
-    "      EXECUTE 'SET ROLE migrator';",
     `      EXECUTE 'REVOKE CREATE ON SCHEMA ${schema} FROM ${owner}';`,
+    "      EXECUTE 'SET ROLE migrator';",
     "    END IF;",
     "  END IF;",
     "END",
@@ -412,8 +539,9 @@ function replaceOwnedFunctionSql(
 
 function seedSecretIfMissingSql(s: string, table: string, owner: string): string {
   return [
-    `GRANT CREATE ON SCHEMA ${s} TO ${owner};`,
+    // As the admin, not `migrator`: an existing `app` schema may belong to another role.
     "RESET ROLE;",
+    `GRANT CREATE ON SCHEMA ${s} TO ${owner};`,
     `ALTER TABLE ${s}.${table} OWNER TO ${owner};`,
     `SET ROLE ${owner};`,
     `REVOKE ALL ON TABLE ${s}.${table} FROM PUBLIC;`,
@@ -424,8 +552,8 @@ function seedSecretIfMissingSql(s: string, table: string, owner: string): string
     `ALTER TABLE ${s}.${table} NO FORCE ROW LEVEL SECURITY;`,
     `INSERT INTO ${s}.${table} (id, secret) VALUES (1, ${randomSecretExpr()}) ON CONFLICT (id) DO NOTHING;`,
     "RESET ROLE;",
-    "SET ROLE migrator;",
     `REVOKE CREATE ON SCHEMA ${s} FROM ${owner};`,
+    "SET ROLE migrator;",
   ].join("\n");
 }
 
@@ -1258,6 +1386,79 @@ function replaceUuidv7IdDefaultsSql(qts: string): readonly string[] {
   ];
 }
 
+/** Columns pgcanon reads or writes, as `format_type` prints them. */
+const SYSTEM_TABLE_COLUMNS: ReadonlyArray<
+  readonly [table: string, columns: Readonly<Record<string, string>>]
+> = [
+  [
+    "system_access_log",
+    {
+      tenant_id: "uuid",
+      id: "uuid",
+      xid: "xid8",
+      actor: "text",
+      reason: "text",
+      entered_at: "timestamp with time zone",
+    },
+  ],
+  [
+    "command_receipts",
+    {
+      tenant_id: "uuid",
+      id: "uuid",
+      scope_kind: "text",
+      principal_key: "text",
+      operation: "text",
+      idempotency_key: "text",
+      command_fingerprint: "text",
+      fingerprint_version: "integer",
+      outcome_schema_version: "integer",
+      outcome_json: "jsonb",
+      created_at: "timestamp with time zone",
+    },
+  ],
+];
+
+/**
+ * Stops before anything is created when the application already has a relation with the
+ * name of a system table. `CREATE TABLE IF NOT EXISTS` would skip it, and the statements
+ * after it would fail with an unrelated error or change the application's table.
+ */
+function refuseForeignSystemTablesSql(ts: string): string {
+  const expected = SYSTEM_TABLE_COLUMNS.flatMap(([table, columns]) =>
+    Object.entries(columns).map(
+      ([column, type]) => `(${sqlLit(table)}, ${sqlLit(column)}, ${sqlLit(type)})`,
+    ),
+  );
+  return [
+    "-- Refuse a table of the application's own that has the name of a pgcanon system table.",
+    "DO $$",
+    "DECLARE",
+    "  v_found record;",
+    "BEGIN",
+    "  SELECT c.relname, pg_catalog.string_agg(e.col, ', ' ORDER BY e.col) AS missing",
+    "    INTO v_found",
+    `    FROM (VALUES ${expected.join(", ")}) AS e(tbl, col, typ)`,
+    "    JOIN pg_catalog.pg_class c ON c.relname = e.tbl",
+    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+    `   WHERE n.nspname = ${sqlLit(ts)}`,
+    "     AND NOT EXISTS (",
+    "       SELECT 1 FROM pg_catalog.pg_attribute a",
+    "        WHERE a.attrelid = c.oid AND a.attname = e.col AND NOT a.attisdropped",
+    "          AND pg_catalog.format_type(a.atttypid, a.atttypmod) = e.typ)",
+    "   GROUP BY c.relname",
+    "   ORDER BY c.relname DESC",
+    "   LIMIT 1;",
+    "  IF FOUND THEN",
+    `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (missing or different columns: %)', ${sqlLit(sqlSchemaIdent(ts))}, v_found.relname, v_found.missing`,
+    "      USING ERRCODE = '42P07',",
+    `            HINT = 'Put the pgcanon tables in another schema: pgcanon bootstrap --table-schema ${ts === CANONICAL_APP_SCHEMA ? "<name>" : CANONICAL_APP_SCHEMA}, or tableSchema in emitBootstrapSql.';`,
+    "  END IF;",
+    "END",
+    "$$;",
+  ].join("\n");
+}
+
 function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): string {
   const qts = sqlSchemaIdent(ts);
   const qTenantsTable = tenantsTable !== undefined ? sqlQualifiedTable(tenantsTable) : undefined;
@@ -1274,6 +1475,18 @@ function emitSystemTablesSql(s: string, ts: string, tenantsTable?: string): stri
     "-- ---------------------------------------------------------------------------",
     "-- 5. System Audit Log & Idempotent Command Receipts",
     "-- ---------------------------------------------------------------------------",
+    ...(tenantsTable !== undefined
+      ? [
+          // `migrator` owns both tables, and their foreign keys point at the tenants table.
+          ...tableSchemaUsageSql([[tenantsTable, ["migrator"]]], [s, ts]),
+          asTableOwnerSql(tenantsTable, [
+            `  IF NOT pg_catalog.has_table_privilege('migrator', ${sqlLit(qTenantsTable ?? "")}, 'REFERENCES') THEN`,
+            `    GRANT REFERENCES ON TABLE ${qTenantsTable} TO migrator;`,
+            "  END IF;",
+          ]),
+          "",
+        ]
+      : []),
     `CREATE TABLE IF NOT EXISTS ${qts}.system_access_log (`,
     `  tenant_id uuid NOT NULL${tenantFk}`,
     "  id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),",
@@ -1616,6 +1829,28 @@ function runtimeRoleGuardSql(): string {
   ].join("\n");
 }
 
+/**
+ * Up to 0.2.2, a tenants or actors table in a schema of its own left `enter_worker` owned by
+ * the admin that ran the bootstrap, and `migrator` cannot replace a function it does not own.
+ */
+function repairEnterWorkerOwnerSql(s: string): string {
+  return [
+    "DO $$",
+    "BEGIN",
+    "  IF EXISTS (",
+    "    SELECT 1 FROM pg_catalog.pg_proc p",
+    `     WHERE p.oid = pg_catalog.to_regprocedure('${s}.enter_worker(text)')`,
+    "       AND pg_catalog.pg_get_userbyid(p.proowner) <> 'migrator'",
+    "  ) THEN",
+    "    RESET ROLE;",
+    `    ALTER FUNCTION ${s}.enter_worker(text) OWNER TO migrator;`,
+    "    SET ROLE migrator;",
+    "  END IF;",
+    "END",
+    "$$;",
+  ].join("\n");
+}
+
 function emitEntryFunctionsSql(
   s: string,
   ts: string,
@@ -1665,36 +1900,19 @@ function emitEntryFunctionsSql(
       ].join("\n")
     : "  RAISE EXCEPTION 'system_access_log is not provisioned in this bootstrap' USING ERRCODE = '42501';";
 
-  const customSchemaGrants: string[] = [];
-  const customOwnerSchemas = new Map<string, Set<string>>();
-  const recordCustomSchemaGrant = (fq: string | undefined, roles: readonly string[]): void => {
-    if (fq === undefined) return;
-    const dot = fq.indexOf(".");
-    const sch = dot === -1 ? "public" : fq.slice(0, dot);
-    if (sch === s || sch === ts || sch === "public") return;
-    const set = customOwnerSchemas.get(sch) ?? new Set<string>();
-    for (const r of roles) set.add(r);
-    customOwnerSchemas.set(sch, set);
-  };
-  recordCustomSchemaGrant(tenantsTable, ["invariant_owner", "audit_writer"]);
-  recordCustomSchemaGrant(actorsTable, ["invariant_owner"]);
-  if (customOwnerSchemas.size > 0) {
-    customSchemaGrants.push("SET ROLE migrator;");
-    for (const [sch, roles] of [...customOwnerSchemas.entries()].sort((a, b) =>
-      a[0].localeCompare(b[0]),
-    )) {
-      customSchemaGrants.push(
-        `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(sch)} TO ${[...roles].sort().join(", ")};`,
-      );
-    }
-    customSchemaGrants.push("RESET ROLE;", "");
-  }
+  const schemaGrants = tableSchemaUsageSql(
+    [
+      [tenantsTable, ["invariant_owner", "audit_writer"]],
+      [actorsTable, ["invariant_owner"]],
+    ],
+    [s, ts],
+  );
 
   return [
     "-- ---------------------------------------------------------------------------",
     "-- 6. World/Guest/Actor, Worker & Rollback-Proof System Entry Functions",
     "-- ---------------------------------------------------------------------------",
-    ...customSchemaGrants,
+    ...(schemaGrants.length > 0 ? [...schemaGrants, ""] : []),
     replaceOwnedFunctionSql(
       s,
       "enter_guest",
@@ -1771,6 +1989,7 @@ function emitEntryFunctionsSql(
       ].join("\n"),
     ),
     "",
+    repairEnterWorkerOwnerSql(s),
     `CREATE OR REPLACE FUNCTION ${s}.enter_worker(p_actor text)`,
     "RETURNS TABLE (now_utc text)",
     "LANGUAGE plpgsql",
@@ -1916,8 +2135,8 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
     "-- PostgreSQL requires target function/table owners to hold CREATE on the schema",
     "-- when ownership is transferred by a non-superuser admin; grant transiently and",
     "-- revoke immediately afterward to preserve strict least-privilege schema ACLs.",
-    `GRANT CREATE ON SCHEMA ${s} TO ${definerRoles};`,
     "RESET ROLE;",
+    `GRANT CREATE ON SCHEMA ${s} TO ${definerRoles};`,
     "",
     `ALTER TABLE ${s}._scope_secret OWNER TO invariant_owner;`,
     `ALTER TABLE ${s}._system_audit_secret OWNER TO audit_writer;`,
@@ -1962,9 +2181,7 @@ function emitOwnershipAndGrantsSql(s: string, includeSystemTables: boolean): str
     `GRANT EXECUTE ON FUNCTION ${s}.attach_system_audit(uuid, text, uuid, text) TO app_worker;`,
     ...sysRevokes,
     "",
-    "SET ROLE migrator;",
     `REVOKE CREATE ON SCHEMA ${s} FROM ${definerRoles};`,
-    "RESET ROLE;",
   ].join("\n");
 }
 
@@ -2038,6 +2255,7 @@ export function emitBootstrapSql(options?: BootstrapOptions): string {
     "END",
     "$$;",
     "",
+    ...(includeSystemTables ? [refuseForeignSystemTablesSql(ts), ""] : []),
     emitRolesAndSettingsSql(
       passwords,
       allowSearchOwnerBypassRls,
@@ -2115,11 +2333,6 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     assertSqlIdentifier(options.memberRoleColumn ?? "role", "tenantEntry.memberRoleColumn"),
   );
 
-  const splitQualified = (fq: string): readonly [string, string] => {
-    const dot = fq.indexOf(".");
-    return [fq.slice(0, dot), fq.slice(dot + 1)];
-  };
-
   const parts: string[] = [
     "-- pgcanon tenant/user scope entrypoints (PostgreSQL 15+, zero extensions)",
     "-- Execute after domain users/tenants/members tables exist.",
@@ -2128,78 +2341,44 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     "",
   ];
 
-  // Ensure definer owners hold schema USAGE on custom non-public domain schemas so
-  // SECURITY DEFINER entry functions can resolve relations in private schemas.
-  const entrySchemaGrants = new Map<string, Set<string>>();
-  const addEntrySchemaGrant = (fq: string | undefined, roles: readonly string[]): void => {
-    if (fq === undefined) return;
-    const [sch] = splitQualified(fq);
-    if (sch === s || sch === "public") return;
-    const set = entrySchemaGrants.get(sch) ?? new Set<string>();
-    for (const r of roles) set.add(r);
-    entrySchemaGrants.set(sch, set);
-  };
-  addEntrySchemaGrant(tenantsTable, ["invariant_owner", "audit_writer"]);
-  addEntrySchemaGrant(actorsTable, ["invariant_owner"]);
-  addEntrySchemaGrant(usersTable, ["invariant_owner"]);
-  addEntrySchemaGrant(membersTable, ["invariant_owner"]);
-  if (entrySchemaGrants.size > 0) {
-    for (const [sch, roles] of [...entrySchemaGrants.entries()].sort((a, b) =>
-      a[0].localeCompare(b[0]),
-    )) {
-      parts.push(
-        `GRANT USAGE ON SCHEMA ${sqlSchemaIdent(sch)} TO ${[...roles].sort().join(", ")};`,
-      );
-    }
-    parts.push("");
-  }
+  // The SECURITY DEFINER entry functions read these tables as their own owner role.
+  const schemaGrants = tableSchemaUsageSql(
+    [
+      [tenantsTable, ["invariant_owner", "audit_writer"]],
+      [actorsTable, ["invariant_owner"]],
+      [usersTable, ["invariant_owner"]],
+      [membersTable, ["invariant_owner"]],
+    ],
+    [s],
+  );
+  if (schemaGrants.length > 0) parts.push(...schemaGrants, "");
 
   if (tenantsTable !== undefined) {
-    const [tSchema, tName] = splitQualified(tenantsTable);
-    const qTenants = sqlQualifiedTable(tenantsTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${qTenants} TO invariant_owner, audit_writer;`,
-      createPolicyIfNotExistsSql(
-        tSchema,
-        tName,
-        boundedBootstrapPolicyName(tName, "invariant_select"),
-        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
-      ),
-      createPolicyIfNotExistsSql(
-        tSchema,
-        tName,
-        boundedBootstrapPolicyName(tName, "audit_select"),
-        "AS PERMISSIVE FOR SELECT TO audit_writer USING (true)",
-      ),
+      asTableOwnerSql(tenantsTable, [
+        ...ownerSelectSql(tenantsTable, "invariant_owner", "invariant_select"),
+        ...ownerSelectSql(tenantsTable, "audit_writer", "audit_select"),
+      ]),
       "",
     );
   }
 
   if (actorsTable !== undefined) {
-    const [aSchema, aName] = splitQualified(actorsTable);
-    const qActors = sqlQualifiedTable(actorsTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${qActors} TO invariant_owner;`,
-      createPolicyIfNotExistsSql(
-        aSchema,
-        aName,
-        boundedBootstrapPolicyName(aName, "invariant_select"),
-        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      asTableOwnerSql(
+        actorsTable,
+        ownerSelectSql(actorsTable, "invariant_owner", "invariant_select"),
       ),
       "",
     );
   }
 
   if (usersTable !== undefined) {
-    const [uSchema, uName] = splitQualified(usersTable);
     const qUsers = sqlQualifiedTable(usersTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${qUsers} TO invariant_owner;`,
-      createPolicyIfNotExistsSql(
-        uSchema,
-        uName,
-        boundedBootstrapPolicyName(uName, "invariant_select"),
-        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      asTableOwnerSql(
+        usersTable,
+        ownerSelectSql(usersTable, "invariant_owner", "invariant_select"),
       ),
       "",
       replaceOwnedFunctionSql(
@@ -2248,15 +2427,11 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
   }
 
   if (membersTable !== undefined) {
-    const [mSchema, mName] = splitQualified(membersTable);
     const qMembers = sqlQualifiedTable(membersTable);
     parts.push(
-      `GRANT SELECT ON TABLE ${qMembers} TO invariant_owner;`,
-      createPolicyIfNotExistsSql(
-        mSchema,
-        mName,
-        boundedBootstrapPolicyName(mName, "invariant_select"),
-        "AS PERMISSIVE FOR SELECT TO invariant_owner USING (true)",
+      asTableOwnerSql(
+        membersTable,
+        ownerSelectSql(membersTable, "invariant_owner", "invariant_select"),
       ),
       "",
       replaceOwnedFunctionSql(
@@ -2318,10 +2493,11 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     );
   }
 
+  parts.push("RESET ROLE;");
   if (usersTable !== undefined || membersTable !== undefined) {
     parts.push(`GRANT CREATE ON SCHEMA ${s} TO invariant_owner;`);
   }
-  parts.push("RESET ROLE;", "");
+  parts.push("");
   if (usersTable !== undefined) {
     parts.push(
       `ALTER FUNCTION ${s}.enter_user(uuid) OWNER TO invariant_owner;`,
@@ -2337,12 +2513,7 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     );
   }
   if (usersTable !== undefined || membersTable !== undefined) {
-    parts.push(
-      "",
-      "SET ROLE migrator;",
-      `REVOKE CREATE ON SCHEMA ${s} FROM invariant_owner;`,
-      "RESET ROLE;",
-    );
+    parts.push("", `REVOKE CREATE ON SCHEMA ${s} FROM invariant_owner;`);
   }
   parts.push("");
   return parts.join("\n");

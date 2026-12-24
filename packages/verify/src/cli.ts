@@ -140,7 +140,8 @@ Options:
   --emit-passwords          Explicitly embed password env vars in CREATE ROLE (off by default to keep migration files secret-free)
   --rotate-passwords        Update passwords on existing LOGIN roles (requires password env var(s) and role creation enabled)
   --no-system-tables        Omit system_access_log and command_receipts
-  --no-manage-public        Do not alter/revoke/grant on schema public
+  --no-manage-public        Do not alter schema public. One exception: if a table named above is in public, the
+                            NOLOGIN roles that read it get USAGE there when PUBLIC does not have it
   --no-manage-temp          Do not revoke TEMPORARY on current database from PUBLIC/app_web/app_worker
   --no-create-roles         Omit CREATE ROLE / ALTER ROLE WITH blocks
   --no-pin-role-settings    Omit ALTER ROLE ... SET session/timeout defaults

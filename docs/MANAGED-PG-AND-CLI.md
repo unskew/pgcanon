@@ -149,6 +149,10 @@ pnpm exec pgcanon bootstrap \
 
 Flags: `--table-schema` (default `public`), `--tenants-table <schema.table>` (also emits custom-schema `USAGE`, `GRANT SELECT`, and permissive `SELECT` RLS policies for `invariant_owner` and `audit_writer`), `--actors-table <schema.table>` (also emits custom-schema `USAGE`, `GRANT SELECT`, and permissive `SELECT` RLS policy for `invariant_owner`), `--users-table <schema.table>` (emits `invariant_owner`-owned `app.enter_user(uuid)` plus custom-schema `USAGE`, `GRANT SELECT`, and permissive `SELECT` RLS policy for `invariant_owner`), `--members-table <schema.table>` (emits `invariant_owner`-owned `app.enter_tenant_user(uuid, uuid, text[])` plus custom-schema `USAGE`, idempotent `GRANT SELECT`, and permissive `SELECT` RLS policy for `invariant_owner`), `--emit-passwords` (opt in to embedding password env vars in `CREATE ROLE`; off by default), `--rotate-passwords` (fails closed unless at least one password env var is set; cannot combine with `--no-create-roles`), `--no-system-tables`, `--no-manage-public`, `--no-manage-temp` (skip revoking database `TEMPORARY` from `PUBLIC`/`app_web`/`app_worker`), `--no-create-roles`, `--no-pin-role-settings`, `--no-search-bypass-rls`, `--out <file>` (written atomically at mode `0o600` when password flags are enabled).
 
+**Tables your own role owns.** The tables you name do not have to belong to `migrator`. Bootstrap looks up who owns each table and schema and acts as that role for the `SELECT` grant, the policy, and the `USAGE` grant. `migrator` also gets `REFERENCES` on the tenants table, for the foreign keys of the system tables. Run it as a superuser, or as an admin that is a member of the owning role; otherwise it stops and prints the `GRANT` that is missing. With `--no-manage-public`, `public` is changed only if one of your tables is in it and the `NOLOGIN` roles that read the table have no `USAGE` there.
+
+**Table names already taken.** If your application has its own `system_access_log` or `command_receipts` in the target schema, bootstrap stops before creating anything. Pass `--table-schema app` to put pgcanon's tables elsewhere.
+
 Passwords: `pgcanon bootstrap` never embeds hardcoded default passwords and never silently embeds ambient password env vars into output SQL. Supply passwords exclusively via environment variables (`PGCANON_MIGRATOR_PASSWORD`, `PGCANON_APP_WEB_PASSWORD`, `PGCANON_APP_WORKER_PASSWORD`) when opting in via `--emit-passwords` or `--rotate-passwords`.
 
 ### `pgcanon stubs`
@@ -224,7 +228,7 @@ pnpm exec pgcanon diff --url "$DATABASE_URL" --ref-url "$LOCAL_SUPABASE_URL" \
 
 ### Single-schema `app`-only mode (verified)
 
-If you keep domain tables and kernel objects together in `app` (`--table-schema app --no-manage-public`), `public` is never altered, revoked, or granted `CREATE`. Declare `receipts: { table: "app.command_receipts" }` in your `SemanticOverlay` (and pass `overlay` to `createTxRunner` or `receipts` to `withScope`), and `pgcanon diff` auto-detects `--table-schema app` from your reference catalog.
+If you keep domain tables and kernel objects together in `app` (`--table-schema app --no-manage-public`), `public` is never altered. Declare `receipts: { table: "app.command_receipts" }` in your `SemanticOverlay` (and pass `overlay` to `createTxRunner` or `receipts` to `withScope`), and `pgcanon diff` auto-detects `--table-schema app` from your reference catalog.
 
 ### What happens without `SUPERUSER` or `BYPASSRLS`
 
@@ -243,7 +247,13 @@ If you keep domain tables and kernel objects together in `app` (`--table-schema 
 Existing Drizzle, Kysely, `sqlc`, or raw-`pg` teams can adopt `pgcanon` incrementally without changing their query layer:
 
 1. **Keep your plain SQL migrations and query builder.** Zero changes to Drizzle, Kysely, `sqlc`, or raw-`pg` queries are required.
-2. **Bootstrap kernel roles & scope helpers** (two-stage when `public.tenants` is created in domain migrations):
+2. **Bootstrap kernel roles & scope helpers.** If your tables already exist, one run is enough:
+   ```bash
+   pnpm exec pgcanon bootstrap --table-schema app --no-manage-public \
+     --tenants-table public.tenants --users-table public.users \
+     --members-table public.tenant_members --out sql/0001_bootstrap.sql
+   ```
+   To build a database from nothing, where domain migrations create `public.tenants`, split it in two:
    ```bash
    pnpm exec pgcanon bootstrap --no-system-tables --table-schema app --no-manage-public --out sql/0001_bootstrap.sql
    # ...apply domain migrations creating tenants/users/tenant_members...
