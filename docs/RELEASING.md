@@ -13,25 +13,31 @@ Before `1.0.0`, npm's `^0.x.y` range accepts only later patches of the same `0.x
 
 1. Start the container engine. The release gate tests PostgreSQL 15, 16, 17, and 19 in containers and 18 locally.
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and commit.
-3. Set the versions, run the whole gate, commit, and tag. This never publishes, and it restores the manifests if a check fails:
+3. Run the extended connection-fault sweep. `pnpm test` runs only a part of it, without connection resets and with black holes only around `COMMIT`:
+
+   ```bash
+   PGCANON_WIRE_SWEEP=full pnpm exec vitest run packages/kernel/test/wire-faults
+   ```
+
+4. Set the versions, run the whole gate, commit, and tag. This never publishes, and it restores the manifests if a check fails:
 
    ```bash
    node scripts/release.mjs <version> --commit --tag
    ```
 
-4. Check that you are signed in to npm (`npm whoami`), then publish:
+5. Check that you are signed in to npm (`npm whoami`), then publish:
 
    ```bash
    pnpm -r --filter @pgcanon/core --filter @pgcanon/pgtest --filter @pgcanon/tx --filter @pgcanon/verify publish
    ```
 
-5. Push the release commit and its tag:
+6. Push the release commit and its tag:
 
    ```bash
    git push origin main --follow-tags
    ```
 
-6. In an empty project, install the published packages and run a pgtest quickstart and `pgcanon --version`.
+7. In an empty project, install the published packages and run a pgtest quickstart and `pgcanon --version`.
 
 `pnpm release:check` runs the same gate at the current version without changing anything.
 
