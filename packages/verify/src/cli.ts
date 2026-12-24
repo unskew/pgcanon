@@ -28,6 +28,7 @@ import {
 } from "@pgcanon/core";
 import { DEFAULT_TRACKED_ROLES } from "@pgcanon/core/internal";
 import { auditLiveDatabase } from "./audit.js";
+import { type AuditAcceptance, parseAcceptances } from "./audit-accept.js";
 import type { AuditFailOn, AuditPreset } from "./audit-rules.js";
 import { formatAuditSarif } from "./audit-sarif.js";
 import { emitBootstrapSql, emitTenantEntrySql } from "./bootstrap-sql.js";
@@ -123,6 +124,8 @@ Options:
   --fail-on <error|warning> Minimum severity that exits with code 1 (default: error)
   --ignore-schema <s1,s2>   Comma-separated additional schemas to skip
   --ignore-table <t1,t2>    Comma-separated tables or views to skip (schema.name; a bare name means public.name)
+  --accept <file>           JSON list of known findings that do not count, each
+                            { "code", "object", "severity", "reason" } as the report prints them
   --tracked-roles <r1,r2>   Roles to read, with every role they can act as (default: every role except pg_*)
   --runtime-roles <r1,r2>   Roles the application connects as (default: every LOGIN role that is neither a
                             superuser nor the host's own); each is judged with every role it can act as
@@ -453,6 +456,17 @@ function diagnosticLines(diagnostics: readonly VerifyDiagnostic[]): readonly str
   });
 }
 
+async function readAcceptances(cwd: string, file: string): Promise<readonly AuditAcceptance[]> {
+  const text = await readFile(resolve(cwd, file), "utf8");
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (cause) {
+    throw new Error(`--accept file ${JSON.stringify(file)} is not valid JSON`, { cause });
+  }
+  return parseAcceptances(value);
+}
+
 async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
     args: [...args],
@@ -468,6 +482,7 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
       "fail-on": { type: "string", default: "error" },
       "ignore-schema": { type: "string" },
       "ignore-table": { type: "string" },
+      accept: { type: "string" },
       "tracked-roles": { type: "string" },
       "runtime-roles": { type: "string" },
       out: { type: "string" },
@@ -517,6 +532,8 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
   const ignoreTables = parseCsvList(values["ignore-table"]);
   const trackedRoles = parseCsvList(values["tracked-roles"]);
   const runtimeRoles = parseCsvList(values["runtime-roles"]);
+  const accept =
+    values.accept !== undefined ? await readAcceptances(io.cwd, values.accept) : undefined;
 
   const liveDriver = createPgDriver({
     connectionString: liveUrl,
@@ -529,6 +546,7 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
       failOn,
       ...(ignoreSchemas !== undefined ? { ignoreSchemas } : {}),
       ...(ignoreTables !== undefined ? { ignoreTables } : {}),
+      ...(accept !== undefined ? { accept } : {}),
       ...(trackedRoles !== undefined ? { trackedRoles } : {}),
       ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
     });
@@ -547,7 +565,9 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
           summary: report.summary,
           errorCount: report.errors.length,
           warningCount: report.warnings.length,
+          acceptedCount: report.accepted.length,
           diagnostics: report.diagnostics,
+          accepted: report.accepted,
         },
         null,
         2,
@@ -558,9 +578,14 @@ async function cmdAudit(args: readonly string[], io: ResolvedCliIo): Promise<num
     } else {
       const { summary } = report;
       const lines = [
-        `pgcanon audit (${report.preset}): ${report.ok ? "OK" : "FAILED"} (${count(report.errors.length, "error")}, ${count(report.warnings.length, "warning")}) [${count(summary.tablesAudited, "table")}, ${count(summary.viewsAudited, "view")}, ${count(summary.matviewsAudited, "materialized view")}, ${count(summary.functionsAudited, "function")}]`,
+        `pgcanon audit (${report.preset}): ${report.ok ? "OK" : "FAILED"} (${count(report.errors.length, "error")}, ${count(report.warnings.length, "warning")}${report.accepted.length > 0 ? `, ${report.accepted.length} accepted` : ""}) [${count(summary.tablesAudited, "table")}, ${count(summary.viewsAudited, "view")}, ${count(summary.matviewsAudited, "materialized view")}, ${count(summary.functionsAudited, "function")}]`,
         `roles inspected: ${displayText(report.inspectedRoles.join(", ")) || "none"}`,
         ...diagnosticLines(report.diagnostics),
+        ...report.accepted.flatMap((d) => [
+          `[ACCEPTED] [${d.category}] ${d.code} (${displayText(d.object)})`,
+          `  ${displayText(d.message)}`,
+          `  reason: ${displayText(d.reason)}`,
+        ]),
       ];
       rendered = `${lines.join("\n")}\n`;
     }

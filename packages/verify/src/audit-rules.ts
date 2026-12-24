@@ -13,6 +13,12 @@ import {
   type VerifySeverity,
 } from "@pgcanon/core";
 import {
+  type AcceptedAuditFinding,
+  type AuditAcceptance,
+  applyAcceptances,
+  parseAcceptances,
+} from "./audit-accept.js";
+import {
   indexDropRemediation,
   normalizeTableSet,
   qTable,
@@ -70,6 +76,11 @@ export interface AuditCatalogOptions {
    */
   readonly ignoreTables?: readonly string[] | undefined;
   /**
+   * Findings that are known and accepted, each with a reason. They move from
+   * `report.diagnostics` to `report.accepted`; every other finding on the object still counts.
+   */
+  readonly accept?: readonly AuditAcceptance[] | undefined;
+  /**
    * Names of columns a role must not set on its own rows (balances, plans, roles, admin flags).
    * Replaces `DEFAULT_SENSITIVE_COLUMN_PATTERNS`; spread that list to extend it.
    */
@@ -93,9 +104,12 @@ export interface AuditReport {
   /** The application roles whose access was judged, with every role they can act as. */
   readonly inspectedRoles: readonly string[];
   readonly summary: AuditSummary;
+  /** Every finding that counts, without the accepted ones. */
   readonly diagnostics: readonly VerifyDiagnostic[];
   readonly errors: readonly VerifyDiagnostic[];
   readonly warnings: readonly VerifyDiagnostic[];
+  /** Findings that `accept` covers, with their reasons. */
+  readonly accepted: readonly AcceptedAuditFinding[];
 }
 
 /** Platform-managed schemas excluded by default under `--preset supabase`. */
@@ -874,7 +888,9 @@ function checkRls(ctx: AuditContext, rel: AuditRelation, users: readonly string[
       "AUDIT_RLS_DISABLED",
       rel.qname,
       `Table "${rel.qname}" does not have Row Level Security enabled${reach}.`,
-      enable,
+      ctx.policies.has(tupleKey(rel.schema, rel.name))
+        ? enable
+        : `${enable} -- the table has no policies, so this hides every row from all roles but its owner and BYPASSRLS roles; create the policies first`,
     );
     return;
   }
@@ -1508,6 +1524,7 @@ export function auditAsRoles(
   options: AuditCatalogOptions | undefined,
 ): AuditReport {
   const failOn: AuditFailOn = options?.failOn ?? "error";
+  const acceptances = parseAcceptances(options?.accept ?? []);
   const found: VerifyDiagnostic[] = [];
   const ctx = buildContext(snapshot, options, runtime, found);
 
@@ -1530,7 +1547,8 @@ export function auditAsRoles(
   checkRules(ctx);
   checkBypassRls(ctx);
 
-  const diagnostics = finishDiagnostics(found);
+  const { open, accepted } = applyAcceptances(finishDiagnostics(found), acceptances);
+  const diagnostics = finishDiagnostics(open);
   const errors = diagnostics.filter((d) => d.severity === "error");
   return {
     ok: failOn === "warning" ? diagnostics.length === 0 : errors.length === 0,
@@ -1551,5 +1569,6 @@ export function auditAsRoles(
     diagnostics,
     errors,
     warnings: diagnostics.filter((d) => d.severity === "warning"),
+    accepted,
   };
 }

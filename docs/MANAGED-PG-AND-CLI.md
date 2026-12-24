@@ -38,6 +38,25 @@ It checks:
 
 **Whose access counts.** The audit reads every role except PostgreSQL's own `pg_*`, and judges what each login role can use the way PostgreSQL does: its own grants, those of the groups it belongs to, and those of roles it can `SET ROLE` to. A table's owner, superusers and `BYPASSRLS` roles do not count as exposure, and neither does a grant in a schema the role cannot use, or `MAINTAIN`, which shows no rows. A role you name with `--runtime-roles` is judged whatever it is: if it is a superuser or has `BYPASSRLS`, nothing in the database limits your application, and that is an error (`AUDIT_RUNTIME_ROLE_BYPASSES_RLS`). The report lists the roles it inspected; if none of them looks like an application role, it says so with `AUDIT_NO_RUNTIME_ROLES`, and `--runtime-roles` names yours.
 
+**Accepting a known finding.** Some findings are right for your application, such as a public lookup table without row-level security. List them in a JSON file, commit it, and pass it with `--accept`:
+
+```json
+[
+  {
+    "code": "AUDIT_RLS_DISABLED",
+    "object": "public.countries",
+    "severity": "error",
+    "reason": "Public reference data; app_web can only read it"
+  }
+]
+```
+
+Copy `code`, `object` and `severity` from the `--json` report. An entry covers that one finding on that one object, and every other check on the table still counts, which is the difference from `--ignore-table`. Accepted findings no longer affect the exit code, but the report still lists them with their reasons.
+
+- `severity` is the worst you accept. A finding accepted as a `warning` counts again once it becomes an `error` (`AUDIT_ACCEPTANCE_OUTGROWN`). An accepted `error` stays accepted, even if more roles gain access to the table later, so read the accepted list from time to time.
+- An entry that matches nothing is the warning `AUDIT_ACCEPTANCE_UNUSED`: the finding is fixed, or the entry has a typo. With `--fail-on warning` it fails the run.
+- `AUDIT_PGCANON_SECRET_TABLE` cannot be accepted, because that one code covers every way the secret tables can be exposed.
+
 **Suggested SQL** is written to run as printed, as a superuser, but read it first: enabling row-level security on a table without policies denies every role that is not its owner, and a `REVOKE ... CASCADE` also takes away what the role granted on. A grant that another role gave is revoked as that role, with `SET ROLE`, because PostgreSQL ignores the owner's `REVOKE` for it. No suggestion grants access. Where there is nothing to run, the suggestion is a comment. One case needs a change by hand: a `NOT ENFORCED` check constraint that an inheriting table declares too has to be dropped from the parent first, then from the child, before it is added again. Where the right fix depends on your application (a policy's predicate, the columns a role may change), the suggestion removes the access and says what to add back.
 
 **pgcanon's own objects.** The two secret tables that `pgcanon bootstrap` creates (`app._scope_secret`, `app._system_audit_secret`) have RLS and no policies on purpose. They are recognised by their columns and get their own check, `AUDIT_PGCANON_SECRET_TABLE`: any other owner, grant, policy, trigger, or member of the owner role is an error. The bootstrap's `migrator` may have `BYPASSRLS`, unless it also has `CREATEROLE`, `CREATEDB` or `REPLICATION` or belongs to another role. The audit does not look inside `SECURITY DEFINER` functions, so review any of your own that read the secret tables.
@@ -50,7 +69,7 @@ pnpm exec pgcanon audit --url "$DATABASE_URL"
 pnpm exec pgcanon audit --url "$DATABASE_URL" --preset supabase --format sarif --out pgcanon-audit.sarif
 ```
 
-In SARIF output every finding has a location, `database/<object>`, because code scanning needs one; no such file exists in the repository. Its fingerprint is made of the rule and the object, so an alert stays the same alert between runs.
+In SARIF output every finding has a location, `database/<object>`, because code scanning needs one; no such file exists in the repository. Its fingerprint is made of the rule and the object, so an alert stays the same alert between runs. Accepted findings are not results: they are listed under the run's `invocations[0].properties.accepted`, so that they do not open alerts.
 
 Flags:
 - `--url <DATABASE_URL>` — Live database URL (falls back to `DATABASE_URL`).
@@ -58,6 +77,7 @@ Flags:
 - `--format <text|json|sarif>` — Report format (default `text`; `--json` is an alias for `--format json`).
 - `--fail-on <error|warning>` — Minimum finding severity returning exit code `1` (default `error`).
 - `--ignore-schema <s1,s2>` / `--ignore-table <t1,t2>` — Skip additional schemas or tables (`table` means `public.table`; otherwise `schema.table`). Quote a name that contains a dot, as in `'app."v1.orders"'`; without quotes, every table it could mean is skipped.
+- `--accept <file>` — JSON list of known findings that do not count, each with a reason (see above). A malformed list is an error (exit code `2`).
 - `--tracked-roles <r1,r2>` — Roles to read, with every role they can act as (default: every role except `pg_*`).
 - `--runtime-roles <r1,r2>` — Roles your application connects as (default: the login roles that do not administer the server). A role that does not exist is an error (exit code `2`).
 - `--out <file>` — Write report output to a file instead of stdout.

@@ -19,7 +19,7 @@ pnpm add -D @pgcanon/verify
 - **Compact Semantic Overlay & Starter Stubs:** `defineOverlay` (re-exported from `@pgcanon/core` so runtime apps can import it from `@pgcanon/tx` while keeping `@pgcanon/verify` a pure `devDependency`), `verifyOverlay` (exempts verified bootstrap `command_receipts` and `system_access_log` strictly when `verifyRuntimeContract` succeeds and returns `verifiedSystemTableSchema`, and shares one queue grant resolver with `defineOverlay` and `emitOverlayPolicyStubs`), `emitOverlayPolicyStubs` (zero I/O; transaction-wrapped opt-in starter RLS/policy/retention/trigger SQL)
 - **Bootstrap & Runtime Contract:** `emitBootstrapSql`, `emitTenantEntrySql`, `verifyRuntimeContract` (`expectSearchOwnerBypassRls`, `expectMigratorBypassRls`, `pinRoleSettings`, `allowRuntimeTempTables`)
 
-Pure modules (`audit-rules.ts`, `audit-sarif.ts`, `bootstrap-sql.ts`, `catalog-diff.ts`, `catalog-diff-helpers.ts`, `catalog-partitions.ts`, `catalog-privileges.ts`, `catalog-relations.ts`, `catalog-tuple-width.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`, `role-reach.ts`, `search-path.ts`, `system-tables.ts`) perform zero I/O and never import `pg`.
+Pure modules (`audit-accept.ts`, `audit-rules.ts`, `audit-sarif.ts`, `bootstrap-sql.ts`, `catalog-diff.ts`, `catalog-diff-helpers.ts`, `catalog-partitions.ts`, `catalog-privileges.ts`, `catalog-relations.ts`, `catalog-tuple-width.ts`, `catalog-types.ts`, `overlay.ts`, `overlay-stubs.ts`, `role-reach.ts`, `search-path.ts`, `system-tables.ts`) perform zero I/O and never import `pg`.
 
 ## CLI (`pgcanon`)
 

@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+### Added
+
+- **`@pgcanon/verify` — accepted audit findings:** `pgcanon audit --accept <file>` and the `accept` option of `auditLiveDatabase` and `auditCatalogSnapshot` take a list of known findings, each with a reason. Those findings stop counting toward the exit code, and the report lists them separately (`report.accepted`). An entry covers one finding on one object, unlike `--ignore-table`, which hides all of them. A finding accepted as a warning counts again once it becomes an error, and an entry that matches nothing is reported.
+
+### Changed
+
+- **`@pgcanon/verify` — `AUDIT_RLS_DISABLED`:** when the table has no policies, the suggested SQL says that enabling row-level security hides every row from all roles but the owner and `BYPASSRLS` roles until policies exist.
+
 ### Fixed
 
 - **`@pgcanon/verify` — `pgcanon bootstrap` on an existing database:** the tables passed as `--tenants-table`, `--actors-table`, `--users-table`, and `--members-table` no longer have to belong to `migrator`. Bootstrap acts as the role that owns each table and schema, so a database whose tables belong to the application's own role needs one run and no grants by hand. It used to fail with `permission denied` or `must be owner`. A non-superuser admin must be a member of the owning role; if it is not, the error names the missing `GRANT`. A schema `app` that belongs to another role works for such an admin too.

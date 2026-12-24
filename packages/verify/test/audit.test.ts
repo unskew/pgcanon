@@ -5,7 +5,7 @@
  * and fail-closed exit codes 0/1/2).
  */
 
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPgDriver } from "@pgcanon/core";
@@ -614,6 +614,201 @@ describe("auditCatalogSnapshot & formatAuditSarif — pure unit tests", () => {
     });
     expect(ignoredReport.ok).toBe(true);
     expect(ignoredReport.diagnostics).toEqual([]);
+  });
+});
+
+describe("accepted findings", () => {
+  const countries = {
+    schema: "public",
+    name: "countries",
+    owner: "postgres",
+    rlsEnabled: false,
+    rlsForced: false,
+    hasPublicGrants: false,
+    comment: null,
+    isPartitioned: false,
+    persistence: "u",
+  } as const;
+  /** Without a grant the missing RLS is a warning; with one it is an error. */
+  const snapshot = (reachable: boolean): CatalogSnapshot =>
+    baseSnapshot({
+      tables: [countries],
+      privileges: {
+        schemaCreate: {},
+        tablePrivs: reachable ? { "public.countries": { app_web: { SELECT: true } } } : {},
+        columnPrivs: {},
+        anyColumnPrivs: {},
+      },
+    });
+  const rls = {
+    code: "AUDIT_RLS_DISABLED",
+    object: "public.countries",
+    severity: "error",
+    reason: "Public reference data",
+  } as const;
+  const codes = (list: readonly { readonly code: string }[]) => list.map((d) => d.code);
+
+  it("sets one finding aside with its reason, and nothing else on the table", () => {
+    const before = auditCatalogSnapshot(snapshot(true));
+    expect(before.ok).toBe(false);
+    expect(before.accepted).toEqual([]);
+
+    const report = auditCatalogSnapshot(snapshot(true), { accept: [rls] });
+    expect(report.ok).toBe(true);
+    expect(report.accepted).toEqual([
+      { ...before.errors.find((d) => d.code === rls.code), reason: rls.reason },
+    ]);
+    expect(codes(report.diagnostics)).toEqual(
+      codes(before.diagnostics).filter((c) => c !== rls.code),
+    );
+    expect(codes(report.diagnostics)).toContain("AUDIT_UNLOGGED_TABLE");
+  });
+
+  it("counts a finding accepted as a warning again once it is an error", () => {
+    const accept = [{ ...rls, severity: "warning" }] as const;
+    const quiet = auditCatalogSnapshot(snapshot(false), { accept });
+    expect(codes(quiet.accepted)).toEqual(["AUDIT_RLS_DISABLED"]);
+
+    const worse = auditCatalogSnapshot(snapshot(true), { accept });
+    expect(worse.ok).toBe(false);
+    expect(worse.accepted).toEqual([]);
+    expect(codes(worse.errors)).toContain("AUDIT_RLS_DISABLED");
+    expect(codes(worse.warnings)).toContain("AUDIT_ACCEPTANCE_OUTGROWN");
+    expect(codes(worse.warnings)).not.toContain("AUDIT_ACCEPTANCE_UNUSED");
+  });
+
+  it("reports an entry that matches nothing, and fails on it under failOn: 'warning'", () => {
+    const accept = [{ ...rls, object: "public.contries" }];
+    const typo = auditCatalogSnapshot(snapshot(true), { accept });
+    expect(typo.ok).toBe(false);
+    expect(codes(typo.errors)).toEqual(["AUDIT_RLS_DISABLED"]);
+
+    const fixed = auditCatalogSnapshot(baseSnapshot(), { accept, failOn: "warning" });
+    expect(fixed.ok).toBe(false);
+    expect(fixed.warnings).toMatchObject([
+      { code: "AUDIT_ACCEPTANCE_UNUSED", object: "public.contries" },
+    ]);
+  });
+
+  it.each([
+    ["not a list", {}, "must be a list"],
+    ["an entry that is not an object", ["AUDIT_RLS_DISABLED"], "1 is not an object"],
+    ["no reason", [{ ...rls, reason: " " }], 'needs a non-empty "reason"'],
+    ["no severity", [{ ...rls, severity: undefined }], 'needs a non-empty "severity"'],
+    ["an unknown severity", [{ ...rls, severity: "info" }], 'expected "error" or "warning"'],
+    ["an unknown field", [{ ...rls, until: "2027" }], 'unknown field(s) ["until"]'],
+    ["a repeated entry", [rls, rls], "2 repeats AUDIT_RLS_DISABLED"],
+    ["a secret table", [{ ...rls, code: "AUDIT_PGCANON_SECRET_TABLE" }], "cannot be accepted"],
+  ])("refuses %s", (_name, accept, message) => {
+    expect(() => auditCatalogSnapshot(baseSnapshot(), { accept: accept as never })).toThrow(
+      message,
+    );
+  });
+
+  it("leaves accepted findings out of the SARIF results and lists them in the run", () => {
+    const sarif = formatAuditSarif(
+      auditCatalogSnapshot(snapshot(true), { accept: [rls] }),
+      "0.0.0",
+    ) as {
+      readonly runs: readonly {
+        readonly results: readonly { readonly ruleId: string }[];
+        readonly invocations: readonly {
+          readonly properties: { readonly accepted: readonly unknown[] };
+        }[];
+      }[];
+    };
+    expect(sarif.runs[0]?.results.map((r) => r.ruleId)).not.toContain("AUDIT_RLS_DISABLED");
+    expect(sarif.runs[0]?.invocations[0]?.properties.accepted).toMatchObject([rls]);
+  });
+
+  it("says that RLS without a policy hides every row, only where there is no policy", () => {
+    const sql = (snap: CatalogSnapshot) =>
+      auditCatalogSnapshot(snap).diagnostics.find((d) => d.code === "AUDIT_RLS_DISABLED")
+        ?.remediationSql;
+    const enable = 'ALTER TABLE "public"."countries" ENABLE ROW LEVEL SECURITY;';
+    expect(sql(snapshot(true))).toMatch(
+      /^ALTER TABLE .* ENABLE ROW LEVEL SECURITY; -- .*hides every row/,
+    );
+    expect(
+      sql({
+        ...snapshot(true),
+        policies: [
+          {
+            schema: "public",
+            table: "countries",
+            name: "p1",
+            permissive: true,
+            command: "SELECT",
+            roles: ["app_web"],
+            qual: "(id = 1)",
+            withCheck: null,
+          },
+        ],
+      }),
+    ).toBe(enable);
+  });
+
+  it("reads the list from --accept, in every format, and refuses a bad file with exit 2", async () => {
+    const cfg = inject("pgTestConfig");
+    const database = `pgc_audit_accept_${process.pid}`;
+    const cwd = await mkdtemp(join(tmpdir(), "pgcanon-audit-accept-"));
+    const admin = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+    try {
+      await admin.query(`CREATE DATABASE ${database}`);
+      const url = dbUrlFor(cfg.adminUrl, database);
+      const db = createPgDriver({ connectionString: url, max: 1 });
+      await db.query(
+        "CREATE TABLE countries (id int PRIMARY KEY); GRANT SELECT ON countries TO PUBLIC",
+      );
+      await db.close();
+      const audit = (...flags: readonly string[]) =>
+        execVerifyCli(["audit", "--url", url, ...flags], { cwd });
+
+      const before = await audit("--json");
+      expect(before.code).toBe(1);
+      const found = JSON.parse(before.stdout) as {
+        readonly diagnostics: readonly {
+          readonly code: string;
+          readonly object: string;
+          readonly severity: string;
+        }[];
+      };
+      const entries = found.diagnostics
+        .filter((d) => d.severity === "error")
+        .map(({ code, object, severity }) => ({ code, object, severity, reason: "lookup data" }));
+      expect(entries.map((e) => e.code)).toContain("AUDIT_RLS_DISABLED");
+      await writeFile(join(cwd, "accept.json"), JSON.stringify(entries));
+
+      const json = await audit("--json", "--accept", "accept.json");
+      expect(json.code).toBe(0);
+      expect(JSON.parse(json.stdout)).toMatchObject({
+        ok: true,
+        errorCount: 0,
+        acceptedCount: entries.length,
+      });
+      const text = await audit("--accept", "accept.json");
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain(`${entries.length} accepted)`);
+      expect(text.stdout).toContain("[ACCEPTED] [security] AUDIT_RLS_DISABLED (public.countries)");
+      expect(text.stdout).toContain("  reason: lookup data");
+      expect((await audit("--format", "sarif", "--accept", "accept.json")).code).toBe(0);
+
+      await writeFile(join(cwd, "broken.json"), "[{");
+      await writeFile(join(cwd, "invalid.json"), '[{ "code": "AUDIT_RLS_DISABLED" }]');
+      for (const [file, message] of [
+        ["missing.json", "ENOENT"],
+        ["broken.json", "is not valid JSON"],
+        ["invalid.json", 'needs a non-empty "object"'],
+      ] as const) {
+        const refused = await audit("--accept", file);
+        expect(refused.code).toBe(2);
+        expect(refused.stderr).toContain(message);
+      }
+    } finally {
+      await admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+      await admin.close();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });
 

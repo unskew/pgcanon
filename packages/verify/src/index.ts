@@ -53,6 +53,7 @@ export {
 } from "@pgcanon/core";
 export type { AuditLiveDatabaseOptions } from "./audit.js";
 export { auditLiveDatabase } from "./audit.js";
+export type { AcceptedAuditFinding, AuditAcceptance } from "./audit-accept.js";
 export type {
   AuditCatalogOptions,
   AuditFailOn,

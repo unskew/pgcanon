@@ -8,6 +8,7 @@
 
 import { PgCanonInvariantError, type PgConnection, type PgDriver } from "@pgcanon/core";
 import { readPgCapabilities } from "@pgcanon/core/internal";
+import { parseAcceptances } from "./audit-accept.js";
 import {
   type AuditCatalogOptions,
   type AuditReport,
@@ -112,6 +113,8 @@ export async function auditLiveDatabase(
   clientOrPool: PgDriver | PgConnection,
   options?: AuditLiveDatabaseOptions,
 ): Promise<AuditReport> {
+  // A mistake in the list is reported before the database is read.
+  parseAcceptances(options?.accept ?? []);
   return withCatalogSession(
     clientOrPool,
     async (conn) => {

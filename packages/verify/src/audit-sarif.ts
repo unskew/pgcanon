@@ -10,7 +10,9 @@ import { displayText } from "./catalog-types.js";
 /**
  * Formats an `AuditReport` as an OASIS SARIF 2.1.0 document suitable for
  * GitHub Code Scanning and CI security gates. A database object has no source file, so each
- * result points at line 1 of `database/<object>`, a path that need not exist.
+ * result points at line 1 of `database/<object>`, a path that need not exist. Accepted findings
+ * are listed in the run's properties and not as results with `suppressions`, which GitHub does
+ * not document support for: it would show them as open alerts.
  */
 export function formatAuditSarif(
   report: AuditReport,
@@ -79,6 +81,7 @@ export function formatAuditSarif(
               serverVersionNum: report.serverVersionNum,
               inspectedRoles: report.inspectedRoles,
               summary: report.summary,
+              accepted: report.accepted,
             },
           },
         ],
