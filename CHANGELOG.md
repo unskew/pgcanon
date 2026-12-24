@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+### Fixed
+
+- **`@pgcanon/verify` — roles that `pgcanon diff` compares:** without `--tracked-roles`, `pgcanon diff` and `verifyAgainstReference` compared only pgcanon's own role names (`app_web`, `migrator` and so on). For an application whose roles have other names they reported OK, at most with a warning, even when its role had gained a privilege, `BYPASSRLS`, `SUPERUSER` or membership in the owner's role. They now find the roles themselves: every role with a grant in the compared schemas on either server, every role that owns something on both, and the roles that can act as one of those. A diff that passed before can fail now, because it compares more. On a managed host, the administrator that created your roles may show up as `EXTRA_ROLE_MEMBERSHIP`: allow it with `--allow-member`.
+- **`@pgcanon/verify` — role names that do not exist:** a role named in `--tracked-roles`, `--runtime-roles` or the overlay that exists on neither server is an `UNKNOWN_ROLE` error. A misspelled name used to go unnoticed as long as another one matched.
+- **`@pgcanon/verify` — `CREATE` on a schema:** the diff compares it for every tracked role other than the schema's owner, not only for runtime roles.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed

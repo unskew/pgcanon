@@ -499,6 +499,11 @@ export function comparePrivileges(
     set.add(c.name);
   }
 
+  const ownsSchema = new Set(
+    [...(ref.schemaDetails ?? []), ...(live.schemaDetails ?? [])].map((d) =>
+      tupleKey(d.name, d.owner),
+    ),
+  );
   const schemaRoles = new Set([
     ...Object.keys(ref.privileges.schemaCreate),
     ...Object.keys(live.privileges.schemaCreate),
@@ -509,7 +514,7 @@ export function comparePrivileges(
     const schemas = new Set([...Object.keys(refSchemas), ...Object.keys(liveSchemas)]);
     const qr = quoteIdent(role);
     for (const schema of [...schemas].sort()) {
-      if (ignoreSchemas.has(schema)) continue;
+      if (ignoreSchemas.has(schema) || ownsSchema.has(tupleKey(schema, role))) continue;
       const liveHas = liveSchemas[schema] === true;
       const refHas = refSchemas[schema] === true;
       const qs = quoteIdent(schema);

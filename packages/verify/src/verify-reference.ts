@@ -55,7 +55,9 @@ import {
   type CatalogSnapshot,
   finishDiagnostics,
   qualifiedName,
+  quoteIdent,
 } from "./catalog-types.js";
+import { type RolesToCompare, readDatabaseRoles, rolesToCompare } from "./diff-roles.js";
 import { type SemanticOverlay, verifyOverlay } from "./overlay.js";
 import {
   type VerifyRuntimeContractOptions,
@@ -88,7 +90,18 @@ export type VerifyRuntimeContractOption =
 
 export interface VerifyAgainstReferenceOptions extends CatalogDiffOptions {
   readonly overlay?: SemanticOverlay | undefined;
+  /**
+   * Roles whose flags, memberships and privileges are compared. Default: pgcanon's own role names,
+   * and every role that holds a grant or owns something in the compared schemas, or can act as one
+   * that does.
+   */
   readonly trackedRoles?: readonly string[] | undefined;
+  /**
+   * The tracked roles that use the database rather than own it. Default: `app_web`, `app_worker`
+   * and, for the catalog comparison, each role found as above that is not an owner. Overlay
+   * checks hold runtime roles to stricter rules, so they apply only to the names given here or in
+   * the overlay, or to `app_web` and `app_worker`.
+   */
   readonly runtimeRoles?: readonly string[] | undefined;
   /** Allows replaying migrations onto the same (or unverified) PG cluster as `live` (emits a security warning). */
   readonly allowSameCluster?: boolean | undefined;
@@ -611,16 +624,7 @@ export async function verifyAgainstReference(
       ? { checkRoleSettings: options.checkRoleSettings }
       : {}),
   };
-  const effectiveRuntimeRoles =
-    runtimeRoles !== undefined ? [...runtimeRoles] : FALLBACK_RUNTIME_ROLES;
-  const effectiveTrackedRoles = [
-    ...new Set([...(trackedRoles ?? FALLBACK_TRACKED_ROLES), ...effectiveRuntimeRoles]),
-  ];
-  const introspectOpts = {
-    ...(trackedRoles !== undefined ? { trackedRoles } : {}),
-    ...(runtimeRoles !== undefined ? { runtimeRoles } : {}),
-    ...(allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : {}),
-  };
+  const overlayRuntimeRoles = runtimeRoles ?? FALLBACK_RUNTIME_ROLES;
   const mergedAllowedRoleMembers = [
     ...new Set([...optAllowedRoleMembers, ...(overlay?.spec.allowedRoleMembers ?? [])]),
   ];
@@ -628,7 +632,38 @@ export async function verifyAgainstReference(
     ? overlay.spec.receipts.table.split(".")[0]
     : undefined;
 
+  // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
+  const mergedIgnoreSchemas = [
+    ...new Set([...optIgnoreSchemas, ...(overlay?.ignoreSchemas ?? [])]),
+  ].filter((s) => s !== "app");
+  const ignoredTables = normalizeTableSet(optIgnoreTables, defaultSchema);
+  const sessionOptions = allowNonRepeatableSnapshot
+    ? { allowNonRepeatableSnapshot: true }
+    : undefined;
+
+  /** The roles that matter to either database; none when the caller named the tracked roles. */
+  const findRoles = async (
+    liveConn: PgConnection,
+    refDriverOrConn: PgDriver | PgConnection,
+  ): Promise<RolesToCompare> => {
+    if (trackedRoles !== undefined) {
+      return { tracked: [], runtime: [], onlyLive: [], onlyReference: [] };
+    }
+    const read = (conn: PgConnection) =>
+      readDatabaseRoles(
+        conn,
+        new Set(mergedIgnoreSchemas),
+        new Set([...ignoredTables, ...(overlay?.ignoreTables ?? [])]),
+      );
+    const [reference, live] = await runConcurrentPair(
+      () => withCatalogSession(refDriverOrConn, read, sessionOptions),
+      () => read(liveConn),
+    );
+    return rolesToCompare(live, reference, new Set(mergedAllowedRoleMembers));
+  };
+
   interface CollectedSnapshotsAndContract {
+    readonly foundRoles: RolesToCompare;
     readonly refSnap: CatalogSnapshot;
     readonly liveSnap: CatalogSnapshot;
     readonly shouldRunContract: boolean;
@@ -648,9 +683,25 @@ export async function verifyAgainstReference(
     withCatalogSession(
       liveDriverOrConn,
       async (liveConn) => {
+        // Both sides must be read for the same roles, so these are settled first.
+        const foundRoles = await findRoles(liveConn, refDriverOrConn);
+        const runtime = [
+          ...new Set(runtimeRoles ?? [...FALLBACK_RUNTIME_ROLES, ...foundRoles.runtime]),
+        ];
+        const tracked = [
+          ...new Set([
+            ...(trackedRoles ?? [...FALLBACK_TRACKED_ROLES, ...foundRoles.tracked]),
+            ...runtime,
+          ]),
+        ];
         const [refSnap, liveSnap] = await runConcurrentPair(
-          () => introspectCatalogRaw(refDriverOrConn, introspectOpts),
-          () => runIntrospectionOnConn(liveConn, effectiveTrackedRoles, effectiveRuntimeRoles),
+          () =>
+            introspectCatalogRaw(refDriverOrConn, {
+              trackedRoles: tracked,
+              runtimeRoles: runtime,
+              ...sessionOptions,
+            }),
+          () => runIntrospectionOnConn(liveConn, tracked, runtime),
         );
         const liveHasBootstrapSecrets = liveSnap.tables.some(
           (t) => t.schema === "app" && t.name === "_scope_secret",
@@ -679,9 +730,9 @@ export async function verifyAgainstReference(
               : {}),
           });
         }
-        return { refSnap, liveSnap, shouldRunContract, sysTables, contractReport };
+        return { foundRoles, refSnap, liveSnap, shouldRunContract, sysTables, contractReport };
       },
-      allowNonRepeatableSnapshot ? { allowNonRepeatableSnapshot: true } : undefined,
+      sessionOptions,
     );
 
   let clusterWarning: "same" | "unknown" | undefined;
@@ -754,12 +805,7 @@ export async function verifyAgainstReference(
           return result.value;
         })();
 
-  const { refSnap, liveSnap, shouldRunContract, sysTables, contractReport } = collected;
-
-  // Merge ignoreSchemas across CLI options and overlay, never hiding kernel helper schema "app".
-  const mergedIgnoreSchemas = [
-    ...new Set([...optIgnoreSchemas, ...(overlay?.ignoreSchemas ?? [])]),
-  ].filter((s) => s !== "app");
+  const { foundRoles, refSnap, liveSnap, shouldRunContract, sysTables, contractReport } = collected;
 
   // Build one unified protected-table set combining bootstrap secrets, caller-supplied
   // protectedTables, explicitly declared overlay tables, receipt/system tables, and
@@ -797,7 +843,6 @@ export async function verifyAgainstReference(
     ...refSnap.partitions,
     ...liveSnap.partitions,
   ]);
-  const ignoredTables = normalizeTableSet(optIgnoreTables, defaultSchema);
   const mergedCatalogIgnoreTables = [
     ...new Set([...ignoredTables, ...(overlay?.ignoreTables ?? [])]),
   ].filter((t) => !protectedTables.has(t));
@@ -826,12 +871,19 @@ export async function verifyAgainstReference(
 
   const overlayReport =
     overlay !== undefined
-      ? verifyOverlay(liveSnap, overlay, {
-          mode,
-          ignoreSchemas: mergedIgnoreSchemas,
-          ignoreTables: mergedOverlayIgnoreTables,
-          ...(verifiedSystemTableSchema !== undefined ? { verifiedSystemTableSchema } : {}),
-        })
+      ? verifyOverlay(
+          {
+            ...liveSnap,
+            runtimeRoles: liveSnap.runtimeRoles.filter((r) => overlayRuntimeRoles.includes(r)),
+          },
+          overlay,
+          {
+            mode,
+            ignoreSchemas: mergedIgnoreSchemas,
+            ignoreTables: mergedOverlayIgnoreTables,
+            ...(verifiedSystemTableSchema !== undefined ? { verifiedSystemTableSchema } : {}),
+          },
+        )
       : undefined;
 
   const extraDiagnostics: VerifyDiagnostic[] = [];
@@ -863,16 +915,51 @@ export async function verifyAgainstReference(
     });
   }
 
-  if (liveSnap.roles.length === 0) {
+  const alreadyCompared = new Set([...liveSnap.roles, ...refSnap.roles].map((r) => r.name));
+  for (const role of foundRoles.onlyLive.filter((name) => !alreadyCompared.has(name))) {
+    extraDiagnostics.push({
+      severity: "error",
+      category: "security",
+      code: "EXTRA_ROLE",
+      object: `role:${role}`,
+      message: `Role "${role}" holds grants in the live database but does not exist on the reference server`,
+      remediationSql: `-- Review and remove unexpected role ${quoteIdent(role)} or declare it in migrations`,
+    });
+  }
+  for (const role of foundRoles.onlyReference.filter((name) => !alreadyCompared.has(name))) {
+    extraDiagnostics.push({
+      severity: "error",
+      category: "security",
+      code: "MISSING_ROLE",
+      object: `role:${role}`,
+      message: `Role "${role}" holds grants in the reference database but does not exist on the live server`,
+      remediationSql: `-- Create role ${quoteIdent(role)} and restore its grants from the reference migrations`,
+    });
+  }
+
+  const unknownRoles = [...new Set([...(trackedRoles ?? []), ...(runtimeRoles ?? [])])].filter(
+    (name) => !alreadyCompared.has(name),
+  );
+  for (const role of unknownRoles) {
+    extraDiagnostics.push({
+      severity: "error",
+      category: "security",
+      code: "UNKNOWN_ROLE",
+      object: `role:${role}`,
+      message: `Role "${role}" was named for comparison but exists on neither server, so nothing about it was compared`,
+      remediationSql: `-- Correct or remove ${quoteIdent(role)} in --tracked-roles / --runtime-roles or the overlay`,
+    });
+  }
+  if (liveSnap.roles.length === 0 && unknownRoles.length === 0) {
     extraDiagnostics.push({
       severity: "warning",
       category: "security",
       code: "UNMATCHED_TRACKED_ROLES",
       object: "roles:tracked",
       message:
-        "None of the tracked PostgreSQL roles exist on the live database, so role privilege matrices were not compared. Pass --tracked-roles / --runtime-roles (or configure overlay.trackedRoles) for custom role names.",
+        "No role was compared: apart from superusers and the hosting provider's own roles, none that exists on both servers holds a grant or owns anything in the compared schemas",
       remediationSql:
-        "-- Pass --tracked-roles <role1,role2> --runtime-roles <role1> matching your application roles",
+        "-- Give the application a role of its own, or pass --tracked-roles <role1,role2> --runtime-roles <role1>",
     });
   }
 

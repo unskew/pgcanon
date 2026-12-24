@@ -162,8 +162,10 @@ Options:
   --overlay-export <name>   Export name for overlay module (auto-detects if single SemanticOverlay)
   --ignore-schema <s1,s2>   Comma-separated unmodeled schemas to exclude (never hides kernel "app" schema or explicitly declared overlay tables)
   --ignore-table <t1,t2>    Comma-separated unmodeled tables to exclude (e.g. public._prisma_migrations; never hides kernel secret tables)
-  --tracked-roles <r1,r2>   Comma-separated PostgreSQL roles to inspect privileges for
-  --runtime-roles <r1,r2>   Comma-separated runtime roles (subset of tracked roles)
+  --tracked-roles <r1,r2>   Compare only these roles (default: pgcanon's own role names and every role that holds a
+                            grant, owns something, or can act as such a role)
+  --runtime-roles <r1,r2>   Tracked roles the application uses; overlay runtime rules apply to these
+                            (default for those rules: app_web, app_worker)
   --allow-member <r1,r2>    Non-runtime admin roles allowed to hold memberships in tracked owner roles (e.g. managed-host admin role)
   --ignore-owners           Ignore schema/table/view/function/extension owner differences (e.g. managed DB vs local Docker; OID-10 bootstrap superuser extension owners already match across clusters)
   --table-schema <name>     Schema for system_access_log & command_receipts in runtime contract checks (auto-detected from reference by default)

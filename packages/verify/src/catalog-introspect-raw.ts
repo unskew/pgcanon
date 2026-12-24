@@ -382,7 +382,7 @@ export async function runIntrospectionOnConn(
       ORDER BY p.parname`,
   );
 
-  // 4. Schema CREATE for runtime roles across every non-system schema
+  // 4. Schema CREATE for tracked roles across every non-system schema
   const schemaPrivRes = await conn.query<{
     readonly role_name: string;
     readonly schema_name: string;
@@ -394,7 +394,7 @@ export async function runIntrospectionOnConn(
        FROM pg_catalog.pg_namespace n
        CROSS JOIN unnest($1::text[]) AS rr
       WHERE ${userNs}`,
-    [existingRuntime],
+    [existingTracked],
   );
 
   const schemaCreate = emptyRoleMap<Record<string, boolean>>();
