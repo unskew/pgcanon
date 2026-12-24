@@ -679,6 +679,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
  * Security: pools used with `withScope` MUST connect as a least-privilege
  * runtime role (`app_web` or `app_worker` — never a `SUPERUSER` or `BYPASSRLS`
  * role). Defaults `closePool` to `false` and never mutates `pool` listeners.
+ *
+ * Add your own `pool.on("error", ...)` listener. `pg` emits `error` on the pool when an idle
+ * connection drops, and Node ends the process if nothing listens. `createPgDriver` adds one.
  */
 export function fromPgPool(pool: pg.Pool, options?: FromPgPoolOptions): PgDriver {
   assertNoBinaryMode((pool as { readonly options?: unknown }).options, "fromPgPool");

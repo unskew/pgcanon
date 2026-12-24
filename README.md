@@ -187,7 +187,7 @@ import { billingOverlay } from "./overlay.js";
 import * as schema from "./schema.js";
 
 // Connect as least-privilege runtime role (`app_web` / `app_worker`, never SUPERUSER/BYPASSRLS).
-// Use `fromPgPool(existingPool)` when sharing an existing `pg.Pool` (close the pool yourself on shutdown).
+// Use `fromPgPool(existingPool)` when sharing an existing `pg.Pool` (add a `pool.on("error", ...)` listener and close it yourself).
 const driver = createPgDriver({ connectionString: process.env["APP_WEB_URL"] });
 const txRunner = createTxRunner(driver, { overlay: billingOverlay, applicationName: true });
 

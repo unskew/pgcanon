@@ -42,7 +42,8 @@ import {
 } from "@pgcanon/tx";
 
 // Separate least-privilege drivers per trust tier: app_web for web requests, app_worker for background workers.
-// Close drivers on process shutdown (or pass an existing `pg.Pool` to `fromPgPool(pool)` and call `pool.end()` yourself).
+// Close drivers on process shutdown. If you pass an existing `pg.Pool` to `fromPgPool(pool)`, call `pool.end()` yourself,
+// and add `pool.on("error", ...)`: without a listener, an idle connection that drops ends the process.
 // pg sets no timeouts by default; see "Timeouts" below.
 const timeouts = { connectionTimeoutMillis: 5_000, query_timeout: 30_000 };
 const webDriver = createPgDriver({ connectionString: process.env["APP_WEB_URL"], ...timeouts });

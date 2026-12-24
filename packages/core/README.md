@@ -13,7 +13,7 @@ pnpm add -D @types/pg
 
 ## What It Owns
 
-- **Driver Port:** `createPgDriver` (supports `onError` pool-error listener), `fromPgPool`, zero-cast `asPgClient` (`pg.PoolClient` promise-based query facade).
+- **Driver Port:** `createPgDriver` (supports `onError` pool-error listener), `fromPgPool` (add your own `pool.on("error", ...)` listener: without one, an idle connection that drops ends the process), zero-cast `asPgClient` (`pg.PoolClient` promise-based query facade).
   - Managed `pgcanon` queries (`conn.query`, `conn.pipeline`, `driver.query`) apply per-query raw-text `types` overrides (never mutating global `pg.types.setTypeParser`) and preserve PostgreSQL Simple Query protocol when `params === undefined`.
   - Caller-facing `tx.pgClient.query(...)` / `conn.queryRaw(...)` preserve standard `pg` type parsers (real JS `boolean`, `number`, parsed `jsonb`) while rejecting callback-style calls, streams, and manual `connect`/`release`/`end`.
 - **Single-Owner Brands & Overlay:** Module-private `WeakSet` scope and codec brands (`asTenant`, `asUser`, `asWorker`, `asSystem`, `asActor`, `asGuest`, `asShareToken` — with eager UUID and token-whitespace validation — plus `defineCodec`) and `defineOverlay` (`SemanticOverlay`, pure and zero-I/O so runtime services never need `@pgcanon/verify`).

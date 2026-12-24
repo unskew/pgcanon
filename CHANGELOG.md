@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 - **`@pgcanon/verify` — `AUDIT_RLS_DISABLED`:** when the table has no policies, the suggested SQL says that enabling row-level security hides every row from all roles but the owner and `BYPASSRLS` roles until policies exist.
 - **`@pgcanon/pgtest` — `getBackendPid`:** it accepts any single connection with a promise-based `query`, so a `pg.PoolClient`, `pg.Client`, or `tx.pgClient` works without a cast.
+- **Docs — `fromPgPool`:** the docs say that you need your own `pool.on("error", ...)` listener. pgcanon adds none to your pool, and without one an idle connection that drops ends the process.
 
 ### Fixed
 
