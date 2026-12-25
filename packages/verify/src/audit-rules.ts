@@ -139,6 +139,7 @@ export const MANAGED_INFRA_ROLES: ReadonlySet<string> = new Set([
   "alloydbadmin",
   "authenticator",
   "azure_pg_admin",
+  "azuresu",
   "cloudsqladmin",
   "cloudsqlsuperuser",
   "dashboard_user",
@@ -172,7 +173,7 @@ export const DEFAULT_SENSITIVE_COLUMN_PATTERNS: readonly RegExp[] = [
   /^(?:plan|plan_id|plan_tier|tier|subscription_tier|subscription_status|billing_status)$/i,
   /^(?:role|roles|user_role|account_role|permissions?|entitlements?|scopes?)$/i,
   /^(?:is_admin|is_superuser|is_staff|is_owner|is_pro|is_paid|admin)$/i,
-  /^(?:stripe_customer_id|stripe_subscription_id|quota|usage_limit)$/i,
+  /^(?:stripe_cust(?:omer)?_id|stripe_subscription_id|quota|usage_limit)$/i,
 ];
 
 /** Predefined roles that give their members data access no table's own grants show. */
@@ -731,22 +732,46 @@ function policyApplies(ctx: AuditContext, pol: CatalogPolicyInfo, role: string):
   );
 }
 
-/** Whether RLS lets `role` run `command` on some row; a table without RLS always does. */
+const CONTRADICTIONS: ReadonlySet<string> = new Set([
+  "false",
+  "'f'::boolean",
+  "false::boolean",
+  "not true",
+]);
+
+/** Whether a deparsed policy predicate is a literal constant that denies every row. */
+function isFalsePredicate(expr: string | null): boolean {
+  return expr !== null && CONTRADICTIONS.has(normalizeExpr(expr));
+}
+
+/**
+ * Whether RLS lets `role` run `command` on some row: a table without RLS always does;
+ * otherwise at least one applicable permissive policy must not be literally `false`, and
+ * no applicable restrictive policy may be literally `false` on any clause `command` checks.
+ */
 function policiesAllow(
   ctx: AuditContext,
   rel: AuditRelation,
   role: string,
   command: RowCommand,
 ): boolean {
-  return (
-    !rel.rlsEnabled ||
-    (ctx.policies.get(tupleKey(rel.schema, rel.name)) ?? []).some(
-      (pol) =>
-        pol.permissive &&
-        policyPredicates(pol, command) !== undefined &&
-        policyApplies(ctx, pol, role),
-    )
+  if (!rel.rlsEnabled) return true;
+  const clauses: readonly ("rows" | "newRows")[] =
+    command === "INSERT" ? ["newRows"] : command === "UPDATE" ? ["rows", "newRows"] : ["rows"];
+  const applicable = (ctx.policies.get(tupleKey(rel.schema, rel.name)) ?? []).filter(
+    (pol) => policyPredicates(pol, command) !== undefined && policyApplies(ctx, pol, role),
   );
+  const allows = applicable.some((pol) => {
+    if (!pol.permissive) return false;
+    const preds = policyPredicates(pol, command);
+    return clauses.every((clause) => !isFalsePredicate(preds?.[clause] ?? null));
+  });
+  if (!allows) return false;
+  return !applicable.some((pol) => {
+    if (pol.permissive) return false;
+    const preds = policyPredicates(pol, command);
+    return clauses.some((clause) => isFalsePredicate(preds?.[clause] ?? null));
+  });
 }
 
 /**
@@ -1100,7 +1125,8 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
   if (rel.parent !== undefined && users.length === 0 && rel.publicGrants === undefined) return;
 
   checkRls(ctx, rel, users);
-  const reachable = publicUser(ctx, rel.schema, rel.owner, publicUsesRows(rel)).length > 0;
+  const hasPublicRowAccess = publicUsesRows(rel);
+  const reachable = publicUser(ctx, rel.schema, rel.owner, hasPublicRowAccess).length > 0;
   // The exposure of a partition without RLS already names PUBLIC where it can use the schema.
   const direct = rel.parent !== undefined && !rel.rlsEnabled && reachable;
   if (rel.publicGrants !== undefined && !direct) {
@@ -1108,7 +1134,7 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
       reachable ? "error" : "warning",
       "AUDIT_PUBLIC_TABLE_GRANT",
       rel.qname,
-      `Table "${rel.qname}" has direct ${rel.publicGrants} privilege grants to PUBLIC${reachable ? "" : "; no inspected role can use or needs them today"}.`,
+      `Table "${rel.qname}" has direct ${rel.publicGrants} privilege grants to PUBLIC${reachable ? "" : hasPublicRowAccess ? "; no inspected role can use or needs them today" : "; it grants only MAINTAIN, not row access"}.`,
       revokeOwnGrants(rel, ["PUBLIC"]),
     );
   }
