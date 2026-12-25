@@ -45,6 +45,29 @@ export {
 } from "./errors.js";
 export { defineOverlay } from "./overlay.js";
 export type {
+  BigintScopeIdOptions,
+  ResolvedBigintScopeIdSpec,
+  ResolvedScopeIdSpec,
+  ResolvedTextScopeIdSpec,
+  ResolvedUuidScopeIdSpec,
+  ScopeIdKind,
+  ScopeIdProfile,
+  ScopeIdProfileInput,
+  ScopeIdSpec,
+  ScopeIdSpecInput,
+  TextScopeIdOptions,
+} from "./scope-id.js";
+export {
+  canonicalizeScopeId,
+  DEFAULT_MAX_TEXT_SCOPE_ID_BYTES,
+  DEFAULT_SCOPE_ID_PROFILE,
+  defineScopeIdProfile,
+  encodeScopeProofField,
+  MAX_ALLOWED_TEXT_SCOPE_ID_BYTES,
+  PG_INT8_MAX,
+  PG_INT8_MIN,
+} from "./scope-id.js";
+export type {
   ActorScope,
   AnyScope,
   EffectiveScope,

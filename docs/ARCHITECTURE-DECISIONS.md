@@ -15,6 +15,7 @@ Together, these decisions pivot `pgcanon` from a monolithic "ORM replacement" pi
 | **ADR-005** | Unbundle into composable custody, execution & concurrency layers | Accepted | Physical `@pgcanon/{core,tx,verify,pgtest}` split; `@pgcanon/verify` owns `pgcanon` bin (`diff`, `bootstrap`, `stubs`); `@pgcanon/kernel` owns workspace-only `pgcanon-kernel` (all 6 commands) |
 | **ADR-006** | Published packages support PostgreSQL 15+; the private kernel stays on 18+ | Accepted (amended) | One capability descriptor; same-major catalog diffs only |
 | **ADR-007** | Keep `@pgcanon/kernel` permanently private | Accepted | Publish only `@pgcanon/{core,pgtest,tx,verify}`; retain `@pgcanon/kernel` as internal reference/verification suite |
+| **ADR-008** | Non-UUID scope identity IDs (`text`, `bigint`) with `uuid` default | Proposed (Design Spike) | [ADR-008-NON-UUID-SCOPE-IDS.md](ADR-008-NON-UUID-SCOPE-IDS.md); pure `@pgcanon/core` spec spike in `0.2.3`, runtime/SQL rollout targeted for `0.3.0` |
 
 ---
 
@@ -196,3 +197,11 @@ After unbundling `@pgcanon/{core,pgtest,tx,verify}` (ADR-005), `@pgcanon/kernel`
 2. **Keep `@pgcanon/kernel` permanently `"private": true`** as an internal monorepo reference and verification suite (alongside `examples/*` and `rosetta/suite`), enforced by `scripts/release.mjs`.
 3. **Keep public READMEs, CLI help, and published package manifests free of pointers directing external users to `@pgcanon/kernel` or `pgcanon-kernel`.**
 4. Revisit publishing any subset of `@pgcanon/kernel` only if concrete external demand emerges for full-`Graph` `Transition`s.
+
+---
+
+## ADR-008 — Non-UUID Scope Identity IDs (`text` / `bigint`) with `uuid` Default
+
+**Status:** Proposed (Design Spike)
+
+See [ADR-008-NON-UUID-SCOPE-IDS.md](ADR-008-NON-UUID-SCOPE-IDS.md) for the full proposal evaluating `text` (prefixed ULIDs / opaque tokens for applications whose primary keys are `TEXT`) and `bigint` (`int8`) scope identity IDs across `{ tenant, user, actor }` while keeping `uuid` as the default. `0.2.3` ships only the pure `@pgcanon/core` `ScopeId` canonicalizer and framing spike (`scope-id.ts`) with zero runtime SQL changes; full `bootstrap`/`tx`/`verify` rollout (including length-prefixed `receiptAdvisoryKey` framing) is targeted for `0.3.0`.
