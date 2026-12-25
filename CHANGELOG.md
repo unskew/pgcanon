@@ -6,15 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-24
+
 ### Added
 
 - **`@pgcanon/verify` — accepted audit findings:** `pgcanon audit --accept <file>` and the `accept` option of `auditLiveDatabase` and `auditCatalogSnapshot` take a list of known findings, each with a reason. Those findings stop counting toward the exit code, and the report lists them separately (`report.accepted`). An entry covers one finding on one object, unlike `--ignore-table`, which hides all of them. A finding accepted as a warning counts again once it becomes an error, and an entry that matches nothing is reported.
+- **`@pgcanon/core` — `ScopeId` design spike (ADR-008):** added pure, zero-I/O `defineScopeIdProfile`, `canonicalizeScopeId`, `encodeScopeProofField`, and supporting types. `DEFAULT_SCOPE_ID_PROFILE` keeps `uuid` as the default for all three scope axes (`tenant`, `user`, `actor`), while validating bounded `text` IDs, signed 64-bit `bigint` IDs, and length-prefixed framing for unambiguous HMAC/lock keys. Existing `asTenant`/`asUser`/`asActor`/`asSystem` behavior is unchanged; full SQL and runtime rollout is planned for `0.3.0`.
+- **Release helper — `--dry-run`:** `node scripts/release.mjs <semver> --dry-run` runs all validations, gates, and `pnpm publish --dry-run` at `<semver>`, then restores the four `package.json` manifests without committing, tagging, or publishing.
+- **Docs — Azure Database for PostgreSQL profile:** added the Azure row, role constraints (`azuresu`, `azure_pg_admin`, `pg_database_owner`-owned `public`), and both `BYPASSRLS` and restricted no-`BYPASSRLS` bootstrap/`diff` commands to `docs/MANAGED-PG-AND-CLI.md`, backed by local restricted-role fixtures on PostgreSQL 15–19 (not yet run on hosted Azure).
 
 ### Changed
 
 - **`@pgcanon/verify` — `AUDIT_RLS_DISABLED`:** when the table has no policies, the suggested SQL says that enabling row-level security hides every row from all roles but the owner and `BYPASSRLS` roles until policies exist.
 - **`@pgcanon/pgtest` — `getBackendPid`:** it accepts any single connection with a promise-based `query`, so a `pg.PoolClient`, `pg.Client`, or `tx.pgClient` works without a cast.
 - **Docs — `fromPgPool`:** the docs say that you need your own `pool.on("error", ...)` listener. pgcanon adds none to your pool, and without one an idle connection that drops ends the process.
+- **Compatibility test manifest:** `vitest.compat.config.ts` now lists every test file explicitly (`pristine`, `suite`, and `excluded` with reasons) instead of matching `p0-*`/`p1-*` filename globs, enforced by a manifest test so adding or moving a file cannot silently drop PostgreSQL 15/16/17/19 coverage.
 
 ### Fixed
 
@@ -23,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 - **`@pgcanon/verify` — `--no-manage-public` with a locked-down `public`:** `invariant_owner` and `audit_writer` get `USAGE` on `public` when a table named in the options is there and they lack it. Without it, the first scope entry failed. Nothing else in `public` changes, and nothing at all where `PUBLIC` has `USAGE`.
 - **`@pgcanon/verify` — table names already taken:** when the application has its own `system_access_log` or `command_receipts` in the target schema, bootstrap stops before it creates anything and suggests `--table-schema`.
 - **`@pgcanon/verify` — owner of `app.enter_worker`:** with a tenants or actors table outside `public` and `app`, `app.enter_worker(text)` ended up owned by the admin that ran the bootstrap, and `verifyRuntimeContract` reported `KERNEL_FUNCTION_SECURITY`. It belongs to `migrator` now. Running the bootstrap again repairs a database that has the problem.
+- **`@pgcanon/verify` — audit rules from real-schema dogfooding:** added `azuresu` to `MANAGED_INFRA_ROLES` so it is not treated as an application login when not marked superuser; matched `stripe_cust_id` alongside `stripe_customer_id` in `DEFAULT_SENSITIVE_COLUMN_PATTERNS`; recognized literal `false` predicates in `policiesAllow` (clearing false-positive self-updatable sensitive-column warnings on `WITH CHECK (false)` ceilings and reporting `false`-denied `anon` writes as warnings rather than errors); and clarified `AUDIT_PUBLIC_TABLE_GRANT` wording when `PUBLIC` holds only PostgreSQL 17+ `MAINTAIN`.
 
 ## [0.2.2] - 2026-12-24
 
