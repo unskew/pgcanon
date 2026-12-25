@@ -6,10 +6,12 @@
  *
  * Usage:
  *   node scripts/release.mjs --check [--allow-dirty] [--skip-tests] [--skip-compat]
- *   node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
+ *   node scripts/release.mjs <semver> [--dry-run] [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
  *
  * Never publishes automatically — always prints the exact `pnpm publish` command
- * after all gates and `publish --dry-run` succeed.
+ * after all gates and `publish --dry-run` succeed. With `--dry-run`, the four
+ * `package.json` manifests are always restored afterward without committing,
+ * tagging, or publishing.
  */
 
 import { execFileSync } from "node:child_process";
@@ -74,6 +76,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     check: { type: "boolean", default: false },
+    "dry-run": { type: "boolean", default: false },
     commit: { type: "boolean", default: false },
     tag: { type: "boolean", default: false },
     "allow-dirty": { type: "boolean", default: false },
@@ -86,12 +89,14 @@ const { values, positionals } = parseArgs({
 if (values.help || (!values.check && positionals.length === 0)) {
   console.log(`Usage:
   node scripts/release.mjs --check [--allow-dirty] [--skip-tests] [--skip-compat]
-  node scripts/release.mjs <semver> [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
+  node scripts/release.mjs <semver> [--dry-run] [--commit] [--tag] [--allow-dirty] [--skip-tests] [--skip-compat]
 
 Manages lockstep versions across @pgcanon/{core,pgtest,tx,verify}.
 Never runs \`pnpm publish\` automatically; always verifies manifests, CHANGELOG,
 clean build, typecheck, lint, live tests on every supported PostgreSQL
-major (18 locally, the rest in Docker or Podman), and \`publish --dry-run\` first.`);
+major (18 locally, the rest in Docker or Podman), and \`publish --dry-run\` first.
+With \`--dry-run\`, validates and runs the full gate at <semver>, then restores
+the 4 package.json manifests without committing, tagging, or publishing.`);
   process.exit(values.help ? 0 : 2);
 }
 
@@ -102,6 +107,16 @@ if (positionals.length > 1) {
 
 if (values.check && positionals.length > 0) {
   console.error("Error: pass either --check or a target <semver>, not both.");
+  process.exit(2);
+}
+
+if (values["dry-run"] && values.check) {
+  console.error("Error: --dry-run cannot be combined with --check.");
+  process.exit(2);
+}
+
+if (values["dry-run"] && (values.commit || values.tag)) {
+  console.error("Error: --dry-run cannot be combined with --commit or --tag.");
   process.exit(2);
 }
 
@@ -240,6 +255,17 @@ if (targetVersion !== undefined && values.tag) {
 }
 
 const writtenManifests = [];
+let gateFailed = false;
+function restoreManifests(bestEffort) {
+  for (const m of writtenManifests) {
+    try {
+      writeFileSync(m.path, m.raw, "utf8");
+    } catch (restoreErr) {
+      if (!bestEffort) throw restoreErr;
+    }
+  }
+}
+
 try {
   if (targetVersion !== undefined) {
     for (const m of manifests) {
@@ -266,20 +292,22 @@ try {
   }
   run("pnpm", ["-r", ...PUBLISH_FILTER_ARGS, "publish", "--dry-run", "--no-git-checks"]);
 } catch (err) {
-  if (writtenManifests.length > 0) {
-    for (const m of writtenManifests) {
-      try {
-        writeFileSync(m.path, m.raw, "utf8");
-      } catch {
-        // Best-effort rollback for remaining manifests.
-      }
-    }
-    console.error("\nRelease gate failed; restored original package.json manifests.");
-  }
+  gateFailed = true;
   throw err;
+} finally {
+  if (writtenManifests.length > 0 && (gateFailed || values["dry-run"])) {
+    restoreManifests(gateFailed);
+    if (gateFailed) {
+      console.error("\nRelease gate failed; restored original package.json manifests.");
+    } else {
+      console.log(
+        "\nDry-run complete; restored original package.json manifests (no commit, tag, or publish performed).",
+      );
+    }
+  }
 }
 
-if (targetVersion !== undefined && values.commit) {
+if (!values["dry-run"] && targetVersion !== undefined && values.commit) {
   run("git", ["add", ...manifests.map((m) => resolve(m.dir, "package.json"))]);
   let hasStagedDiff = false;
   try {
@@ -301,18 +329,32 @@ if (targetVersion !== undefined && values.commit) {
   }
 }
 
-if (values["skip-tests"]) {
+if (values["dry-run"]) {
+  const scopeNote = values["skip-tests"]
+    ? "partial dry-run finished (WARNING: live PostgreSQL tests were SKIPPED via --skip-tests)"
+    : values["skip-compat"]
+      ? "partial dry-run finished (WARNING: only one PostgreSQL major was tested via --skip-compat)"
+      : "full dry-run verification passed";
   console.log(
-    `\nRelease v${releaseVersion} partial checks finished (WARNING: live PostgreSQL tests were SKIPPED via --skip-tests).`,
+    `\nRelease v${releaseVersion} ${scopeNote}; original package.json manifests restored (zero commits, tags, or publishes performed).`,
   );
-} else if (values["skip-compat"]) {
-  console.log(
-    `\nRelease v${releaseVersion} partial checks finished (WARNING: only one PostgreSQL major was tested via --skip-compat).`,
-  );
+  console.log("Next manual steps to cut the release:");
+  console.log(`  node scripts/release.mjs ${releaseVersion} --commit --tag`);
+  console.log(`  pnpm -r ${PUBLISH_FILTER_ARGS.join(" ")} publish`);
 } else {
-  console.log(`\nRelease v${releaseVersion} full verification passed!`);
+  if (values["skip-tests"]) {
+    console.log(
+      `\nRelease v${releaseVersion} partial checks finished (WARNING: live PostgreSQL tests were SKIPPED via --skip-tests).`,
+    );
+  } else if (values["skip-compat"]) {
+    console.log(
+      `\nRelease v${releaseVersion} partial checks finished (WARNING: only one PostgreSQL major was tested via --skip-compat).`,
+    );
+  } else {
+    console.log(`\nRelease v${releaseVersion} full verification passed!`);
+  }
+  console.log(
+    "Next manual steps (after verifying `npm whoami`, @pgcanon org access, and public GitHub repo visibility):",
+  );
+  console.log(`  pnpm -r ${PUBLISH_FILTER_ARGS.join(" ")} publish`);
 }
-console.log(
-  "Next manual steps (after verifying `npm whoami`, @pgcanon org access, and public GitHub repo visibility):",
-);
-console.log(`  pnpm -r ${PUBLISH_FILTER_ARGS.join(" ")} publish`);

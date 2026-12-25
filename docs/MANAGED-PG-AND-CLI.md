@@ -200,9 +200,10 @@ All flags below map directly to `BootstrapOptions` (`emitBootstrapSql`) and `Ver
 | AWS RDS / Aurora | Restricted (`pg_database_owner` / `rds_superuser`) | Master user can create roles, or Terraform/IAM pre-provisions | Available if granted by `rds_superuser`; omit if disallowed | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings` for IaC/IAM; `--no-search-bypass-rls` if restricted) |
 | Google Cloud SQL | Restricted (`cloudsqlsuperuser`) | `cloudsqlsuperuser` or Terraform/IAM | Restricted on some IAM/org policies | `--table-schema app --no-manage-public` (add `--no-create-roles --no-pin-role-settings --no-search-bypass-rls` as needed) |
 | Neon | Restricted / shared default `public` | Console/Terraform or branch admin role | Often restricted depending on role tier | `--table-schema app --no-manage-public --no-search-bypass-rls` |
+| Azure Database for PostgreSQL | Owned by `pg_database_owner` (leave unmodified; hidden superuser is `azuresu`) | `azure_pg_admin` (`NOSUPERUSER CREATEROLE CREATEDB`) creates roles if granted `BYPASSRLS`, or pre-provision via IaC/SQL | Available if `azure_pg_admin` holds `BYPASSRLS`; omit on restricted roles | `--table-schema app --no-manage-public --no-search-bypass-rls` (add `--no-create-roles --no-pin-role-settings` when `azure_pg_admin` lacks `BYPASSRLS`; [steps](#azure-database-for-postgresql)) |
 | Supabase (15 and 17) | Owned by `pg_database_owner`; its API roles depend on it, so leave it alone | `postgres` can create all roles, including `BYPASSRLS` | Available (`BYPASSRLS`) | `--table-schema app --no-manage-public` ([steps](#supabase)) |
 
-**How far this is tested:** the test suite runs the main flag combinations on local PostgreSQL 15, 16, 17, 18, and 19 servers with matching role restrictions, including a bootstrap admin without `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS`. The Supabase steps were run on Supabase's own database images (`supabase/postgres` 15.20.0.012 and 17.12.0.012). Nothing has been run on the hosted services themselves, so try `bootstrap` and `diff` on a staging instance first.
+**How far this is tested:** the test suite runs the main flag combinations on local PostgreSQL 15, 16, 17, 18, and 19 servers with matching role restrictions, including a bootstrap admin without `SUPERUSER`, `CREATEROLE`, or `BYPASSRLS`, and an Azure-shaped fixture (`azuresu` + `azure_pg_admin` with and without `BYPASSRLS`). The Supabase steps were run on Supabase's own database images (`supabase/postgres` 15.20.0.012 and 17.12.0.012). Nothing has been run on the hosted services themselves, so try `bootstrap` and `diff` on a staging instance first.
 
 **PostgreSQL versions each host offers** (15 and newer, checked 2026-12-21):
 
@@ -215,8 +216,6 @@ All flags below map directly to `BootstrapOptions` (`emitBootstrapSql`) and `Ver
 | [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions) | Yes | Yes | Yes | Yes | Preview |
 | [Supabase](https://github.com/supabase/postgres) | Yes | No | Yes | **No** | No |
 
-The profile table above has no row for Azure.
-
 ### What differs before PostgreSQL 18
 
 The reference database must run the same major version as the live one. Otherwise `diff` stops with `PGCANON_PG_MAJOR_MISMATCH`, because each major stores the same schema differently and the comparison would report false drift.
@@ -228,6 +227,29 @@ The reference database must run the same major version as the live one. Otherwis
 | 15 | As on 16. Also, only a superuser can create a `BYPASSRLS` role unless the host allows it (Supabase does), so elsewhere a managed admin must create the roles first and use `--no-create-roles`, as in the restricted profile above. |
 
 After upgrading a database to 17 or newer, run the `bootstrap` SQL again to set `transaction_timeout`.
+
+### Azure Database for PostgreSQL
+
+On Flexible Server, the hidden platform superuser is `azuresu` and your server admin role is `azure_pg_admin` (`NOSUPERUSER CREATEROLE CREATEDB`). Keep pgcanon's tables in `app` and leave the `pg_database_owner`-owned `public` schema untouched.
+
+If `azure_pg_admin` has `BYPASSRLS`, let `bootstrap` create the roles (on PostgreSQL 15, pre-create `migrator LOGIN BYPASSRLS` as a role permitted to grant `BYPASSRLS` first):
+
+```bash
+pnpm exec pgcanon bootstrap \
+  --table-schema app --no-manage-public --no-search-bypass-rls --no-system-tables \
+  --out sql/0001_bootstrap.sql
+```
+
+If `azure_pg_admin` lacks `BYPASSRLS` (restricted or IaC-managed servers), pre-provision `migrator` as `LOGIN NOBYPASSRLS`, `app_web`/`app_worker` as `LOGIN NOBYPASSRLS`, and the 5 owner roles (`invariant_owner`, `audit_writer`, `retention_owner`, `purge_owner`, `search_owner`) as `NOLOGIN NOBYPASSRLS`, granting only the 6 owner roles (never `app_web` or `app_worker`) to `azure_pg_admin`:
+
+```bash
+pnpm exec pgcanon bootstrap \
+  --table-schema app --no-manage-public \
+  --no-create-roles --no-pin-role-settings --no-search-bypass-rls --no-system-tables \
+  --out sql/0001_bootstrap.sql
+```
+
+Run `pgcanon diff` with `--allow-member azure_pg_admin --table-schema app --no-search-bypass-rls` (and add `--no-migrator-bypass-rls --no-pin-role-settings` for the restricted no-`BYPASSRLS` profile). When running `pgcanon audit`, expect non-error warnings naming `azure_pg_admin` as a member of the two secret-table owner roles — bootstrap grants that membership so a non-superuser admin can act as those owners.
 
 ### Supabase
 
