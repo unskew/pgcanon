@@ -363,11 +363,42 @@ describe("auditCatalogSnapshot — cloud managed role & policy semantics", () =>
           isPartitioned: false,
           persistence: "p",
         },
+        {
+          schema: "public",
+          name: "split_perm_update",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
+        {
+          schema: "public",
+          name: "split_perm_restricted",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+        },
       ],
       columns: [
         {
           schema: "public",
           table: "world_items",
+          name: "tier",
+          pgType: "text",
+          notNull: false,
+          hasDefault: false,
+          generated: false,
+        },
+        {
+          schema: "public",
+          table: "split_perm_restricted",
           name: "tier",
           pgType: "text",
           notNull: false,
@@ -427,6 +458,58 @@ describe("auditCatalogSnapshot — cloud managed role & policy semantics", () =>
           qual: null,
           withCheck: "(NOT true)",
         },
+        // Permissive UPDATE policies are OR'd independently per clause: USING from p1 + WITH CHECK from p2 allow UPDATE.
+        {
+          schema: "public",
+          table: "split_perm_update",
+          name: "p1_using_only",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["anon"],
+          qual: "true",
+          withCheck: "false",
+        },
+        {
+          schema: "public",
+          table: "split_perm_update",
+          name: "p2_check_only",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["anon"],
+          qual: "false",
+          withCheck: "true",
+        },
+        // Adding a restrictive policy with WITH CHECK (false) ANDs across all clauses and denies UPDATE.
+        {
+          schema: "public",
+          table: "split_perm_restricted",
+          name: "p1_using_only",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["app_user"],
+          qual: "true",
+          withCheck: "false",
+        },
+        {
+          schema: "public",
+          table: "split_perm_restricted",
+          name: "p2_check_only",
+          permissive: true,
+          command: "UPDATE",
+          roles: ["app_user"],
+          qual: "false",
+          withCheck: "true",
+        },
+        {
+          schema: "public",
+          table: "split_perm_restricted",
+          name: "r_deny_check",
+          permissive: false,
+          command: "UPDATE",
+          roles: ["app_user"],
+          qual: "true",
+          withCheck: "false",
+        },
       ],
       privileges: {
         schemaCreate: {},
@@ -434,6 +517,8 @@ describe("auditCatalogSnapshot — cloud managed role & policy semantics", () =>
           "public.world_items": { app_user: { SELECT: true, UPDATE: true } },
           "public.blocked_sink": { anon: { INSERT: true, UPDATE: true, DELETE: true } },
           "public.denied_insert": { anon: { INSERT: true } },
+          "public.split_perm_update": { anon: { UPDATE: true } },
+          "public.split_perm_restricted": { app_user: { UPDATE: true } },
         },
         columnPrivs: {},
         anyColumnPrivs: {},
@@ -446,7 +531,8 @@ describe("auditCatalogSnapshot — cloud managed role & policy semantics", () =>
       report.diagnostics.some(
         (d) =>
           d.code === "AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN" &&
-          d.object === "public.world_items.tier",
+          (d.object === "public.world_items.tier" ||
+            d.object === "public.split_perm_restricted.tier"),
       ),
     ).toBe(false);
     // Both anon write grants are still flagged, downgraded to warnings because RLS denies rows.
@@ -460,7 +546,18 @@ describe("auditCatalogSnapshot — cloud managed role & policy semantics", () =>
         (d) => d.code === "AUDIT_ANON_WRITE_GRANT" && d.object === "public.denied_insert",
       ),
     ).toMatchObject({ severity: "warning", message: expect.stringContaining("only RLS denies") });
-    expect(report.errors).toEqual([]);
+    // Split-clause permissive UPDATE policies allow anon UPDATE in PostgreSQL -> MUST stay error.
+    expect(
+      report.diagnostics.find(
+        (d) => d.code === "AUDIT_ANON_WRITE_GRANT" && d.object === "public.split_perm_update",
+      ),
+    ).toMatchObject({ severity: "error" });
+    expect(report.errors.map((d) => `${d.code}:${d.object}`)).toEqual([
+      "AUDIT_ANON_WRITE_GRANT:public.split_perm_update",
+      "AUDIT_PERMISSIVE_TRUE_POLICY:public.split_perm_restricted.p1_using_only",
+      "AUDIT_PERMISSIVE_TRUE_POLICY:public.split_perm_update.p1_using_only",
+      "AUDIT_PERMISSIVE_TRUE_POLICY:public.split_perm_update.p2_check_only",
+    ]);
   });
 
   it("emits world/global/tenant/sink/retention stubs that remain aligned with audit rules", () => {
@@ -663,6 +760,50 @@ describe("auditLiveDatabase & verifyAgainstReference — live TEXT-ID partitione
           message: expect.stringContaining("grants only MAINTAIN, not row access"),
         });
       }
+    });
+  });
+
+  it("flags split-clause permissive UPDATE policies that PostgreSQL ORs per clause", async () => {
+    await withDb("split_perm_update", async (db) => {
+      await db.query(`
+        CREATE TABLE public.split_perm_update (id TEXT PRIMARY KEY, tier TEXT NOT NULL);
+        INSERT INTO public.split_perm_update VALUES ('a', 'free');
+        ALTER TABLE public.split_perm_update ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.split_perm_update FORCE ROW LEVEL SECURITY;
+        GRANT SELECT, UPDATE ON public.split_perm_update TO ${APP_ROLE};
+        CREATE POLICY p_sel ON public.split_perm_update FOR SELECT TO ${APP_ROLE} USING (true);
+        CREATE POLICY p1_using_only ON public.split_perm_update FOR UPDATE TO ${APP_ROLE}
+          USING (true) WITH CHECK (false);
+        CREATE POLICY p2_check_only ON public.split_perm_update FOR UPDATE TO ${APP_ROLE}
+          USING (false) WITH CHECK (true);
+      `);
+
+      // Prove PostgreSQL actually allows UPDATE via (p1.USING OR p2.USING) AND (p1.WITH_CHECK OR p2.WITH_CHECK).
+      const conn = await db.connect();
+      try {
+        await conn.query("BEGIN");
+        await conn.query(`SET LOCAL SESSION AUTHORIZATION ${APP_ROLE}`);
+        const updated = await conn.query<{ readonly tier: string }>(
+          "UPDATE public.split_perm_update SET tier = 'pro' WHERE id = 'a' RETURNING tier",
+        );
+        expect(updated.rows).toEqual([{ tier: "pro" }]);
+      } finally {
+        await conn.query("ROLLBACK");
+        conn.release();
+      }
+
+      const report = await auditLiveDatabase(db, {
+        preset: "generic",
+        trackedRoles: [APP_ROLE],
+        runtimeRoles: [APP_ROLE],
+      });
+      expect(
+        report.diagnostics.some(
+          (d) =>
+            d.code === "AUDIT_SELF_UPDATABLE_SENSITIVE_COLUMN" &&
+            d.object === "public.split_perm_update.tier",
+        ),
+      ).toBe(true);
     });
   });
 });

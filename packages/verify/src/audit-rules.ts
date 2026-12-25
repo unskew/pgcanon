@@ -746,8 +746,10 @@ function isFalsePredicate(expr: string | null): boolean {
 
 /**
  * Whether RLS lets `role` run `command` on some row: a table without RLS always does;
- * otherwise at least one applicable permissive policy must not be literally `false`, and
- * no applicable restrictive policy may be literally `false` on any clause `command` checks.
+ * otherwise, for each clause `command` checks (`USING` and/or `WITH CHECK`), at least one
+ * applicable permissive policy must not be literally `false` (permissive policies are OR'd
+ * independently per clause), and no applicable restrictive policy may be literally `false`
+ * on any enforced clause (restrictive policies are AND'd).
  */
 function policiesAllow(
   ctx: AuditContext,
@@ -761,11 +763,12 @@ function policiesAllow(
   const applicable = (ctx.policies.get(tupleKey(rel.schema, rel.name)) ?? []).filter(
     (pol) => policyPredicates(pol, command) !== undefined && policyApplies(ctx, pol, role),
   );
-  const allows = applicable.some((pol) => {
-    if (!pol.permissive) return false;
-    const preds = policyPredicates(pol, command);
-    return clauses.every((clause) => !isFalsePredicate(preds?.[clause] ?? null));
-  });
+  const allows = clauses.every((clause) =>
+    applicable.some((pol) => {
+      if (!pol.permissive) return false;
+      return !isFalsePredicate(policyPredicates(pol, command)?.[clause] ?? null);
+    }),
+  );
   if (!allows) return false;
   return !applicable.some((pol) => {
     if (pol.permissive) return false;
