@@ -87,7 +87,26 @@ export interface ScopeIdProfile {
 
 const CANONICAL_INT_RE = /^(?:0|-?[1-9]\d*)$/;
 const ALLOWED_PROFILE_KEYS = new Set(["tenant", "user", "actor"]);
+const ALLOWED_UUID_SPEC_KEYS = new Set(["kind"]);
+const ALLOWED_TEXT_SPEC_KEYS = new Set(["kind", "maxLength", "prefix", "pattern"]);
+const ALLOWED_BIGINT_SPEC_KEYS = new Set(["kind", "allowZeroOrNegative"]);
 const RESOLVED_SPECS = new WeakSet<object>();
+
+function assertAllowedSpecKeys(
+  rec: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  kind: string,
+  label: string,
+): void {
+  for (const key of Object.keys(rec)) {
+    if (!allowed.has(key)) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_SCOPE_ID_SPEC",
+        `Unknown ${kind} ScopeIdSpec option ${JSON.stringify(key)} for "${label}"`,
+      );
+    }
+  }
+}
 
 const UUID_SCOPE_ID_SPEC: ResolvedUuidScopeIdSpec = Object.freeze({
   kind: "uuid",
@@ -183,8 +202,10 @@ function resolveScopeIdSpec(input: ScopeIdSpecInput, label: string): ResolvedSco
   const kind: unknown = rec["kind"];
   switch (kind) {
     case "uuid":
+      assertAllowedSpecKeys(rec, ALLOWED_UUID_SPEC_KEYS, "uuid", label);
       return UUID_SCOPE_ID_SPEC;
     case "text": {
+      assertAllowedSpecKeys(rec, ALLOWED_TEXT_SPEC_KEYS, "text", label);
       const rawMax: unknown = rec["maxLength"];
       const maxLength = rawMax === undefined ? DEFAULT_MAX_TEXT_SCOPE_ID_BYTES : rawMax;
       if (
@@ -250,6 +271,7 @@ function resolveScopeIdSpec(input: ScopeIdSpecInput, label: string): ResolvedSco
       return resolved;
     }
     case "bigint": {
+      assertAllowedSpecKeys(rec, ALLOWED_BIGINT_SPEC_KEYS, "bigint", label);
       const rawAllow: unknown = rec["allowZeroOrNegative"];
       const allowZeroOrNegative = rawAllow === undefined ? true : rawAllow;
       if (typeof allowZeroOrNegative !== "boolean") {

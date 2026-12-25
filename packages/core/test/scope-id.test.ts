@@ -140,6 +140,22 @@ describe("ADR-008 ScopeId design spike (@pgcanon/core)", () => {
           }),
         "PGCANON_INVALID_SCOPE_ID_SPEC",
       );
+      expectInvariantCode(
+        () => defineScopeIdProfile({ tenant: { kind: "uuid", maxLength: 36 } as never }),
+        "PGCANON_INVALID_SCOPE_ID_SPEC",
+      );
+      expectInvariantCode(
+        () => defineScopeIdProfile({ tenant: { kind: "text", maxBytes: 64 } as never }),
+        "PGCANON_INVALID_SCOPE_ID_SPEC",
+      );
+      expectInvariantCode(
+        () => defineScopeIdProfile({ actor: { kind: "bigint", positiveOnly: true } as never }),
+        "PGCANON_INVALID_SCOPE_ID_SPEC",
+      );
+      expectInvariantCode(
+        () => canonicalizeScopeId("org_1", { kind: "text", maxBytes: 64 } as never, "tenantId"),
+        "PGCANON_INVALID_SCOPE_ID_SPEC",
+      );
     });
   });
 
