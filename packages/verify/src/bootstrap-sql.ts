@@ -2544,9 +2544,6 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
 
   if (membersTable !== undefined) {
     const [membersSchema, membersName] = splitQualified(membersTable);
-    const sortedMemberKeyCols = [memberTenantCol, memberUserCol].sort((a, b) =>
-      a < b ? -1 : a > b ? 1 : 0,
-    );
     parts.push(
       "-- Preflight: membership table must enforce uniqueness on (tenant_id, user_id).",
       ...dollarQuoteDoBlock([
@@ -2572,13 +2569,13 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
         "       AND i.indimmediate",
         "       AND i.indpred IS NULL",
         "       AND i.indexprs IS NULL",
-        "       AND i.indnkeyatts = 2",
+        "       -- Unique on one of the two columns is unique on both.",
         "       AND (",
-        '         SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
+        "         SELECT pg_catalog.array_agg(a.attname::text)",
         "           FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
         "           JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum",
         "          WHERE k.ord <= i.indnkeyatts",
-        `       ) = ARRAY[${sortedMemberKeyCols.map(sqlLit).join(", ")}]::text[]`,
+        `       ) <@ ARRAY[${sqlLit(memberTenantCol)}, ${sqlLit(memberUserCol)}]::text[]`,
         "  ) THEN",
         `    RAISE EXCEPTION 'Membership table % must have a valid, non-partial UNIQUE constraint or index on (%, %) so enter_tenant_user cannot resolve an ambiguous role', ${sqlLit(membersTable)}, ${sqlLit(memberTenantCol)}, ${sqlLit(memberUserCol)}`,
         "      USING ERRCODE = '42P16',",

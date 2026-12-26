@@ -236,14 +236,15 @@ function compareSchemas(
   for (const name of liveNames) {
     if (!refNames.has(name)) {
       const ld = liveDetails.get(name);
-      const securityBearing =
-        ld !== undefined &&
-        (ld.hasPublicCreate ||
-          ld.hasPublicUsage ||
-          Object.values(ld.usageByRole).some(Boolean) ||
-          Object.entries(ld.usageByTrackedRole ?? {}).some(
-            ([role, has]) => role !== ld.owner && has,
-          ));
+      const holders = new Set<string>();
+      if (ld !== undefined) {
+        if (ld.hasPublicCreate || ld.hasPublicUsage) holders.add("PUBLIC");
+        for (const [role, has] of Object.entries(ld.usageByRole)) if (has) holders.add(role);
+        for (const [role, has] of Object.entries(ld.usageByTrackedRole ?? {})) {
+          if (has && role !== ld.owner) holders.add(role);
+        }
+      }
+      const securityBearing = holders.size > 0;
       const qs = quoteIdent(name);
       out.push({
         severity: securityBearing ? "error" : extraSeverity,
@@ -251,10 +252,10 @@ function compareSchemas(
         code: "EXTRA_SCHEMA",
         object: `schema:${name}`,
         message: securityBearing
-          ? `Extra schema "${name}" exists in live database with PUBLIC or runtime-role grants`
+          ? `Extra schema "${name}" exists in live database and can be used by ${[...holders].join(", ")}`
           : `Extra schema "${name}" exists in live database but not in reference catalog`,
         remediationSql: securityBearing
-          ? `REVOKE ALL ON SCHEMA ${qs} FROM PUBLIC;`
+          ? `REVOKE ALL ON SCHEMA ${qs} FROM ${[...holders].map((r) => (r === "PUBLIC" ? r : quoteIdent(r))).join(", ")};`
           : `-- Confirm whether schema ${qs} belongs in migrations or drop it`,
       });
     }

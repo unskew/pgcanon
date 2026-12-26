@@ -1695,12 +1695,14 @@ export function auditAsRoles(
     .filter((rel) => ctx.isAudited(rel.schema, rel.name))
     .map((rel) => tupleKey(rel.schema, rel.name));
   // Any sub-partitioned descendant of an audited table still holds that table's rows,
-  // even when intermediate and leaf partitions live in ignored schemas.
+  // even when intermediate and leaf partitions live in ignored schemas. A partition that
+  // `ignoreTables` names stays ignored.
   const auditedWithDescendants = collectDescendantRelations(auditedRoots, snapshot.partitions, {
     keyOf: (schema, name) => tupleKey(schema, name),
   });
   for (const rel of ctx.relations.values()) {
-    if (auditedWithDescendants.has(tupleKey(rel.schema, rel.name))) {
+    const ignoredByName = ctx.isAudited(rel.schema) && !ctx.isAudited(rel.schema, rel.name);
+    if (!ignoredByName && auditedWithDescendants.has(tupleKey(rel.schema, rel.name))) {
       checkRelation(ctx, rel);
     }
   }

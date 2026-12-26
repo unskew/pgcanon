@@ -1270,6 +1270,9 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         "host=127.0.0.1 password='Libpq Secret 99'",
       ),
     ).not.toContain("Libpq Secret 99");
+    expect(redactDatabaseUrls("invalid: host=h password='first''second' dbname=d")).toBe(
+      "invalid: host=h password=*** dbname=d",
+    );
 
     const cases: readonly (readonly string[])[] = [
       ["diff"],

@@ -1320,6 +1320,19 @@ describe("PG-W1 grant options & PG-W7 nested ignored-schema partitions", () => {
             }),
           ]),
         );
+
+        // A partition in an audited schema that `ignoreTables` names is skipped, like any table.
+        await db.query(`
+          CREATE TABLE public.year_2027 PARTITION OF public.root_events
+            FOR VALUES FROM (2027) TO (2028);
+          GRANT SELECT ON public.year_2027 TO "${roleName}";
+        `);
+        const exposed = async (ignoreTables: readonly string[]): Promise<readonly string[]> =>
+          (await auditLiveDatabase(db, { runtimeRoles: [roleName], ignoreTables })).diagnostics
+            .filter((d) => d.code === "AUDIT_PARTITION_DIRECT_EXPOSURE")
+            .map((d) => d.object);
+        expect(await exposed([])).toContain("public.year_2027");
+        expect(await exposed(["public.year_2027"])).not.toContain("public.year_2027");
       } finally {
         await db.close();
       }

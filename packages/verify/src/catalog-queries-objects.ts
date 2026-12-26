@@ -159,8 +159,8 @@ export function aclRowExprs(row: string): string {
 
 /**
  * Effective ACL array for an object where SQL `NULL` means PostgreSQL's default ACL
- * (`acldefault`), an empty array `'{}'` means all privileges were revoked (empty),
- * and a 1-D array is returned verbatim.
+ * (`acldefault`) and a 1-D array is returned verbatim. The empty array a full `REVOKE`
+ * stores is 1-D too; an empty array literal is not, and `aclexplode` rejects it.
  */
 export function normalizedAclExpr(
   aclSql: string,
@@ -169,7 +169,6 @@ export function normalizedAclExpr(
 ): string {
   return `(CASE
     WHEN ${aclSql} IS NULL THEN pg_catalog.acldefault('${objChar}', ${ownerSql})
-    WHEN pg_catalog.cardinality(${aclSql}) = 0 THEN ARRAY[]::aclitem[]
     WHEN pg_catalog.array_ndims(${aclSql}) = 1 THEN ${aclSql}
     ELSE NULL::aclitem[]
   END)`;

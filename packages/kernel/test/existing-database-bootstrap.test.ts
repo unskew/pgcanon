@@ -449,7 +449,6 @@ describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
              INSERT INTO acme.tenant_members VALUES ('${TENANT}', '${USER}', 'owner');
              RESET ROLE;`,
             async ({ superuser }) => {
-              // Mixed-case + underscore columns sort identically under JS code-unit order and COLLATE "C".
               const mixedEntrySql = emitTenantEntrySql({
                 tenantsTable: "acme.tenants",
                 usersTable: "acme.users",
@@ -457,7 +456,6 @@ describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
                 memberTenantIdColumn: "TenantId",
                 memberUserIdColumn: "account_id",
               });
-              expect(mixedEntrySql).toContain('ORDER BY a.attname::text COLLATE "C"');
               expect(mixedEntrySql).toContain("ARRAY['TenantId', 'account_id']::text[]");
               const mixedBootstrap = [
                 emitBootstrapSql({
@@ -469,6 +467,27 @@ describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
                 mixedEntrySql,
               ].join("\n");
               await superuser.query(mixedBootstrap);
+              await expectWorkingScopes(superuser);
+            },
+          );
+
+          // One membership per user: unique on user_id alone cannot give an ambiguous role either.
+          await world.inDatabase(
+            `CREATE SCHEMA acme AUTHORIZATION acme_owner;
+             SET ROLE acme_owner;
+             CREATE TABLE acme.tenants (id uuid PRIMARY KEY);
+             CREATE TABLE acme.users (id uuid PRIMARY KEY);
+             CREATE TABLE acme.tenant_members (
+               user_id uuid PRIMARY KEY REFERENCES acme.users,
+               tenant_id uuid NOT NULL REFERENCES acme.tenants,
+               role text NOT NULL
+             );
+             INSERT INTO acme.tenants VALUES ('${TENANT}');
+             INSERT INTO acme.users VALUES ('${USER}');
+             INSERT INTO acme.tenant_members VALUES ('${USER}', '${TENANT}', 'owner');
+             RESET ROLE;`,
+            async ({ superuser }) => {
+              await superuser.query(bootstrapSql("acme"));
               await expectWorkingScopes(superuser);
             },
           );

@@ -106,6 +106,12 @@ function scanLibpqValue(
         continue;
       }
       if (ch === "'") {
+        // libpq has no doubled quote, but a mistyped `'a''b'` must be redacted whole.
+        if (allowUnterminated && input[i + 1] === "'") {
+          unescaped += "'";
+          i += 2;
+          continue;
+        }
         i += 1;
         closed = true;
         break;

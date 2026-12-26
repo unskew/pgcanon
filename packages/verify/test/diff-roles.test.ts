@@ -17,8 +17,14 @@ import {
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { tupleKey } from "../src/catalog-diff-helpers.js";
 import { resolveExtraPartitionAncestors } from "../src/catalog-partitions.js";
-import type { CatalogPartitionInfo, CatalogSnapshot } from "../src/catalog-types.js";
+import { compareExplicitAcls } from "../src/catalog-privileges.js";
+import type {
+  CatalogGrantInfo,
+  CatalogPartitionInfo,
+  CatalogSnapshot,
+} from "../src/catalog-types.js";
 import {
+  auditLiveDatabase,
   diffCatalogSnapshots,
   introspectCatalogRaw,
   type VerifyAgainstReferenceOptions,
@@ -658,6 +664,97 @@ describe("explicit ACL provenance, grant options, column REFERENCES, and tracked
       true,
     );
     expect(restricted.filter((d) => d.object.includes(ACL_APP))).toEqual([]);
+  });
+});
+
+describe("explicit grants of owners", () => {
+  it("reads objects whose privileges were all revoked, in the diff and in the audit", async () => {
+    const revokeAll = `REVOKE ALL ON side.notes FROM CURRENT_USER;
+      REVOKE ALL ON SCHEMA side FROM CURRENT_USER;
+      REVOKE ALL ON FUNCTION shop.total() FROM PUBLIC, ${OWNER}`;
+    const { all } = await diffAfter(revokeAll, { mode: "exact" });
+    for (const object of ["table:side.notes:", "schema:side:", "function:shop.total()"]) {
+      expect(
+        all.filter((d) => d.severity === "error" && d.object.startsWith(object)),
+        object,
+      ).not.toEqual([]);
+    }
+    const conn = await live.connect();
+    try {
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await conn.query(revokeAll);
+      const report = await auditLiveDatabase(conn as PgConnection, { trackedRoles: [APP] });
+      expect(report.summary.tablesAudited).toBe(2);
+    } finally {
+      await conn.query("ROLLBACK");
+      conn.release();
+    }
+  });
+
+  it("reports an owner that differs once, or not at all with ignoreOwners", async () => {
+    const change = `ALTER TABLE side.notes OWNER TO ${OTHER}`;
+    const about = (all: readonly VerifyDiagnostic[]): readonly string[] =>
+      all.filter((d) => d.object.includes("side.notes")).map((d) => d.code);
+    const options = { mode: "exact", trackedRoles: [APP] } as const;
+    expect(about((await diffAfter(change, options)).all)).toEqual(["TABLE_OWNER_DRIFT"]);
+    expect(about((await diffAfter(change, { ...options, ignoreOwners: true })).all)).toEqual([]);
+  });
+
+  it("compares the two owners with each other, not with their grants on the other server", () => {
+    const grant = (grantee: string, privilege: string, grantor: string): CatalogGrantInfo => ({
+      grantee,
+      grantor,
+      privilege,
+      isGrantable: false,
+    });
+    const compare = (
+      liveAcl: readonly CatalogGrantInfo[],
+      refAcl: readonly CatalogGrantInfo[],
+    ): readonly string[] => {
+      const out: VerifyDiagnostic[] = [];
+      compareExplicitAcls({
+        kind: "table",
+        displayKey: "s.t",
+        sqlTarget: "TABLE s.t",
+        liveAcl,
+        refAcl,
+        liveOwner: "appo",
+        refOwner: "mig",
+        ignoreOwners: true,
+        mode: "exact",
+        trackedRoles: new Set(["web"]),
+        alreadyReportedGrantees: new Set(["mig"]),
+        out,
+      });
+      return out.map((d) => d.message);
+    };
+    const live = [grant("appo", "SELECT", "appo"), grant("appo", "INSERT", "appo")];
+    const ref = [grant("mig", "SELECT", "mig"), grant("mig", "INSERT", "mig")];
+    expect(compare(live, ref)).toEqual([]);
+    expect(compare(live, [...ref, grant("appo", "SELECT", "mig")])).toEqual([]);
+    expect(compare([...live, grant("mig", "SELECT", "appo")], ref)).toEqual([]);
+    // Still drift: a privilege the owner lost, and a grant to another role.
+    expect(compare(live.slice(0, 1), ref)).toEqual([expect.stringContaining("mig INSERT")]);
+    expect(compare([...live, grant("web", "SELECT", "appo")], ref)).toEqual([
+      expect.stringContaining("web SELECT"),
+    ]);
+  });
+
+  it("names the roles that can use a schema the reference does not have", async () => {
+    const { all } = await diffAfter(
+      `CREATE SCHEMA spare; GRANT USAGE ON SCHEMA spare TO ${OTHER}`,
+      {
+        mode: "compatible",
+        trackedRoles: [APP, OTHER],
+      },
+    );
+    expect(all.filter((d) => d.code === "EXTRA_SCHEMA")).toEqual([
+      expect.objectContaining({
+        severity: "error",
+        message: expect.stringContaining(`can be used by ${OTHER}`),
+        remediationSql: `REVOKE ALL ON SCHEMA "spare" FROM "${OTHER}";`,
+      }),
+    ]);
   });
 });
 

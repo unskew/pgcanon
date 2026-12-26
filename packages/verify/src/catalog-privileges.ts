@@ -545,9 +545,14 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
   } = input;
   if (liveAcl === undefined || refAcl === undefined) return;
 
+  // Owners that differ are ignored or have a finding of their own, so one owner's entries
+  // are compared with the other's instead of as grants to two unrelated roles.
+  const foldOwners = ignoreOwners || liveOwner !== refOwner;
   const ownerSent = tupleKey("o", "");
+  const isFoldedOwner = (name: string, owner: string | undefined): boolean =>
+    foldOwners && owner !== undefined && name === owner;
   const normRole = (name: string, owner: string | undefined): string =>
-    ignoreOwners && owner !== undefined && name === owner ? ownerSent : tupleKey("r", name);
+    isFoldedOwner(name, owner) ? ownerSent : tupleKey("r", name);
 
   // Include untracked non-owner grantees present on both sides (so exact/compatible
   // ACL diffs catch grant-option/extra-priv/grantor drift on shared untracked roles
@@ -566,7 +571,6 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
     if (compareAllGrantees === true) return true;
     if (g.grantee === "PUBLIC") return true;
     if (owner !== undefined && g.grantee === owner) return true;
-    if (ignoreOwners && (g.grantee === liveOwner || g.grantee === refOwner)) return true;
     if (trackedRoles.has(g.grantee)) return true;
     return sharedUntrackedGrantees.has(g.grantee);
   };
@@ -577,8 +581,12 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
   ): Map<string, Map<string, CatalogGrantInfo>> => {
     const byGroup = new Map<string, Map<string, CatalogGrantInfo>>();
     for (const g of acl) {
-      if (!shouldInclude(g, owner)) continue;
-      if (alreadyReportedGrantees?.has(g.grantee) === true) continue;
+      if (!isFoldedOwner(g.grantee, owner)) {
+        // A grant to the role that owns the object on the other server: it has the privilege there.
+        if (foldOwners && (g.grantee === liveOwner || g.grantee === refOwner)) continue;
+        if (!shouldInclude(g, owner)) continue;
+        if (alreadyReportedGrantees?.has(g.grantee) === true) continue;
+      }
       const gKey = tupleKey(normRole(g.grantee, owner), g.privilege, g.column ?? "");
       const tKey = tupleKey(
         normRole(g.grantee, owner),
