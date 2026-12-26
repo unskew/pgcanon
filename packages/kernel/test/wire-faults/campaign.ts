@@ -303,7 +303,13 @@ export async function sweepLane(
       endedByServerTimeout(result.messages ?? [], f.connection ?? 0),
     );
     if (timedOutEarly && attempt < MAX_TIMEOUT_PLAN_ATTEMPTS) return run(plan, attempt + 1);
-    unfired.push(attempt > 1 ? `${problem} (${attempt} runs)` : problem);
+    // Without what happened instead, a plan that misfires only now and then cannot be explained.
+    const frames = (result.messages ?? []).map(
+      (m) => `${m.connection}${m.direction === "frontend" ? ">" : "<"}${m.type}(${m.detail ?? ""})`,
+    );
+    unfired.push(
+      `${problem}${attempt > 1 ? ` (${attempt} runs)` : ""}, reported ${key}, last frames: ${frames.slice(-12).join(" ")}`,
+    );
     return result;
   };
   /** A recording run under a prefix: judged like any trial, and its frames returned. */
