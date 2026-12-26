@@ -125,6 +125,8 @@ export const COMPAT_TEST_MANIFEST = {
       "Private @pgcanon/kernel CLI & Anti-Todo migration suite (PG 18+ template)",
     "packages/kernel/test/second-domain-world.test.ts":
       "Private @pgcanon/kernel Graph/Projection/Transition suite (PG 18+ only)",
+    "packages/kernel/test/security-db4-regressions.test.ts":
+      "Imports private wire-faults harness helpers (hostPortOf/terminateBackend); covered by pnpm test (PG 18+)",
     "packages/kernel/test/transition-builder.test.ts":
       "Private @pgcanon/kernel Transition builder suite (PG 18+ template)",
     "packages/kernel/test/transition-compiler.test.ts":

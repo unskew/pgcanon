@@ -9,6 +9,8 @@
  * wire so no connection goes back to the pool inside a transaction.
  */
 
+import { createRequire } from "node:module";
+import { normalizePgConnectionString } from "@pgcanon/core/internal";
 import {
   fromPgPool,
   isConnectionLossError,
@@ -313,9 +315,85 @@ GRANT UPDATE (status, attempts, attempted_rev, lease_epoch, available_at, update
 RESET ROLE;
 `;
 
-function hostPortOf(url: string): { readonly host: string; readonly port: number } {
-  const parsed = new URL(url);
-  return { host: parsed.hostname, port: Number.parseInt(parsed.port || "5432", 10) };
+const parsePgConnectionString = createRequire(
+  new URL("../../../core/package.json", import.meta.url),
+)("pg-connection-string").parse as (url: string) => {
+  readonly host?: string | null;
+  readonly port?: string | null;
+};
+
+function normalizeHostForCompare(host: string): string {
+  return host.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+}
+
+export function hostPortOf(url: string): { readonly host: string; readonly port: number } {
+  const trimmed = url.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("/")) {
+    throw new Error("wire-faults harness requires a TCP PostgreSQL connection string");
+  }
+  const normalized = normalizePgConnectionString(trimmed);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(normalized);
+  } catch {
+    throw new Error("wire-faults harness could not parse PostgreSQL connection string");
+  }
+  if (parsedUrl.protocol !== "postgres:" && parsedUrl.protocol !== "postgresql:") {
+    throw new Error(
+      "wire-faults harness requires a postgres:// or postgresql:// connection string",
+    );
+  }
+  if (parsedUrl.hostname.includes(",")) {
+    throw new Error("wire-faults harness does not support multi-host connection strings");
+  }
+  let queryHost: string | undefined;
+  let queryPort: string | undefined;
+  for (const [key, value] of parsedUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (lower === "hostaddr") {
+      throw new Error("wire-faults harness does not support hostaddr connection overrides");
+    }
+    if (lower === "host") {
+      if (value.length === 0 || value.startsWith("/") || value.includes(",")) {
+        throw new Error(
+          "wire-faults harness does not support Unix-socket, empty, or multi-host ?host= overrides",
+        );
+      }
+      queryHost = value;
+    } else if (lower === "port") {
+      if (value.includes(",") || !/^\d+$/.test(value)) {
+        throw new Error("wire-faults harness received invalid or multi-port ?port= override");
+      }
+      queryPort = value;
+    }
+  }
+  if (parsedUrl.hostname.length > 0 && queryHost !== undefined) {
+    if (normalizeHostForCompare(parsedUrl.hostname) !== normalizeHostForCompare(queryHost)) {
+      throw new Error(
+        "wire-faults harness rejected conflicting authority host and ?host= query override",
+      );
+    }
+  }
+  const authorityPort = parsedUrl.port.length > 0 ? parsedUrl.port : "5432";
+  if (parsedUrl.hostname.length > 0 && queryPort !== undefined && authorityPort !== queryPort) {
+    throw new Error(
+      "wire-faults harness rejected conflicting authority port and ?port= query override",
+    );
+  }
+  const pgParsed = parsePgConnectionString(normalized);
+  const host = pgParsed.host ?? undefined;
+  if (host === undefined || host.length === 0 || host.startsWith("/") || host.includes(",")) {
+    throw new Error("wire-faults harness requires a single TCP target host");
+  }
+  const portText = pgParsed.port ?? "5432";
+  if (!/^\d+$/.test(portText)) {
+    throw new Error("wire-faults harness requires a valid numeric TCP port");
+  }
+  const port = Number.parseInt(portText, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("wire-faults harness TCP port must be between 1 and 65535");
+  }
+  return { host, port };
 }
 
 /** Builds a test environment on a fresh clone of the Anti-Todo template. */
@@ -1116,10 +1194,13 @@ export async function terminateBackend(
 ): Promise<void> {
   let pid = context.backendPid;
   if (pid === undefined && context.upstreamLocalPort !== undefined) {
-    // Before BackendKeyData (during authentication) the backend is found by its client port.
+    // Before BackendKeyData (during authentication) datname is still NULL, so match
+    // either the current database or NULL strictly on our exact local client_port.
     const res = await admin.query<{ readonly pid: string }>(
       `SELECT pid::text AS pid FROM pg_catalog.pg_stat_activity
-        WHERE client_port = $1::int AND client_addr IN ('127.0.0.1'::inet, '::1'::inet)`,
+        WHERE client_port = $1::int
+          AND (datname = pg_catalog.current_database() OR datname IS NULL)
+          AND client_addr IN ('127.0.0.1'::inet, '::1'::inet)`,
       [context.upstreamLocalPort],
     );
     const found = res.rows[0]?.pid;
@@ -1127,8 +1208,15 @@ export async function terminateBackend(
   }
   if (pid === undefined) throw new Error("no backend to terminate");
   const res = await admin.query<{ readonly ok: string }>(
-    "SELECT pg_catalog.pg_terminate_backend($1::int)::text AS ok",
-    [pid],
+    `SELECT pg_catalog.pg_terminate_backend(pid)::text AS ok
+       FROM pg_catalog.pg_stat_activity
+      WHERE pid = $1::int
+        AND (
+          datname = pg_catalog.current_database()
+          OR (datname IS NULL AND $2::int IS NOT NULL AND client_port = $2::int)
+        )
+        AND ($2::int IS NULL OR client_port = $2::int)`,
+    [pid, context.upstreamLocalPort ?? null],
   );
   if (res.rows[0]?.ok !== "true") throw new Error(`backend ${pid} could not be terminated`);
   await waitForBackendExit(admin, pid);
