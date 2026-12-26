@@ -10,7 +10,7 @@
 
 import { asPgClient } from "@pgcanon/core";
 import { assertPgTypeName } from "@pgcanon/core/internal";
-import { type ScopedTxContext, withScope } from "@pgcanon/tx";
+import { fromPgPool, type ScopedTxContext, withScope } from "@pgcanon/tx";
 import { classifyDispatchedCommitError } from "@pgcanon/tx/internal";
 import pg from "pg";
 import { afterEach, describe, expect, inject, it } from "vitest";
@@ -224,6 +224,42 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     if (harness !== undefined) {
       await harness.cleanup();
       harness = undefined;
+    }
+  });
+
+  it("keeps the application's own named statements and pool options working on a shared pool", async () => {
+    harness = await openHarness("shared_pool");
+    const pool = new pg.Pool({
+      connectionString: harness.clone.urlFor("app_web", "pgcanon_app_web"),
+      max: 1,
+      options: "-c TimeZone=Asia/Tokyo",
+    });
+    pool.on("error", () => {});
+    try {
+      const driver = fromPgPool(pool);
+      const named = async (): Promise<{ readonly pid: number; readonly tz: string }> => {
+        const res = await pool.query<{ readonly pid: number; readonly tz: string }>({
+          name: "app_named",
+          text: "SELECT pg_backend_pid() AS pid, current_setting('TimeZone') AS tz",
+        });
+        const row = res.rows[0];
+        if (row === undefined) throw new Error("no row");
+        return row;
+      };
+      const before = await named();
+      expect(before.tz).toBe("Asia/Tokyo");
+      const scoped = await withScope(
+        driver,
+        asTenant(TENANT_A, USER_OWNER),
+        { operation: "ws.shared_pool" },
+        async (tx) => (await tx.query("SELECT 1 AS one")).rowCount,
+      );
+      expect(scoped.status).toBe("applied");
+      // Same connection, reset by `DISCARD ALL`: the statement is prepared again.
+      expect(await named()).toEqual(before);
+      expect(await named()).toEqual(before);
+    } finally {
+      await pool.end();
     }
   });
 

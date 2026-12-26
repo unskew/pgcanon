@@ -214,6 +214,16 @@ server_reset_query_always = 1
 
 By default, PgBouncer skips `server_reset_query` in transaction mode (`server_reset_query_always = 0`). Setting `server_reset_query_always = 1` ensures `WITH HOLD` cursors, SQL `PREPARE`d statements, session GUCs (including `set_config(..., false)`), and advisory locks never cross tenant boundaries across pooled backends.
 
+## Session Settings and Shared Pools
+
+After your callback, `withScope` sends `DISCARD ALL` before the connection goes back to the pool, so nothing one tenant left in the session reaches the next. If you share a `pg.Pool` through `fromPgPool`, this also affects your own queries on it:
+
+- **Settings from `pool.on("connect", ...)` are lost** after the first `withScope` on that connection, for example `SET statement_timeout` or `SET TIME ZONE`. Set them where the server treats them as defaults: `ALTER ROLE app_web SET ...`, or the pool's `options` (`"-c TimeZone=UTC"`) and `statement_timeout`.
+- **`LISTEN`, session-level advisory locks, and temporary tables** do not survive either. Keep them on a connection of their own.
+- **Named statements** (`pool.query({ name, text })`, Drizzle's `.prepare("name")`) keep working. They are prepared again on their next use.
+
+Inside a callback, `SET`, `RESET`, `PREPARE`, and `DECLARE` are rejected with `PGCANON_TX_CONTROL_FORBIDDEN`. Use `SET LOCAL`, which ends with the transaction.
+
 ## Round Trips
 
 A scoped transaction runs scope entry and a post-body `DISCARD ALL` reset on pooled session return (destroying the connection if reset fails):

@@ -411,6 +411,8 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           on?(event: string, listener: (msg: unknown) => void): void;
           off?(event: string, listener: (msg: unknown) => void): void;
           removeListener?(event: string, listener: (msg: unknown) => void): void;
+          readonly parsedStatements?: Record<string, unknown>;
+          readonly submittedNamedStatements?: Record<string, unknown>;
         };
       }
     ).connection;
@@ -435,6 +437,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         lastReadyForQueryStatus = status;
         if (status === "I" && sawDiscardAllInCurrentQuery) {
           sessionStateDirty = false;
+          // `DISCARD ALL` dropped the server's prepared statements. Without this, `pg` skips
+          // `Parse` for a named query it sent before, and that query fails with `26000`.
+          for (const known of [wireConn?.parsedStatements, wireConn?.submittedNamedStatements]) {
+            for (const name of Object.keys(known ?? {})) delete known?.[name];
+          }
         }
         sawDiscardAllInCurrentQuery = false;
       }
