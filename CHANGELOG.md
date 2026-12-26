@@ -6,12 +6,66 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wor
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+Closes a way for session state to pass from one tenant to the next through a connection pool, compares and audits grants in more detail, and hardens the bootstrap. It also contains everything listed under 0.2.3, which was tagged but never published to npm.
+
+### Upgrading from 0.2.x
+
+1. Update all `@pgcanon/*` packages together. `@pgcanon/core` must be installed only once.
+2. Run the `pgcanon bootstrap` SQL again, generated with the same options as before. Until then, a `pgcanon diff` against a reference made with the new SQL reports a changed function.
+3. If you share a `pg.Pool` with pgcanon through `fromPgPool` and set session settings in `pool.on("connect", ...)`, move them to `ALTER ROLE ... SET` or the pool's `options`. `withScope` now resets them ([details](https://github.com/unskew/pgcanon/blob/main/packages/tx/README.md#session-settings-and-shared-pools)).
+4. Inside `withScope` callbacks, replace `SET` with `SET LOCAL`. `SET`, `RESET`, `PREPARE`, and `DECLARE` are refused.
+5. Behind PgBouncer in transaction mode, set `server_reset_query = DISCARD ALL` and `server_reset_query_always = 1`.
+6. Expect `pgcanon diff` and `pgcanon audit` to find more. A check that passed before can fail now, mostly on `WITH GRANT OPTION`.
+
+### Security
+
+- **`@pgcanon/tx`, `@pgcanon/core` — session state between tenants:** a callback could leave a `WITH HOLD` cursor, a prepared statement, or a session setting such as `search_path` on its connection, where the next `withScope` found it, possibly for another tenant. `withScope` now sends `DISCARD ALL` after every callback and closes the connection if that fails. The bundled driver also closes a connection that is released after `DECLARE`, `PREPARE`, `LISTEN`, or `LOAD` without such a reset.
+- **`@pgcanon/verify` — bootstrap passwords and quoting:** passwords are written so that they mean the same under every `standard_conforming_strings` setting, and a value can no longer end the `DO` block it is quoted in. A password with a NUL byte is refused (`PGCANON_INVALID_PASSWORD`).
+- **`@pgcanon/core`, `@pgcanon/pgtest` — connection URLs:** when a URL is rewritten for another user without a new password, the old user's password is removed instead of being sent for the new one.
+- **`@pgcanon/verify` — passwords in error output:** `password=` values with backslash escapes, or whose closing quote is missing, are redacted whole.
+- **`@pgcanon/pgtest` — test servers:** `startPgBouncer` checks that PgBouncer is ready over a private Unix socket, so no password goes to another process that took the port. A cloned database accepts connections only once its access rules are in place.
+
+### Breaking
+
+- **`@pgcanon/tx` — `withScope`:** one more round trip per transaction, for `DISCARD ALL`. It resets everything in the session, including settings from a `connect` hook, `LISTEN`, session-level advisory locks, and temporary tables. Named statements of your own on the same pool keep working.
+- **`@pgcanon/tx` — statements in a callback:** `SET` (other than `SET LOCAL` and `SET CONSTRAINTS`), `RESET`, `PREPARE`, and `DECLARE` fail with `PGCANON_TX_CONTROL_FORBIDDEN`.
+- **`@pgcanon/tx` — text arguments:** idempotency keys, operation names, and the actor, reason, token, and role of a scope must be well-formed Unicode without NUL. Otherwise they fail with `PGCANON_INVALID_RECEIPT_KEY`, `PGCANON_INVALID_OPERATION_NAME`, or `PGCANON_INVALID_SCOPE_ARG` before anything is sent. Two different malformed keys could become the same key.
+- **`@pgcanon/verify` — `pgcanon diff`, new findings (all errors):**
+  - `GRANT_OPTION_DRIFT`: a privilege is held `WITH GRANT OPTION` on one side only. In `compatible` mode, only where the live side has it.
+  - `ACL_PROVENANCE_DRIFT`, in `exact` mode: the explicit grants differ although the effective privileges agree. Examples are a direct grant that a group membership hides, another grantor, or a privilege the owner revoked from itself.
+  - Column-level `REFERENCES` is compared, and `SCHEMA_USAGE_DRIFT` covers every tracked role instead of only runtime roles.
+  - `EXTRA_SCHEMA` is an error in `compatible` mode when any tracked role can use the schema. It names the roles.
+- **`@pgcanon/verify` — `pgcanon audit`, new findings (errors):** `AUDIT_GRANT_OPTION` reports a runtime role that can pass on a privilege on a schema, table, view, or function. Partitions of an audited table are audited at every level when they are in an ignored schema, not only at the first.
+- **`@pgcanon/verify` — tenant entry SQL:** the membership table must have a valid unique constraint or index that makes the tenant and user columns unique: on both, or on one of them. It must not be partial or deferrable. Otherwise the SQL stops with `42P16`, because `app.enter_tenant_user` could have picked any of several roles.
+- **`@pgcanon/verify` — bootstrap:** it stops with `42P07` when an existing `system_access_log` or `command_receipts` could not work: not a regular table, extra `NOT NULL` columns without a default, or a missing primary key or idempotency constraint. Tables made by an earlier pgcanon bootstrap pass.
+- **Migrations (`@pgcanon/pgtest`, `@pgcanon/verify`):** `-- pgcanon: non-transactional` counts only as a comment on its own line before the first statement. A script that fails after some of its statements were committed is `PGCANON_MIGRATION_PARTIALLY_APPLIED`, also when it was sent as one request or ended without its last `COMMIT`.
+- **`@pgcanon/pgtest` — `startWireProxy().urlFor`:** it accepts only a `postgres://` or `postgresql://` URL with one host (`PGCANON_WIRE_PROXY_URL`), and removes `host` and `port` query parameters that would have bypassed the proxy.
+- **`@pgcanon/verify` — catalog snapshots:** snapshots hold more fields. Take a stored one again before you pass it to `diffCatalogSnapshots`: what an old one lacks is reported as unsafe or as drift.
+
+### Added
+
+- **`@pgcanon/pgtest` — wire proxy:** `quiesce(timeoutMs)` waits for `intercept` hooks that are still running, and the hook's context has `upstreamClosed`, which resolves when the server side of the connection has closed.
+
+### Changed
+
+- **`@pgcanon/verify`:** a diff reads each side in a single session with fewer catalog queries, and large partition trees and role graphs take time in proportion to their size.
+- **`@pgcanon/verify` — bootstrap grants:** a role other than a superuser that owns tables in a schema whose `PUBLIC` access the bootstrap removes keeps `USAGE` on it.
+- **`@pgcanon/pgtest` — `startPgBouncer`:** the server it starts resets sessions between clients (`server_reset_query_always = 1`), as production should.
+
+### Fixed
+
+- **`@pgcanon/pgtest` — wire proxy:** `firedFaults()` no longer lists a `delay` or `split` that the connection's end cut short, `failures()` reports it, and messages that arrived before `reset()` no longer match the new plan.
+
 ## [0.2.3] - 2026-12-24
+
+Tagged but never published to npm. These changes are released in 0.3.0.
 
 ### Added
 
 - **`@pgcanon/verify` — accepted audit findings:** `pgcanon audit --accept <file>` and the `accept` option of `auditLiveDatabase` and `auditCatalogSnapshot` take a list of known findings, each with a reason. Those findings stop counting toward the exit code, and the report lists them separately (`report.accepted`). An entry covers one finding on one object, unlike `--ignore-table`, which hides all of them. A finding accepted as a warning counts again once it becomes an error, and an entry that matches nothing is reported.
-- **`@pgcanon/core` — `ScopeId` design spike (ADR-008):** added pure, zero-I/O `defineScopeIdProfile`, `canonicalizeScopeId`, `encodeScopeProofField`, and supporting types. `DEFAULT_SCOPE_ID_PROFILE` keeps `uuid` as the default for all three scope axes (`tenant`, `user`, `actor`), while validating bounded `text` IDs, signed 64-bit `bigint` IDs, and length-prefixed framing for unambiguous HMAC/lock keys. Existing `asTenant`/`asUser`/`asActor`/`asSystem` behavior is unchanged; full SQL and runtime rollout is planned for `0.3.0`.
+- **`@pgcanon/core` — `ScopeId` design spike (ADR-008):** added pure, zero-I/O `defineScopeIdProfile`, `canonicalizeScopeId`, `encodeScopeProofField`, and supporting types. `DEFAULT_SCOPE_ID_PROFILE` keeps `uuid` as the default for all three scope axes (`tenant`, `user`, `actor`), while validating bounded `text` IDs, signed 64-bit `bigint` IDs, and length-prefixed framing for unambiguous HMAC/lock keys. Existing `asTenant`/`asUser`/`asActor`/`asSystem` behavior is unchanged; full SQL and runtime rollout is planned for a later minor release.
 - **Release helper — `--dry-run`:** `node scripts/release.mjs <semver> --dry-run` runs all validations, gates, and `pnpm publish --dry-run` at `<semver>`, then restores the four `package.json` manifests without committing, tagging, or publishing.
 - **Docs — Azure Database for PostgreSQL profile:** added the Azure row, role constraints (`azuresu`, `azure_pg_admin`, `pg_database_owner`-owned `public`), and both `BYPASSRLS` and restricted no-`BYPASSRLS` bootstrap/`diff` commands to `docs/MANAGED-PG-AND-CLI.md`, backed by local restricted-role fixtures on PostgreSQL 15–19 (not yet run on hosted Azure).
 

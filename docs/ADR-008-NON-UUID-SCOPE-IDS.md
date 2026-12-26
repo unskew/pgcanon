@@ -1,6 +1,6 @@
 # ADR-008 — Non-UUID Scope Identity IDs (`text` / `bigint`) with `uuid` Default
 
-**Status:** Proposed (Design Spike — `0.2.3` ships only this ADR and the pure `@pgcanon/core` `ScopeId` spec/canonicalizer spike; default runtime behavior stays `uuid`, with full `bootstrap`/`tx`/`verify` SQL rollout targeted for `0.3.0`.)
+**Status:** Proposed (Design Spike — `0.3.0` ships only this ADR and the pure `@pgcanon/core` `ScopeId` spec/canonicalizer spike; default runtime behavior stays `uuid`, with full `bootstrap`/`tx`/`verify` SQL rollout targeted for `0.4.0`.)
 
 ---
 
@@ -44,7 +44,7 @@ Scope IDs are modeled along three independent axes — `{ tenant, user, actor }`
      ```ts
      ["pgcanon:receipt", desc.tenantId, desc.scopeKind, desc.principalKey ?? "*", desc.transitionName, desc.idempotencyKey].join("|")
      ```
-     With arbitrary `text` IDs containing `"|"`, distinct `(tenantId, principalKey, idempotencyKey)` tuples can collide onto the same advisory lock key (causing cross-tenant lock contention / serialization DoS). In `0.3.0`, `receiptAdvisoryKey()` MUST switch to prefix-free length-prefixed framing (`encodeScopeProofField`, `<utf8ByteLen>:<value>`, with an out-of-band tag such as `-:` for SQL `NULL`).
+     With arbitrary `text` IDs containing `"|"`, distinct `(tenantId, principalKey, idempotencyKey)` tuples can collide onto the same advisory lock key (causing cross-tenant lock contention / serialization DoS). In `0.4.0`, `receiptAdvisoryKey()` MUST switch to prefix-free length-prefixed framing (`encodeScopeProofField`, `<utf8ByteLen>:<value>`, with an out-of-band tag such as `-:` for SQL `NULL`).
    - Any cross-version proof format change MUST bump the domain tag (e.g., `'pgcanon:web-scope:v2'` / `'pgcanon:system-issue:v2'` / `'pgcanon:system-tx:v2'`) and include the active `{ tenant, user, actor }` profile kinds so proofs cannot be reinterpreted across profiles.
    - `encodeScopeProofField` uses **UTF-8 byte length** (not JS UTF-16 `.length`) and rejects unpaired surrogates and `\0` so multibyte characters frame losslessly without `U+FFFD` replacement collisions.
 
@@ -71,11 +71,11 @@ Scope IDs are modeled along three independent axes — `{ tenant, user, actor }`
 
 ---
 
-## 4. Complete File-by-File Blast-Radius Matrix (`0.3.0`)
+## 4. Complete File-by-File Blast-Radius Matrix (`0.4.0`)
 
-| Package / File | Current `uuid` Assumption | Required `0.3.0` Change |
+| Package / File | Current `uuid` Assumption | Required `0.4.0` Change |
 |---|---|---|
-| `packages/core/src/scope-id.ts` | *(New in `0.2.3`)* | Pure `ScopeIdProfile`, `defineScopeIdProfile`, `canonicalizeScopeId`, `encodeScopeProofField`. |
+| `packages/core/src/scope-id.ts` | *(New in `0.3.0`)* | Pure `ScopeIdProfile`, `defineScopeIdProfile`, `canonicalizeScopeId`, `encodeScopeProofField`. |
 | `packages/core/src/scopes.ts` | `asUser`, `asTenant`, `asSystem`, `asActor` call `canonicalizeIdentityArg` (strict `uuid`). | Keep default functions strictly `uuid`. Add opt-in profile-bound constructors (see §5) or internal `createScopedConstructors(profile)` sharing the single module-private `WeakSet` brand; keep `ScopeRuntimeContext` strings (canonical decimal for `bigint`). |
 | `packages/core/src/contracts.ts` | `RECEIPT_TABLE_REQUIRED_COLUMNS` pins `tenant_id` (and `id`) to `PG_UUID_COMPAT_TYPES`. | Parameterize `tenant_id` allowed PG type set by `profile.tenant.pgType` (`uuid` / `text` / `bigint`); keep `id` as `uuid`. Note `isPgTextCollateType` already handles `COLLATE "C"` for `text`/`varchar`. |
 | `packages/tx/src/exec-scope.ts` | Hardcodes `$1::uuid`, `$2::uuid`, `$3::uuid` in `issue_system_audit`, `attach_system_audit`, `enter_user`, `enter_tenant_user`, `enter_invitation`, `enter_actor`. | Interpolate validated `profile.<axis>.pgType` (`uuid` / `text` / `bigint`) into SQL casts (note `attach_system_audit` arg 3 `audit_id` remains `uuid`); validate `ticket.tenantId` against `profile.tenant`. |
@@ -91,9 +91,9 @@ Scope IDs are modeled along three independent axes — `{ tenant, user, actor }`
 | `packages/verify/src/system-tables.ts` | Calls `validateReceiptTableColumns` / `RECEIPT_TABLE_REQUIRED_COLUMNS` implicitly. | Thread `scopeIds` into kernel system-table provenance detection (note `findKernelSystemTableSchemas` checks column names today, so verify type consistency in `verifyRuntimeContract` / `verifyOverlay`). |
 | `packages/verify/src/cli.ts` | Help text mentions `app.enter_user(uuid)`; no profile flags. | Add `--tenant-id-type`, `--user-id-type`, `--actor-id-type` flags (default `uuid`) to `bootstrap`, `diff`, and `audit` commands, updating help text. |
 
-### Exact `0.3.0` SQL Signature Changes (Parameterized by `<T>`, `<U>`, `<A>` in `{uuid, text, bigint}`)
+### Exact `0.4.0` SQL Signature Changes (Parameterized by `<T>`, `<U>`, `<A>` in `{uuid, text, bigint}`)
 
-| Function / Column | `0.2.x` (`uuid` default) | `0.3.0` (Profile `{ tenant: T, user: U, actor: A }`) |
+| Function / Column | `0.3.x` (`uuid` default) | `0.4.0` (Profile `{ tenant: T, user: U, actor: A }`) |
 |---|---|---|
 | `app.current_tenant_id()` | `RETURNS uuid` | `RETURNS <T>` |
 | `app.current_user_id()` | `RETURNS uuid` | `RETURNS <U>` |
@@ -134,5 +134,5 @@ Scope IDs are modeled along three independent axes — `{ tenant, user, actor }`
 
 ## 6. Release Plan
 
-- **`0.2.3` (this spike):** Ship `ADR-008` and the pure, zero-I/O `@pgcanon/core` module (`packages/core/src/scope-id.ts` + additive exports in `packages/core/src/index.ts` + unit tests in `packages/core/test/scope-id.test.ts`). Zero runtime SQL or default-behavior changes.
-- **`0.3.0` (follow-up minor per `RELEASING.md`):** Thread `ScopeIdProfile` through `scopes`, `contracts`, `exec-scope`, `exec-receipts` (switching `receiptAdvisoryKey` to `encodeScopeProofField`), `overlay-locks`, `tx-runner`, `bootstrap-sql`, `runtime-contract`, `overlay`, `overlay-stubs`, and `cli`, with PG 15–19 `test:compat` matrices covering `uuid`, `text` (prefixed ULID + `COLLATE "C"`), `bigint` (near `int8` max), and mixed-kind profiles.
+- **`0.3.0` (this spike):** Ship `ADR-008` and the pure, zero-I/O `@pgcanon/core` module (`packages/core/src/scope-id.ts` + additive exports in `packages/core/src/index.ts` + unit tests in `packages/core/test/scope-id.test.ts`). Zero runtime SQL or default-behavior changes.
+- **`0.4.0` (follow-up minor per `RELEASING.md`):** Thread `ScopeIdProfile` through `scopes`, `contracts`, `exec-scope`, `exec-receipts` (switching `receiptAdvisoryKey` to `encodeScopeProofField`), `overlay-locks`, `tx-runner`, `bootstrap-sql`, `runtime-contract`, `overlay`, `overlay-stubs`, and `cli`, with PG 15–19 `test:compat` matrices covering `uuid`, `text` (prefixed ULID + `COLLATE "C"`), `bigint` (near `int8` max), and mixed-kind profiles.

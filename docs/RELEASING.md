@@ -43,5 +43,5 @@ Before `1.0.0`, npm's `^0.x.y` range accepts only later patches of the same `0.x
 
 ## Not planned for a release yet
 
-- **Tenant, user, and actor IDs other than `uuid`** (`bigint`, `text`) — design spike proposed in [ADR-008](ADR-008-NON-UUID-SCOPE-IDS.md); `0.2.3` adds the pure `@pgcanon/core` `ScopeId` spec/canonicalizer spike without changing defaults, with full runtime/SQL rollout targeted for `0.3.0`.
+- **Tenant, user, and actor IDs other than `uuid`** (`bigint`, `text`) — design spike proposed in [ADR-008](ADR-008-NON-UUID-SCOPE-IDS.md); `0.3.0` adds the pure `@pgcanon/core` `ScopeId` spec/canonicalizer spike without changing defaults, with full runtime/SQL rollout targeted for `0.4.0`.
 - **An optional `libpg_query` adapter** behind `PgQueryParserPort` (ADR-001).
