@@ -15,7 +15,12 @@ export {
 export type { CodecShape, CodecShapeValue, CodecShapeWire } from "./codec-shape.js";
 export { extractStrictPlainEntries } from "./codec-shape.js";
 export { formatPgArrayLiteral, resolveCodecArrayDelimiter } from "./codecs.js";
-export { normalizePgConnectionString, rewritePgConnectionString } from "./conn-url.js";
+export type { LibpqPasswordSpan } from "./conn-url.js";
+export {
+  normalizePgConnectionString,
+  rewritePgConnectionString,
+  scanLibpqPasswordSpans,
+} from "./conn-url.js";
 export type { ResolvedReceiptStore } from "./contracts.js";
 export {
   BOOTSTRAP_SECRET_TABLES,
@@ -46,7 +51,7 @@ export {
   validateReceiptTableColumns,
 } from "./contracts.js";
 export type { PgReplicaRoutingDriver } from "./driver.js";
-export { safeReleaseConnection, sessionEndedError } from "./driver.js";
+export { lastQueryCommandTags, safeReleaseConnection, sessionEndedError } from "./driver.js";
 export { dropDatabaseIfExists, terminateDatabaseSessions } from "./drop-database.js";
 export {
   assertNever,

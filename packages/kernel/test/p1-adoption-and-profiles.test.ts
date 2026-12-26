@@ -95,7 +95,7 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
     ].join("\n");
     expect(requiresNonTransactionalExecution(normalSql)).toBe(false);
 
-    // URI rewriting
+    // URI rewriting: changing user without explicit password clears inherited password (PGC-03)
     expect(
       rewritePgConnectionString(
         "postgres://postgres:secret@127.0.0.1:5432/postgres?sslmode=disable",
@@ -104,7 +104,16 @@ describe("P1/P2 adoption workflows: concurrent migrations, Drizzle Kit, native .
           user: "migrator",
         },
       ),
-    ).toBe("postgres://migrator:secret@127.0.0.1:5432/mydb?sslmode=disable");
+    ).toBe("postgres://migrator@127.0.0.1:5432/mydb?sslmode=disable");
+    expect(
+      rewritePgConnectionString(
+        "postgres://postgres:secret@127.0.0.1:5432/postgres?sslmode=disable",
+        {
+          database: "mydb",
+          user: "postgres",
+        },
+      ),
+    ).toBe("postgres://postgres:secret@127.0.0.1:5432/mydb?sslmode=disable");
 
     // Libpq key=value rewriting (converts to canonical node-postgres URI while preserving extra params & encoding password)
     const rewrittenLibpq = rewritePgConnectionString(

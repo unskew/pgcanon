@@ -228,8 +228,40 @@ function boundedBootstrapPolicyName(tableName: string, suffix: string): string {
   return `${prefix}${tail}`;
 }
 
+function selectDollarQuoteTag(body: string, prefix = "pgcanon_do"): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(prefix)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_IDENTIFIER",
+      `Invalid dollar-quote tag prefix: ${JSON.stringify(prefix)}`,
+    );
+  }
+  const lowerBody = body.toLowerCase();
+  let tag = `$${prefix}$`;
+  let suffix = 1;
+  while (lowerBody.includes(tag.toLowerCase())) {
+    tag = `$${prefix}_${suffix}$`;
+    suffix += 1;
+  }
+  return tag;
+}
+
+function dollarQuoteDoBlock(lines: readonly string[], prefix = "pgcanon_do"): readonly string[] {
+  const tag = selectDollarQuoteTag(lines.join("\n"), prefix);
+  return [`DO ${tag}`, ...lines, `${tag};`];
+}
+
 function sqlLit(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
+}
+
+function sqlPasswordLit(value: string): string {
+  if (value.includes("\0")) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_PASSWORD",
+      "Bootstrap role password must not contain NUL bytes",
+    );
+  }
+  return `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
 }
 
 function assertQualifiedTable(value: string, label: string): string {
@@ -251,7 +283,7 @@ function roleEnsureSql(
   password?: string,
   rotatePasswords = false,
 ): string {
-  const pwClause = password !== undefined ? ` PASSWORD ${sqlLit(password)}` : "";
+  const pwClause = password !== undefined ? ` PASSWORD ${sqlPasswordLit(password)}` : "";
   const wantLogin = /\bLOGIN\b/.test(flags) && !/\bNOLOGIN\b/.test(flags);
   const wantBypass = /\bBYPASSRLS\b/.test(flags) && !/\bNOBYPASSRLS\b/.test(flags);
   const alterBranch =
@@ -354,13 +386,11 @@ function createPolicyIfNotExistsSql(
   name: string,
   policyBody: string,
 ): string {
-  return [
-    "DO $$",
+  return dollarQuoteDoBlock([
     "BEGIN",
     ...policyIfMissingSql(schema, table, name, policyBody),
     "END",
-    "$$;",
-  ].join("\n");
+  ]).join("\n");
 }
 
 function splitQualified(fq: string): readonly [schema: string, name: string] {
@@ -387,8 +417,7 @@ function becomeOwnerSql(object: string): readonly string[] {
  */
 function asTableOwnerSql(fq: string, statements: readonly string[]): string {
   const [schema, table] = splitQualified(fq);
-  return [
-    "DO $pgcanon_do$",
+  return dollarQuoteDoBlock([
     "DECLARE",
     "  v_owner name;",
     "  v_schema oid;",
@@ -426,8 +455,7 @@ function asTableOwnerSql(fq: string, statements: readonly string[]): string {
     ...statements,
     "  EXECUTE 'SET ROLE migrator';",
     "END",
-    "$pgcanon_do$;",
-  ].join("\n");
+  ]).join("\n");
 }
 
 /**
@@ -441,8 +469,7 @@ function schemaUsageSql(schema: string, roles: Iterable<string>): string {
   const present = names
     .map((role) => `pg_catalog.has_schema_privilege('${role}', v_schema, 'USAGE')`)
     .join(" AND ");
-  return [
-    "DO $pgcanon_do$",
+  return dollarQuoteDoBlock([
     "DECLARE",
     `  v_schema oid := ${sqlLit(sqlSchemaIdent(schema))}::pg_catalog.regnamespace;`,
     "  v_owner name;",
@@ -454,8 +481,7 @@ function schemaUsageSql(schema: string, roles: Iterable<string>): string {
     `  ${grant}`,
     "  EXECUTE 'SET ROLE migrator';",
     "END",
-    "$pgcanon_do$;",
-  ].join("\n");
+  ]).join("\n");
 }
 
 /** One `schemaUsageSql` per schema that holds a named table, leaving out `exceptSchemas`. */
@@ -508,8 +534,8 @@ function replaceOwnedFunctionSql(
   createFnSql: string,
 ): string {
   const qualifiedSig = `${schema}.${name}(${identityArgs})`;
-  return [
-    "DO $pgcanon_do$",
+  const fnTag = selectDollarQuoteTag(createFnSql, "pgcanon_fn");
+  return dollarQuoteDoBlock([
     "DECLARE",
     "  v_exists boolean;",
     "  v_owner text;",
@@ -524,17 +550,17 @@ function replaceOwnedFunctionSql(
     `     AND pg_catalog.oidvectortypes(p.proargtypes) = ${sqlLit(identityArgs)};`,
     "  v_exists := FOUND;",
     "  IF NOT v_exists THEN",
-    "    EXECUTE $pgcanon_fn$",
+    `    EXECUTE ${fnTag}`,
     createFnSql,
-    "    $pgcanon_fn$;",
+    `    ${fnTag};`,
     "    RETURN;",
     "  END IF;",
     "  SELECT r.rolsuper INTO v_is_super FROM pg_catalog.pg_roles r WHERE r.rolname = session_user;",
     "  IF v_is_super THEN",
     "    RESET ROLE;",
-    "    EXECUTE $pgcanon_fn$",
+    `    EXECUTE ${fnTag}`,
     createFnSql,
-    "    $pgcanon_fn$;",
+    `    ${fnTag};`,
     "    EXECUTE 'SET ROLE migrator';",
     "  ELSE",
     "    IF v_owner <> 'migrator' THEN",
@@ -542,9 +568,9 @@ function replaceOwnedFunctionSql(
     `      EXECUTE 'ALTER FUNCTION ${qualifiedSig} OWNER TO migrator';`,
     "      EXECUTE 'SET ROLE migrator';",
     "    END IF;",
-    "    EXECUTE $pgcanon_fn$",
+    `    EXECUTE ${fnTag}`,
     createFnSql,
-    "    $pgcanon_fn$;",
+    `    ${fnTag};`,
     "    IF v_owner <> 'migrator' THEN",
     "      RESET ROLE;",
     `      EXECUTE 'GRANT CREATE ON SCHEMA ${schema} TO ${owner}';`,
@@ -554,8 +580,7 @@ function replaceOwnedFunctionSql(
     "    END IF;",
     "  END IF;",
     "END",
-    "$pgcanon_do$;",
-  ].join("\n");
+  ]).join("\n");
 }
 
 function seedSecretIfMissingSql(s: string, table: string, owner: string): string {
@@ -856,22 +881,22 @@ function emitRolesAndSettingsSql(
   }
   if (createRoles) {
     parts.push(
-      "DO $$",
-      "DECLARE",
-      "  _owner text;",
-      "BEGIN",
-      "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
-      roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator, rotatePasswords),
-      roleEnsureSql("app_web", "LOGIN NOBYPASSRLS", passwords.appWeb, rotatePasswords),
-      roleEnsureSql("app_worker", "LOGIN NOBYPASSRLS", passwords.appWorker, rotatePasswords),
-      roleEnsureSql("invariant_owner", "NOLOGIN NOBYPASSRLS"),
-      roleEnsureSql("audit_writer", "NOLOGIN NOBYPASSRLS"),
-      roleEnsureSql("retention_owner", "NOLOGIN NOBYPASSRLS"),
-      roleEnsureSql("purge_owner", "NOLOGIN NOBYPASSRLS"),
-      roleEnsureSql("search_owner", searchFlags),
-      ownerMembershipEnsureSql(),
-      "END",
-      "$$;",
+      ...dollarQuoteDoBlock([
+        "DECLARE",
+        "  _owner text;",
+        "BEGIN",
+        "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
+        roleEnsureSql("migrator", "LOGIN BYPASSRLS", passwords.migrator, rotatePasswords),
+        roleEnsureSql("app_web", "LOGIN NOBYPASSRLS", passwords.appWeb, rotatePasswords),
+        roleEnsureSql("app_worker", "LOGIN NOBYPASSRLS", passwords.appWorker, rotatePasswords),
+        roleEnsureSql("invariant_owner", "NOLOGIN NOBYPASSRLS"),
+        roleEnsureSql("audit_writer", "NOLOGIN NOBYPASSRLS"),
+        roleEnsureSql("retention_owner", "NOLOGIN NOBYPASSRLS"),
+        roleEnsureSql("purge_owner", "NOLOGIN NOBYPASSRLS"),
+        roleEnsureSql("search_owner", searchFlags),
+        ownerMembershipEnsureSql(),
+        "END",
+      ]),
     );
   } else {
     parts.push(
@@ -879,30 +904,30 @@ function emitRolesAndSettingsSql(
     );
     if (pinRoleSettings) {
       parts.push(
-        "DO $$",
-        "BEGIN",
-        "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
-        "END",
-        "$$;",
+        ...dollarQuoteDoBlock([
+          "BEGIN",
+          "  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('pgcanon:bootstrap:roles', 0));",
+          "END",
+        ]),
       );
     }
   }
   if (pinRoleSettings) {
     parts.push(
       "",
-      "DO $$",
-      "DECLARE",
-      "  _attempt integer;",
-      "BEGIN",
-      ...KERNEL_PINNED_ROLE_SETTINGS.map(({ role, param, valueSql, canonical, requires }) => {
-        const ensureSql = roleSettingEnsureSql(role, param, valueSql, canonical);
-        // Decided by the server at run time, so emitted SQL is identical for every major.
-        return requires === undefined
-          ? ensureSql
-          : `  IF current_setting('${param}', true) IS NOT NULL THEN\n${ensureSql}\n  END IF;`;
-      }),
-      "END",
-      "$$;",
+      ...dollarQuoteDoBlock([
+        "DECLARE",
+        "  _attempt integer;",
+        "BEGIN",
+        ...KERNEL_PINNED_ROLE_SETTINGS.map(({ role, param, valueSql, canonical, requires }) => {
+          const ensureSql = roleSettingEnsureSql(role, param, valueSql, canonical);
+          // Decided by the server at run time, so emitted SQL is identical for every major.
+          return requires === undefined
+            ? ensureSql
+            : `  IF current_setting('${param}', true) IS NOT NULL THEN\n${ensureSql}\n  END IF;`;
+        }),
+        "END",
+      ]),
     );
   } else {
     parts.push("", "-- Skipped ALTER ROLE ... SET pinning (pinRoleSettings=false).");
@@ -929,25 +954,25 @@ function emitSchemaBlockSql(
     // Preserve USAGE for non-superuser owners of pre-existing relations in this schema
     // so revoking PUBLIC USAGE never locks an existing table owner out of its own tables
     // (or breaks subsequent asTableOwnerSql steps).
-    "DO $pgcanon_do$",
-    "DECLARE",
-    "  v_owner name;",
-    "BEGIN",
-    "  FOR v_owner IN",
-    "    SELECT DISTINCT r.rolname",
-    "      FROM pg_catalog.pg_class c",
-    "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    "      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner",
-    `     WHERE n.nspname = ${sqlLit(schema)}`,
-    "       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
-    "       AND NOT r.rolsuper",
-    "       AND NOT pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE')",
-    "     ORDER BY r.rolname",
-    "  LOOP",
-    `    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', ${sqlLit(schema)}, v_owner);`,
-    "  END LOOP;",
-    "END",
-    "$pgcanon_do$;",
+    ...dollarQuoteDoBlock([
+      "DECLARE",
+      "  v_owner name;",
+      "BEGIN",
+      "  FOR v_owner IN",
+      "    SELECT DISTINCT r.rolname",
+      "      FROM pg_catalog.pg_class c",
+      "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      "      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner",
+      `     WHERE n.nspname = ${sqlLit(schema)}`,
+      "       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
+      "       AND NOT r.rolsuper",
+      "       AND NOT pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE')",
+      "     ORDER BY r.rolname",
+      "  LOOP",
+      `    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', ${sqlLit(schema)}, v_owner);`,
+      "  END LOOP;",
+      "END",
+    ]),
   ];
 }
 
@@ -968,18 +993,18 @@ function emitSchemasAndDefaultPrivilegesSql(
         "",
         "-- Prevent pooled runtime connections from creating session-scoped pg_temp tables",
         "-- that shadow real relations across tenant transactions (migrator retains TEMP for DDL backfills).",
-        "DO $$",
-        "BEGIN",
-        "  EXECUTE pg_catalog.format(",
-        "    'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web, app_worker',",
-        "    pg_catalog.current_database()",
-        "  );",
-        "  EXECUTE pg_catalog.format(",
-        "    'GRANT TEMPORARY ON DATABASE %I TO migrator',",
-        "    pg_catalog.current_database()",
-        "  );",
-        "END",
-        "$$;",
+        ...dollarQuoteDoBlock([
+          "BEGIN",
+          "  EXECUTE pg_catalog.format(",
+          "    'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, app_web, app_worker',",
+          "    pg_catalog.current_database()",
+          "  );",
+          "  EXECUTE pg_catalog.format(",
+          "    'GRANT TEMPORARY ON DATABASE %I TO migrator',",
+          "    pg_catalog.current_database()",
+          "  );",
+          "END",
+        ]),
       ]
     : ["", "-- Skipping database TEMPORARY ACL revocation (manageDatabaseTempAcl=false)."];
   return [
@@ -1409,8 +1434,7 @@ function emitSecretsAndProofsSql(s: string, ts: string, includeSystemTables: boo
  * Only that default is replaced, never one the application chose.
  */
 function replaceUuidv7IdDefaultsSql(qts: string): readonly string[] {
-  return [
-    "DO $$",
+  return dollarQuoteDoBlock([
     "DECLARE",
     "  _table regclass;",
     "BEGIN",
@@ -1425,8 +1449,7 @@ function replaceUuidv7IdDefaultsSql(qts: string): readonly string[] {
     "    EXECUTE pg_catalog.format('ALTER TABLE %s ALTER COLUMN id SET DEFAULT pg_catalog.gen_random_uuid()', _table);",
     "  END LOOP;",
     "END",
-    "$$;",
-  ];
+  ]);
 }
 
 /** Columns pgcanon reads or writes, as `format_type` prints them. */
@@ -1480,163 +1503,163 @@ function refuseForeignSystemTablesSql(ts: string): string {
   const schemaIdentLit = sqlLit(sqlSchemaIdent(ts));
   return [
     "-- Refuse a table of the application's own that has the name of a pgcanon system table.",
-    "DO $$",
-    "DECLARE",
-    "  v_found record;",
-    "BEGIN",
-    "  SELECT c.relname, c.relkind::text AS relkind",
-    "    INTO v_found",
-    "    FROM pg_catalog.pg_class c",
-    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    `   WHERE n.nspname = ${schemaLit}`,
-    "     AND c.relname IN ('system_access_log', 'command_receipts')",
-    "     AND c.relkind <> 'r'",
-    "   ORDER BY c.relname DESC",
-    "   LIMIT 1;",
-    "  IF FOUND THEN",
-    `    RAISE EXCEPTION '%.% already exists and is not a regular table (relkind=%)', ${schemaIdentLit}, v_found.relname, v_found.relkind`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  SELECT c.relname, pg_catalog.string_agg(e.col, ', ' ORDER BY e.col) AS missing",
-    "    INTO v_found",
-    `    FROM (VALUES ${expected.join(", ")}) AS e(tbl, col, typ)`,
-    "    JOIN pg_catalog.pg_class c ON c.relname = e.tbl",
-    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    `   WHERE n.nspname = ${schemaLit}`,
-    "     AND NOT EXISTS (",
-    "       SELECT 1 FROM pg_catalog.pg_attribute a",
-    "        WHERE a.attrelid = c.oid AND a.attname = e.col AND NOT a.attisdropped",
-    "          AND pg_catalog.format_type(a.atttypid, a.atttypmod) = e.typ)",
-    "   GROUP BY c.relname",
-    "   ORDER BY c.relname DESC",
-    "   LIMIT 1;",
-    "  IF FOUND THEN",
-    `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (missing or different columns: %)', ${schemaIdentLit}, v_found.relname, v_found.missing`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  SELECT c.relname, pg_catalog.string_agg(a.attname, ', ' ORDER BY a.attname) AS bad_cols",
-    "    INTO v_found",
-    "    FROM pg_catalog.pg_class c",
-    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    "    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid",
-    `   WHERE n.nspname = ${schemaLit}`,
-    "     AND c.relname IN ('system_access_log', 'command_receipts')",
-    "     AND a.attnum > 0",
-    "     AND NOT a.attisdropped",
-    "     AND a.attnotnull",
-    "     AND NOT a.atthasdef",
-    "     AND a.attidentity = ''",
-    "     AND a.attgenerated = ''",
-    "     AND NOT EXISTS (",
-    `       SELECT 1 FROM (VALUES ${expected.join(", ")}) AS e(tbl, col, typ)`,
-    "        WHERE e.tbl = c.relname AND e.col = a.attname)",
-    "   GROUP BY c.relname",
-    "   ORDER BY c.relname DESC",
-    "   LIMIT 1;",
-    "  IF FOUND THEN",
-    `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (unexpected NOT NULL column(s) without default: %)', ${schemaIdentLit}, v_found.relname, v_found.bad_cols`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  SELECT c.relname",
-    "    INTO v_found",
-    "    FROM pg_catalog.pg_class c",
-    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    "    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'id' AND NOT a.attisdropped",
-    `   WHERE n.nspname = ${schemaLit}`,
-    "     AND c.relname IN ('system_access_log', 'command_receipts')",
-    "     AND a.attnotnull",
-    "     AND NOT a.atthasdef",
-    "     AND a.attidentity = ''",
-    "     AND a.attgenerated = ''",
-    "   ORDER BY c.relname DESC",
-    "   LIMIT 1;",
-    "  IF FOUND THEN",
-    `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (required id column is NOT NULL without default/identity)', ${schemaIdentLit}, v_found.relname`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  IF EXISTS (",
-    "    SELECT 1",
-    "      FROM pg_catalog.pg_class c",
-    "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    "      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'principal_key' AND NOT a.attisdropped",
-    `     WHERE n.nspname = ${schemaLit}`,
-    "       AND c.relname = 'command_receipts'",
-    "       AND a.attnotnull",
-    "  ) THEN",
-    `    RAISE EXCEPTION '%.command_receipts already exists and is not a pgcanon table (principal_key must allow NULL for shared-scope receipts)', ${schemaIdentLit}`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  SELECT c.relname",
-    "    INTO v_found",
-    "    FROM pg_catalog.pg_class c",
-    "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    `   WHERE n.nspname = ${schemaLit}`,
-    "     AND c.relname IN ('system_access_log', 'command_receipts')",
-    "     AND NOT EXISTS (",
-    "       SELECT 1",
-    "         FROM pg_catalog.pg_constraint con",
-    "         JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid",
-    "        WHERE con.conrelid = c.oid",
-    "          AND con.contype = 'p'",
-    "          AND con.convalidated",
-    "          AND i.indisvalid",
-    "          AND i.indisready",
-    "          AND i.indimmediate",
-    "          AND i.indpred IS NULL",
-    "          AND i.indexprs IS NULL",
-    "          AND (",
-    '            SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
-    "              FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
-    "              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum",
-    "             WHERE k.ord <= i.indnkeyatts",
-    "          ) = ARRAY['id', 'tenant_id']::text[]",
-    "     )",
-    "   ORDER BY c.relname DESC",
-    "   LIMIT 1;",
-    "  IF FOUND THEN",
-    `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (missing valid PRIMARY KEY on (tenant_id, id))', ${schemaIdentLit}, v_found.relname`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "  IF EXISTS (",
-    "    SELECT 1",
-    "      FROM pg_catalog.pg_class c",
-    "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-    `     WHERE n.nspname = ${schemaLit}`,
-    "       AND c.relname = 'command_receipts'",
-    "       AND NOT EXISTS (",
-    "         SELECT 1",
-    "           FROM pg_catalog.pg_constraint con",
-    "           JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid",
-    "          WHERE con.conrelid = c.oid",
-    "            AND con.contype = 'u'",
-    "            AND con.conname = 'command_receipts_idempotency_unique'",
-    "            AND con.convalidated",
-    "            AND i.indisvalid",
-    "            AND i.indisready",
-    "            AND i.indimmediate",
-    "            AND i.indnullsnotdistinct",
-    "            AND i.indpred IS NULL",
-    "            AND i.indexprs IS NULL",
-    "            AND (",
-    '              SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
-    "                FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
-    "                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum",
-    "               WHERE k.ord <= i.indnkeyatts",
-    "            ) = ARRAY['idempotency_key', 'operation', 'principal_key', 'scope_kind', 'tenant_id']::text[]",
-    "       )",
-    "  ) THEN",
-    `    RAISE EXCEPTION '%.command_receipts already exists and is not a pgcanon table (missing valid command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT constraint on (tenant_id, scope_kind, principal_key, operation, idempotency_key))', ${schemaIdentLit}`,
-    "      USING ERRCODE = '42P07',",
-    `            HINT = ${schemaHintLit};`,
-    "  END IF;",
-    "END",
-    "$$;",
+    ...dollarQuoteDoBlock([
+      "DECLARE",
+      "  v_found record;",
+      "BEGIN",
+      "  SELECT c.relname, c.relkind::text AS relkind",
+      "    INTO v_found",
+      "    FROM pg_catalog.pg_class c",
+      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      `   WHERE n.nspname = ${schemaLit}`,
+      "     AND c.relname IN ('system_access_log', 'command_receipts')",
+      "     AND c.relkind <> 'r'",
+      "   ORDER BY c.relname DESC",
+      "   LIMIT 1;",
+      "  IF FOUND THEN",
+      `    RAISE EXCEPTION '%.% already exists and is not a regular table (relkind=%)', ${schemaIdentLit}, v_found.relname, v_found.relkind`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  SELECT c.relname, pg_catalog.string_agg(e.col, ', ' ORDER BY e.col) AS missing",
+      "    INTO v_found",
+      `    FROM (VALUES ${expected.join(", ")}) AS e(tbl, col, typ)`,
+      "    JOIN pg_catalog.pg_class c ON c.relname = e.tbl",
+      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      `   WHERE n.nspname = ${schemaLit}`,
+      "     AND NOT EXISTS (",
+      "       SELECT 1 FROM pg_catalog.pg_attribute a",
+      "        WHERE a.attrelid = c.oid AND a.attname = e.col AND NOT a.attisdropped",
+      "          AND pg_catalog.format_type(a.atttypid, a.atttypmod) = e.typ)",
+      "   GROUP BY c.relname",
+      "   ORDER BY c.relname DESC",
+      "   LIMIT 1;",
+      "  IF FOUND THEN",
+      `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (missing or different columns: %)', ${schemaIdentLit}, v_found.relname, v_found.missing`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  SELECT c.relname, pg_catalog.string_agg(a.attname, ', ' ORDER BY a.attname) AS bad_cols",
+      "    INTO v_found",
+      "    FROM pg_catalog.pg_class c",
+      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      "    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid",
+      `   WHERE n.nspname = ${schemaLit}`,
+      "     AND c.relname IN ('system_access_log', 'command_receipts')",
+      "     AND a.attnum > 0",
+      "     AND NOT a.attisdropped",
+      "     AND a.attnotnull",
+      "     AND NOT a.atthasdef",
+      "     AND a.attidentity = ''",
+      "     AND a.attgenerated = ''",
+      "     AND NOT EXISTS (",
+      `       SELECT 1 FROM (VALUES ${expected.join(", ")}) AS e(tbl, col, typ)`,
+      "        WHERE e.tbl = c.relname AND e.col = a.attname)",
+      "   GROUP BY c.relname",
+      "   ORDER BY c.relname DESC",
+      "   LIMIT 1;",
+      "  IF FOUND THEN",
+      `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (unexpected NOT NULL column(s) without default: %)', ${schemaIdentLit}, v_found.relname, v_found.bad_cols`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  SELECT c.relname",
+      "    INTO v_found",
+      "    FROM pg_catalog.pg_class c",
+      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      "    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'id' AND NOT a.attisdropped",
+      `   WHERE n.nspname = ${schemaLit}`,
+      "     AND c.relname IN ('system_access_log', 'command_receipts')",
+      "     AND a.attnotnull",
+      "     AND NOT a.atthasdef",
+      "     AND a.attidentity = ''",
+      "     AND a.attgenerated = ''",
+      "   ORDER BY c.relname DESC",
+      "   LIMIT 1;",
+      "  IF FOUND THEN",
+      `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (required id column is NOT NULL without default/identity)', ${schemaIdentLit}, v_found.relname`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  IF EXISTS (",
+      "    SELECT 1",
+      "      FROM pg_catalog.pg_class c",
+      "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      "      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'principal_key' AND NOT a.attisdropped",
+      `     WHERE n.nspname = ${schemaLit}`,
+      "       AND c.relname = 'command_receipts'",
+      "       AND a.attnotnull",
+      "  ) THEN",
+      `    RAISE EXCEPTION '%.command_receipts already exists and is not a pgcanon table (principal_key must allow NULL for shared-scope receipts)', ${schemaIdentLit}`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  SELECT c.relname",
+      "    INTO v_found",
+      "    FROM pg_catalog.pg_class c",
+      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      `   WHERE n.nspname = ${schemaLit}`,
+      "     AND c.relname IN ('system_access_log', 'command_receipts')",
+      "     AND NOT EXISTS (",
+      "       SELECT 1",
+      "         FROM pg_catalog.pg_constraint con",
+      "         JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid",
+      "        WHERE con.conrelid = c.oid",
+      "          AND con.contype = 'p'",
+      "          AND con.convalidated",
+      "          AND i.indisvalid",
+      "          AND i.indisready",
+      "          AND i.indimmediate",
+      "          AND i.indpred IS NULL",
+      "          AND i.indexprs IS NULL",
+      "          AND (",
+      '            SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
+      "              FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
+      "              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum",
+      "             WHERE k.ord <= i.indnkeyatts",
+      "          ) = ARRAY['id', 'tenant_id']::text[]",
+      "     )",
+      "   ORDER BY c.relname DESC",
+      "   LIMIT 1;",
+      "  IF FOUND THEN",
+      `    RAISE EXCEPTION '%.% already exists and is not a pgcanon table (missing valid PRIMARY KEY on (tenant_id, id))', ${schemaIdentLit}, v_found.relname`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "  IF EXISTS (",
+      "    SELECT 1",
+      "      FROM pg_catalog.pg_class c",
+      "      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+      `     WHERE n.nspname = ${schemaLit}`,
+      "       AND c.relname = 'command_receipts'",
+      "       AND NOT EXISTS (",
+      "         SELECT 1",
+      "           FROM pg_catalog.pg_constraint con",
+      "           JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid",
+      "          WHERE con.conrelid = c.oid",
+      "            AND con.contype = 'u'",
+      "            AND con.conname = 'command_receipts_idempotency_unique'",
+      "            AND con.convalidated",
+      "            AND i.indisvalid",
+      "            AND i.indisready",
+      "            AND i.indimmediate",
+      "            AND i.indnullsnotdistinct",
+      "            AND i.indpred IS NULL",
+      "            AND i.indexprs IS NULL",
+      "            AND (",
+      '              SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
+      "                FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
+      "                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum",
+      "               WHERE k.ord <= i.indnkeyatts",
+      "            ) = ARRAY['idempotency_key', 'operation', 'principal_key', 'scope_kind', 'tenant_id']::text[]",
+      "       )",
+      "  ) THEN",
+      `    RAISE EXCEPTION '%.command_receipts already exists and is not a pgcanon table (missing valid command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT constraint on (tenant_id, scope_kind, principal_key, operation, idempotency_key))', ${schemaIdentLit}`,
+      "      USING ERRCODE = '42P07',",
+      `            HINT = ${schemaHintLit};`,
+      "  END IF;",
+      "END",
+    ]),
   ].join("\n");
 }
 
@@ -2015,8 +2038,7 @@ function runtimeRoleGuardSql(): string {
  * the admin that ran the bootstrap, and `migrator` cannot replace a function it does not own.
  */
 function repairEnterWorkerOwnerSql(s: string): string {
-  return [
-    "DO $$",
+  return dollarQuoteDoBlock([
     "BEGIN",
     "  IF EXISTS (",
     "    SELECT 1 FROM pg_catalog.pg_proc p",
@@ -2028,8 +2050,7 @@ function repairEnterWorkerOwnerSql(s: string): string {
     "    SET ROLE migrator;",
     "  END IF;",
     "END",
-    "$$;",
-  ].join("\n");
+  ]).join("\n");
 }
 
 function emitEntryFunctionsSql(
@@ -2428,13 +2449,13 @@ export function emitBootstrapSql(options?: BootstrapOptions): string {
     "-- pgcanon kernel bootstrap SQL (PostgreSQL 15+, zero extensions)",
     "-- Execute as cluster admin before applying application migrations.",
     "",
-    "DO $$",
-    "BEGIN",
-    `  IF current_setting('server_version_num')::int < ${MIN_SUPPORTED_PG_MAJOR}0000 THEN`,
-    `    RAISE EXCEPTION 'pgcanon requires PostgreSQL ${MIN_SUPPORTED_PG_MAJOR}+, found %', current_setting('server_version');`,
-    "  END IF;",
-    "END",
-    "$$;",
+    ...dollarQuoteDoBlock([
+      "BEGIN",
+      `  IF current_setting('server_version_num')::int < ${MIN_SUPPORTED_PG_MAJOR}0000 THEN`,
+      `    RAISE EXCEPTION 'pgcanon requires PostgreSQL ${MIN_SUPPORTED_PG_MAJOR}+, found %', current_setting('server_version');`,
+      "  END IF;",
+      "END",
+    ]),
     "",
     ...(includeSystemTables ? [refuseForeignSystemTablesSql(ts), ""] : []),
     emitRolesAndSettingsSql(
@@ -2528,43 +2549,43 @@ export function emitTenantEntrySql(options: TenantEntrySqlOptions): string {
     );
     parts.push(
       "-- Preflight: membership table must enforce uniqueness on (tenant_id, user_id).",
-      "DO $pgcanon_do$",
-      "DECLARE",
-      "  v_members_oid oid;",
-      "BEGIN",
-      "  SELECT c.oid",
-      "    INTO v_members_oid",
-      "    FROM pg_catalog.pg_class c",
-      "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-      `   WHERE n.nspname = ${sqlLit(membersSchema)} AND c.relname = ${sqlLit(membersName)};`,
-      "  IF NOT FOUND THEN",
-      `    RAISE EXCEPTION 'Table % does not exist', ${sqlLit(membersTable)}`,
-      "      USING ERRCODE = '42P01', HINT = 'Create the application tables named in the bootstrap options first.';",
-      "  END IF;",
-      "  IF NOT EXISTS (",
-      "    SELECT 1",
-      "      FROM pg_catalog.pg_index i",
-      "     WHERE i.indrelid = v_members_oid",
-      "       AND i.indisunique",
-      "       AND i.indisvalid",
-      "       AND i.indisready",
-      "       AND i.indimmediate",
-      "       AND i.indpred IS NULL",
-      "       AND i.indexprs IS NULL",
-      "       AND i.indnkeyatts = 2",
-      "       AND (",
-      '         SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
-      "           FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
-      "           JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum",
-      "          WHERE k.ord <= i.indnkeyatts",
-      `       ) = ARRAY[${sortedMemberKeyCols.map(sqlLit).join(", ")}]::text[]`,
-      "  ) THEN",
-      `    RAISE EXCEPTION 'Membership table % must have a valid, non-partial UNIQUE constraint or index on (%, %) so enter_tenant_user cannot resolve an ambiguous role', ${sqlLit(membersTable)}, ${sqlLit(memberTenantCol)}, ${sqlLit(memberUserCol)}`,
-      "      USING ERRCODE = '42P16',",
-      `            HINT = ${sqlLit(`Add PRIMARY KEY (${memberTenantCol}, ${memberUserCol}) or UNIQUE (${memberTenantCol}, ${memberUserCol}) to ${membersTable}.`)};`,
-      "  END IF;",
-      "END",
-      "$pgcanon_do$;",
+      ...dollarQuoteDoBlock([
+        "DECLARE",
+        "  v_members_oid oid;",
+        "BEGIN",
+        "  SELECT c.oid",
+        "    INTO v_members_oid",
+        "    FROM pg_catalog.pg_class c",
+        "    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+        `   WHERE n.nspname = ${sqlLit(membersSchema)} AND c.relname = ${sqlLit(membersName)};`,
+        "  IF NOT FOUND THEN",
+        `    RAISE EXCEPTION 'Table % does not exist', ${sqlLit(membersTable)}`,
+        "      USING ERRCODE = '42P01', HINT = 'Create the application tables named in the bootstrap options first.';",
+        "  END IF;",
+        "  IF NOT EXISTS (",
+        "    SELECT 1",
+        "      FROM pg_catalog.pg_index i",
+        "     WHERE i.indrelid = v_members_oid",
+        "       AND i.indisunique",
+        "       AND i.indisvalid",
+        "       AND i.indisready",
+        "       AND i.indimmediate",
+        "       AND i.indpred IS NULL",
+        "       AND i.indexprs IS NULL",
+        "       AND i.indnkeyatts = 2",
+        "       AND (",
+        '         SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")',
+        "           FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)",
+        "           JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum",
+        "          WHERE k.ord <= i.indnkeyatts",
+        `       ) = ARRAY[${sortedMemberKeyCols.map(sqlLit).join(", ")}]::text[]`,
+        "  ) THEN",
+        `    RAISE EXCEPTION 'Membership table % must have a valid, non-partial UNIQUE constraint or index on (%, %) so enter_tenant_user cannot resolve an ambiguous role', ${sqlLit(membersTable)}, ${sqlLit(memberTenantCol)}, ${sqlLit(memberUserCol)}`,
+        "      USING ERRCODE = '42P16',",
+        `            HINT = ${sqlLit(`Add PRIMARY KEY (${memberTenantCol}, ${memberUserCol}) or UNIQUE (${memberTenantCol}, ${memberUserCol}) to ${membersTable}.`)};`,
+        "  END IF;",
+        "END",
+      ]),
       "",
     );
   }

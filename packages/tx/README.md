@@ -202,18 +202,30 @@ It needs a spare pool connection, so size the pool for it and set `connectionTim
 
 The role settings (`statement_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`) end the work on the server, but cannot tell a client whose connection was cut. Queue calls, like `withScope`, retry a connection lost before `COMMIT`.
 
+## PgBouncer Transaction Pooling
+
+When deploying `withScope` behind transaction-mode PgBouncer (`pool_mode = transaction`), configure PgBouncer to reset backend session state between borrowers:
+
+```ini
+pool_mode = transaction
+server_reset_query = DISCARD ALL
+server_reset_query_always = 1
+```
+
+By default, PgBouncer skips `server_reset_query` in transaction mode (`server_reset_query_always = 0`). Setting `server_reset_query_always = 1` ensures `WITH HOLD` cursors, SQL `PREPARE`d statements, session GUCs (including `set_config(..., false)`), and advisory locks never cross tenant boundaries across pooled backends.
+
 ## Round Trips
 
-A scoped transaction takes one more round trip than a plain one, the same as setting RLS variables with `set_config`:
+A scoped transaction runs scope entry and a post-body `DISCARD ALL` reset on pooled session return (destroying the connection if reset fails):
 
-| Transaction running one query                                            | Round trips |
-| ------------------------------------------------------------------------ | ----------- |
-| Raw `pg`: `BEGIN`, query, `COMMIT`                                       | 3           |
-| Raw `pg`: `BEGIN`, `set_config(...)`, query, `COMMIT`                    | 4           |
-| `withScope(asTenant(...))`: `BEGIN`, scope entry, query, `COMMIT`        | 4           |
-| `withScope(asSystem(...))`: commits an audit record first, then as above | 5           |
+| Transaction running one query                                                    | Round trips |
+| -------------------------------------------------------------------------------- | ----------- |
+| Raw `pg`: `BEGIN`, query, `COMMIT`                                               | 3           |
+| Raw `pg`: `BEGIN`, `set_config(...)`, query, `COMMIT`                            | 4           |
+| `withScope(asTenant(...))`: `BEGIN`, scope entry, query, `COMMIT`, `DISCARD ALL` | 5           |
+| `withScope(asSystem(...))`: commits an audit record first, then as above         | 6           |
 
-These were counted on the wire against PostgreSQL 18.7. `lockTimeoutMs` and `applicationName` add nothing, because they are sent with the scope entry. An idempotency receipt adds three on first use: a lock, a lookup, and an insert. A replayed request skips your callback and takes five in total. A retry repeats the transaction.
+These were counted on the wire against PostgreSQL 18.7 (`DISCARD ALL` adds one post-body reset round trip so pooled backends cannot bleed session state across tenants). `lockTimeoutMs` and `applicationName` add nothing, because they are sent with the scope entry. An idempotency receipt adds three on first use: a lock, a lookup, and an insert. A replayed request skips your callback and takes five in total (no `DISCARD ALL` is needed because the body never ran). A retry repeats the transaction.
 
 Every result reports its own counts in `metrics`: `envelopeRoundTrips` for the transaction and scope, and `bodyRoundTrips` for your queries, savepoints, and the receipt lookup and insert. `onTrace` receives an event for each statement sent, including the receipt queries, whose parameters are always redacted.
 

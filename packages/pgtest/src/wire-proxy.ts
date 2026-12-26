@@ -879,14 +879,22 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       if (url.trimStart().startsWith("/") || !url.includes("://")) {
         throw new PgCanonInvariantError(
           "PGCANON_WIRE_PROXY_URL",
-          `Wire proxy urlFor() requires a postgres:// or postgresql:// URL, got ${JSON.stringify(url)}`,
+          "Wire proxy urlFor() requires a postgres:// or postgresql:// URL",
         );
       }
-      const parsed = new URL(url);
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new PgCanonInvariantError(
+          "PGCANON_WIRE_PROXY_URL",
+          "Wire proxy urlFor() could not parse the provided PostgreSQL connection URL",
+        );
+      }
       if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
         throw new PgCanonInvariantError(
           "PGCANON_WIRE_PROXY_URL",
-          `Wire proxy urlFor() requires postgres:// or postgresql:// protocol, got ${JSON.stringify(parsed.protocol)}`,
+          "Wire proxy urlFor() requires a postgres:// or postgresql:// protocol",
         );
       }
       if (parsed.hostname.length === 0 || parsed.hostname.includes(",")) {

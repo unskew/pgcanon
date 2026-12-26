@@ -142,6 +142,9 @@ function makeCommitFailDriver(errorToThrow: Error): {
           if (sql.trim() === "COMMIT") {
             throw errorToThrow;
           }
+          if (sql.trim() === "DISCARD ALL") {
+            return { rows: [], rowCount: 0, command: "DISCARD" };
+          }
           return { rows: [], rowCount: 0, command: "OK" };
         },
         release(destroy?: boolean) {

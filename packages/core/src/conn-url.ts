@@ -70,6 +70,96 @@ interface LibpqEntry {
   readonly value: string;
 }
 
+export interface LibpqPasswordSpan {
+  readonly keyStart: number;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+  readonly raw: string;
+  readonly unescaped: string;
+}
+
+const LIBPQ_PASSWORD_HEAD_RE = /\bpassword\s*=\s*/gi;
+
+/**
+ * Scans a single libpq value starting at `valueStart` (single-quoted or unquoted),
+ * applying libpq backslash-escape decoding in both modes. When `allowUnterminated`
+ * is `true` (used for fail-closed redaction on truncated log strings), an unclosed
+ * single quote consumes through end-of-string instead of throwing.
+ */
+function scanLibpqValue(
+  input: string,
+  valueStart: number,
+  key: string,
+  allowUnterminated: boolean,
+): { readonly valueEnd: number; readonly unescaped: string } {
+  const len = input.length;
+  let i = valueStart;
+  let unescaped = "";
+  if (input[i] === "'") {
+    i += 1;
+    let closed = false;
+    while (i < len) {
+      const ch = input[i];
+      if (ch === "\\" && i + 1 < len) {
+        unescaped += input[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        i += 1;
+        closed = true;
+        break;
+      }
+      unescaped += ch;
+      i += 1;
+    }
+    if (!closed && !allowUnterminated) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_CONN_STRING",
+        `Invalid libpq connection string: unterminated single-quoted value for key "${key}"`,
+      );
+    }
+    return { valueEnd: i, unescaped };
+  }
+  while (i < len && !/\s/.test(input[i] ?? "")) {
+    if (input[i] === "\\" && i + 1 < len) {
+      unescaped += input[i + 1];
+      i += 2;
+      continue;
+    }
+    unescaped += input[i];
+    i += 1;
+  }
+  return { valueEnd: i, unescaped };
+}
+
+/**
+ * Locates every `password=...` value span in free-form text or a libpq connection
+ * string using the exact same libpq backslash-escape rules as `parseLibpqConnString`,
+ * failing closed through end-of-string on unterminated single-quoted values.
+ */
+export function scanLibpqPasswordSpans(input: string): readonly LibpqPasswordSpan[] {
+  const spans: LibpqPasswordSpan[] = [];
+  LIBPQ_PASSWORD_HEAD_RE.lastIndex = 0;
+  for (;;) {
+    const match = LIBPQ_PASSWORD_HEAD_RE.exec(input);
+    if (match === null) break;
+    const valueStart = match.index + match[0].length;
+    const { valueEnd, unescaped } = scanLibpqValue(input, valueStart, "password", true);
+    spans.push({
+      keyStart: match.index,
+      valueStart,
+      valueEnd,
+      raw: input.slice(valueStart, valueEnd),
+      unescaped,
+    });
+    if (valueEnd > LIBPQ_PASSWORD_HEAD_RE.lastIndex) {
+      LIBPQ_PASSWORD_HEAD_RE.lastIndex = valueEnd;
+    }
+  }
+  return spans;
+}
+
 function parseLibpqConnString(input: string): LibpqEntry[] {
   const entries: LibpqEntry[] = [];
   let i = 0;
@@ -99,43 +189,9 @@ function parseLibpqConnString(input: string): LibpqEntry[] {
     i += 1;
     while (i < len && /\s/.test(input[i] ?? "")) i += 1;
 
-    let value = "";
-    if (input[i] === "'") {
-      i += 1;
-      let closed = false;
-      while (i < len) {
-        const ch = input[i];
-        if (ch === "\\" && i + 1 < len) {
-          value += input[i + 1];
-          i += 2;
-          continue;
-        }
-        if (ch === "'") {
-          i += 1;
-          closed = true;
-          break;
-        }
-        value += ch;
-        i += 1;
-      }
-      if (!closed) {
-        throw new PgCanonInvariantError(
-          "PGCANON_INVALID_CONN_STRING",
-          `Invalid libpq connection string: unterminated single-quoted value for key "${key}"`,
-        );
-      }
-    } else {
-      while (i < len && !/\s/.test(input[i] ?? "")) {
-        if (input[i] === "\\" && i + 1 < len) {
-          value += input[i + 1];
-          i += 2;
-          continue;
-        }
-        value += input[i];
-        i += 1;
-      }
-    }
-    entries.push({ key, value });
+    const { valueEnd, unescaped } = scanLibpqValue(input, i, key, false);
+    i = valueEnd;
+    entries.push({ key, value: unescaped });
   }
 
   if (entries.length === 0) {
@@ -220,6 +276,19 @@ function hasQueryParamCaseInsensitive(params: URLSearchParams, targetLower: stri
   return false;
 }
 
+function getLastQueryParamCaseInsensitive(
+  params: URLSearchParams,
+  targetLower: string,
+): string | undefined {
+  let found: string | undefined;
+  for (const [key, value] of params.entries()) {
+    if (key.toLowerCase() === targetLower) {
+      found = value;
+    }
+  }
+  return found;
+}
+
 function deleteQueryParamsCaseInsensitive(
   params: URLSearchParams,
   targetsLower: readonly string[],
@@ -286,17 +355,27 @@ export function rewritePgConnectionString(
   const normalized = normalizePgConnectionString(baseConnStr);
   const url = new URL(normalized);
   const hasHost = url.hostname.length > 0;
+  const queryUser = getLastQueryParamCaseInsensitive(url.searchParams, "user");
+  const authorityUser =
+    hasHost && url.username.length > 0 ? safeDecodeUriComponent(url.username) : undefined;
+  const baseUser =
+    queryUser !== undefined ? (queryUser.length > 0 ? queryUser : undefined) : authorityUser;
 
   if (overrides.database !== undefined) {
     deleteQueryParamsCaseInsensitive(url.searchParams, ["dbname", "database"]);
     url.pathname = encodePgUriDatabasePath(overrides.database);
   }
   if (overrides.user !== undefined) {
+    const userChanged = baseUser === undefined || overrides.user !== baseUser;
     deleteQueryParamsCaseInsensitive(url.searchParams, ["user"]);
     if (hasHost) {
       url.username = encodeURIComponent(overrides.user);
     } else {
       url.searchParams.set("user", overrides.user);
+    }
+    if (userChanged && overrides.password === undefined) {
+      url.password = "";
+      deleteQueryParamsCaseInsensitive(url.searchParams, ["password"]);
     }
   }
   if (overrides.password !== undefined) {

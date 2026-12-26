@@ -6,7 +6,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPgDriver, PgCanonInvariantError, type PgLeasedConnection } from "@pgcanon/core";
@@ -249,6 +249,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
     }
 
     workDir = await mkdtemp(join(tmpdir(), "pgcanon-pgbouncer-"));
+    await chmod(workDir, 0o700);
     const port = await reserveLoopbackPort();
     const userlistPath = join(workDir, "userlist.txt");
     const iniPath = join(workDir, "pgbouncer.ini");
@@ -265,6 +266,8 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       "auth_type = plain",
       `auth_file = ${userlistPath}`,
       "pool_mode = transaction",
+      "server_reset_query = DISCARD ALL",
+      "server_reset_query_always = 1",
       `default_pool_size = ${options.defaultPoolSize ?? 4}`,
       ...(options.serverLoginRetrySeconds !== undefined
         ? [`server_login_retry = ${options.serverLoginRetrySeconds}`]
@@ -277,8 +280,8 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       "",
     ].join("\n");
 
-    await writeFile(userlistPath, `${userlist}\n`, "utf8");
-    await writeFile(iniPath, ini, "utf8");
+    await writeFile(userlistPath, `${userlist}\n`, { encoding: "utf8", mode: 0o600 });
+    await writeFile(iniPath, ini, { encoding: "utf8", mode: 0o600 });
 
     proc = spawn(bin, [iniPath], { stdio: "ignore" });
     // Always attach an error listener synchronously so EACCES/ENOENT/ENOEXEC
@@ -300,9 +303,13 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
         database: options.database,
       });
 
-    // Poll until PgBouncer accepts a real SQL query through transaction pooling,
-    // bounding connection establishment, query execution, and cleanup strictly
-    // within a single 5-second absolute deadline.
+    // Poll strictly over the private 0o700 Unix socket so credentials are never sent to
+    // an unauthenticated loopback TCP port squatter, and confirm PgBouncer itself logged
+    // binding 127.0.0.1:<port> while remaining alive before returning TCP URLs.
+    const tcpListenPattern =
+      proc.pid !== undefined
+        ? new RegExp(`\\[${proc.pid}\\]\\s+LOG\\s+listening on 127\\.0\\.0\\.1:${port}(?:\\s|$)`)
+        : undefined;
     const deadline = Date.now() + 5_000;
     let ready = false;
     let lastError: unknown;
@@ -319,7 +326,7 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
       if (remainingMs <= 0) break;
       const attemptTimeoutMs = Math.min(500, remainingMs);
       const probeDriver = createPgDriver({
-        host: "127.0.0.1",
+        host: workDir,
         port,
         user: firstUser.username,
         password: firstUser.password,
@@ -340,6 +347,15 @@ export async function startPgBouncer(options: StartPgBouncerOptions): Promise<Pg
           }
           probeConn = conn;
           await conn.query("SELECT 1");
+          if (proc?.exitCode !== null || proc?.signalCode !== null) {
+            throw new Error("PgBouncer exited while probing readiness");
+          }
+          if (tcpListenPattern !== undefined) {
+            const logText = await readFile(logPath, "utf8");
+            if (!tcpListenPattern.test(logText)) {
+              throw new Error(`PgBouncer has not confirmed TCP listener 127.0.0.1:${port}`);
+            }
+          }
         })();
         probePromise.catch(() => {});
         const timeoutPromise = new Promise<never>((_resolve, reject) => {

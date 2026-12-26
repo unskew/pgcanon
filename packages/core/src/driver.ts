@@ -400,6 +400,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     client.on("error", onClientError);
 
     let reportedStandardConformingStrings: string | undefined;
+    let standardConformingStringsPoisoned = false;
+    let sessionStateDirty = false;
+    let sawDiscardAllInCurrentQuery = false;
     let lastReadyForQueryStatus: PgTxStatus | undefined;
     let currentQueryCommandTags: string[] | undefined;
     const wireConn = (
@@ -420,6 +423,9 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         typeof rec.parameterValue === "string"
       ) {
         reportedStandardConformingStrings = rec.parameterValue.toLowerCase();
+        if (reportedStandardConformingStrings !== "on") {
+          standardConformingStringsPoisoned = true;
+        }
       }
     };
     const onReadyForQuery = (msg: unknown): void => {
@@ -427,12 +433,26 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       const status = (msg as { readonly status?: unknown }).status;
       if (status === "I" || status === "T" || status === "E") {
         lastReadyForQueryStatus = status;
+        if (status === "I" && sawDiscardAllInCurrentQuery) {
+          sessionStateDirty = false;
+        }
+        sawDiscardAllInCurrentQuery = false;
       }
     };
     const onCommandComplete = (msg: unknown): void => {
       if (typeof msg !== "object" || msg === null) return;
       const text = (msg as { readonly text?: unknown }).text;
       if (typeof text === "string") {
+        if (
+          text === "DECLARE CURSOR" ||
+          text === "PREPARE" ||
+          text === "LISTEN" ||
+          text === "LOAD"
+        ) {
+          sessionStateDirty = true;
+        } else if (text === "DISCARD ALL") {
+          sawDiscardAllInCurrentQuery = true;
+        }
         if (currentQueryCommandTags === undefined) {
           currentQueryCommandTags = [text];
         } else {
@@ -465,11 +485,13 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     const runLeasedOp = async <T>(action: string, fn: () => Promise<T>): Promise<T> => {
       assertUsable(action);
       currentQueryCommandTags = hasCommandCompleteHook ? [] : undefined;
+      sawDiscardAllInCurrentQuery = false;
       try {
         const result = await fn();
         unanswered = false;
         return result;
       } catch (error) {
+        sawDiscardAllInCurrentQuery = false;
         tagIfPgWireError(error);
         unanswered = !isPgDatabaseError(error) && !(error instanceof PgCanonInvariantError);
         if (
@@ -595,10 +617,15 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           wireConn?.removeListener?.("commandComplete", onCommandComplete);
         }
         const sessionGucPoisoned =
-          reportedStandardConformingStrings !== undefined &&
-          reportedStandardConformingStrings !== "on";
+          standardConformingStringsPoisoned ||
+          (reportedStandardConformingStrings !== undefined &&
+            reportedStandardConformingStrings !== "on");
         const shouldDestroy =
-          destroy || unanswered || asyncFatalError !== undefined || sessionGucPoisoned;
+          destroy ||
+          unanswered ||
+          asyncFatalError !== undefined ||
+          sessionGucPoisoned ||
+          sessionStateDirty;
         try {
           client.release(shouldDestroy);
         } catch (releaseErr) {

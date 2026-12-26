@@ -157,8 +157,8 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     const defaultRes = await execCli(["bootstrap"]);
     expect(defaultRes.code).toBe(0);
     expect(defaultRes.stdout).toContain("CREATE ROLE migrator");
-    expect(defaultRes.stdout).not.toContain("PASSWORD 'pgcanon_");
-    expect(defaultRes.stdout).not.toContain("PASSWORD '");
+    expect(defaultRes.stdout).not.toMatch(/PASSWORD (?:E)?'pgcanon_/);
+    expect(defaultRes.stdout).not.toMatch(/PASSWORD (?:E)?'/);
     expect(defaultRes.stdout).toContain("ALTER ROLE app_web SET TimeZone = 'UTC';");
     expect(defaultRes.stdout).toContain("ALTER ROLE app_web SET standard_conforming_strings = on;");
     expect(defaultRes.stdout).toContain(
@@ -340,10 +340,14 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     });
     expect(rotateRes.code).toBe(0);
     expect(rotateRes.stdout).toMatch(
-      /ELSE\s+ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD 'EnvOnlyRotatedPw!9';/,
+      /ELSE\s+ALTER ROLE app_web WITH LOGIN NOBYPASSRLS PASSWORD E'EnvOnlyRotatedPw!9';/,
     );
-    expect(rotateRes.stdout).not.toMatch(/ALTER ROLE migrator WITH LOGIN BYPASSRLS PASSWORD '/);
-    expect(rotateRes.stdout).not.toMatch(/ALTER ROLE app_worker WITH LOGIN NOBYPASSRLS PASSWORD '/);
+    expect(rotateRes.stdout).not.toMatch(
+      /ALTER ROLE migrator WITH LOGIN BYPASSRLS PASSWORD (?:E)?'/,
+    );
+    expect(rotateRes.stdout).not.toMatch(
+      /ALTER ROLE app_worker WITH LOGIN NOBYPASSRLS PASSWORD (?:E)?'/,
+    );
 
     // Env password values are redacted from stderr errors.
     const envLeakProbe = await execCli(["bootstrap", "--table-schema", "123badpw"], {
@@ -357,7 +361,7 @@ describe("pgcanon CLI & managed bootstrap — pure unit tests", () => {
     const noRotateRes = await execCli(["bootstrap"]);
     expect(noRotateRes.code).toBe(0);
     expect(noRotateRes.stdout).toContain("ALTER ROLE app_web WITH LOGIN NOBYPASSRLS;");
-    expect(noRotateRes.stdout).not.toContain("PASSWORD '");
+    expect(noRotateRes.stdout).not.toMatch(/PASSWORD (?:E)?'/);
 
     // Graph.receipts() preserves configuration across builder chaining and validates identifiers.
     const receiptGraph = defineGraph({

@@ -7,25 +7,31 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defineOverlay, type SemanticOverlay } from "@pgcanon/core";
+import { scanLibpqPasswordSpans } from "@pgcanon/core/internal";
 
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
 const URL_QUERY_PASSWORD_RE = /([?&]password=)[^&#\s]*/gi;
-const LIBPQ_PASSWORD_RE = /(\bpassword\s*=\s*)('(?:\\'|''|[^'])*'|\S+)/gi;
 
 const SENSITIVE_FLAG_NAMES = new Set(["url", "ref-url", "admin-url"]);
 
-function redactInlineCredentials(text: string): string {
-  return text
-    .replace(URL_USERINFO_RE, "$1***@")
-    .replace(URL_QUERY_PASSWORD_RE, "$1***")
-    .replace(LIBPQ_PASSWORD_RE, "$1***");
+function redactLibpqPasswords(text: string): string {
+  const spans = scanLibpqPasswordSpans(text);
+  if (spans.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.valueStart);
+    out += "***";
+    cursor = span.valueEnd;
+  }
+  out += text.slice(cursor);
+  return out;
 }
 
-function unquoteLibpqValue(raw: string): string {
-  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
-    return raw.slice(1, -1).replaceAll("\\'", "'").replaceAll("''", "'");
-  }
-  return raw;
+function redactInlineCredentials(text: string): string {
+  return redactLibpqPasswords(
+    text.replace(URL_USERINFO_RE, "$1***@").replace(URL_QUERY_PASSWORD_RE, "$1***"),
+  );
 }
 
 /** Redacts userinfo (`://user:pass@`), `?password=`, libpq `password=`, and raw passwords. */
@@ -56,13 +62,9 @@ export function redactDatabaseUrls(text: string, rawUrl?: string): string {
     } catch {
       // Keyword-value or unparseable connection string; extract password=... values below.
     }
-    for (const match of rawUrl.matchAll(LIBPQ_PASSWORD_RE)) {
-      const rawPw = match[2];
-      if (rawPw !== undefined) {
-        const unquoted = unquoteLibpqValue(rawPw);
-        if (rawPw.length >= 4) out = out.replaceAll(rawPw, "***");
-        if (unquoted.length >= 4) out = out.replaceAll(unquoted, "***");
-      }
+    for (const span of scanLibpqPasswordSpans(rawUrl)) {
+      if (span.raw.length >= 4) out = out.replaceAll(span.raw, "***");
+      if (span.unescaped.length >= 4) out = out.replaceAll(span.unescaped, "***");
     }
   }
   return redactInlineCredentials(out);

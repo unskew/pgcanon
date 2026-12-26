@@ -532,8 +532,8 @@ describe("Wave 1 DX redesign — live PostgreSQL 18.7 proof", () => {
               );
               expect(scopeRes.status).toBe("applied");
               if (scopeRes.status === "applied") {
-                // BEGIN (1) + folded WITH _cfg + enter_tenant_user (2) + COMMIT (3) = exactly 3 envelope RTs!
-                expect(scopeRes.metrics.envelopeRoundTrips).toBe(3);
+                // BEGIN (1) + folded WITH _cfg + enter_tenant_user (2) + COMMIT (3) + DISCARD ALL (4) = exactly 4 envelope RTs!
+                expect(scopeRes.metrics.envelopeRoundTrips).toBe(4);
                 expect(scopeRes.value).toBe(500n);
               }
 

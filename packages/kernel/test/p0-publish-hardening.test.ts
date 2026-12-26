@@ -936,7 +936,7 @@ describe("0.1.0 P0 publishability, driver, custody, concurrency, pgtest & verify
         fs.readFile(outPath, "utf8"),
       );
       expect(writtenSql).not.toContain("AmbientSecretPassword99!");
-      expect(writtenSql).not.toContain("PASSWORD '");
+      expect(writtenSql).not.toMatch(/PASSWORD (?:E)?'/);
 
       errOut = "";
       const code2 = await runVerifyCli(["bootstrap", "--rotate-passwords", "--no-create-roles"], {

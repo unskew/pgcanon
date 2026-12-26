@@ -474,7 +474,7 @@ export async function cloneTemplateDatabase(
           // supported; older servers have no such setting and always copy.
           if (caps.fileCopyMethod) await conn.query(`SET file_copy_method = '${method}'`);
           await conn.query(
-            `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY`,
+            `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY ALLOW_CONNECTIONS false`,
           );
           cloneCreated = true;
           fileCopyMethod = method;
@@ -683,6 +683,8 @@ export async function cloneTemplateDatabase(
             );
           }
         }
+
+        await conn.query(`ALTER DATABASE "${safeClone}" ALLOW_CONNECTIONS true`);
       } catch (error) {
         if (cloneCreated) {
           try {

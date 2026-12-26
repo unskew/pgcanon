@@ -45,6 +45,7 @@ import {
   FATAL_TIMEOUT_CODES,
   isCommitOutcomeUnknownSqlState,
   isSessionEndedError,
+  lastQueryCommandTags,
   lexSqlSegments,
   type ResolvedReceiptStore,
   resolveReceiptStoreSpec,
@@ -539,7 +540,11 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
       w1 === "to" || ((w1 === "work" || w1 === "transaction") && w2 === "to");
     if (!isSavepointRollback) reject("ROLLBACK");
   }
-  if (w0 === "prepare" && w1 === "transaction") reject("PREPARE TRANSACTION");
+  if (w0 === "prepare") {
+    if (w1 === "transaction") reject("PREPARE TRANSACTION");
+    reject("PREPARE");
+  }
+  if (w0 === "declare") reject("DECLARE");
   if (w0 === "set") {
     if (w1 === "role") reject("SET ROLE");
     if (w1 === "transaction") reject("SET TRANSACTION");
@@ -564,6 +569,9 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
     if (w1 === "session" && w2 === "characteristics" && w3 === "as" && w4 === "transaction") {
       reject("SET SESSION CHARACTERISTICS AS TRANSACTION");
     }
+    if (w1 !== "local" && w1 !== "constraints") {
+      reject("SET");
+    }
   }
   if (w0 === "reset") {
     if (w1 === "role") reject("RESET ROLE");
@@ -571,6 +579,7 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
     if (w1 === "session_authorization") reject("RESET SESSION AUTHORIZATION");
     if (w1 === "session" && w2 === "authorization") reject("RESET SESSION AUTHORIZATION");
     if (w1 === "standard_conforming_strings") reject("RESET standard_conforming_strings");
+    reject("RESET");
   }
 }
 
@@ -917,6 +926,43 @@ function createGuardedConnection(
   };
 }
 
+async function resetPooledSession(
+  conn: PgLeasedConnection,
+  operation: string,
+  lease: TxLeaseController,
+  onEnvelope: () => void,
+  onTrace: ((event: TraceEvent) => void) | undefined,
+): Promise<void> {
+  if (conn.txStatus !== undefined && conn.txStatus() !== "I") {
+    lease.markPoisoned();
+    return;
+  }
+  try {
+    emitEnvelopeTrace(onTrace, operation, `${operation}.reset_session`, "DISCARD ALL", []);
+  } catch {
+    // A throwing trace observer must never prevent resetting session state.
+  }
+  onEnvelope();
+  try {
+    const res =
+      conn.querySingleStatement !== undefined
+        ? await conn.querySingleStatement("DISCARD ALL")
+        : await conn.query("DISCARD ALL");
+    const tags = lastQueryCommandTags(conn);
+    const commandOk =
+      tags !== undefined
+        ? tags.length === 1 && tags[0] === "DISCARD ALL"
+        : res.command === "DISCARD" || res.command === "DISCARD ALL";
+    if (!commandOk || (conn.txStatus !== undefined && conn.txStatus() !== "I")) {
+      lease.markPoisoned();
+    }
+  } catch {
+    // Any failure during session reset destroys the connection without altering
+    // an already-established transaction outcome.
+    lease.markPoisoned();
+  }
+}
+
 /**
  * Runs an arbitrary callback (raw SQL, Drizzle via `tx.pgClient`, Kysely, or
  * custom helpers) inside an operation-owned, scope-enforced PostgreSQL 15+
@@ -1142,6 +1188,15 @@ export async function withScope<
     const lease = new TxLeaseController();
     let isKeyedIdempotent = false;
     let insertingReceipt = false;
+    let bodyStarted = false;
+    let sessionResetDone = false;
+    const finalizeSession = async (): Promise<void> => {
+      if (sessionResetDone || !bodyStarted || rawConn === undefined || lease.shouldDestroy()) {
+        return;
+      }
+      sessionResetDone = true;
+      await resetPooledSession(rawConn, operation, lease, onEnvelope, onTrace);
+    };
 
     const attemptOutcome: WithScopeResult<TValue, TGuard, TConstraint> | typeof RETRY_ATTEMPT =
       await (async () => {
@@ -1443,6 +1498,7 @@ export async function withScope<
           let value: TValue;
           let rejectedSignal: WithScopeRejectSignal | undefined;
           try {
+            bodyStarted = true;
             value = await nesting.runBody(() => body(tx));
             await checkDrainedAndBreach();
             if (nesting.hasOpenSavepoint()) {
@@ -1485,6 +1541,7 @@ export async function withScope<
                 onTrace,
               ),
             );
+            await finalizeSession();
             return commitUnknownError !== undefined
               ? commitUnknownResult()
               : {
@@ -1509,6 +1566,7 @@ export async function withScope<
                 onTrace,
               ),
             );
+            await finalizeSession();
             return commitUnknownError !== undefined
               ? commitUnknownResult()
               : {
@@ -1545,6 +1603,7 @@ export async function withScope<
                 onTrace,
               ),
             );
+            await finalizeSession();
             return {
               status: "previewed",
               value: previewValue,
@@ -1597,6 +1656,7 @@ export async function withScope<
             return commitUnknownResult(tagErr);
           }
           commitUnknownError = undefined;
+          await finalizeSession();
 
           return {
             status: "applied",
@@ -1784,12 +1844,14 @@ export async function withScope<
               }
               const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
               if (mapped !== undefined) {
+                await finalizeSession();
                 return {
                   status: "rejected",
                   reason: mapped,
                   metrics: { envelopeRoundTrips, bodyRoundTrips },
                 };
               }
+              await finalizeSession();
               return {
                 status: "rejected",
                 reason: { kind: "Contended", code: "23505", cause: pgError },
@@ -1809,6 +1871,7 @@ export async function withScope<
             }
             const mapped = mapWriteSqlState<TGuard, TConstraint>(pgError, onConstraint);
             if (mapped !== undefined) {
+              await finalizeSession();
               return {
                 status: "rejected",
                 reason: mapped,
@@ -1835,6 +1898,7 @@ export async function withScope<
 
           throw error;
         } finally {
+          await finalizeSession();
           safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
         }
       })();

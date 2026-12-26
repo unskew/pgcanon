@@ -935,22 +935,31 @@ describe("P0 Round 14 pre-publish audit regressions (live PG 18.7)", () => {
       await writeFile(
         fakeBin,
         `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import { join } from "node:path";
 const ini = readFileSync(process.argv[2], "utf8");
 const listenPort = Number(/listen_port\\s*=\\s*(\\d+)/.exec(ini)[1]);
+const sockDir = /unix_socket_dir\\s*=\\s*(.+)/.exec(ini)[1].trim();
+const logFile = /logfile\\s*=\\s*(.+)/.exec(ini)[1].trim();
 const targetPort = Number(/port=(\\d+)/.exec(ini)[1]);
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-const server = net.createServer((sock) => {
+const proxy = (sock) => {
   const up = net.connect(targetPort, "127.0.0.1");
   sock.pipe(up);
   up.pipe(sock);
   sock.on("error", () => up.destroy());
   up.on("error", () => sock.destroy());
+};
+const server = net.createServer(proxy);
+const unixServer = net.createServer(proxy);
+server.listen(listenPort, "127.0.0.1", () => {
+  appendFileSync(logFile, \`[\${process.pid}] LOG listening on 127.0.0.1:\${listenPort}\\n\`);
 });
-server.listen(listenPort, "127.0.0.1");
+unixServer.listen(join(sockDir, ".s.PGSQL." + listenPort));
 process.on("SIGTERM", () => {
   server.close();
+  unixServer.close();
   setTimeout(() => process.exit(0), 250);
 });
 `,
