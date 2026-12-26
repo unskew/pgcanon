@@ -616,7 +616,8 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
       );
       expect(partIdxExists.rows[0]?.reg).toBe("idx_part_events_id_r17");
 
-      // Explicit BEGIN; ...; COMMIT; + partitioned REINDEX fails closed with 25001 (never re-executes committed DDL!)
+      // Explicit BEGIN; ...; COMMIT; + partitioned REINDEX reports partial application with
+      // cause 25001 (never re-executes committed DDL!).
       await expect(
         executeSqlMigrationStep(admin, {
           name: "r17_explicit_tx_plus_part_reindex.sql",
@@ -627,7 +628,14 @@ describe("P0 Round 17 pre-publish audit regressions (live PG 18.7)", () => {
             REINDEX TABLE public.part_events;
           `,
         }),
-      ).rejects.toMatchObject({ code: "25001" });
+      ).rejects.toMatchObject({
+        code: "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+        cause: expect.objectContaining({ code: "25001" }),
+      });
+      const committedCount = await admin.query<{ readonly c: string }>(
+        "SELECT count(*)::text AS c FROM public.plain_t WHERE id = 99",
+      );
+      expect(committedCount.rows[0]?.c).toBe("1");
     } finally {
       await worker.close();
       await admin.close();

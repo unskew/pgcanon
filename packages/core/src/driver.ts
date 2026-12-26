@@ -356,6 +356,8 @@ function tagIfPgWireError(error: unknown): void {
 
 /** Each bundled-driver lease's latched session-ending error, read by `sessionEndedError`. */
 const LEASE_SESSION_ERRORS = new WeakMap<object, () => Error | undefined>();
+/** Each bundled-driver lease's `CommandComplete` tags from its latest query, read by `lastQueryCommandTags`. */
+const LEASE_COMMAND_TAGS = new WeakMap<object, () => readonly string[] | undefined>();
 
 /**
  * Package-internal: the error after which a lease from this package's pg driver can no
@@ -366,6 +368,16 @@ const LEASE_SESSION_ERRORS = new WeakMap<object, () => Error | undefined>();
 export function sessionEndedError(conn: unknown): Error | undefined {
   if (typeof conn !== "object" || conn === null) return undefined;
   return LEASE_SESSION_ERRORS.get(conn)?.();
+}
+
+/**
+ * Package-internal: PostgreSQL `CommandComplete` tag texts observed during the latest
+ * query on a lease from this package's pg driver (reset at the start of every query),
+ * or `undefined` when `conn` comes from another driver without wire-event hooks.
+ */
+export function lastQueryCommandTags(conn: unknown): readonly string[] | undefined {
+  if (typeof conn !== "object" || conn === null) return undefined;
+  return LEASE_COMMAND_TAGS.get(conn)?.();
 }
 
 function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
@@ -389,6 +401,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
 
     let reportedStandardConformingStrings: string | undefined;
     let lastReadyForQueryStatus: PgTxStatus | undefined;
+    let currentQueryCommandTags: string[] | undefined;
     const wireConn = (
       client as unknown as {
         readonly connection?: {
@@ -398,6 +411,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         };
       }
     ).connection;
+    const hasCommandCompleteHook = typeof wireConn?.on === "function";
     const onParamStatus = (msg: unknown): void => {
       if (typeof msg !== "object" || msg === null) return;
       const rec = msg as { readonly parameterName?: unknown; readonly parameterValue?: unknown };
@@ -415,8 +429,20 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         lastReadyForQueryStatus = status;
       }
     };
+    const onCommandComplete = (msg: unknown): void => {
+      if (typeof msg !== "object" || msg === null) return;
+      const text = (msg as { readonly text?: unknown }).text;
+      if (typeof text === "string") {
+        if (currentQueryCommandTags === undefined) {
+          currentQueryCommandTags = [text];
+        } else {
+          currentQueryCommandTags.push(text);
+        }
+      }
+    };
     wireConn?.on?.("parameterStatus", onParamStatus);
     wireConn?.on?.("readyForQuery", onReadyForQuery);
+    wireConn?.on?.("commandComplete", onCommandComplete);
 
     /**
      * Whether the last statement failed without PostgreSQL's answer, as after a client-side
@@ -438,6 +464,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     };
     const runLeasedOp = async <T>(action: string, fn: () => Promise<T>): Promise<T> => {
       assertUsable(action);
+      currentQueryCommandTags = hasCommandCompleteHook ? [] : undefined;
       try {
         const result = await fn();
         unanswered = false;
@@ -561,9 +588,11 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
         if (wireConn?.off !== undefined) {
           wireConn.off("parameterStatus", onParamStatus);
           wireConn.off("readyForQuery", onReadyForQuery);
+          wireConn.off("commandComplete", onCommandComplete);
         } else {
           wireConn?.removeListener?.("parameterStatus", onParamStatus);
           wireConn?.removeListener?.("readyForQuery", onReadyForQuery);
+          wireConn?.removeListener?.("commandComplete", onCommandComplete);
         }
         const sessionGucPoisoned =
           reportedStandardConformingStrings !== undefined &&
@@ -629,6 +658,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
       },
     };
     LEASE_SESSION_ERRORS.set(leased, () => asyncFatalError);
+    LEASE_COMMAND_TAGS.set(leased, () => currentQueryCommandTags);
     return leased;
   };
 

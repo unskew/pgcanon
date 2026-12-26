@@ -18,7 +18,7 @@ import {
   quoteDoubleIdent,
   resolveReceiptStoreSpec,
 } from "@pgcanon/core/internal";
-import type { TraceEvent } from "./exec-scope.js";
+import { assertWellFormedNoNul, type TraceEvent } from "./exec-scope.js";
 
 /** RFC 9562 UUIDv7 generator for pure deterministic `decide({ newId })` injection. */
 export function mintUuidV7(nowMs = Date.now()): string {
@@ -75,7 +75,46 @@ export type KernelReceiptLookup<TValue> =
   | { readonly kind: "conflict" }
   | { readonly kind: "contended" };
 
+function assertReceiptDescriptorBoundaries(desc: KernelReceiptDescriptor): void {
+  if (typeof desc.idempotencyKey !== "string" || desc.idempotencyKey.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_KEY",
+      `Idempotency key for "${desc.transitionName}" must be a non-empty string`,
+    );
+  }
+  assertWellFormedNoNul(
+    desc.idempotencyKey,
+    "PGCANON_INVALID_RECEIPT_KEY",
+    `Idempotency key for "${desc.transitionName}"`,
+  );
+  if (typeof desc.transitionName !== "string" || desc.transitionName.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_OPERATION_NAME",
+      "Receipt operation name must be a non-empty string",
+    );
+  }
+  assertWellFormedNoNul(
+    desc.transitionName,
+    "PGCANON_INVALID_OPERATION_NAME",
+    "Receipt operation name",
+  );
+  if (desc.principalKey !== null) {
+    if (typeof desc.principalKey !== "string" || desc.principalKey.trim().length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_INVALID_RECEIPT_KEY",
+        `Receipt principalKey for "${desc.transitionName}" must be a non-empty string or null`,
+      );
+    }
+    assertWellFormedNoNul(
+      desc.principalKey,
+      "PGCANON_INVALID_RECEIPT_KEY",
+      `Receipt principalKey for "${desc.transitionName}"`,
+    );
+  }
+}
+
 export function receiptAdvisoryKey(desc: KernelReceiptDescriptor): string {
+  assertReceiptDescriptorBoundaries(desc);
   return [
     "pgcanon:receipt",
     desc.tenantId,
@@ -129,11 +168,11 @@ export async function lockAndLookupReceipt<TValue>(
     readonly precomputedFingerprint?: string | undefined;
   },
 ): Promise<KernelReceiptLookup<TValue>> {
+  const { observer } = options;
+  assertReceiptDescriptorBoundaries(desc);
   const fingerprint =
     options.precomputedFingerprint ?? computeCommandFingerprint(desc.canonicalInput);
   const lockKey = receiptAdvisoryKey(desc);
-
-  const { observer } = options;
   if (options.preview) {
     const tryRes = await sendReceiptQuery<{ readonly acquired: string }>(
       conn,
@@ -250,6 +289,7 @@ export async function insertCommandReceiptWithCanonicalJson(
   outcomeJson: string,
   observer: ReceiptQueryObserver,
 ): Promise<InsertedCommandReceipt> {
+  assertReceiptDescriptorBoundaries(desc);
   const res = await sendReceiptQuery<{ readonly id: string; readonly outcome_json: string }>(
     conn,
     observer,

@@ -59,6 +59,8 @@ import {
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
+  assertScopeTextBoundaries,
+  assertWellFormedNoNul,
   type SystemAuditTicket,
   securityBreachToThrow,
   type TraceEvent,
@@ -472,6 +474,11 @@ function toReceiptDescriptor(
       `Idempotency key for "${operation}" must be a non-empty string`,
     );
   }
+  assertWellFormedNoNul(
+    idem.key,
+    "PGCANON_INVALID_RECEIPT_KEY",
+    `Idempotency key for "${operation}"`,
+  );
   if (idem.scope !== undefined && idem.scope !== "principal" && idem.scope !== "shared") {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_RECEIPT_SCOPE",
@@ -967,6 +974,7 @@ export async function withScope<
   body: (tx: ScopedTxContext<TGuard, TScope, TOverlay>) => Promise<TValue>,
 ): Promise<WithScopeResult<TValue, TGuard, TConstraint>> {
   const validScope = assertValidScope(scope);
+  assertScopeTextBoundaries(validScope);
   assertOperationLabel(options.operation);
   assertNoEnclosingScope(
     `withScope("${options.operation}")`,
@@ -1001,6 +1009,7 @@ export async function withScope<
       metrics: { envelopeRoundTrips: 0, bodyRoundTrips: 0 },
     };
   }
+  assertScopeTextBoundaries(effectiveScope);
 
   const isolation: TxIsolation = options.isolation ?? "READ COMMITTED";
   if (isolation !== "READ COMMITTED" && isolation !== "SERIALIZABLE") {

@@ -192,7 +192,7 @@ export function lexSqlSegments(sql: string, options?: LexSqlOptions): readonly S
 }
 
 const SQL_CODE_TOKEN_RE = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*|[;()]/g;
-const NON_TX_DIRECTIVE_RE = /--\s*pgcanon:\s*non-transactional\b/i;
+const NON_TX_DIRECTIVE_RE = /^--[ \t]*pgcanon:[ \t]*non-transactional[ \t]*$/i;
 const REINDEX_TARGETS = new Set(["INDEX", "TABLE", "SCHEMA", "DATABASE", "SYSTEM"]);
 const PG_FALSE_LITERALS = new Set(["FALSE", "OFF", "0"]);
 /**
@@ -864,11 +864,24 @@ function extractCatalogDependentTargetFromStatement(
  */
 export function planMigrationStatements(sql: string): MigrationExecutionPlan {
   let hasNonTxDirective = false;
+  let atLineStart = true;
   for (const seg of lexSqlSegments(sql)) {
-    if (seg.kind === "comment" && NON_TX_DIRECTIVE_RE.test(seg.text)) {
-      hasNonTxDirective = true;
-      break;
+    if (seg.kind === "comment") {
+      if (atLineStart && seg.text.startsWith("--") && NON_TX_DIRECTIVE_RE.test(seg.text)) {
+        hasNonTxDirective = true;
+        break;
+      }
+      atLineStart = false;
+      continue;
     }
+    if (seg.kind === "code" && trimPgAsciiWhitespace(seg.text).length === 0) {
+      if (/[\r\n]/.test(seg.text)) {
+        atLineStart = /[\r\n][ \t]*$/.test(seg.text);
+      }
+      continue;
+    }
+    // Header ended at the first SQL token; ignore any later comments.
+    break;
   }
   const statements = splitTopLevelSqlStatements(sql);
   let hasExplicitTxControl = false;

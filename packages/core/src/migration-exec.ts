@@ -4,6 +4,7 @@
  */
 
 import {
+  lastQueryCommandTags,
   type PgDriver,
   type PgLeasedConnection,
   safeReleaseConnection,
@@ -24,6 +25,7 @@ import {
   lexSqlStatementTokens,
   parseCanonicalRelationIdentity,
   planMigrationStatements,
+  splitTopLevelSqlStatements,
 } from "./sql-lex.js";
 
 export type SqlMigrationExecutionStep = Pick<SqlMigrationStep, "name" | "sql" | "executionMode">;
@@ -155,6 +157,95 @@ async function probeMigrationCatalogContext(
   }
 }
 
+interface SimpleQueryCommitSummary {
+  readonly committedStatements: number;
+  readonly committedCommits: number;
+  readonly sawSavepointRollback: boolean;
+}
+
+function trySplitStatements(sql: string): readonly string[] | undefined {
+  try {
+    return splitTopLevelSqlStatements(sql);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Summarizes committed progress from PostgreSQL `CommandComplete` tag texts emitted
+ * during a Simple Query script. Aligns each tag with `splitTopLevelSqlStatements(scriptSql)`
+ * when available so:
+ * - empty or stray `COMMIT` tags (`pendingInBlock === 0`) never count as committed work;
+ * - full `ROLLBACK`/`ABORT` (distinct from `ROLLBACK TO SAVEPOINT`, which shares the
+ *   `"ROLLBACK"` wire tag) always resets `pendingInBlock`, `sawSavepointInBlock`, and
+ *   `sawSavepointRollbackInBlock` so rolled-back work never leaks into a later `COMMIT`.
+ */
+function summarizeSimpleQueryCommits(
+  tags: readonly string[],
+  scriptSql?: string,
+): SimpleQueryCommitSummary {
+  const stmts = scriptSql !== undefined ? trySplitStatements(scriptSql) : undefined;
+  let pendingInBlock = 0;
+  let sawSavepointInBlock = false;
+  let sawSavepointRollbackInBlock = false;
+  let committedStatements = 0;
+  let committedCommits = 0;
+  let sawSavepointRollback = false;
+  for (let i = 0; i < tags.length; i += 1) {
+    const raw = tags[i] ?? "";
+    const upper = raw.trim().toUpperCase();
+    const stmt = stmts !== undefined && i < stmts.length ? stmts[i] : undefined;
+    const alignedKind = stmt !== undefined ? classifyStatementTxBoundary(stmt) : undefined;
+    if (upper === "" || upper === "BEGIN" || upper === "START TRANSACTION" || upper === "RELEASE") {
+      continue;
+    }
+    if (upper === "SAVEPOINT") {
+      sawSavepointInBlock = true;
+      continue;
+    }
+    if (upper === "COMMIT") {
+      if (pendingInBlock > 0) {
+        committedCommits += 1;
+        committedStatements += pendingInBlock;
+        if (sawSavepointRollbackInBlock) {
+          sawSavepointRollback = true;
+        }
+      }
+      pendingInBlock = 0;
+      sawSavepointInBlock = false;
+      sawSavepointRollbackInBlock = false;
+      continue;
+    }
+    if (upper === "ROLLBACK") {
+      const isSavepointRollback =
+        alignedKind !== undefined ? alignedKind === "other" : sawSavepointInBlock;
+      if (isSavepointRollback) {
+        sawSavepointRollbackInBlock = true;
+      } else {
+        pendingInBlock = 0;
+        sawSavepointInBlock = false;
+        sawSavepointRollbackInBlock = false;
+      }
+      continue;
+    }
+    if (upper === "ABORT") {
+      pendingInBlock = 0;
+      sawSavepointInBlock = false;
+      sawSavepointRollbackInBlock = false;
+      continue;
+    }
+    pendingInBlock += 1;
+  }
+  return { committedStatements, committedCommits, sawSavepointRollback };
+}
+
+function formatCommittedPrefix(summary: SimpleQueryCommitSummary): string {
+  if (!summary.sawSavepointRollback && summary.committedStatements > 0) {
+    return `${summary.committedStatements} prior statement(s) already committed`;
+  }
+  return `${summary.committedCommits} prior transaction(s) already committed`;
+}
+
 /**
  * Throws when the driver already knows the session has ended: it would refuse to send the
  * next statement, so that statement did not run and its outcome is not unknown.
@@ -272,10 +363,11 @@ export async function executeSqlMigrationStep(
       }
     }
 
+    let committedStatements = 0;
+    let simpleCommitSummary: SimpleQueryCommitSummary | undefined;
     if (splitStatements && plan !== undefined) {
       const stmts = plan.statements;
       let inExplicitTx = false;
-      let committedStatements = 0;
       // Statements run inside the open explicit block: committed only once its COMMIT is.
       let pendingInBlock = 0;
       for (let i = 0; i < stmts.length; i += 1) {
@@ -341,13 +433,37 @@ export async function executeSqlMigrationStep(
     } else {
       assertSessionOpen(conn);
       try {
-        await conn.query(stepSql);
+        const res = await conn.query(stepSql);
+        const wireTags = lastQueryCommandTags(conn);
+        if (wireTags !== undefined) {
+          simpleCommitSummary = summarizeSimpleQueryCommits(wireTags, stepSql);
+        } else if (res.results !== undefined) {
+          simpleCommitSummary = summarizeSimpleQueryCommits(
+            res.results.map((r) => r.command ?? ""),
+            stepSql,
+          );
+        }
       } catch (err) {
+        const wireTags = lastQueryCommandTags(conn);
+        const commitSummary =
+          wireTags !== undefined ? summarizeSimpleQueryCommits(wireTags, stepSql) : undefined;
         // The whole script is one request: with no conclusive answer it may have committed.
         if (outcomeUnknown(err, false)) {
+          const known =
+            commitSummary !== undefined && commitSummary.committedCommits > 0
+              ? ` ${formatCommittedPrefix(commitSummary)}.`
+              : "";
           throw new PgCanonCommitUnknownError(
             stepName,
-            `Migration "${stepName}" got no conclusive answer to its script, so whether it committed is unknown. Check the database before running it again: ${err instanceof Error ? err.message : String(err)}`,
+            `Migration "${stepName}" got no conclusive answer to its script, so whether it committed is unknown.${known} Check the database before running it again: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+        if (commitSummary !== undefined && commitSummary.committedCommits > 0) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new PgCanonInvariantError(
+            "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+            `Migration "${stepName}" failed after ${formatCommittedPrefix(commitSummary)}: ${reason}`,
             { cause: err },
           );
         }
@@ -367,6 +483,14 @@ export async function executeSqlMigrationStep(
       }
     }
 
+    const committedPrefixLabel =
+      simpleCommitSummary !== undefined && simpleCommitSummary.committedCommits > 0
+        ? formatCommittedPrefix(simpleCommitSummary)
+        : `${committedStatements} prior statement(s) already committed`;
+    const hasCommittedWork =
+      committedStatements > 0 ||
+      (simpleCommitSummary !== undefined && simpleCommitSummary.committedCommits > 0);
+
     // The driver's last ReadyForQuery status answers without a round trip; a driver that
     // does not report it gets the SAVEPOINT probe, which only a transaction accepts.
     const lastStatus = conn.txStatus?.();
@@ -380,12 +504,25 @@ export async function executeSqlMigrationStep(
           leftInTransaction = false;
         } else if (isPgDatabaseError(probeErr) && probeErr.code === "25P02") {
           leftInTransaction = true;
+        } else if (hasCommittedWork) {
+          const reason = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          throw new PgCanonInvariantError(
+            "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+            `Migration "${stepName}" failed while checking transaction status after ${committedPrefixLabel}: ${reason}`,
+            { cause: probeErr },
+          );
         } else {
           throw probeErr;
         }
       }
     }
     if (leftInTransaction) {
+      if (hasCommittedWork) {
+        throw new PgCanonInvariantError(
+          "PGCANON_MIGRATION_PARTIALLY_APPLIED",
+          `Migration "${stepName}" ended with an uncommitted explicit transaction (missing COMMIT) after ${committedPrefixLabel}; rolling back the trailing transaction and aborting`,
+        );
+      }
       throw new PgCanonInvariantError(
         "PGCANON_MIGRATION_UNCOMMITTED_TX",
         `Migration "${stepName}" ended with an uncommitted explicit transaction (missing COMMIT); rolling back and aborting so migration effects are never silently discarded on disconnect`,

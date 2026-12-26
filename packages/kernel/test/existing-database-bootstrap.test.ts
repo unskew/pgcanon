@@ -154,7 +154,7 @@ const refusal = (sql: string, driver: PgDriver) =>
 // The kernel roles are cluster-wide and this creates and drops them, so it needs a cluster of
 // its own: one it boots, or an external one that `pnpm test:compat` declares untouched.
 const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
-describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] === undefined)(
+describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
   "bootstrap on a database that existed before pgcanon",
   () => {
     it("acts as the role that owns each application table and schema", async () => {
@@ -246,6 +246,271 @@ describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] === undefined)(
             });
             await createdNothing(superuser);
           });
+
+          // PG-J11 (dup PG-W16): refuse foreign command_receipts shapes before creating anything.
+          const baseReceiptCols = `
+            tenant_id uuid NOT NULL,
+            id uuid NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
+            scope_kind text NOT NULL,
+            principal_key text,
+            operation text NOT NULL,
+            idempotency_key text NOT NULL,
+            command_fingerprint text NOT NULL,
+            fingerprint_version integer NOT NULL,
+            outcome_schema_version integer NOT NULL,
+            outcome_json jsonb NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT pg_catalog.now()`;
+          const foreignReceiptCases = [
+            {
+              name: "view",
+              setup: `CREATE VIEW public.command_receipts AS SELECT
+                NULL::uuid AS tenant_id, NULL::uuid AS id, NULL::text AS scope_kind,
+                NULL::text AS principal_key, NULL::text AS operation, NULL::text AS idempotency_key,
+                NULL::text AS command_fingerprint, NULL::int AS fingerprint_version,
+                NULL::int AS outcome_schema_version, NULL::jsonb AS outcome_json,
+                NULL::timestamptz AS created_at;`,
+              expectedMessage: /not a regular table \(relkind=v\)/,
+            },
+            {
+              name: "extra NOT NULL column without default",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols}, extra_required text NOT NULL,
+                PRIMARY KEY (tenant_id, id),
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ));`,
+              expectedMessage: /unexpected NOT NULL column\(s\) without default: extra_required/,
+            },
+            {
+              name: "missing NULLS NOT DISTINCT on unique constraint",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols},
+                PRIMARY KEY (tenant_id, id),
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ));`,
+              expectedMessage: /UNIQUE NULLS NOT DISTINCT/,
+            },
+            {
+              name: "missing PRIMARY KEY",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols},
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ));`,
+              expectedMessage: /missing valid PRIMARY KEY on \(tenant_id, id\)/,
+            },
+            {
+              name: "NOT NULL principal_key",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols.replace(
+                "principal_key text,",
+                "principal_key text NOT NULL,",
+              )},
+                PRIMARY KEY (tenant_id, id),
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ));`,
+              expectedMessage: /principal_key must allow NULL/,
+            },
+            {
+              name: "DEFERRABLE PRIMARY KEY",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols},
+                PRIMARY KEY (tenant_id, id) DEFERRABLE,
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ));`,
+              expectedMessage: /missing valid PRIMARY KEY on \(tenant_id, id\)/,
+            },
+            {
+              name: "DEFERRABLE UNIQUE NULLS NOT DISTINCT",
+              setup: `CREATE TABLE public.command_receipts (${baseReceiptCols},
+                PRIMARY KEY (tenant_id, id),
+                CONSTRAINT command_receipts_idempotency_unique UNIQUE NULLS NOT DISTINCT (
+                  tenant_id, scope_kind, principal_key, operation, idempotency_key
+                ) DEFERRABLE);`,
+              expectedMessage: /UNIQUE NULLS NOT DISTINCT/,
+            },
+          ];
+          for (const tc of foreignReceiptCases) {
+            await world.inDatabase(
+              `${tc.setup} CREATE SCHEMA acme AUTHORIZATION acme_owner; ${applicationSql("acme")}`,
+              async ({ superuser }) => {
+                const res = await refusal(bootstrapSql("acme", "public"), superuser);
+                expect(res, `${tc.name}: ${JSON.stringify(res)}`).toMatchObject({
+                  code: "42P07",
+                  message: expect.stringMatching(tc.expectedMessage),
+                });
+                await createdNothing(superuser);
+              },
+            );
+          }
+
+          // PG-J12: managed public schema preserves USAGE for a separate non-kernel table owner
+          // (and succeeds cleanly when tableOwner is already a kernel role like migrator).
+          await world.inDatabase(
+            `GRANT CREATE ON SCHEMA public TO acme_owner; ${applicationSql("public")}`,
+            async ({ superuser }) => {
+              const managedPublicSql = [
+                emitBootstrapSql({
+                  tableSchema: "public",
+                  managePublicSchema: true,
+                  allowSearchOwnerBypassRls: false,
+                  tenantsTable: "public.tenants",
+                }),
+                emitTenantEntrySql({
+                  tenantsTable: "public.tenants",
+                  usersTable: "public.users",
+                  membersTable: "public.tenant_members",
+                }),
+              ].join("\n");
+              await superuser.query(managedPublicSql);
+              const usage = await superuser.query<{ readonly ok: string }>(
+                "SELECT pg_catalog.has_schema_privilege('acme_owner', 'public', 'USAGE')::text AS ok",
+              );
+              expect(usage.rows[0]?.ok).toBe("true");
+              const report = await verifyRuntimeContract(superuser, {
+                tableSchema: "public",
+                expectSearchOwnerBypassRls: false,
+              });
+              expect(report.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+              // Idempotent re-run when table ownership is mixed / already granted to kernel roles.
+              await superuser.query(managedPublicSql);
+            },
+          );
+
+          // PG-J12 (PG 15+ pg_database_owner): with managePublicSchema: false on a
+          // pg_database_owner-owned public schema where PUBLIC USAGE is revoked and acme_owner
+          // lacks USAGE, asTableOwnerSql must use RESET ROLE (never SET ROLE pg_database_owner).
+          await world.inDatabase(
+            `GRANT USAGE, CREATE ON SCHEMA public TO acme_owner;
+             ${applicationSql("public")}
+             REVOKE ALL ON SCHEMA public FROM PUBLIC, acme_owner;`,
+            async ({ superuser }) => {
+              const ownerRes = await superuser.query<{ readonly owner: string }>(
+                "SELECT pg_catalog.pg_get_userbyid(nspowner)::text AS owner FROM pg_catalog.pg_namespace WHERE nspname = 'public'",
+              );
+              expect(ownerRes.rows[0]?.owner).toBe("pg_database_owner");
+              await superuser.query(bootstrapSql("public", "app"));
+              const usage = await superuser.query<{ readonly ok: string }>(
+                "SELECT pg_catalog.has_schema_privilege('acme_owner', 'public', 'USAGE')::text AS ok",
+              );
+              expect(usage.rows[0]?.ok).toBe("true");
+              await expectWorkingScopes(superuser);
+            },
+          );
+
+          // PG-W17: membership table without non-partial unique index on (tenant_id, user_id)
+          // is refused at bootstrap time; enter_tenant_user also fails closed with TOO_MANY_ROWS
+          // (P0003) if ambiguity ever appears post-bootstrap, while preserving P0002 on missing.
+          const badMemberShapes = [
+            {
+              name: "no unique constraint",
+              ddl: "CREATE TABLE acme.tenant_members (tenant_id uuid NOT NULL, user_id uuid NOT NULL, role text NOT NULL);",
+            },
+            {
+              name: "partial unique index",
+              ddl: `CREATE TABLE acme.tenant_members (tenant_id uuid NOT NULL, user_id uuid NOT NULL, role text NOT NULL, active boolean NOT NULL DEFAULT true);
+                    CREATE UNIQUE INDEX idx_tm_partial ON acme.tenant_members (tenant_id, user_id) WHERE active;`,
+            },
+            {
+              name: "3-column unique constraint",
+              ddl: "CREATE TABLE acme.tenant_members (tenant_id uuid NOT NULL, user_id uuid NOT NULL, role text NOT NULL, UNIQUE (tenant_id, user_id, role));",
+            },
+          ];
+          for (const shape of badMemberShapes) {
+            await world.inDatabase(
+              `CREATE SCHEMA acme AUTHORIZATION acme_owner;
+               SET ROLE acme_owner;
+               CREATE TABLE acme.tenants (id uuid PRIMARY KEY);
+               CREATE TABLE acme.users (id uuid PRIMARY KEY);
+               ${shape.ddl}
+               RESET ROLE;`,
+              async ({ superuser }) => {
+                const res = await refusal(bootstrapSql("acme"), superuser);
+                expect(res, shape.name).toMatchObject({
+                  code: "42P16",
+                  message: expect.stringMatching(/unique constraint or index/i),
+                });
+                await createdNothing(superuser);
+              },
+            );
+          }
+
+          await world.inDatabase(
+            `CREATE SCHEMA acme AUTHORIZATION acme_owner;
+             SET ROLE acme_owner;
+             CREATE TABLE acme.tenants (id uuid PRIMARY KEY);
+             CREATE TABLE acme.users (id uuid PRIMARY KEY);
+             CREATE TABLE acme.tenant_members (
+               "TenantId" uuid REFERENCES acme.tenants,
+               account_id uuid REFERENCES acme.users,
+               role text NOT NULL,
+               CONSTRAINT tm_mixed_uq UNIQUE ("TenantId", account_id)
+             );
+             INSERT INTO acme.tenants VALUES ('${TENANT}');
+             INSERT INTO acme.users VALUES ('${USER}');
+             INSERT INTO acme.tenant_members VALUES ('${TENANT}', '${USER}', 'owner');
+             RESET ROLE;`,
+            async ({ superuser }) => {
+              // Mixed-case + underscore columns sort identically under JS code-unit order and COLLATE "C".
+              const mixedEntrySql = emitTenantEntrySql({
+                tenantsTable: "acme.tenants",
+                usersTable: "acme.users",
+                membersTable: "acme.tenant_members",
+                memberTenantIdColumn: "TenantId",
+                memberUserIdColumn: "account_id",
+              });
+              expect(mixedEntrySql).toContain('ORDER BY a.attname::text COLLATE "C"');
+              expect(mixedEntrySql).toContain("ARRAY['TenantId', 'account_id']::text[]");
+              const mixedBootstrap = [
+                emitBootstrapSql({
+                  tableSchema: "app",
+                  managePublicSchema: false,
+                  allowSearchOwnerBypassRls: false,
+                  tenantsTable: "acme.tenants",
+                }),
+                mixedEntrySql,
+              ].join("\n");
+              await superuser.query(mixedBootstrap);
+              await expectWorkingScopes(superuser);
+            },
+          );
+
+          await world.inDatabase(
+            `CREATE SCHEMA acme AUTHORIZATION acme_owner;
+             SET ROLE acme_owner;
+             CREATE TABLE acme.tenants (id uuid PRIMARY KEY);
+             CREATE TABLE acme.users (id uuid PRIMARY KEY);
+             CREATE TABLE acme.tenant_members (
+               tenant_id uuid REFERENCES acme.tenants,
+               user_id uuid REFERENCES acme.users,
+               role text NOT NULL,
+               CONSTRAINT tm_rev_uq UNIQUE (user_id, tenant_id)
+             );
+             INSERT INTO acme.tenants VALUES ('${TENANT}');
+             INSERT INTO acme.users VALUES ('${USER}');
+             INSERT INTO acme.tenant_members VALUES ('${TENANT}', '${USER}', 'viewer');
+             RESET ROLE;`,
+            async ({ superuser }) => {
+              // Reversed column order (user_id, tenant_id) is valid.
+              await superuser.query(bootstrapSql("acme"));
+              // Missing membership still raises P0002 'Tenant not found'.
+              const missingUser = "33333333-3333-4333-8333-333333333333";
+              const missingRes = await refusal(
+                `BEGIN; SET SESSION AUTHORIZATION app_web; SELECT * FROM app.enter_tenant_user('${TENANT}', '${missingUser}', NULL); COMMIT;`,
+                superuser,
+              );
+              expect(missingRes).toMatchObject({ code: "P0002", message: "Tenant not found" });
+              // If unique constraint is dropped post-bootstrap and duplicate rows exist,
+              // SELECT ... INTO STRICT fails closed with P0003 (too_many_rows).
+              await superuser.query(
+                `ALTER TABLE acme.tenant_members DROP CONSTRAINT tm_rev_uq;
+                 INSERT INTO acme.tenant_members VALUES ('${TENANT}', '${USER}', 'admin');`,
+              );
+              const dupRes = await refusal(
+                `BEGIN; SET SESSION AUTHORIZATION app_web; SELECT * FROM app.enter_tenant_user('${TENANT}', '${USER}', NULL); COMMIT;`,
+                superuser,
+              );
+              expect(dupRes.code).toBe("P0003");
+            },
+          );
         } finally {
           await closeWorld(world);
         }

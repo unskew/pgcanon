@@ -33,6 +33,10 @@
  */
 
 import {
+  asShareToken,
+  asSystem,
+  asTenant,
+  asUser,
   asWorker,
   codecs,
   createPgDriver,
@@ -43,7 +47,11 @@ import {
   nullableField,
   outputShape,
 } from "@pgcanon/core";
-import { executeSqlMigrationStep, planMigrationStatements } from "@pgcanon/core/internal";
+import {
+  executeSqlMigrationStep,
+  planMigrationStatements,
+  requiresNonTransactionalExecution,
+} from "@pgcanon/core/internal";
 import {
   buildConnectionUrl,
   ensurePgCluster,
@@ -56,6 +64,14 @@ import {
   withTwoConnections,
 } from "@pgcanon/pgtest";
 import { acquireLocks, completeQueueItem, defineQueue, withScope } from "@pgcanon/tx";
+import {
+  buildScopeEntryStatement,
+  enterSystemScopeWithAudit,
+  insertCommandReceiptWithCanonicalJson,
+  issueSystemAuditTicket,
+  lockAndLookupReceipt,
+  receiptAdvisoryKey,
+} from "@pgcanon/tx/internal";
 import {
   defineOverlay,
   emitBootstrapSql,
@@ -630,4 +646,467 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
       },
     );
   });
+
+  it("PG-W18 + PG-W19: rejects lone surrogates and embedded NUL before touching the DB", async () => {
+    const TENANT_ID = "11111111-1111-4111-8111-111111111111";
+    const USER_ID = "22222222-2222-4222-8222-222222222222";
+    const neverConnectDriver = {
+      async connect() {
+        throw new Error("DB connect must not be called for invalid text boundary");
+      },
+      async query() {
+        throw new Error("DB query must not be called for invalid text boundary");
+      },
+      async close() {},
+    };
+    const neverQueryConn = {
+      async query() {
+        throw new Error("conn.query must not be called for invalid text boundary");
+      },
+    };
+    const observer = {
+      operation: "w18.test",
+      onTrace: undefined,
+      onEnvelopeQuery() {},
+      onBodyQuery() {},
+    };
+
+    // PG-W19: scope text boundaries (reason, actor, token, requiredRoles)
+    for (const badScope of [
+      asSystem("worker", TENANT_ID, "job\uD800"),
+      asSystem("worker", TENANT_ID, "job\0a"),
+      asSystem("worker\uD800", TENANT_ID, "ok"),
+      asWorker("worker\0a"),
+      asShareToken("tok\uD800"),
+      asShareToken("tok\0a"),
+      asUser(USER_ID).withInvitation("inv\uD800"),
+      asTenant(TENANT_ID, USER_ID).requireRole("owner\uD800"),
+    ]) {
+      await expect(
+        withScope(
+          neverConnectDriver,
+          badScope,
+          { operation: "w19.boundary" },
+          async () => "unreachable",
+        ),
+      ).rejects.toSatisfy(
+        (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_SCOPE_ARG",
+      );
+    }
+
+    // PG-W19 polish: invalid options.requiredRoles intersected into effectiveScope rejects pre-connect.
+    await expect(
+      withScope(
+        neverConnectDriver,
+        asTenant(TENANT_ID, USER_ID),
+        { operation: "w19.bad_opt_role", requiredRoles: ["owner\uD800"] },
+        async () => "unreachable",
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_SCOPE_ARG",
+    );
+    await expect(
+      withScope(
+        neverConnectDriver,
+        asTenant(TENANT_ID, USER_ID),
+        { operation: "w19.bad_opt_role_nul", requiredRoles: ["owner\0admin"] },
+        async () => "unreachable",
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_SCOPE_ARG",
+    );
+
+    await expect(
+      issueSystemAuditTicket(
+        neverQueryConn,
+        asSystem("worker", TENANT_ID, "bad\uD800"),
+        "w19.issue",
+        () => {},
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_SCOPE_ARG",
+    );
+    await expect(
+      enterSystemScopeWithAudit(
+        neverQueryConn,
+        asSystem("worker", TENANT_ID, "bad\0reason"),
+        { tenantId: TENANT_ID, actor: "worker", auditId: USER_ID, proof: "p" },
+        "w19.attach",
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_SCOPE_ARG",
+    );
+    expect(() => buildScopeEntryStatement(asWorker("w\uD800"), "w19.entry")).toThrowError(
+      expect.objectContaining({ code: "PGCANON_INVALID_SCOPE_ARG" }),
+    );
+
+    // PG-W18: receipt text boundaries (idempotencyKey, transitionName, principalKey)
+    const baseDesc = {
+      tenantId: TENANT_ID,
+      scopeKind: "tenant" as const,
+      principalKey: `user:${USER_ID}`,
+      transitionName: "w18.op",
+      idempotencyKey: "job-ok",
+      canonicalInput: {},
+    };
+    for (const [desc, expectedCode] of [
+      [{ ...baseDesc, idempotencyKey: "job\uD800" }, "PGCANON_INVALID_RECEIPT_KEY"],
+      [{ ...baseDesc, idempotencyKey: "job\0a" }, "PGCANON_INVALID_RECEIPT_KEY"],
+      [{ ...baseDesc, transitionName: "op\uD800" }, "PGCANON_INVALID_OPERATION_NAME"],
+      [{ ...baseDesc, transitionName: "op\0a" }, "PGCANON_INVALID_OPERATION_NAME"],
+      [{ ...baseDesc, principalKey: "user:a\uD800" }, "PGCANON_INVALID_RECEIPT_KEY"],
+      [{ ...baseDesc, principalKey: "user:a\0b" }, "PGCANON_INVALID_RECEIPT_KEY"],
+    ] as const) {
+      expect(() => receiptAdvisoryKey(desc)).toThrowError(
+        expect.objectContaining({ code: expectedCode }),
+      );
+      await expect(
+        lockAndLookupReceipt(neverQueryConn, desc, (w) => w, { preview: false, observer }),
+      ).rejects.toSatisfy(
+        (err: unknown) => isPgCanonInvariantError(err) && err.code === expectedCode,
+      );
+      await expect(
+        insertCommandReceiptWithCanonicalJson(neverQueryConn, desc, "0".repeat(64), "{}", observer),
+      ).rejects.toSatisfy(
+        (err: unknown) => isPgCanonInvariantError(err) && err.code === expectedCode,
+      );
+    }
+
+    // PG-W18 via withScope: rejects invalid idempotency key before querying command_receipts,
+    // even when a "job\uFFFD" receipt already exists on live PostgreSQL.
+    const dbName = `pgc_w18_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const bootstrapSql = emitBootstrapSql({
+      includeSystemTables: true,
+      passwords: {
+        migrator: "pgcanon_migrator",
+        appWeb: "pgcanon_app_web",
+        appWorker: "pgcanon_app_worker",
+      },
+    });
+    await withTemplateDatabase(
+      {
+        adminUrl: cluster.adminUrl,
+        templateName: `${dbName}_tpl`,
+        migrations: [{ name: "0001_bootstrap.sql", sql: bootstrapSql }],
+        connectRoles: ["app_web", "app_worker", "migrator"],
+      },
+      async (tpl) => {
+        await withClonedDatabase(tpl, { name: dbName }, async ({ clone, driver: admin }) => {
+          const worker = createPgDriver({
+            connectionString: clone.urlFor("app_worker", "pgcanon_app_worker"),
+            max: 2,
+          });
+          try {
+            const okOut = outputShape({ tag: codecs.text });
+            const seeded = await withScope(
+              worker,
+              asSystem("w18-worker", TENANT_ID, "seed-fffd"),
+              {
+                operation: "w18.cmd",
+                output: okOut,
+                idempotency: () => ({ key: "job\uFFFD", canonicalInput: { v: 1 } }),
+              },
+              async () => ({ tag: "from-fffd" }),
+            );
+            expect(seeded.status).toBe("applied");
+
+            for (const badKey of ["job\uD800", "job\0a"]) {
+              let bodyRan = false;
+              await expect(
+                withScope(
+                  worker,
+                  asSystem("w18-worker", TENANT_ID, "reject-bad-key"),
+                  {
+                    operation: "w18.cmd",
+                    output: okOut,
+                    idempotency: () => ({ key: badKey, canonicalInput: { v: 1 } }),
+                  },
+                  async () => {
+                    bodyRan = true;
+                    return { tag: "should-not-run" };
+                  },
+                ),
+              ).rejects.toSatisfy(
+                (err: unknown) =>
+                  isPgCanonInvariantError(err) && err.code === "PGCANON_INVALID_RECEIPT_KEY",
+              );
+              expect(bodyRan).toBe(false);
+            }
+            const countRes = await admin.query<{ readonly c: string }>(
+              "SELECT count(*)::text AS c FROM public.command_receipts",
+            );
+            expect(countRes.rows[0]?.c).toBe("1");
+          } finally {
+            await worker.close();
+          }
+        });
+      },
+    );
+  }, 60_000);
+
+  it("PG-J26 + PG-J27: anchored header-only non-tx directive and split-path partial-application tracking", async () => {
+    // PG-J26 pure lexer checks
+    expect(requiresNonTransactionalExecution("-- pgcanon: non-transactional\nSELECT 1;")).toBe(
+      true,
+    );
+    expect(
+      requiresNonTransactionalExecution(
+        "\n  -- migration header\n  -- PGCanon: Non-Transactional  \nSELECT 1;",
+      ),
+    ).toBe(true);
+    expect(
+      requiresNonTransactionalExecution(
+        "/* copyright header */\n-- pgcanon: non-transactional\nSELECT 1;",
+      ),
+    ).toBe(true);
+    expect(
+      requiresNonTransactionalExecution(
+        "/* note: do not use -- pgcanon: non-transactional here */\nCREATE TABLE t(x int);\nSELECT 1/0;",
+      ),
+    ).toBe(false);
+    expect(
+      requiresNonTransactionalExecution(
+        "/* note */ -- pgcanon: non-transactional\nCREATE TABLE t(x int);\nSELECT 1/0;",
+      ),
+    ).toBe(false);
+    expect(
+      requiresNonTransactionalExecution("/* pgcanon: non-transactional */\nCREATE TABLE t(x int);"),
+    ).toBe(false);
+    expect(
+      requiresNonTransactionalExecution(
+        "-- note: do not use -- pgcanon: non-transactional here\nCREATE TABLE t(x int);",
+      ),
+    ).toBe(false);
+    expect(
+      requiresNonTransactionalExecution(
+        "CREATE TABLE t(x int);\n-- pgcanon: non-transactional\nSELECT 1/0;",
+      ),
+    ).toBe(false);
+    expect(
+      requiresNonTransactionalExecution(
+        "-- pgcanon: non-transactional disabled\nCREATE TABLE t(x int);",
+      ),
+    ).toBe(false);
+
+    const dbName = `pgc_j26_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    await withTemplateDatabase(
+      { adminUrl: cluster.adminUrl, templateName: `${dbName}_tpl`, migrations: [] },
+      async (tpl) => {
+        await withClonedDatabase(tpl, { name: dbName }, async ({ driver: admin }) => {
+          // PG-J26 live: block comment and mid-file directive stay transactional and roll back.
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j26_block_comment.sql",
+              sql: "/* note: do not use -- pgcanon: non-transactional here */\nCREATE TABLE public.j26_block (x int);\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j26_block') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j26_block_comment_same_line_dash.sql",
+              sql: "/* note */ -- pgcanon: non-transactional\nCREATE TABLE public.j26_same_line (x int);\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j26_same_line') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j26_mid_file.sql",
+              sql: "CREATE TABLE public.j26_mid (x int);\n-- pgcanon: non-transactional\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j26_mid') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          // PG-J27 split path: CREATE TABLE a; BEGIN; SELECT 1/0; -> PARTIALLY_APPLIED (1 committed).
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_split_begin_err.sql",
+              sql: "-- pgcanon: non-transactional\nCREATE TABLE public.j27_split_a (x int);\nBEGIN;\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              isPgCanonInvariantError(err) &&
+              err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
+              err.message.includes("after 1 prior statement(s) already committed"),
+          );
+
+          // PG-J27 split path: trailing unclosed BEGIN after prior committed statement -> PARTIALLY_APPLIED.
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_split_trailing_begin.sql",
+              sql: "-- pgcanon: non-transactional\nCREATE TABLE public.j27_split_b (x int);\nBEGIN;\nCREATE TABLE public.j27_split_uncommitted (x int);",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              isPgCanonInvariantError(err) &&
+              err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
+              err.message.includes("after 1 prior statement(s) already committed"),
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_split_b') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).not.toBeNull();
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_split_uncommitted') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          // PG-J27 simple-query path: BEGIN; CREATE TABLE a; COMMIT; SELECT 1/0; -> PARTIALLY_APPLIED
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_simple_commit_then_err.sql",
+              sql: "BEGIN;\nCREATE TABLE public.j27_simple_a (x int);\nCOMMIT;\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              isPgCanonInvariantError(err) &&
+              err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
+              err.message.includes("after 1 prior statement(s) already committed") &&
+              isPgDatabaseError(err.cause) &&
+              err.cause.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_simple_a') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).not.toBeNull();
+
+          // PG-J27 simple-query path: trailing unclosed BEGIN after COMMIT -> PARTIALLY_APPLIED
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_simple_trailing_begin.sql",
+              sql: "BEGIN;\nCREATE TABLE public.j27_simple_b (x int);\nCOMMIT;\nBEGIN;\nCREATE TABLE public.j27_simple_uncommitted (x int);",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              isPgCanonInvariantError(err) &&
+              err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
+              err.message.includes("after 1 prior statement(s) already committed"),
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_simple_b') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).not.toBeNull();
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_simple_uncommitted') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          // PG-J27 simple-query path with SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT -> reports transaction count
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_simple_savepoint_commit_err.sql",
+              sql: "BEGIN;\nCREATE TABLE public.j27_simple_sp (x int);\nSAVEPOINT s1;\nCREATE TABLE public.j27_simple_sp_rb (x int);\nROLLBACK TO SAVEPOINT s1;\nCOMMIT;\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              isPgCanonInvariantError(err) &&
+              err.code === "PGCANON_MIGRATION_PARTIALLY_APPLIED" &&
+              err.message.includes("after 1 prior transaction(s) already committed"),
+          );
+
+          // PG-J27 simple-query path: SAVEPOINT rollback + full ROLLBACK (no COMMIT) -> raw 22012
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_simple_full_rollback_err.sql",
+              sql: "BEGIN;\nCREATE TABLE public.j27_simple_rb (x int);\nSAVEPOINT s1;\nROLLBACK TO SAVEPOINT s1;\nROLLBACK;\nSELECT 1 / 0;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_simple_rb') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+
+          // PG-J27 simple-query path: empty/stray COMMIT and ROLLBACK-then-COMMIT must NOT claim partial application
+          for (const [name, sql] of [
+            ["j27_empty_begin_commit.sql", "BEGIN;\nCOMMIT;\nSELECT 1 / 0;"],
+            ["j27_stray_commit.sql", "COMMIT;\nSELECT 1 / 0;"],
+            [
+              "j27_rollback_then_commit.sql",
+              "BEGIN;\nCREATE TABLE public.j27_rb_then_c (x int);\nROLLBACK;\nCOMMIT;\nSELECT 1 / 0;",
+            ],
+            [
+              "j27_savepoint_full_rb_then_commit.sql",
+              "BEGIN;\nCREATE TABLE public.j27_sp_rb_then_c (x int);\nSAVEPOINT s1;\nROLLBACK TO SAVEPOINT s1;\nROLLBACK;\nCOMMIT;\nSELECT 1 / 0;",
+            ],
+            [
+              "j27_savepoint_full_rb_then_begin_commit.sql",
+              "BEGIN;\nCREATE TABLE public.j27_sp_rb_bc (x int);\nSAVEPOINT s1;\nROLLBACK TO SAVEPOINT s1;\nROLLBACK;\nBEGIN;\nCOMMIT;\nSELECT 1 / 0;",
+            ],
+          ] as const) {
+            await expect(executeSqlMigrationStep(admin, { name, sql }), name).rejects.toSatisfy(
+              (err: unknown) =>
+                !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+            );
+          }
+
+          // Error before any commit must NOT claim partial application.
+          await expect(
+            executeSqlMigrationStep(admin, {
+              name: "j27_pre_commit_err.sql",
+              sql: "BEGIN;\nCREATE TABLE public.j27_pre (x int);\nSELECT 1 / 0;\nCOMMIT;",
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) =>
+              !isPgCanonInvariantError(err) && isPgDatabaseError(err) && err.code === "22012",
+          );
+          expect(
+            (
+              await admin.query<{ readonly oid: string | null }>(
+                "SELECT to_regclass('public.j27_pre') AS oid",
+              )
+            ).rows[0]?.oid,
+          ).toBeNull();
+        });
+      },
+    );
+  }, 60_000);
 });

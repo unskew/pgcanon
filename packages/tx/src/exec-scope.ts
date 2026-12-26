@@ -283,6 +283,54 @@ function foldLocalSettingsIntoEntrySql(
 }
 
 /**
+ * Rejects unpaired UTF-16 surrogates and embedded NUL (U+0000) bytes before any
+ * boundary string is UTF-8 encoded or sent to PostgreSQL, preventing silent
+ * U+FFFD aliasing and NUL truncation/errors.
+ */
+export function assertWellFormedNoNul(value: string, code: string, label: string): string {
+  if (!value.isWellFormed()) {
+    throw new PgCanonInvariantError(code, `${label} contains an unpaired UTF-16 surrogate`);
+  }
+  if (value.includes("\0")) {
+    throw new PgCanonInvariantError(code, `${label} must not contain NUL (U+0000) bytes`);
+  }
+  return value;
+}
+
+/**
+ * Validates all free-form text fields carried by a branded scope descriptor
+ * (`actor`, `reason`, `token`, `requiredRoles`) before touching the database.
+ */
+export function assertScopeTextBoundaries(scope: AnyScope): void {
+  switch (scope.kind) {
+    case "system":
+      assertWellFormedNoNul(scope.actor, "PGCANON_INVALID_SCOPE_ARG", 'Scope argument "actor"');
+      assertWellFormedNoNul(scope.reason, "PGCANON_INVALID_SCOPE_ARG", 'Scope argument "reason"');
+      break;
+    case "worker":
+      assertWellFormedNoNul(scope.actor, "PGCANON_INVALID_SCOPE_ARG", 'Scope argument "actor"');
+      break;
+    case "share":
+    case "invite":
+      assertWellFormedNoNul(scope.token, "PGCANON_INVALID_SCOPE_ARG", 'Scope argument "token"');
+      break;
+    case "tenant":
+      if (scope.requiredRoles !== undefined) {
+        for (const role of scope.requiredRoles) {
+          assertWellFormedNoNul(role, "PGCANON_INVALID_SCOPE_ARG", 'Scope argument "role"');
+        }
+      }
+      break;
+    case "user":
+    case "guest":
+    case "actor":
+      break;
+    default:
+      assertNever(scope);
+  }
+}
+
+/**
  * Step 1 (pre-`BEGIN`, autocommit): issues a committed `system_access_log` row
  * and returns its HMAC proof. MUST run outside any transaction.
  */
@@ -300,6 +348,7 @@ export async function issueSystemAuditTicket(
       `issueSystemAuditTicket requires a branded system scope, got "${validScope.kind}"`,
     );
   }
+  assertScopeTextBoundaries(validScope);
   const safeOp = assertOperationLabel(operation);
   const sql = `${opComment(`${safeOp}.issue_system_audit`)}
          SELECT audit_id::text AS audit_id, proof
@@ -357,6 +406,7 @@ export async function enterSystemScopeWithAudit(
       `enterSystemScopeWithAudit requires a branded system scope, got "${validScope.kind}"`,
     );
   }
+  assertScopeTextBoundaries(validScope);
   const safeOp = assertOperationLabel(operation);
   if (ticket.tenantId !== validScope.tenantId || ticket.actor !== validScope.actor) {
     throw new PgCanonInvariantError(
@@ -502,6 +552,7 @@ export function buildScopeEntryStatement(
       "buildScopeEntryStatement does not accept system scopes; use issueSystemAuditTicket + enterSystemScopeWithAudit",
     );
   }
+  assertScopeTextBoundaries(validScope);
   const safeOp = assertOperationLabel(operation);
   const wrap = (
     suffix: string,
