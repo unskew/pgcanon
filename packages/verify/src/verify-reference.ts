@@ -29,6 +29,8 @@ import {
   assertSqlIdentifier,
   BOOTSTRAP_SECRET_TABLES,
   dropDatabaseIfExists,
+  type PgServerCapabilities,
+  readPgCapabilities,
   replayMigrations,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
@@ -45,8 +47,7 @@ import {
   assertSupportedPgServer,
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
-  introspectCatalogRaw,
-  runIntrospectionOnConn,
+  introspectWithFactsOnConn,
   withCatalogSession,
 } from "./catalog-introspect-raw.js";
 import { collectDescendantRelations } from "./catalog-relations.js";
@@ -642,25 +643,26 @@ export async function verifyAgainstReference(
     ? { allowNonRepeatableSnapshot: true }
     : undefined;
 
+  /** One side's open catalog session connection with the capabilities read on it. */
+  interface CatalogSide {
+    readonly conn: PgConnection;
+    readonly caps: PgServerCapabilities;
+  }
+
   /** The roles that matter to either database; none when the caller named the tracked roles. */
-  const findRoles = async (
-    liveConn: PgConnection,
-    refDriverOrConn: PgDriver | PgConnection,
-  ): Promise<RolesToCompare> => {
+  const findRoles = async (live: CatalogSide, ref: CatalogSide): Promise<RolesToCompare> => {
     if (trackedRoles !== undefined) {
       return { tracked: [], runtime: [], onlyLive: [], onlyReference: [] };
     }
-    const read = (conn: PgConnection) =>
-      readDatabaseRoles(
-        conn,
-        new Set(mergedIgnoreSchemas),
-        new Set([...ignoredTables, ...(overlay?.ignoreTables ?? [])]),
-      );
-    const [reference, live] = await runConcurrentPair(
-      () => withCatalogSession(refDriverOrConn, read, sessionOptions),
-      () => read(liveConn),
+    const ignoreSchemaSet = new Set(mergedIgnoreSchemas);
+    const ignoreTableSet = new Set([...ignoredTables, ...(overlay?.ignoreTables ?? [])]);
+    const read = (side: CatalogSide) =>
+      readDatabaseRoles(side.conn, side.caps, ignoreSchemaSet, ignoreTableSet);
+    const [referenceRoles, liveRoles] = await runConcurrentPair(
+      () => read(ref),
+      () => read(live),
     );
-    return rolesToCompare(live, reference, new Set(mergedAllowedRoleMembers));
+    return rolesToCompare(liveRoles, referenceRoles, new Set(mergedAllowedRoleMembers));
   };
 
   interface CollectedSnapshotsAndContract {
@@ -673,66 +675,87 @@ export async function verifyAgainstReference(
   }
 
   /**
-   * Introspects `ref` and `live` concurrently via `Promise.allSettled` and, when
-   * enabled, runs `verifyRuntimeContractOnConn` inside the SAME live
-   * `REPEATABLE READ READ ONLY` catalog session so catalog diff, overlay check,
-   * and runtime contract all inspect one coherent MVCC snapshot.
+   * Opens ONE live and ONE reference `REPEATABLE READ READ ONLY` catalog session (the reference
+   * nested inside the live one) and does all of each side's reading there: role discovery and
+   * introspection (concurrently across the two sides) and, when enabled,
+   * `verifyRuntimeContractOnConn` on the live side. Each side therefore inspects one coherent
+   * MVCC snapshot, and capabilities and role facts are read once per session connection.
    */
   const collectAgainstRef = async (
     refDriverOrConn: PgDriver | PgConnection,
   ): Promise<CollectedSnapshotsAndContract> =>
     withCatalogSession(
       liveDriverOrConn,
-      async (liveConn) => {
-        // Both sides must be read for the same roles, so these are settled first.
-        const foundRoles = await findRoles(liveConn, refDriverOrConn);
-        const runtime = [
-          ...new Set(runtimeRoles ?? [...FALLBACK_RUNTIME_ROLES, ...foundRoles.runtime]),
-        ];
-        const tracked = [
-          ...new Set([
-            ...(trackedRoles ?? [...FALLBACK_TRACKED_ROLES, ...foundRoles.tracked]),
-            ...runtime,
-          ]),
-        ];
-        const [refSnap, liveSnap] = await runConcurrentPair(
-          () =>
-            introspectCatalogRaw(refDriverOrConn, {
-              trackedRoles: tracked,
-              runtimeRoles: runtime,
-              ...sessionOptions,
-            }),
-          () => runIntrospectionOnConn(liveConn, tracked, runtime),
-        );
-        const liveHasBootstrapSecrets = liveSnap.tables.some(
-          (t) => t.schema === "app" && t.name === "_scope_secret",
-        );
-        const shouldRunContract =
-          contractWhen === "always" || (contractWhen === "auto" && liveHasBootstrapSecrets);
-        const sysTables = resolveBootstrapSystemTables({
-          refSnap,
-          liveSnap,
-          overlayReceiptSchema,
-          explicitTableSchema: explicitContractObj?.tableSchema,
-          explicitIncludeSystemTables: explicitContractObj?.includeSystemTables,
-        });
-        let contractReport: VerifyRuntimeContractReport | undefined;
-        if (shouldRunContract) {
-          const { when: _when, ...contractOpts } = explicitContractObj ?? {};
-          const contractAllowedMembers = [
-            ...new Set([...(contractOpts.allowedRoleMembers ?? []), ...mergedAllowedRoleMembers]),
-          ];
-          contractReport = await verifyRuntimeContractOnConn(liveConn, {
-            ...contractOpts,
-            tableSchema: sysTables.derivedTableSchema,
-            includeSystemTables: sysTables.derivedIncludeSystemTables,
-            ...(contractAllowedMembers.length > 0
-              ? { allowedRoleMembers: contractAllowedMembers }
-              : {}),
-          });
-        }
-        return { foundRoles, refSnap, liveSnap, shouldRunContract, sysTables, contractReport };
-      },
+      (liveConn) =>
+        withCatalogSession(
+          refDriverOrConn,
+          async (refConn) => {
+            const [refCaps, liveCaps] = await runConcurrentPair(
+              () => readPgCapabilities(refConn),
+              () => readPgCapabilities(liveConn),
+            );
+            const live: CatalogSide = { conn: liveConn, caps: liveCaps };
+            const ref: CatalogSide = { conn: refConn, caps: refCaps };
+            // Both sides must be read for the same roles, so these are settled first.
+            const foundRoles = await findRoles(live, ref);
+            const runtime = [
+              ...new Set(runtimeRoles ?? [...FALLBACK_RUNTIME_ROLES, ...foundRoles.runtime]),
+            ];
+            const tracked = [
+              ...new Set([
+                ...(trackedRoles ?? [...FALLBACK_TRACKED_ROLES, ...foundRoles.tracked]),
+                ...runtime,
+              ]),
+            ];
+            const [refRead, liveRead] = await runConcurrentPair(
+              () => introspectWithFactsOnConn(refConn, tracked, runtime, refCaps),
+              () => introspectWithFactsOnConn(liveConn, tracked, runtime, liveCaps),
+            );
+            const refSnap = refRead.snapshot;
+            const liveSnap = liveRead.snapshot;
+            const liveHasBootstrapSecrets = liveSnap.tables.some(
+              (t) => t.schema === "app" && t.name === "_scope_secret",
+            );
+            const shouldRunContract =
+              contractWhen === "always" || (contractWhen === "auto" && liveHasBootstrapSecrets);
+            const sysTables = resolveBootstrapSystemTables({
+              refSnap,
+              liveSnap,
+              overlayReceiptSchema,
+              explicitTableSchema: explicitContractObj?.tableSchema,
+              explicitIncludeSystemTables: explicitContractObj?.includeSystemTables,
+            });
+            let contractReport: VerifyRuntimeContractReport | undefined;
+            if (shouldRunContract) {
+              const { when: _when, ...contractOpts } = explicitContractObj ?? {};
+              const contractAllowedMembers = [
+                ...new Set([
+                  ...(contractOpts.allowedRoleMembers ?? []),
+                  ...mergedAllowedRoleMembers,
+                ]),
+              ];
+              contractReport = await verifyRuntimeContractOnConn(
+                liveConn,
+                {
+                  ...contractOpts,
+                  tableSchema: sysTables.derivedTableSchema,
+                  includeSystemTables: sysTables.derivedIncludeSystemTables,
+                  ...(contractAllowedMembers.length > 0
+                    ? { allowedRoleMembers: contractAllowedMembers }
+                    : {}),
+                },
+                {
+                  caps: liveCaps,
+                  // Role facts are reusable only when introspection read them in the same
+                  // REPEATABLE READ snapshot the contract would otherwise query.
+                  ...(allowNonRepeatableSnapshot ? {} : { roleFacts: liveRead.facts }),
+                },
+              );
+            }
+            return { foundRoles, refSnap, liveSnap, shouldRunContract, sysTables, contractReport };
+          },
+          sessionOptions,
+        ),
       sessionOptions,
     );
 

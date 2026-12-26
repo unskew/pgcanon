@@ -6,8 +6,9 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
+import type { CatalogColumnInfo } from "@pgcanon/verify";
 import { isSecurityInvokerView } from "@pgcanon/verify/internal";
-import { type CatalogColumnInfo, introspectCatalog } from "./catalog-introspect.js";
+import { introspectCatalog } from "./catalog-introspect.js";
 import { defineGraph } from "./graph.js";
 import type { ForeignKeyDeleteAction } from "./types/graph-types.js";
 

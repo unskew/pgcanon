@@ -6,7 +6,7 @@
  * excluding extension-owned objects and temp relations.
  */
 
-import type { PgConnection } from "@pgcanon/core";
+import { PgCanonInvariantError, type PgConnection } from "@pgcanon/core";
 import {
   lexSqlSegments,
   type PgServerCapabilities,
@@ -145,39 +145,8 @@ function notExtensionMember(alias: string): string {
         )`;
 }
 
-function classHasPublicGrantsExpr(alias: string): string {
-  return `(CASE
-              WHEN pg_catalog.array_ndims(
-                ${alias}.relacl
-              ) = 1 THEN EXISTS (
-                SELECT 1
-                  FROM pg_catalog.aclexplode(
-                    ${alias}.relacl
-                  ) a
-                 WHERE a.grantee = 0
-              )
-              ELSE false
-            END)`;
-}
-
 function safeAclExpr(aclSql: string): string {
   return `(CASE WHEN pg_catalog.array_ndims(${aclSql}) = 1 THEN ${aclSql} ELSE NULL::aclitem[] END)`;
-}
-
-function classHasPublicColumnGrantsExpr(alias: string): string {
-  return `EXISTS (
-              SELECT 1
-                FROM pg_catalog.pg_attribute pa
-               WHERE pa.attrelid = ${alias}.oid
-                 AND pa.attnum > 0
-                 AND NOT pa.attisdropped
-                 AND pa.attacl IS NOT NULL
-                 AND EXISTS (
-                   SELECT 1
-                     FROM pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
-                    WHERE ac.grantee = 0
-                 )
-            )`;
 }
 
 /** Select-list expressions for the grantee, grantor, privilege, and grant-option flag of an `aclexplode` row. */
@@ -218,43 +187,75 @@ export function objectExplicitAclExpr(
             )`;
 }
 
-/** Every normalized ACL row on a relation (incl. owner via `acldefault`) and its columns, for `parseGrants`. */
-function classExplicitAclExpr(alias: string): string {
-  return `(
-              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(g.grantee, g.grantor, g.privilege, g.is_grantable, g.col))::text
-                FROM (
-                  SELECT ${aclRowExprs("a")}, NULL::text
-                    FROM pg_catalog.aclexplode(${normalizedAclExpr(`${alias}.relacl`, "r", `${alias}.relowner`)}) a
-                  UNION ALL
-                  SELECT ${aclRowExprs("ac")}, pa.attname::text
-                    FROM pg_catalog.pg_attribute pa
-                    CROSS JOIN LATERAL pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
-                   WHERE pa.attrelid = ${alias}.oid
-                     AND pa.attnum > 0
-                     AND NOT pa.attisdropped
-                     AND pa.attacl IS NOT NULL
-                ) g (grantee, grantor, privilege, is_grantable, col)
-            )`;
+/**
+ * `LEFT JOIN LATERAL` exploding a relation's ACL and its live columns' ACLs once, as `as`:
+ * `explicit_acl` (every normalized row, owner included via `acldefault`, as JSON for
+ * `parseGrants`), and whether `PUBLIC` (raw `grantee = 0`, never a role named "PUBLIC") holds a
+ * table-level (`has_public_grants`) or column-level (`has_public_col_grants`) grant. A `NULL`
+ * `relacl` means the default ACL, which never grants `PUBLIC` anything on a relation; `'{}'`
+ * means everything was revoked; anything but a 1-D array explodes to nothing.
+ */
+function relationAclLateral(alias: string, as: string): string {
+  return `LEFT JOIN LATERAL (
+         SELECT pg_catalog.json_agg(pg_catalog.json_build_array(g.grantee, g.grantor, g.privilege, g.is_grantable, g.col))::text AS explicit_acl,
+                COALESCE(pg_catalog.bool_or(g.is_public AND g.col IS NULL), false) AS has_public_grants,
+                COALESCE(pg_catalog.bool_or(g.is_public AND g.col IS NOT NULL), false) AS has_public_col_grants
+           FROM (
+             SELECT ${aclRowExprs("a")}, NULL::text, a.grantee = 0
+               FROM pg_catalog.aclexplode(${normalizedAclExpr(`${alias}.relacl`, "r", `${alias}.relowner`)}) a
+             UNION ALL
+             SELECT ${aclRowExprs("ac")}, pa.attname::text, ac.grantee = 0
+               FROM pg_catalog.pg_attribute pa
+               CROSS JOIN LATERAL pg_catalog.aclexplode(${safeAclExpr("pa.attacl")}) ac
+              WHERE pa.attrelid = ${alias}.oid
+                AND pa.attnum > 0
+                AND NOT pa.attisdropped
+                AND pa.attacl IS NOT NULL
+           ) g (grantee, grantor, privilege, is_grantable, col, is_public)
+       ) ${as} ON true`;
 }
 
-/** Parses a JSON array of `[grantee, grantor, privilege, isGrantable, column?]` (or legacy `[grantee, grantor, privilege, column?]`) rows. */
+/**
+ * Parses a JSON array of `[grantee, grantor, privilege, isGrantable, column?]` rows, as every
+ * catalog query emits them. Fails closed on any other shape.
+ */
 export function parseGrants(raw: string | null): readonly CatalogGrantInfo[] {
   if (raw === null) return [];
-  const rows = JSON.parse(raw) as readonly [
-    string,
-    string,
-    string,
-    (boolean | string | null)?,
-    (string | null)?,
-  ][];
-  return rows.map(([grantee, grantor, privilege, fourth, fifth]) => {
-    const isGrantable = typeof fourth === "boolean" ? fourth : undefined;
-    const column = typeof fourth === "boolean" ? fifth : fourth;
+  const rows: unknown = JSON.parse(raw);
+  if (!Array.isArray(rows)) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MALFORMED_ACL_ROWS",
+      "Catalog ACL rows must be a JSON array of [grantee, grantor, privilege, isGrantable, column?] tuples",
+    );
+  }
+  return rows.map((row: unknown) => {
+    if (
+      !Array.isArray(row) ||
+      row.length < 4 ||
+      row.length > 5 ||
+      typeof row[0] !== "string" ||
+      typeof row[1] !== "string" ||
+      typeof row[2] !== "string" ||
+      typeof row[3] !== "boolean" ||
+      (row[4] !== undefined && row[4] !== null && typeof row[4] !== "string")
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_MALFORMED_ACL_ROWS",
+        `Malformed catalog ACL row ${JSON.stringify(row)}; expected [grantee, grantor, privilege, isGrantable: boolean, column?: string | null]`,
+      );
+    }
+    const [grantee, grantor, privilege, isGrantable, column] = row as [
+      string,
+      string,
+      string,
+      boolean,
+      (string | null)?,
+    ];
     return {
       grantee,
       grantor,
       privilege,
-      ...(isGrantable !== undefined ? { isGrantable } : {}),
+      isGrantable,
       ...(typeof column === "string" ? { column } : {}),
     };
   });
@@ -390,8 +391,8 @@ export async function introspectSchemaObjects(
             r.rolname AS owner,
             c.relrowsecurity::text AS rls,
             c.relforcerowsecurity::text AS force_rls,
-            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
-            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
+            acl.has_public_grants::text AS has_public_grants,
+            acl.has_public_col_grants::text AS has_public_col_grants,
             pg_catalog.obj_description(c.oid, 'pg_class') AS comment,
             c.relkind::text AS relkind,
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
@@ -407,12 +408,13 @@ export async function introspectSchemaObjects(
                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
                WHERE i.inhrelid = c.oid
             ) AS inherits,
-            ${classExplicitAclExpr("c")} AS explicit_acl,
+            acl.explicit_acl,
             c.reloptions::text AS reloptions,
             c.relnatts::text AS relnatts
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+       ${relationAclLateral("c", "acl")}
       WHERE ${userNs}
         AND c.relkind IN ('r', 'p')
         AND c.relpersistence <> 't'
@@ -466,9 +468,9 @@ export async function introspectSchemaObjects(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
                      )
             ) AS direct_grants,
-            ${classExplicitAclExpr("c")} AS explicit_acl,
-            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
-            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
+            acl.explicit_acl,
+            acl.has_public_grants::text AS has_public_grants,
+            acl.has_public_col_grants::text AS has_public_col_grants,
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
             c.relkind::text AS relkind,
             CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) ELSE NULL END AS partition_key,
@@ -486,6 +488,7 @@ export async function introspectSchemaObjects(
        JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
        JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
        LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = c.oid
+       ${relationAclLateral("c", "acl")}
       WHERE (${userNs} OR ${userSchemaPredicate("pn")})
         AND c.relkind IN ('r', 'p', 'f')
         AND c.relispartition
@@ -502,8 +505,6 @@ export async function introspectSchemaObjects(
     readonly reloptions: string | null;
     readonly definition: string;
     readonly has_public_grants: string;
-    readonly select_roles: string | null;
-    readonly write_roles: string | null;
     readonly column_defaults: string | null;
     readonly explicit_acl: string | null;
     readonly reads: string | null;
@@ -513,20 +514,8 @@ export async function introspectSchemaObjects(
             r.rolname AS owner,
             c.reloptions::text AS reloptions,
             pg_catalog.pg_get_viewdef(c.oid, true) AS definition,
-            (${classHasPublicGrantsExpr("c")} OR ${classHasPublicColumnGrantsExpr("c")})::text AS has_public_grants,
-            ${classExplicitAclExpr("c")} AS explicit_acl,
-            (
-              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
-                FROM unnest($1::text[]) AS rr
-               WHERE pg_catalog.has_table_privilege(rr, c.oid, 'SELECT')
-                  OR pg_catalog.has_any_column_privilege(rr, c.oid, 'SELECT')
-            ) AS select_roles,
-            (
-              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
-                FROM unnest($1::text[]) AS rr
-               WHERE pg_catalog.has_table_privilege(rr, c.oid, 'INSERT,UPDATE,DELETE')
-                  OR pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT,UPDATE')
-            ) AS write_roles,
+            (acl.has_public_grants OR acl.has_public_col_grants)::text AS has_public_grants,
+            acl.explicit_acl,
             (
               SELECT pg_catalog.jsonb_object_agg(
                        a.attname,
@@ -557,12 +546,12 @@ export async function introspectSchemaObjects(
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+       ${relationAclLateral("c", "acl")}
       WHERE ${userNs}
         AND c.relkind = 'v'
         AND c.relpersistence <> 't'
         AND ${notExtensionMember("c")}
       ORDER BY n.nspname, c.relname`,
-    [runtimeRoles],
   );
 
   // Matviews: resolve base tables transitively through views / nested matviews (Fable L8).
@@ -572,7 +561,6 @@ export async function introspectSchemaObjects(
     readonly owner: string;
     readonly definition: string;
     readonly has_public_grants: string;
-    readonly select_roles: string | null;
     readonly relispopulated: string;
     readonly reloptions: string | null;
     readonly explicit_acl: string | null;
@@ -598,16 +586,10 @@ export async function introspectSchemaObjects(
             mv.relname,
             r.rolname AS owner,
             pg_catalog.pg_get_viewdef(mv.oid, true) AS definition,
-            (${classHasPublicGrantsExpr("mv")} OR ${classHasPublicColumnGrantsExpr("mv")})::text AS has_public_grants,
-            (
-              SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
-                FROM unnest($1::text[]) AS rr
-               WHERE pg_catalog.has_table_privilege(rr, mv.oid, 'SELECT')
-                  OR pg_catalog.has_any_column_privilege(rr, mv.oid, 'SELECT')
-            ) AS select_roles,
+            (acl.has_public_grants OR acl.has_public_col_grants)::text AS has_public_grants,
             mv.relispopulated::text AS relispopulated,
             mv.reloptions::text AS reloptions,
-            ${classExplicitAclExpr("mv")} AS explicit_acl,
+            acl.explicit_acl,
             (
               SELECT pg_catalog.array_agg(DISTINCT ${qualifiedNameSql("refn.nspname", "refc.relname")})::text
                 FROM deps d
@@ -619,11 +601,11 @@ export async function introspectSchemaObjects(
        FROM pg_catalog.pg_class mv
        JOIN pg_catalog.pg_namespace n ON n.oid = mv.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = mv.relowner
+       ${relationAclLateral("mv", "acl")}
       WHERE ${userNs}
         AND mv.relkind = 'm'
         AND ${notExtensionMember("mv")}
       ORDER BY n.nspname, mv.relname`,
-    [runtimeRoles],
   );
 
   // 4. Columns (including materialized views for index boundedness, TOAST storage/compression,
@@ -1249,12 +1231,13 @@ export async function introspectSchemaObjects(
     `SELECT n.nspname,
             c.relname,
             r.rolname AS owner,
-            ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
-            ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
-            ${classExplicitAclExpr("c")} AS explicit_acl
+            acl.has_public_grants::text AS has_public_grants,
+            acl.has_public_col_grants::text AS has_public_col_grants,
+            acl.explicit_acl
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+       ${relationAclLateral("c", "acl")}
       WHERE ${userNs}
         AND c.relkind = 'f'
         AND NOT c.relispartition
@@ -1511,8 +1494,6 @@ export async function introspectSchemaObjects(
         hasPublicGrants: parsePgBool(v.has_public_grants),
         grants: viewGrants.grants,
         explicitAcl: viewGrants.explicitAcl,
-        selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
-        writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
         columnDefaults: parseJsonStringMap(v.column_defaults),
         reads: ((v.reads === null ? [] : JSON.parse(v.reads)) as readonly [string, string][]).map(
           ([schema, name]) => ({ schema, name }),
@@ -1525,7 +1506,6 @@ export async function introspectSchemaObjects(
       owner: m.owner,
       definition: m.definition,
       hasPublicGrants: parsePgBool(m.has_public_grants),
-      selectByRole: roleFlagMap(runtimeRoles, m.select_roles),
       populated: parsePgBool(m.relispopulated),
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
       reloptions: parsePgTextArray(m.reloptions),

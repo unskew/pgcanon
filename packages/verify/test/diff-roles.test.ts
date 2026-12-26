@@ -11,9 +11,13 @@ import {
   defineOverlay,
   type PgConnection,
   type PgDriver,
+  type PgLeasedConnection,
   type VerifyDiagnostic,
 } from "@pgcanon/core";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { tupleKey } from "../src/catalog-diff-helpers.js";
+import { resolveExtraPartitionAncestors } from "../src/catalog-partitions.js";
+import type { CatalogPartitionInfo, CatalogSnapshot } from "../src/catalog-types.js";
 import {
   diffCatalogSnapshots,
   introspectCatalogRaw,
@@ -654,5 +658,368 @@ describe("explicit ACL provenance, grant options, column REFERENCES, and tracked
       true,
     );
     expect(restricted.filter((d) => d.object.includes(ACL_APP))).toEqual([]);
+  });
+});
+
+describe("one catalog session per side (PARN-P1-01)", () => {
+  const CAPS_SQL = "pg_catalog.current_setting('server_version_num')";
+  const SESSION_BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+  /** Every query a leased connection ran, in order. */
+  interface RecordedLease {
+    readonly queries: string[];
+  }
+
+  /** `inner`, recording each lease's queries and running `after` once each query returns. */
+  function recordingDriver(
+    inner: PgDriver,
+    after?: (sql: string) => Promise<void>,
+  ): { readonly driver: PgDriver; readonly leases: readonly RecordedLease[] } {
+    const leases: RecordedLease[] = [];
+    const driver: PgDriver = {
+      connect: async () => {
+        const conn = await inner.connect();
+        const lease: RecordedLease = { queries: [] };
+        leases.push(lease);
+        const leased: PgLeasedConnection = {
+          query: async <TRow = Record<string, unknown>>(
+            sql: string,
+            params?: readonly unknown[],
+          ) => {
+            lease.queries.push(sql);
+            const res = await conn.query<TRow>(sql, params);
+            await after?.(sql);
+            return res;
+          },
+          release: (destroy?: boolean) => conn.release(destroy),
+        };
+        return leased;
+      },
+      query: (sql, params) => inner.query(sql, params),
+      close: () => inner.close(),
+    };
+    return { driver, leases };
+  }
+
+  /** A borrowed connection recording its queries into `log`. */
+  function recordingConnection(conn: PgConnection, log: string[]): PgConnection {
+    return {
+      query: async <TRow = Record<string, unknown>>(sql: string, params?: readonly unknown[]) => {
+        log.push(sql);
+        return conn.query<TRow>(sql, params);
+      },
+    };
+  }
+
+  const count = (queries: readonly string[], needle: string): number =>
+    queries.filter((q) => q.includes(needle)).length;
+
+  it("reads the reference's roles and catalog in one snapshot, even when it changes in between", async () => {
+    const refAdmin = connect(`${P}_ref`);
+    let fired = false;
+    // Commit a change on the reference once its role discovery has read memberships, i.e.
+    // after discovery and before introspection. A comment is read by plain SQL under the
+    // transaction snapshot (privilege functions such as has_table_privilege always consult the
+    // latest catalog state, whatever the isolation level).
+    const { driver, leases } = recordingDriver(reference, async (sql) => {
+      if (fired || !sql.includes("pg_auth_members")) return;
+      fired = true;
+      await refAdmin.query("COMMENT ON TABLE shop.ledger IS 'committed mid-diff'");
+    });
+    const conn = await live.connect();
+    try {
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      const report = await verifyAgainstReference(
+        conn as PgConnection,
+        { kind: "driver", driver },
+        { checkRuntimeContract: "never" },
+      );
+      expect(fired).toBe(true);
+      // The change is committed and visible to any later snapshot of the reference...
+      const later = await refAdmin.query<{ readonly comment: string | null }>(
+        "SELECT pg_catalog.obj_description('shop.ledger'::regclass, 'pg_class') AS comment",
+      );
+      expect(later.rows[0]?.comment).toBe("committed mid-diff");
+      // ...but discovery and introspection share the session whose snapshot predates it, so
+      // the identical databases still compare clean (a second session would see the comment
+      // and report TABLE_COMMENT_DRIFT).
+      expect(
+        report.diagnostics.filter((d) => d.object.includes(P) || d.object.includes("shop.ledger")),
+      ).toEqual([]);
+      const sessions = leases.filter((l) => l.queries.includes(SESSION_BEGIN));
+      const collecting = sessions.filter((l) => count(l.queries, "pg_auth_members") > 0);
+      expect(collecting).toHaveLength(1);
+      expect(count(collecting[0]?.queries ?? [], "pg_db_role_setting")).toBeGreaterThan(0);
+    } finally {
+      await conn.query("ROLLBACK");
+      conn.release();
+      await refAdmin.query("COMMENT ON TABLE shop.ledger IS NULL");
+      await refAdmin.close();
+    }
+  });
+
+  it("reads capabilities and kernel role facts once per session connection", async () => {
+    const run = async (allowNonRepeatableSnapshot: boolean) => {
+      const { driver, leases } = recordingDriver(reference);
+      const liveLog: string[] = [];
+      const conn = await live.connect();
+      try {
+        await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        const report = await verifyAgainstReference(
+          recordingConnection(conn as PgConnection, liveLog),
+          { kind: "driver", driver },
+          { checkRuntimeContract: "always", allowNonRepeatableSnapshot },
+        );
+        return { report, refQueries: leases.flatMap((l) => l.queries), leases, liveLog };
+      } finally {
+        await conn.query("ROLLBACK");
+        conn.release();
+      }
+    };
+
+    const coherent = await run(false);
+    // Reference: the version preflight session, then ONE catalog session for everything else.
+    const refSessions = coherent.leases.filter((l) => l.queries.includes(SESSION_BEGIN));
+    expect(refSessions).toHaveLength(2);
+    expect(count(coherent.refQueries, CAPS_SQL)).toBe(2);
+    // Live: the version preflight, then one read shared by discovery, introspection and the
+    // runtime contract, which reuses the role and TEMP facts introspection already read.
+    expect(count(coherent.liveLog, CAPS_SQL)).toBe(2);
+    expect(count(coherent.liveLog, "AS role_config")).toBe(0);
+    expect(count(coherent.liveLog, "AS web_temp")).toBe(0);
+    // Database settings and TEMP grants come from one query per side.
+    expect(count(coherent.liveLog, "s.setrole = 0")).toBe(1);
+    expect(count(coherent.refQueries, "s.setrole = 0")).toBe(1);
+
+    // Outside a REPEATABLE READ guarantee the contract reads the facts itself, and finds the same.
+    const standalone = await run(true);
+    expect(count(standalone.liveLog, "AS role_config")).toBe(1);
+    expect(count(standalone.liveLog, "AS web_temp")).toBe(1);
+    const kernelFindings = (diags: readonly VerifyDiagnostic[]) =>
+      diags
+        .filter((d) => d.code.startsWith("KERNEL_"))
+        .map((d) => `${d.code} ${d.object} ${d.message}`)
+        .sort();
+    expect(kernelFindings(coherent.report.diagnostics)).toEqual(
+      kernelFindings(standalone.report.diagnostics),
+    );
+    // CREATE DATABASE grants TEMP to PUBLIC, which only the reused TEMP facts can report here.
+    expect(kernelFindings(coherent.report.diagnostics)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^KERNEL_DATABASE_TEMP_GRANT database:temp:public /),
+      ]),
+    );
+    expect(coherent.liveLog.length).toBeLessThan(standalone.liveLog.length);
+  });
+});
+
+describe("partition ancestry and sub-partition routing (H02 / PERF-P2-04)", () => {
+  const part = (
+    name: string,
+    parent: string,
+    extra?: Partial<CatalogPartitionInfo>,
+  ): CatalogPartitionInfo => ({
+    schema: "public",
+    name,
+    parentSchema: "public",
+    parentName: parent,
+    rlsEnabled: true,
+    rlsForced: true,
+    directAppGrants: [],
+    ...extra,
+  });
+  const byKey = (parts: readonly CatalogPartitionInfo[]) =>
+    new Map(parts.map((p) => [tupleKey(p.schema, p.name), p]));
+  const key = (name: string) => tupleKey("public", name);
+
+  it("maps each live-only partition to its nearest matched ancestor in one pass", () => {
+    const chain = Array.from({ length: 300 }, (_, i) =>
+      part(`deep_${i}`, i === 0 ? "events" : `deep_${i - 1}`),
+    );
+    const live = byKey([
+      part("events_p0", "events"),
+      part("under_ref", "events_p0"),
+      ...chain,
+      // A cycle, a chain into it, and a partition whose parent is unknown: none reach a root.
+      part("cyc_a", "cyc_b"),
+      part("cyc_b", "cyc_a"),
+      part("into_cyc", "cyc_a"),
+      part("orphan", "nowhere"),
+    ]);
+    const ref = byKey([part("events_p0", "events")]);
+    const ancestors = resolveExtraPartitionAncestors(live, ref, new Set([key("events")]));
+    expect(ancestors.get(key("under_ref"))).toBe(key("events_p0"));
+    for (const p of chain) expect(ancestors.get(key(p.name))).toBe(key("events"));
+    for (const name of ["events_p0", "cyc_a", "cyc_b", "into_cyc", "orphan"]) {
+      expect(ancestors.has(key(name))).toBe(false);
+    }
+    expect(ancestors.size).toBe(chain.length + 1);
+  });
+
+  /** `events` partitioned by LIST on both sides; `live` adds `extraParts` under it. */
+  function snapshots(extraParts: readonly CatalogPartitionInfo[]): {
+    readonly live: CatalogSnapshot;
+    readonly ref: CatalogSnapshot;
+  } {
+    const base: CatalogSnapshot = {
+      serverVersionNum: 180000,
+      schemas: ["public"],
+      runtimeRoles: [],
+      tables: [
+        {
+          schema: "public",
+          name: "events",
+          owner: "events_owner",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: true,
+          partitionKey: "LIST (kind)",
+        },
+      ],
+      partitions: [part("events_p0", "events", { partitionBound: "FOR VALUES IN ('a')" })],
+      views: [],
+      matviews: [],
+      columns: [],
+      policies: [],
+      constraints: [],
+      indexes: [],
+      triggers: [],
+      roles: [],
+      runtimeMemberships: [],
+      functions: [],
+      defaultAcls: [],
+      parameterAcls: [],
+      privileges: { schemaCreate: {}, tablePrivs: {}, columnPrivs: {}, anyColumnPrivs: {} },
+    };
+    return { live: { ...base, partitions: [...base.partitions, ...extraParts] }, ref: base };
+  }
+  const nestedDefaults = (depth: number, leaf: boolean): CatalogPartitionInfo[] =>
+    Array.from({ length: depth }, (_, i) =>
+      part(`dflt_${i}`, i === 0 ? "events" : `dflt_${i - 1}`, {
+        partitionBound: "DEFAULT",
+        ...(i < depth - 1 || !leaf
+          ? {
+              isPartitioned: true,
+              partitionKey: "LIST (kind)",
+              partitionStrategy: "l" as const,
+              hasPartitionExpressions: false,
+            }
+          : {}),
+      }),
+    );
+  const codesFor = (live: CatalogSnapshot, ref: CatalogSnapshot, code: string) =>
+    diffCatalogSnapshots(live, ref, { mode: "compatible" })
+      .diagnostics.filter((d) => d.code === code)
+      .map((d) => d.object)
+      .sort();
+
+  it("accepts a deep chain of nested DEFAULT sub-partitions ending in a leaf", () => {
+    const { live, ref } = snapshots(nestedDefaults(120, true));
+    const started = performance.now();
+    expect(codesFor(live, ref, "INCOMPATIBLE_EXTRA_SUBPARTITION")).toEqual([]);
+    expect(codesFor(live, ref, "EXTRA_PARTITION")).toHaveLength(120);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("rejects every level of a nested DEFAULT chain whose bottom has no leaf", () => {
+    const chain = nestedDefaults(40, false);
+    const { live, ref } = snapshots(chain);
+    expect(codesFor(live, ref, "INCOMPATIBLE_EXTRA_SUBPARTITION")).toEqual(
+      chain.map((p) => `partition:public.${p.name}`).sort(),
+    );
+  });
+
+  it("ignores cyclic and orphaned live partitions instead of walking them forever", () => {
+    const { live, ref } = snapshots([
+      part("cyc_a", "cyc_b", {
+        isPartitioned: true,
+        partitionStrategy: "l",
+        partitionBound: "DEFAULT",
+      }),
+      part("cyc_b", "cyc_a", {
+        isPartitioned: true,
+        partitionStrategy: "l",
+        partitionBound: "DEFAULT",
+      }),
+      part("orphan", "nowhere", { isPartitioned: true, partitionStrategy: "l" }),
+    ]);
+    expect(codesFor(live, ref, "INCOMPATIBLE_EXTRA_SUBPARTITION")).toEqual([]);
+  });
+
+  it("treats a partition constraint, index, or trigger without inheritance metadata as local", () => {
+    const { live, ref } = snapshots([
+      part("local_p", "events", { partitionBound: "FOR VALUES IN ('b')" }),
+    ]);
+    const withLocals: CatalogSnapshot = {
+      ...live,
+      constraints: [
+        {
+          schema: "public",
+          table: "local_p",
+          name: "local_chk",
+          type: "c",
+          validated: true,
+          enforced: true,
+          deferrable: false,
+          initDeferred: false,
+          deleteAction: " ",
+          columns: [],
+          refSchema: null,
+          refTable: null,
+          refColumns: [],
+          definition: "CHECK (true)",
+        },
+      ],
+      indexes: [
+        {
+          schema: "public",
+          table: "local_p",
+          name: "local_uq",
+          valid: true,
+          ready: true,
+          unique: true,
+          method: "btree",
+          columns: ["kind"],
+          predicate: null,
+          definition: "CREATE UNIQUE INDEX local_uq ON public.local_p USING btree (kind)",
+        },
+      ],
+      triggers: [
+        {
+          schema: "public",
+          table: "local_p",
+          name: "local_trg",
+          enabled: "O",
+          deferrable: false,
+          initDeferred: false,
+          isConstraintTrigger: false,
+          timing: "BEFORE",
+          level: "ROW",
+          events: ["INSERT"],
+          newTable: null,
+          oldTable: null,
+          functionName: "public.f",
+        },
+      ],
+    };
+    expect(codesFor(withLocals, ref, "INCOMPATIBLE_EXTRA_CONSTRAINT")).toEqual([
+      "constraint:public.local_p.local_chk",
+    ]);
+    expect(codesFor(withLocals, ref, "INCOMPATIBLE_EXTRA_UNIQUE_INDEX")).toEqual([
+      "index:public.local_p.local_uq",
+    ]);
+    expect(codesFor(withLocals, ref, "INCOMPATIBLE_EXTRA_TRIGGER")).toEqual([
+      "trigger:public.local_p.local_trg",
+    ]);
+    // Explicit inheritance metadata clears all three.
+    const inherited: CatalogSnapshot = {
+      ...withLocals,
+      constraints: withLocals.constraints.map((c) => ({ ...c, isLocal: false })),
+      indexes: withLocals.indexes.map((i) => ({ ...i, isPartitionInherited: true })),
+    };
+    expect(codesFor(inherited, ref, "INCOMPATIBLE_EXTRA_CONSTRAINT")).toEqual([]);
+    expect(codesFor(inherited, ref, "INCOMPATIBLE_EXTRA_UNIQUE_INDEX")).toEqual([]);
   });
 });

@@ -8,9 +8,11 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPgDriver } from "@pgcanon/core";
+import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { isTautologyPredicate } from "../src/audit-rules.js";
+import { parseGrants } from "../src/catalog-queries-objects.js";
+import type { CatalogGrantInfo, CatalogRoleMembershipInfo } from "../src/catalog-types.js";
 import { runCli } from "../src/cli.js";
 import {
   auditCatalogSnapshot,
@@ -19,6 +21,7 @@ import {
   emitBootstrapSql,
   formatAuditSarif,
 } from "../src/index.js";
+import { type RoleReach, roleReach } from "../src/role-reach.js";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -1378,5 +1381,296 @@ describe("PG-W1 grant options & PG-W7 nested ignored-schema partitions", () => {
         (d) => d.code === "AUDIT_PARTITION_DIRECT_EXPOSURE" && d.object === "storage.mid",
       ),
     ).toBe(true);
+  });
+});
+
+describe("REVOKE ordering over grant chains (PERF-P1-03)", () => {
+  const TABLE_PRIVS = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+  ] as const;
+  const OWNER = "ledger_owner";
+
+  /** A snapshot where `anon` holds INSERT on public.ledger through `grants`. */
+  function anonInsertSnapshot(grants: readonly CatalogGrantInfo[]): CatalogSnapshot {
+    const roleNames = [...new Set(grants.flatMap((g) => [g.grantee, g.grantor]))].filter(
+      (r) => r !== "anon",
+    );
+    return baseSnapshot({
+      runtimeRoles: ["anon"],
+      schemaDetails: [
+        {
+          name: "public",
+          owner: "postgres",
+          hasPublicUsage: false,
+          hasPublicCreate: false,
+          usageByRole: { anon: true },
+        },
+      ],
+      roles: [
+        {
+          name: "anon",
+          login: false,
+          bypassRls: false,
+          superuser: false,
+          createRole: false,
+          createDb: false,
+          replication: false,
+          settings: {},
+        },
+        ...roleNames.map((name) => ({
+          name,
+          login: false,
+          bypassRls: false,
+          superuser: false,
+          createRole: false,
+          createDb: false,
+          replication: false,
+          settings: {},
+        })),
+      ],
+      tables: [
+        {
+          schema: "public",
+          name: "ledger",
+          owner: OWNER,
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          hasPublicColumnGrants: false,
+          comment: null,
+          isPartitioned: false,
+          persistence: "p",
+          grants,
+          nonOwnerGrantees: [...new Set(grants.map((g) => g.grantee))].sort(),
+        },
+      ],
+      databaseTempPrivs: { publicHasTemp: false, byRole: { anon: false } },
+      privileges: {
+        schemaCreate: {},
+        tablePrivs: { "public.ledger": { anon: { INSERT: true } } },
+        columnPrivs: {},
+        anyColumnPrivs: {},
+      },
+    });
+  }
+
+  const grantAll = (grantor: string, grantee: string): CatalogGrantInfo[] =>
+    TABLE_PRIVS.map((privilege) => ({ grantee, grantor, privilege, isGrantable: true }));
+  const insertToAnon = (grantor: string): CatalogGrantInfo => ({
+    grantee: "anon",
+    grantor,
+    privilege: "INSERT",
+  });
+  const revokeAs = (grantor: string): string =>
+    `SET ROLE "${grantor}"; REVOKE INSERT ON TABLE "public"."ledger" FROM "anon"; RESET ROLE;`;
+  const anonRemediation = (snap: CatalogSnapshot): string | undefined =>
+    auditCatalogSnapshot(snap).diagnostics.find((d) => d.code === "AUDIT_ANON_WRITE_GRANT")
+      ?.remediationSql;
+
+  it("orders a 12-hop GRANT ALL chain deepest grantor first, in linear time", () => {
+    // 7 parallel privilege edges per hop: an unmemoized walk visits 7^11 paths for the last link.
+    const chain = Array.from({ length: 12 }, (_, i) => `chain_${String(i + 1).padStart(2, "0")}`);
+    const grants: CatalogGrantInfo[] = [];
+    let grantor = OWNER;
+    for (const link of chain) {
+      grants.push(...grantAll(grantor, link));
+      grantor = link;
+    }
+    for (const link of chain) grants.push(insertToAnon(link));
+    const snap = anonInsertSnapshot(grants);
+
+    expect(anonRemediation(snap)).toBe(
+      [...chain]
+        .reverse()
+        .map((link) => revokeAs(link))
+        .join(" "),
+    );
+    const timings: number[] = [];
+    for (let run = 0; run < 5; run += 1) {
+      const started = performance.now();
+      anonRemediation(snap);
+      timings.push(performance.now() - started);
+    }
+    expect(Math.min(...timings)).toBeLessThan(10);
+  });
+
+  it("takes the longest path through a diamond", () => {
+    // owner -> a -> a2 -> c and owner -> b -> c: c is 3 grants from the owner, not 2.
+    const snap = anonInsertSnapshot([
+      ...grantAll(OWNER, "dia_a"),
+      ...grantAll("dia_a", "dia_a2"),
+      ...grantAll("dia_a2", "dia_c"),
+      ...grantAll(OWNER, "dia_b"),
+      ...grantAll("dia_b", "dia_c"),
+      insertToAnon("dia_b"),
+      insertToAnon("dia_c"),
+      insertToAnon("dia_a2"),
+    ]);
+    expect(anonRemediation(snap)).toBe(
+      [revokeAs("dia_c"), revokeAs("dia_a2"), revokeAs("dia_b")].join(" "),
+    );
+  });
+
+  it("counts a grant cycle the way a path that never revisits a role does", () => {
+    // owner -> x -> y <-> z: from y the longest simple path is y <- x <- owner or y <- z (2),
+    // from z it is z <- y <- x <- owner (3).
+    const snap = anonInsertSnapshot([
+      ...grantAll(OWNER, "cyc_x"),
+      ...grantAll("cyc_x", "cyc_y"),
+      ...grantAll("cyc_y", "cyc_z"),
+      ...grantAll("cyc_z", "cyc_y"),
+      insertToAnon("cyc_x"),
+      insertToAnon("cyc_y"),
+      insertToAnon("cyc_z"),
+    ]);
+    expect(anonRemediation(snap)).toBe(
+      [revokeAs("cyc_z"), revokeAs("cyc_y"), revokeAs("cyc_x")].join(" "),
+    );
+  });
+});
+
+describe("roleReach worklists (PERF-P2-09)", () => {
+  /** The fixpoint as it was computed before: one closure walk per role it can be. */
+  function referenceRoleReach(
+    starts: Iterable<string>,
+    memberships: readonly CatalogRoleMembershipInfo[],
+    administrators: ReadonlySet<string>,
+  ): RoleReach {
+    const inherited = memberships.filter((m) => m.inheritOption !== false);
+    const closure = (role: string): Set<string> => {
+      const reached = new Set([role]);
+      for (const r of reached) {
+        for (const m of inherited) if (m.member === r) reached.add(m.granted);
+      }
+      return reached;
+    };
+    const becomes = new Set<string>(starts);
+    const uses = new Set<string>();
+    for (const role of becomes) {
+      const privileges = closure(role);
+      for (const held of privileges) uses.add(held);
+      for (const m of memberships) {
+        const maySet = m.member === role && m.setOption !== false;
+        const mayGrant =
+          m.adminOption === true && privileges.has(m.member) && !administrators.has(m.member);
+        if (maySet || mayGrant) becomes.add(m.granted);
+      }
+    }
+    return { becomes, uses };
+  }
+
+  function lcg(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 2 ** 32;
+    };
+  }
+
+  const sorted = (set: ReadonlySet<string>): readonly string[] => [...set].sort();
+
+  it("matches the per-role closure on cyclic and mixed PG 15 / PG 16+ graphs", () => {
+    const rand = lcg(0x5eed);
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)] as T;
+    const optional = (): boolean | undefined => (rand() < 0.15 ? undefined : rand() < 0.5);
+    let nonTrivial = 0;
+    for (let trial = 0; trial < 400; trial += 1) {
+      const roles = Array.from({ length: 3 + Math.floor(rand() * 10) }, (_, i) => `r${i}`);
+      const pg15 = rand() < 0.5;
+      // Before PG 16 inheritance follows the member's rolinherit and every member may SET ROLE.
+      const rolinherit = new Map(roles.map((r) => [r, rand() < 0.7]));
+      const memberships: CatalogRoleMembershipInfo[] = [];
+      const edges = Math.floor(rand() * roles.length * 2.5);
+      for (let e = 0; e < edges; e += 1) {
+        const member = pick(roles);
+        const granted = pick(roles);
+        if (member === granted) continue;
+        memberships.push(
+          pg15
+            ? {
+                member,
+                granted,
+                adminOption: rand() < 0.2,
+                inheritOption: rolinherit.get(member) ?? true,
+                setOption: true,
+              }
+            : {
+                member,
+                granted,
+                adminOption: optional(),
+                inheritOption: optional(),
+                setOption: optional(),
+              },
+        );
+      }
+      const administrators = new Set(roles.filter(() => rand() < 0.15));
+      const starts = roles.filter(() => rand() < 0.3);
+      const want = referenceRoleReach(starts, memberships, administrators);
+      const got = roleReach(starts, memberships, administrators);
+      expect(sorted(got.becomes)).toEqual(sorted(want.becomes));
+      expect(sorted(got.uses)).toEqual(sorted(want.uses));
+      if (want.uses.size > starts.length) nonTrivial += 1;
+    }
+    expect(nonTrivial).toBeGreaterThan(100);
+  });
+
+  it("follows SET, INHERIT and ADMIN through a cycle", () => {
+    const memberships: CatalogRoleMembershipInfo[] = [
+      { member: "login", granted: "a", inheritOption: false, setOption: true },
+      { member: "a", granted: "b", inheritOption: true, setOption: false },
+      { member: "b", granted: "a", inheritOption: true, setOption: false },
+      { member: "b", granted: "c", adminOption: true, inheritOption: false, setOption: false },
+      { member: "c", granted: "d", inheritOption: true, setOption: false },
+    ];
+    const got = roleReach(["login"], memberships, new Set());
+    expect(sorted(got.becomes)).toEqual(["a", "c", "login"]);
+    expect(sorted(got.uses)).toEqual(["a", "b", "c", "d", "login"]);
+    expect(got).toEqual(referenceRoleReach(["login"], memberships, new Set()));
+    // An administrator's ADMIN is how it administers roles, not a way to become them.
+    const admin = roleReach(["login"], memberships, new Set(["b"]));
+    expect(sorted(admin.becomes)).toEqual(["a", "login"]);
+  });
+});
+
+describe("parseGrants (H06)", () => {
+  it("reads [grantee, grantor, privilege, isGrantable, column?] rows", () => {
+    expect(
+      parseGrants(
+        JSON.stringify([
+          ["app", "owner", "SELECT", false, null],
+          ["PUBLIC", "owner", "UPDATE", true, "note"],
+          ["fn_user", "owner", "EXECUTE", false],
+        ]),
+      ),
+    ).toEqual([
+      { grantee: "app", grantor: "owner", privilege: "SELECT", isGrantable: false },
+      {
+        grantee: "PUBLIC",
+        grantor: "owner",
+        privilege: "UPDATE",
+        isGrantable: true,
+        column: "note",
+      },
+      { grantee: "fn_user", grantor: "owner", privilege: "EXECUTE", isGrantable: false },
+    ]);
+    expect(parseGrants(null)).toEqual([]);
+  });
+
+  it.each([
+    ["a legacy [grantee, grantor, privilege, column] row", [["app", "owner", "SELECT", "note"]]],
+    ["a legacy row without the grant option", [["app", "owner", "SELECT"]]],
+    ["a grant option that is not boolean", [["app", "owner", "SELECT", "true", null]]],
+    ["a column that is not text", [["app", "owner", "SELECT", false, 7]]],
+    ["a row with extra slots", [["app", "owner", "SELECT", false, null, "x"]]],
+    ["a row that is not an array", [{ grantee: "app" }]],
+    ["rows that are not an array", { grantee: "app" }],
+  ])("fails closed on %s", (_what, rows) => {
+    expect(() => parseGrants(JSON.stringify(rows))).toThrow(PgCanonInvariantError);
   });
 });

@@ -7,7 +7,7 @@
  */
 
 import { PgCanonInvariantError, type PgConnection, type PgDriver } from "@pgcanon/core";
-import { readPgCapabilities } from "@pgcanon/core/internal";
+import { type PgServerCapabilities, readPgCapabilities } from "@pgcanon/core/internal";
 import { parseAcceptances } from "./audit-accept.js";
 import {
   type AuditCatalogOptions,
@@ -38,6 +38,7 @@ export interface AuditLiveDatabaseOptions extends AuditCatalogOptions {
 /** Decides which roles the audit reads and which of them it judges as the application's. */
 async function discoverRoles(
   conn: PgConnection,
+  caps: PgServerCapabilities,
   options: AuditLiveDatabaseOptions | undefined,
 ): Promise<{
   readonly tracked: readonly string[];
@@ -86,10 +87,7 @@ async function discoverRoles(
       .filter((r) => parsePgBool(r.rolsuper) || parsePgBool(r.rolcreaterole))
       .map((r) => r.rolname),
   );
-  const memberships = usableMemberships(
-    await readRoleMemberships(conn, await readPgCapabilities(conn)),
-    administrators,
-  );
+  const memberships = usableMemberships(await readRoleMemberships(conn, caps), administrators);
   const runtime = expandRuntimeRoles(starts, memberships, administrators);
   // What a role can act as decides whether it can bypass RLS, and who owns a view or table
   // decides whether RLS applies to it, so those roles are read too.
@@ -118,8 +116,10 @@ export async function auditLiveDatabase(
   return withCatalogSession(
     clientOrPool,
     async (conn) => {
-      const { tracked, starts, runtime } = await discoverRoles(conn, options);
-      const snapshot = await runIntrospectionOnConn(conn, tracked, runtime);
+      // Capabilities belong to this session's connection: read once, used by both steps.
+      const caps = await readPgCapabilities(conn);
+      const { tracked, starts, runtime } = await discoverRoles(conn, caps, options);
+      const snapshot = await runIntrospectionOnConn(conn, tracked, runtime, caps);
       return auditAsRoles(snapshot, starts, options);
     },
     options?.allowNonRepeatableSnapshot === true ? { allowNonRepeatableSnapshot: true } : undefined,

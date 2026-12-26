@@ -21,12 +21,12 @@ import type { CatalogSnapshot } from "@pgcanon/verify";
 import {
   defineOverlay,
   diffCatalogSnapshots,
+  introspectCatalogRaw,
   loadSqlMigrationsFromDir,
   verifyAgainstReference,
   verifyOverlay,
 } from "@pgcanon/verify";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { introspectCatalogRaw } from "../src/catalog-introspect.js";
 import { redactDatabaseUrls, runCli } from "../src/cli.js";
 import { type ClonedDatabaseHandle, cloneTemplateDatabase } from "../src/testing/index.js";
 
@@ -201,6 +201,12 @@ function makeBaseSnapshot(): CatalogSnapshot {
         notNull: true,
         hasDefault: true,
         generated: false,
+        typeKind: "b",
+        typeLen: 4,
+        typeAlign: "i",
+        typeSchema: "pg_catalog",
+        typeName: "int4",
+        typeMod: -1,
       },
     ],
     policies: [
@@ -470,6 +476,81 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
     });
     expect(ignoredReport.errors.some((d) => d.code === "EXTRA_TABLE")).toBe(false);
     expect(ignoredReport.errors.some((d) => d.code === "TABLE_COMMENT_DRIFT")).toBe(false);
+  });
+
+  it("H01: fails closed on an extra hash index whose operator-class hash support is not recorded", () => {
+    const base = makeBaseSnapshot();
+    const slug = {
+      schema: "public",
+      table: "tenants",
+      name: "slug",
+      pgType: "text",
+      notNull: false,
+      hasDefault: false,
+      generated: false,
+      typeKind: "b",
+      typeLen: -1,
+      typeAlign: "i" as const,
+      typeSchema: "pg_catalog",
+      typeName: "text",
+      typeMod: -1,
+    };
+    const ref: CatalogSnapshot = { ...base, columns: [...base.columns, slug] };
+    const hashIdx = {
+      schema: "public",
+      table: "tenants",
+      name: "tenants_slug_hash",
+      valid: true,
+      ready: true,
+      unique: false,
+      method: "hash",
+      columns: ["slug"],
+      predicate: null,
+      definition: "CREATE INDEX tenants_slug_hash ON public.tenants USING hash (slug)",
+    };
+    const codes = (live: CatalogSnapshot) =>
+      diffCatalogSnapshots(live, ref, { mode: "compatible" }).diagnostics.map(
+        (d) => `${d.severity} ${d.code}`,
+      );
+    // Catalog-proved hash support: a harmless extra index (warning only).
+    const proved = codes({
+      ...ref,
+      indexes: [...ref.indexes, { ...hashIdx, hashOpsSupported: true }],
+    });
+    expect(proved).toContain("warning EXTRA_INDEX");
+    expect(proved).not.toContain("error INCOMPATIBLE_EXTRA_INDEX");
+    // The same text hash index without `hashOpsSupported` is no longer inferred safe from its type.
+    expect(codes({ ...ref, indexes: [...ref.indexes, hashIdx] })).toContain(
+      "error INCOMPATIBLE_EXTRA_INDEX",
+    );
+    expect(
+      codes({ ...ref, indexes: [...ref.indexes, { ...hashIdx, hashOpsSupported: false }] }),
+    ).toContain("error INCOMPATIBLE_EXTRA_INDEX");
+    // A B-tree extra index on a column without pg_type metadata is unbounded, not guessed.
+    const {
+      typeKind: _k,
+      typeLen: _l,
+      typeAlign: _a,
+      typeSchema: _s,
+      typeName: _n,
+      typeMod: _m,
+      ...bare
+    } = slug;
+    const bareRef: CatalogSnapshot = {
+      ...base,
+      columns: [...base.columns, { ...bare, pgType: "integer" }],
+    };
+    const btree = {
+      ...hashIdx,
+      name: "tenants_slug_btree",
+      method: "btree",
+      definition: "CREATE INDEX tenants_slug_btree ON public.tenants USING btree (slug)",
+    };
+    expect(
+      diffCatalogSnapshots({ ...bareRef, indexes: [...bareRef.indexes, btree] }, bareRef, {
+        mode: "compatible",
+      }).errors.map((d) => d.code),
+    ).toContain("INCOMPATIBLE_EXTRA_INDEX");
   });
 
   it("fails closed even in compatible mode on function body drift, privilege escalation, invalid unique index, NOT VALID / NOT ENFORCED constraint, and disabled trigger", () => {
@@ -1027,6 +1108,13 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         },
       ],
       databaseSettings: { statement_timeout: "0" },
+      privileges: {
+        ...ref.privileges,
+        tablePrivs: {
+          ...ref.privileges.tablePrivs,
+          "public.summary_v": { app_web: { SELECT: true } },
+        },
+      },
     };
 
     const refWithDetails: CatalogSnapshot = {
@@ -1085,6 +1173,13 @@ describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
         },
       ],
       databaseSettings: { statement_timeout: "5s" },
+      privileges: {
+        ...ref.privileges,
+        tablePrivs: {
+          ...ref.privileges.tablePrivs,
+          "public.summary_v": { app_web: { SELECT: false } },
+        },
+      },
     };
 
     const report = diffCatalogSnapshots(live, refWithDetails, { mode: "compatible" });

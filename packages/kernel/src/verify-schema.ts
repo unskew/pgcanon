@@ -11,18 +11,14 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
+import type { CatalogPolicyInfo, CatalogSnapshot } from "@pgcanon/verify";
 import { assertVerifyMode, isSecurityInvokerView, qualifiedName } from "@pgcanon/verify/internal";
 import type {
   DeparsedCheckInfo,
   DeparsedDeclaredDefinitions,
   DeparsedIndexPredicateInfo,
 } from "./catalog-deparse.js";
-import {
-  type CatalogPolicyInfo,
-  type CatalogSnapshot,
-  introspectCatalog,
-  introspectCatalogWithDeparse,
-} from "./catalog-introspect.js";
+import { introspectCatalog, introspectCatalogWithDeparse } from "./catalog-introspect.js";
 import { expectedTableComment } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
 import type { AnyTableDef, Graph, PolicyDef } from "./types/graph-types.js";

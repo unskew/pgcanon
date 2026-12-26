@@ -1422,28 +1422,6 @@ const FIXED_INDEX_COLUMN_BYTES: Readonly<Record<string, number>> = {
   box: 32,
 };
 
-export const UNBOUNDED_PG_BUILTIN_NAMES = new Set<string>([
-  "text",
-  "bytea",
-  "json",
-  "jsonb",
-  "xml",
-  "varchar",
-  "character varying",
-  "character",
-  "bpchar",
-  "char",
-  "numeric",
-  "decimal",
-  "bit",
-  "bit varying",
-  "varbit",
-  "tsvector",
-  "tsquery",
-  "path",
-  "polygon",
-]);
-
 /**
  * Derives PostgreSQL's conservative maximum safe B-tree index tuple size from
  * `block_size` (`BTMaxItemSize` in `src/include/access/nbtree.h`:
@@ -1463,170 +1441,48 @@ function resolveMaxSafeBtreeIndexTupleBytes(blockSize: number | undefined): numb
   return Math.min(2000, Math.max(0, btMaxItemSize - 64));
 }
 
-function boundedColumnMaxBytes(
-  col: CatalogColumnInfo,
-  enumTypes: ReadonlySet<string>,
-): number | undefined {
-  if (col.isDomain === true) return undefined;
-  // Prefer catalog-authoritative `pg_type` metadata whenever present so user-defined
-  // type names (e.g. `public."Text"`) can NEVER collide with built-in PostgreSQL types.
-  if (col.typeKind !== undefined) {
-    if (col.typeKind === "e") return 4;
-    if (col.typeKind !== "b") return undefined;
-    if (col.typeSchema !== "pg_catalog") return undefined;
-    if (col.typeLen !== undefined && Number.isInteger(col.typeLen) && col.typeLen > 0) {
-      return col.typeLen;
-    }
-    if (col.typeName === "inet" || col.typeName === "cidr") return 24;
-    if (
-      (col.typeName === "varchar" || col.typeName === "bpchar") &&
-      col.typeMod !== undefined &&
-      col.typeMod > 4
-    ) {
-      const maxLen = col.typeMod - 4;
-      if (maxLen > 0 && maxLen <= 255) return maxLen * 4 + 4;
-      return undefined;
-    }
-    if (col.typeName === "numeric" && col.typeMod !== undefined && col.typeMod > 4) {
-      const precision = ((col.typeMod - 4) >> 16) & 0xffff;
-      if (precision > 0 && precision <= 100) return Math.ceil(precision / 2) + 8;
-      return undefined;
-    }
-    if (
-      (col.typeName === "bit" || col.typeName === "varbit") &&
-      col.typeMod !== undefined &&
-      col.typeMod > 0 &&
-      col.typeMod <= 2048
-    ) {
-      return Math.ceil(col.typeMod / 8) + 8;
-    }
+/**
+ * The most bytes one column contributes to a B-tree index tuple, from catalog-authoritative
+ * `pg_type` metadata only (so a user-defined type such as `public."Text"` can never pass for a
+ * built-in one); `undefined` (unbounded) whenever that metadata is missing.
+ */
+function boundedColumnMaxBytes(col: CatalogColumnInfo): number | undefined {
+  if (col.isDomain === true || col.typeKind === undefined) return undefined;
+  if (col.typeKind === "e") return 4;
+  if (col.typeKind !== "b") return undefined;
+  if (col.typeSchema !== "pg_catalog") return undefined;
+  if (col.typeLen !== undefined && Number.isInteger(col.typeLen) && col.typeLen > 0) {
+    return col.typeLen;
+  }
+  if (col.typeName === "inet" || col.typeName === "cidr") return 24;
+  if (
+    (col.typeName === "varchar" || col.typeName === "bpchar") &&
+    col.typeMod !== undefined &&
+    col.typeMod > 4
+  ) {
+    const maxLen = col.typeMod - 4;
+    if (maxLen > 0 && maxLen <= 255) return maxLen * 4 + 4;
     return undefined;
   }
-
-  // Fallback for synthetic unit-test snapshots lacking direct `pg_type` metadata.
-  const norm = normalizePgTypeForDefaultCheck(col.pgType);
-  if (norm.endsWith("[]")) return undefined;
-  const fixed = FIXED_INDEX_COLUMN_BYTES[norm];
-  if (fixed !== undefined) return fixed;
-  if (/^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(norm)) return 8;
-  if (/^time(?:\(\d+\))? without time zone$/.test(norm)) return 8;
-  if (/^time(?:\(\d+\))? with time zone$/.test(norm)) return 12;
-  const numSpec = /^numeric\((\d+)(?:,(\d+))?\)$/.exec(norm);
-  if (numSpec !== null) {
-    const precision = Number.parseInt(numSpec[1] ?? "0", 10);
-    if (Number.isSafeInteger(precision) && precision > 0 && precision <= 100) {
-      return Math.ceil(precision / 2) + 8;
-    }
+  if (col.typeName === "numeric" && col.typeMod !== undefined && col.typeMod > 4) {
+    const precision = ((col.typeMod - 4) >> 16) & 0xffff;
+    if (precision > 0 && precision <= 100) return Math.ceil(precision / 2) + 8;
     return undefined;
   }
-  const strSpec = /^(?:character varying|character)\((\d+)\)$/.exec(norm);
-  if (strSpec !== null) {
-    const maxLen = Number.parseInt(strSpec[1] ?? "0", 10);
-    if (Number.isSafeInteger(maxLen) && maxLen > 0 && maxLen <= 255) {
-      return maxLen * 4 + 4;
-    }
-    return undefined;
-  }
-  // Never match bare built-in type names against synthetic enum inventories, and
-  // match rendered `format_type` enum spellings case-sensitively with quotes intact.
-  const trimmed = col.pgType.trim();
-  if (!UNBOUNDED_PG_BUILTIN_NAMES.has(norm) && enumTypes.has(trimmed)) {
-    return 4;
+  if (
+    (col.typeName === "bit" || col.typeName === "varbit") &&
+    col.typeMod !== undefined &&
+    col.typeMod > 0 &&
+    col.typeMod <= 2048
+  ) {
+    return Math.ceil(col.typeMod / 8) + 8;
   }
   return undefined;
-}
-
-const SYNTHETICALLY_HASHABLE_SCALAR_TYPES = new Set<string>([
-  "boolean",
-  "smallint",
-  "integer",
-  "bigint",
-  "real",
-  "double precision",
-  "numeric",
-  "text",
-  "character varying",
-  "varchar",
-  "character",
-  "bpchar",
-  "bytea",
-  "uuid",
-  "date",
-  "interval",
-  "inet",
-  "cidr",
-  "macaddr",
-  "macaddr8",
-  "oid",
-  "xid",
-  "xid8",
-  "jsonb",
-  "bit",
-  "bit varying",
-  "varbit",
-  "name",
-  "char",
-  "pg_lsn",
-  "int4range",
-  "int8range",
-  "numrange",
-  "tsrange",
-  "tstzrange",
-  "daterange",
-  "int4multirange",
-  "int8multirange",
-  "nummultirange",
-  "tsmultirange",
-  "tstzmultirange",
-  "datemultirange",
-]);
-
-function isSyntheticallyHashableBaseType(
-  normType: string,
-  enumTypes: ReadonlySet<string>,
-): boolean {
-  if (SYNTHETICALLY_HASHABLE_SCALAR_TYPES.has(normType)) return true;
-  if (/^timestamp(?:\(\d+\))? with(?:out)? time zone$/.test(normType)) return true;
-  if (/^time(?:\(\d+\))? with(?:out)? time zone$/.test(normType)) return true;
-  if (
-    /^(?:character varying|varchar|character|bpchar|numeric|bit|bit varying|varbit)\(/.test(
-      normType,
-    )
-  ) {
-    return true;
-  }
-  return enumTypes.has(normType);
-}
-
-/**
- * Fallback hash-opclass safety check for synthetic unit-test snapshots lacking live
- * PostgreSQL `pg_opclass` introspection (`hashOpsSupported === undefined`). Rejects
- * polymorphic arrays/domains/composites whose element type lacks built-in hash support
- * (e.g. `json[]`, `xml[]`, `box[]`, `point[]`).
- */
-function isSyntheticallyHashableColumn(
-  col: CatalogColumnInfo,
-  enumTypes: ReadonlySet<string>,
-): boolean {
-  if (col.isDomain === true) return false;
-  if (col.typeKind === "e") return true;
-  if (col.typeKind === "c") return false;
-  const trimmed = col.pgType.trim();
-  if (enumTypes.has(trimmed)) return true;
-  const norm = normalizePgTypeForDefaultCheck(trimmed);
-  if (norm.endsWith("[]")) {
-    const elemRaw = trimmed.replace(/(?:\[\])+$/, "").trim();
-    const elemNorm = normalizePgTypeForDefaultCheck(elemRaw);
-    if (enumTypes.has(elemRaw)) return true;
-    return isSyntheticallyHashableBaseType(elemNorm, enumTypes);
-  }
-  return isSyntheticallyHashableBaseType(norm, enumTypes);
 }
 
 export function isBoundedExtraIndex(
   idx: CatalogIndexInfo,
   colsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
-  enumTypes: ReadonlySet<string>,
   blockSize?: number | undefined,
 ): { readonly safe: boolean; readonly detail?: string } {
   if (idx.method !== "btree" && idx.method !== "hash") {
@@ -1654,13 +1510,15 @@ export function isBoundedExtraIndex(
   // hash opclasses (`array_ops`, `range_ops`, `multirange_ops`, `record_ops`) succeed at
   // `CREATE INDEX` time on empty tables even when an element/subtype lacks a hash function
   // (e.g. `json[]` fails every non-null INSERT at runtime). Require catalog-proved
-  // `hashOpsSupported` (or provably hashable built-in scalar/enum elements on synthetic snapshots).
+  // `hashOpsSupported === true`; a snapshot that does not record it fails closed.
   if (idx.method === "hash") {
-    if (idx.hashOpsSupported === false) {
+    if (idx.hashOpsSupported !== true) {
       return {
         safe: false,
         detail:
-          "hash index uses a polymorphic operator class whose concrete column/element type lacks PostgreSQL runtime hash support (e.g. json[])",
+          idx.hashOpsSupported === false
+            ? "hash index uses a polymorphic operator class whose concrete column/element type lacks PostgreSQL runtime hash support (e.g. json[])"
+            : "hash index operator class runtime hash support is not recorded in the catalog snapshot",
       };
     }
     for (const colName of allCols) {
@@ -1670,12 +1528,6 @@ export function isBoundedExtraIndex(
       const col = relCols.get(colName);
       if (col === undefined) {
         return { safe: false, detail: `column "${colName}" metadata unavailable` };
-      }
-      if (idx.hashOpsSupported === undefined && !isSyntheticallyHashableColumn(col, enumTypes)) {
-        return {
-          safe: false,
-          detail: `hash index column "${colName}" (${col.pgType}) lacks proven PostgreSQL runtime hash support`,
-        };
       }
     }
     return { safe: true };
@@ -1691,7 +1543,7 @@ export function isBoundedExtraIndex(
     if (col === undefined) {
       return { safe: false, detail: `column "${colName}" metadata unavailable` };
     }
-    const maxBytes = boundedColumnMaxBytes(col, enumTypes);
+    const maxBytes = boundedColumnMaxBytes(col);
     if (maxBytes === undefined) {
       return {
         safe: false,

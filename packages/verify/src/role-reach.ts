@@ -56,27 +56,68 @@ export interface RoleReach {
   readonly uses: ReadonlySet<string>;
 }
 
+function pushEdge(index: Map<string, string[]>, from: string, to: string): void {
+  const list = index.get(from);
+  if (list === undefined) index.set(from, [to]);
+  else list.push(to);
+}
+
 /**
  * What the `starts` can do through usable `memberships`. As in PostgreSQL, a chain of SET
  * options is what `SET ROLE` needs, a chain of INHERIT options is what passes privileges on,
  * and ADMIN on a role, inherited or not, is enough to grant oneself that role.
+ *
+ * One fixpoint over two worklists, O(V + E): every role it can be passes its own privileges on
+ * (`becomes` -> `uses`) and can `SET ROLE` further (`becomes` -> `becomes`); every role whose
+ * privileges it uses passes on what that role inherits (`uses` -> `uses`) and lets it grant
+ * itself what that role administers (`uses` -> `becomes`).
  */
 export function roleReach(
   starts: Iterable<string>,
   memberships: readonly CatalogRoleMembershipInfo[],
   administrators: ReadonlySet<string>,
 ): RoleReach {
-  const inherited = inheritedMemberships(memberships);
-  const becomes = new Set<string>(starts);
+  const inheritedByMember = new Map<string, string[]>();
+  const setByMember = new Map<string, string[]>();
+  const adminByMember = new Map<string, string[]>();
+  for (const m of memberships) {
+    if (m.inheritOption !== false) pushEdge(inheritedByMember, m.member, m.granted);
+    if (m.setOption !== false) pushEdge(setByMember, m.member, m.granted);
+    if (m.adminOption === true && !administrators.has(m.member)) {
+      pushEdge(adminByMember, m.member, m.granted);
+    }
+  }
+  const becomes = new Set<string>();
   const uses = new Set<string>();
-  for (const role of becomes) {
-    const privileges = rolesReachableFrom([role], inherited);
-    for (const held of privileges) uses.add(held);
-    for (const m of memberships) {
-      const maySet = m.member === role && m.setOption !== false;
-      const mayGrant =
-        m.adminOption === true && privileges.has(m.member) && !administrators.has(m.member);
-      if (maySet || mayGrant) becomes.add(m.granted);
+  const becomesQueue: string[] = [];
+  const usesQueue: string[] = [];
+  const become = (role: string): void => {
+    if (becomes.has(role)) return;
+    becomes.add(role);
+    becomesQueue.push(role);
+  };
+  const use = (role: string): void => {
+    if (uses.has(role)) return;
+    uses.add(role);
+    usesQueue.push(role);
+  };
+  for (const role of starts) become(role);
+  let bIdx = 0;
+  let uIdx = 0;
+  while (bIdx < becomesQueue.length || uIdx < usesQueue.length) {
+    while (bIdx < becomesQueue.length) {
+      const role = becomesQueue[bIdx];
+      bIdx += 1;
+      if (role === undefined) continue;
+      use(role);
+      for (const granted of setByMember.get(role) ?? []) become(granted);
+    }
+    while (uIdx < usesQueue.length) {
+      const role = usesQueue[uIdx];
+      uIdx += 1;
+      if (role === undefined) continue;
+      for (const granted of inheritedByMember.get(role) ?? []) use(granted);
+      for (const granted of adminByMember.get(role) ?? []) become(granted);
     }
   }
   return { becomes, uses };

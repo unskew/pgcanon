@@ -76,6 +76,10 @@ export interface IntrospectCatalogRawOptions {
 
 export interface WithCatalogSessionOptions {
   readonly allowNonRepeatableSnapshot?: boolean | undefined;
+  /** Default: `"repeatableRead"`. Kernel Graph verification uses `"readCommitted"`. */
+  readonly isolationLevel?: "repeatableRead" | "readCommitted" | undefined;
+  /** Default: `false` (`READ ONLY`). Kernel scratch deparse uses `true`. */
+  readonly readWrite?: boolean | undefined;
 }
 
 export const FALLBACK_TRACKED_ROLES: readonly RoleName[] = DEFAULT_TRACKED_ROLES;
@@ -94,7 +98,7 @@ function sqlState(err: unknown): string | undefined {
   return undefined;
 }
 
-export function parseRoleSettings(raw: string | null): Record<string, string> {
+function parseRoleSettings(raw: string | null): Record<string, string> {
   const out: Record<string, string> = {};
   for (const entry of parsePgTextArray(raw)) {
     const idx = entry.indexOf("=");
@@ -187,26 +191,45 @@ export async function readRoleMemberships(
   }));
 }
 
-export async function runIntrospectionOnConn(
+/** One `pg_roles` row with its role-wide and per-database settings, as introspection reads it. */
+export interface RawCatalogRoleRow {
+  readonly rolname: string;
+  readonly rolcanlogin: string;
+  readonly rolbypassrls: string;
+  readonly rolsuper: string;
+  readonly rolcreaterole: string;
+  readonly rolcreatedb: string;
+  readonly rolreplication: string;
+  readonly role_settings: string | null;
+  readonly db_settings: string | null;
+}
+
+/**
+ * Role and database facts read once inside one catalog session, valid only on that session's
+ * connection and snapshot: never cache them across leases.
+ */
+export interface CatalogSessionRoleFacts {
+  /** The role names introspection was asked for, and the runtime roles among them. */
+  readonly requestedTracked: readonly string[];
+  readonly requestedRuntime: readonly string[];
+  /** Rows of the requested roles that exist, ordered by name. */
+  readonly roles: readonly RawCatalogRoleRow[];
+  readonly currentDatabase: string | undefined;
+  readonly blockSize: string | undefined;
+  /** `ALTER DATABASE ... SET` settings of the current database (`setrole = 0`). */
+  readonly databaseSettings: string | null;
+  readonly publicTemp: boolean;
+  /** Existing requested runtime roles holding `TEMP` on the current database. */
+  readonly tempRoles: ReadonlySet<string>;
+}
+
+/** Reads the requested roles' flags and settings, then database settings and `TEMP` grants. */
+async function readSessionRoleFacts(
   conn: PgConnection,
   tracked: readonly string[],
   runtime: readonly string[],
-): Promise<CatalogSnapshot> {
-  const caps = await readPgCapabilities(conn);
-  const userNs = userSchemaPredicate("n");
-
-  // 1. Roles (role-wide settings overridden by per-database settings), flags & memberships
-  const rolesRes = await conn.query<{
-    readonly rolname: string;
-    readonly rolcanlogin: string;
-    readonly rolbypassrls: string;
-    readonly rolsuper: string;
-    readonly rolcreaterole: string;
-    readonly rolcreatedb: string;
-    readonly rolreplication: string;
-    readonly role_settings: string | null;
-    readonly db_settings: string | null;
-  }>(
+): Promise<CatalogSessionRoleFacts> {
+  const rolesRes = await conn.query<RawCatalogRoleRow>(
     `SELECT r.rolname,
             r.rolcanlogin::text AS rolcanlogin,
             r.rolbypassrls::text AS rolbypassrls,
@@ -226,28 +249,23 @@ export async function runIntrospectionOnConn(
       ORDER BY r.rolname`,
     [tracked],
   );
-  const existingTracked = rolesRes.rows.map((r) => r.rolname);
-  const existingRuntime = runtime.filter((r) => existingTracked.includes(r));
-  const existingRuntimeSet = new Set(existingRuntime);
-
-  const objects = await introspectSchemaObjects(conn, existingRuntime, existingTracked, caps);
-
-  const dbSettingsRes = await conn.query<{ readonly db_settings: string | null }>(
-    `SELECT s.setconfig::text AS db_settings
-       FROM pg_catalog.pg_db_role_setting s
-      WHERE s.setrole = 0
-        AND s.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())`,
-  );
-  const databaseSettings = parseRoleSettings(dbSettingsRes.rows[0]?.db_settings ?? null);
-
-  const dbTempPrivRes = await conn.query<{
+  const existingTracked = new Set(rolesRes.rows.map((r) => r.rolname));
+  const existingRuntime = runtime.filter((r) => existingTracked.has(r));
+  const dbRes = await conn.query<{
     readonly current_db: string;
     readonly block_size: string;
+    readonly db_settings: string | null;
     readonly public_temp: string;
     readonly temp_roles: string | null;
   }>(
     `SELECT pg_catalog.current_database() AS current_db,
             pg_catalog.current_setting('block_size') AS block_size,
+            (
+              SELECT s.setconfig::text
+                FROM pg_catalog.pg_db_role_setting s
+               WHERE s.setrole = 0
+                 AND s.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
+            ) AS db_settings,
             pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
@@ -256,17 +274,67 @@ export async function runIntrospectionOnConn(
             ) AS temp_roles`,
     [existingRuntime],
   );
-  const currentDatabase = dbTempPrivRes.rows[0]?.current_db;
-  const parsedBlockSize = Number.parseInt(dbTempPrivRes.rows[0]?.block_size ?? "", 10);
+  const db = dbRes.rows[0];
+  return {
+    requestedTracked: tracked,
+    requestedRuntime: runtime,
+    roles: rolesRes.rows,
+    currentDatabase: db?.current_db,
+    blockSize: db?.block_size,
+    databaseSettings: db?.db_settings ?? null,
+    publicTemp: parsePgBool(db?.public_temp ?? "f"),
+    tempRoles: new Set(parsePgTextArray(db?.temp_roles ?? null)),
+  };
+}
+
+/** A catalog snapshot together with the session facts it was read from. */
+export interface IntrospectionWithFacts {
+  readonly snapshot: CatalogSnapshot;
+  readonly facts: CatalogSessionRoleFacts;
+}
+
+/**
+ * Reads a full catalog snapshot on an open catalog session connection. Pass `caps` already read
+ * on this same connection to skip re-reading them.
+ */
+export async function runIntrospectionOnConn(
+  conn: PgConnection,
+  tracked: readonly string[],
+  runtime: readonly string[],
+  caps?: PgServerCapabilities,
+): Promise<CatalogSnapshot> {
+  return (await introspectWithFactsOnConn(conn, tracked, runtime, caps)).snapshot;
+}
+
+export async function introspectWithFactsOnConn(
+  conn: PgConnection,
+  tracked: readonly string[],
+  runtime: readonly string[],
+  knownCaps?: PgServerCapabilities,
+): Promise<IntrospectionWithFacts> {
+  const caps = knownCaps ?? (await readPgCapabilities(conn));
+  const userNs = userSchemaPredicate("n");
+
+  // 1. Roles (role-wide settings overridden by per-database settings), flags, database
+  //    settings, TEMP grants & memberships
+  const facts = await readSessionRoleFacts(conn, tracked, runtime);
+  const existingTracked = facts.roles.map((r) => r.rolname);
+  const existingRuntime = runtime.filter((r) => existingTracked.includes(r));
+  const existingRuntimeSet = new Set(existingRuntime);
+
+  const objects = await introspectSchemaObjects(conn, existingRuntime, existingTracked, caps);
+
+  const databaseSettings = parseRoleSettings(facts.databaseSettings);
+  const currentDatabase = facts.currentDatabase;
+  const parsedBlockSize = Number.parseInt(facts.blockSize ?? "", 10);
   const blockSize =
     Number.isInteger(parsedBlockSize) && parsedBlockSize >= 1024 ? parsedBlockSize : undefined;
-  const tempRoleSet = new Set(parsePgTextArray(dbTempPrivRes.rows[0]?.temp_roles ?? null));
   const tempByRole = emptyRoleMap<boolean>();
   for (const role of existingRuntime) {
-    tempByRole[role] = tempRoleSet.has(role);
+    tempByRole[role] = facts.tempRoles.has(role);
   }
   const databaseTempPrivs = {
-    publicHasTemp: parsePgBool(dbTempPrivRes.rows[0]?.public_temp ?? "f"),
+    publicHasTemp: facts.publicTemp,
     byRole: tempByRole,
   };
 
@@ -401,7 +469,9 @@ export async function runIntrospectionOnConn(
     bySchema[row.schema_name] = parsePgBool(row.has_create);
   }
 
-  // 5. Table / any-column / per-column privileges for every tracked role (owners included; callers skip owners)
+  // 5. Table / any-column / per-column privileges for every tracked role (owners included; callers skip owners).
+  //    One lateral pass over each relation's live columns per role computes all four column
+  //    lists; an aggregate over no matching rows yields NULL (0-column relations included).
   const tablePrivRes = await conn.query<{
     readonly nspname: string;
     readonly tablename: string;
@@ -438,25 +508,25 @@ export async function runIntrospectionOnConn(
             pg_catalog.has_any_column_privilege(rr, c.oid, 'INSERT')::text AS any_col_insert,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'UPDATE')::text AS any_col_update,
             pg_catalog.has_any_column_privilege(rr, c.oid, 'REFERENCES')::text AS any_col_references,
-            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
-               FROM pg_catalog.pg_attribute a
-              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'SELECT')) AS sel_cols,
-            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
-               FROM pg_catalog.pg_attribute a
-              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'INSERT')) AS ins_cols,
-            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
-               FROM pg_catalog.pg_attribute a
-              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'UPDATE')) AS upd_cols,
-            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
-               FROM pg_catalog.pg_attribute a
-              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'REFERENCES')) AS ref_cols
+            cp.sel_cols,
+            cp.ins_cols,
+            cp.upd_cols,
+            cp.ref_cols
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        CROSS JOIN unnest($1::text[]) AS rr
+       LEFT JOIN LATERAL (
+         SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)
+                  FILTER (WHERE pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'SELECT'))::text AS sel_cols,
+                pg_catalog.array_agg(a.attname ORDER BY a.attnum)
+                  FILTER (WHERE pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'INSERT'))::text AS ins_cols,
+                pg_catalog.array_agg(a.attname ORDER BY a.attnum)
+                  FILTER (WHERE pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'UPDATE'))::text AS upd_cols,
+                pg_catalog.array_agg(a.attname ORDER BY a.attnum)
+                  FILTER (WHERE pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'REFERENCES'))::text AS ref_cols
+           FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+       ) cp ON true
       WHERE ${userNs}
         AND (c.relkind IN ('r', 'p', 'v', 'm') OR (c.relkind = 'f' AND NOT c.relispartition))
         AND c.relpersistence <> 't'`,
@@ -498,13 +568,46 @@ export async function runIntrospectionOnConn(
     };
   }
 
-  return {
+  // Views and materialized views: who can read / write them, from the privilege matrix above
+  // (any table or column SELECT; any table INSERT/UPDATE/DELETE or column INSERT/UPDATE).
+  const holdsAny = (
+    flags: TablePrivilegeFlags | undefined,
+    privileges: readonly string[],
+  ): boolean => privileges.some((p) => flags?.[p] === true);
+  const relationAccess = (
+    schema: string,
+    name: string,
+    write: boolean,
+  ): Readonly<Record<string, boolean>> => {
+    const key = qualifiedName(schema, name);
+    const out = emptyRoleMap<boolean>();
+    for (const role of existingRuntime) {
+      const table = tablePrivs[key]?.[role];
+      const anyColumn = anyColumnPrivs[key]?.[role];
+      out[role] = write
+        ? holdsAny(table, ["INSERT", "UPDATE", "DELETE"]) ||
+          holdsAny(anyColumn, ["INSERT", "UPDATE"])
+        : holdsAny(table, ["SELECT"]) || holdsAny(anyColumn, ["SELECT"]);
+    }
+    return out;
+  };
+
+  const snapshot: CatalogSnapshot = {
     serverVersionNum: caps.versionNum,
     ...(currentDatabase !== undefined ? { currentDatabase } : {}),
     ...(blockSize !== undefined ? { blockSize } : {}),
     ...objects,
+    views: objects.views.map((v) => ({
+      ...v,
+      selectByRole: relationAccess(v.schema, v.name, false),
+      writeByRole: relationAccess(v.schema, v.name, true),
+    })),
+    matviews: objects.matviews.map((m) => ({
+      ...m,
+      selectByRole: relationAccess(m.schema, m.name, false),
+    })),
     runtimeRoles: existingRuntime,
-    roles: rolesRes.rows.map((r) => {
+    roles: facts.roles.map((r) => {
       const globalSettings = parseRoleSettings(r.role_settings);
       const roleDbSettings = parseRoleSettings(r.db_settings);
       return {
@@ -573,6 +676,7 @@ export async function runIntrospectionOnConn(
       anyColumnPrivs,
     },
   };
+  return { snapshot, facts };
 }
 
 // ---------------------------------------------------------------------------
@@ -588,7 +692,7 @@ const SESSION_SAVEPOINT = "pgcanon_catalog_session";
  * `bytea_output`, `extra_float_digits`, `quote_all_identifiers`,
  * `standard_conforming_strings`, or `search_path`.
  */
-export const CATALOG_SESSION_PIN_SQL =
+const CATALOG_SESSION_PIN_SQL =
   "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true), " +
   "pg_catalog.set_config('TimeZone', 'UTC', true), " +
   "pg_catalog.set_config('DateStyle', 'ISO, YMD', true), " +
@@ -603,8 +707,11 @@ export async function withCatalogSession<T>(
   fn: (conn: PgConnection) => Promise<T>,
   options?: WithCatalogSessionOptions,
 ): Promise<T> {
+  const isReadCommitted = options?.isolationLevel === "readCommitted";
   // REPEATABLE READ READ ONLY gives every catalog query a single coherent committed snapshot.
-  const begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+  const begin = isReadCommitted
+    ? `BEGIN ISOLATION LEVEL READ COMMITTED${options?.readWrite === true ? "" : " READ ONLY"}`
+    : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
   if (isPgDriver(clientOrPool)) {
     const conn: PgLeasedConnection = await clientOrPool.connect();
     let destroy = true;
@@ -634,7 +741,7 @@ export async function withCatalogSession<T>(
   }
   let result: T;
   try {
-    if (!ownTransaction && options?.allowNonRepeatableSnapshot !== true) {
+    if (!ownTransaction && !isReadCommitted && options?.allowNonRepeatableSnapshot !== true) {
       const isoRes = await conn.query<{ readonly transaction_isolation: string }>(
         "SELECT pg_catalog.current_setting('transaction_isolation') AS transaction_isolation",
       );

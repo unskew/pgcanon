@@ -601,6 +601,77 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
   const refByGroup = groupEntries(refAcl, refOwner);
   const allGroups = new Set([...liveByGroup.keys(), ...refByGroup.keys()]);
 
+  /** A live grant held WITH GRANT OPTION that the reference does not give. */
+  const pushGrantOptionEscalation = (e: CatalogGrantInfo): void => {
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "GRANT_OPTION_DRIFT",
+      object: aclObjectId(kind, displayKey, e),
+      message: `Grant option escalated on ${kind} ${displayKey}: ${formatAclTuple(e)} (reference does not grant WITH GRANT OPTION)`,
+      remediationSql: formatAclGrantorWrap(
+        `REVOKE GRANT OPTION FOR ${formatAclPriv(e)} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
+        e.grantor,
+        liveOwner,
+      ),
+    });
+  };
+  /** A live ACL entry the reference does not have. */
+  const pushExtraEntry = (e: CatalogGrantInfo): void => {
+    out.push({
+      severity: "error",
+      category: "security",
+      code: "ACL_PROVENANCE_DRIFT",
+      object: aclObjectId(kind, displayKey, e),
+      message: `Extra explicit ACL entry on ${kind} ${displayKey} not present in reference catalog: ${formatAclTuple(e)}`,
+      remediationSql: formatAclGrantorWrap(
+        `REVOKE ${formatAclPriv(e)} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
+        e.grantor,
+        liveOwner,
+      ),
+    });
+  };
+  /** A reference ACL entry the live database lacks. */
+  const pushMissingEntry = (e: CatalogGrantInfo): void => {
+    out.push({
+      severity: "error",
+      category: "integrity",
+      code: "ACL_PROVENANCE_DRIFT",
+      object: aclObjectId(kind, displayKey, e),
+      message: `Missing explicit ACL entry on ${kind} ${displayKey} present in reference catalog: ${formatAclTuple(e)}`,
+      remediationSql: formatAclGrantorWrap(
+        `GRANT ${formatAclPriv(e)} ON ${sqlTarget} TO ${formatAclGrantee(e.grantee)}${e.isGrantable === true ? " WITH GRANT OPTION" : ""};`,
+        e.grantor,
+        refOwner,
+      ),
+    });
+  };
+  const isExtraColumn = (sample: CatalogGrantInfo): boolean =>
+    sample.column !== undefined &&
+    refCols !== undefined &&
+    refCols.size > 0 &&
+    !refCols.has(sample.column);
+  const grantorsOf = (
+    entries: ReadonlyMap<string, CatalogGrantInfo>,
+    owner: string | undefined,
+  ): Map<string, { readonly entry: CatalogGrantInfo; readonly grantable: boolean }> => {
+    const byGrantor = new Map<
+      string,
+      { readonly entry: CatalogGrantInfo; readonly grantable: boolean }
+    >();
+    for (const e of entries.values()) {
+      const gk = normRole(e.grantor, owner);
+      const prev = byGrantor.get(gk);
+      if (prev === undefined || e.isGrantable === true) {
+        byGrantor.set(gk, {
+          entry: e,
+          grantable: e.isGrantable === true || prev?.grantable === true,
+        });
+      }
+    }
+    return byGrantor;
+  };
+
   for (const gKey of [...allGroups].sort()) {
     const liveMap = liveByGroup.get(gKey);
     const refMap = refByGroup.get(gKey);
@@ -609,67 +680,28 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
     const rawGroupKey = tupleKey(sample.grantee, sample.privilege, sample.column ?? "");
 
     if (liveMap !== undefined && refMap !== undefined) {
-      const liveNorm = new Map<string, CatalogGrantInfo>();
-      const refNorm = new Map<string, CatalogGrantInfo>();
-      const liveGrantors = new Map<
-        string,
-        { readonly entry: CatalogGrantInfo; readonly grantable: boolean }
-      >();
-      const refGrantors = new Map<
-        string,
-        { readonly entry: CatalogGrantInfo; readonly grantable: boolean }
-      >();
-      for (const [tk, e] of liveMap) {
-        liveNorm.set(tk, e);
-        const gk = normRole(e.grantor, liveOwner);
-        const prev = liveGrantors.get(gk);
-        if (prev === undefined || e.isGrantable === true) {
-          liveGrantors.set(gk, {
-            entry: e,
-            grantable: e.isGrantable === true || prev?.grantable === true,
-          });
+      // Each key already encodes (grantee, grantor, privilege, grant option, column), so equal
+      // key sets mean equal grantors and grant options: no drift in either mode.
+      let identical = liveMap.size === refMap.size;
+      if (identical) {
+        for (const tk of liveMap.keys()) {
+          if (!refMap.has(tk)) {
+            identical = false;
+            break;
+          }
         }
       }
-      for (const [tk, e] of refMap) {
-        refNorm.set(tk, e);
-        const gk = normRole(e.grantor, refOwner);
-        const prev = refGrantors.get(gk);
-        if (prev === undefined || e.isGrantable === true) {
-          refGrantors.set(gk, {
-            entry: e,
-            grantable: e.isGrantable === true || prev?.grantable === true,
-          });
-        }
-      }
+      if (identical) continue;
+      const liveGrantors = grantorsOf(liveMap, liveOwner);
+      const refGrantors = grantorsOf(refMap, refOwner);
 
       if (mode === "compatible") {
         // In compatible mode, only flag WITH GRANT OPTION escalations on existing grants.
-        if (
-          sample.column !== undefined &&
-          refCols !== undefined &&
-          refCols.size > 0 &&
-          !refCols.has(sample.column)
-        ) {
-          continue;
-        }
+        if (isExtraColumn(sample)) continue;
         const refHasGrantOption = [...refGrantors.values()].some((v) => v.grantable);
         if (!refHasGrantOption) {
           for (const v of liveGrantors.values()) {
-            if (!v.grantable) continue;
-            const e = v.entry;
-            const privSql = formatAclPriv(e);
-            out.push({
-              severity: "error",
-              category: "security",
-              code: "GRANT_OPTION_DRIFT",
-              object: aclObjectId(kind, displayKey, e),
-              message: `Grant option escalated on ${kind} ${displayKey}: ${formatAclTuple(e)} (reference does not grant WITH GRANT OPTION)`,
-              remediationSql: formatAclGrantorWrap(
-                `REVOKE GRANT OPTION FOR ${privSql} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
-                e.grantor,
-                liveOwner,
-              ),
-            });
+            if (v.grantable) pushGrantOptionEscalation(v.entry);
           }
         }
         continue;
@@ -703,43 +735,17 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
         });
       }
 
-      for (const tk of [...liveNorm.keys()].sort()) {
-        if (refNorm.has(tk)) continue;
-        const e = liveNorm.get(tk);
-        if (e === undefined) continue;
-        if (matchedGrantors.has(normRole(e.grantor, liveOwner))) continue;
-        const privSql = formatAclPriv(e);
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "ACL_PROVENANCE_DRIFT",
-          object: aclObjectId(kind, displayKey, e),
-          message: `Extra explicit ACL entry on ${kind} ${displayKey} not present in reference catalog: ${formatAclTuple(e)}`,
-          remediationSql: formatAclGrantorWrap(
-            `REVOKE ${privSql} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
-            e.grantor,
-            liveOwner,
-          ),
-        });
+      for (const tk of [...liveMap.keys()].sort()) {
+        if (refMap.has(tk)) continue;
+        const e = liveMap.get(tk);
+        if (e === undefined || matchedGrantors.has(normRole(e.grantor, liveOwner))) continue;
+        pushExtraEntry(e);
       }
-      for (const tk of [...refNorm.keys()].sort()) {
-        if (liveNorm.has(tk)) continue;
-        const e = refNorm.get(tk);
-        if (e === undefined) continue;
-        if (matchedGrantors.has(normRole(e.grantor, refOwner))) continue;
-        const privSql = formatAclPriv(e);
-        out.push({
-          severity: "error",
-          category: "integrity",
-          code: "ACL_PROVENANCE_DRIFT",
-          object: aclObjectId(kind, displayKey, e),
-          message: `Missing explicit ACL entry on ${kind} ${displayKey} present in reference catalog: ${formatAclTuple(e)}`,
-          remediationSql: formatAclGrantorWrap(
-            `GRANT ${privSql} ON ${sqlTarget} TO ${formatAclGrantee(e.grantee)}${e.isGrantable === true ? " WITH GRANT OPTION" : ""};`,
-            e.grantor,
-            refOwner,
-          ),
-        });
+      for (const tk of [...refMap.keys()].sort()) {
+        if (liveMap.has(tk)) continue;
+        const e = refMap.get(tk);
+        if (e === undefined || matchedGrantors.has(normRole(e.grantor, refOwner))) continue;
+        pushMissingEntry(e);
       }
       continue;
     }
@@ -748,72 +754,23 @@ export function compareExplicitAcls(input: ExplicitAclComparisonInput): void {
       if (liveMap !== undefined && alreadyReportedGroups?.has(rawGroupKey) !== true) {
         // Still catch WITH GRANT OPTION escalations on grants masked by group
         // inheritance or table-level grants (while skipping extra columns).
-        if (
-          sample.column !== undefined &&
-          refCols !== undefined &&
-          refCols.size > 0 &&
-          !refCols.has(sample.column)
-        ) {
-          continue;
-        }
+        if (isExtraColumn(sample)) continue;
         for (const tk of [...liveMap.keys()].sort()) {
           const e = liveMap.get(tk);
-          if (e === undefined || e.isGrantable !== true) continue;
-          const privSql = formatAclPriv(e);
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "GRANT_OPTION_DRIFT",
-            object: aclObjectId(kind, displayKey, e),
-            message: `Grant option escalated on ${kind} ${displayKey}: ${formatAclTuple(e)} (reference does not grant WITH GRANT OPTION)`,
-            remediationSql: formatAclGrantorWrap(
-              `REVOKE GRANT OPTION FOR ${privSql} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
-              e.grantor,
-              liveOwner,
-            ),
-          });
+          if (e !== undefined && e.isGrantable === true) pushGrantOptionEscalation(e);
         }
       }
       continue;
     }
     if (alreadyReportedGroups?.has(rawGroupKey) === true) continue;
 
-    if (liveMap !== undefined) {
-      for (const tk of [...liveMap.keys()].sort()) {
-        const e = liveMap.get(tk);
-        if (e === undefined) continue;
-        const privSql = formatAclPriv(e);
-        out.push({
-          severity: "error",
-          category: "security",
-          code: "ACL_PROVENANCE_DRIFT",
-          object: aclObjectId(kind, displayKey, e),
-          message: `Extra explicit ACL entry on ${kind} ${displayKey} not present in reference catalog: ${formatAclTuple(e)}`,
-          remediationSql: formatAclGrantorWrap(
-            `REVOKE ${privSql} ON ${sqlTarget} FROM ${formatAclGrantee(e.grantee)};`,
-            e.grantor,
-            liveOwner,
-          ),
-        });
-      }
-    } else if (refMap !== undefined) {
-      for (const tk of [...refMap.keys()].sort()) {
-        const e = refMap.get(tk);
-        if (e === undefined) continue;
-        const privSql = formatAclPriv(e);
-        out.push({
-          severity: "error",
-          category: "integrity",
-          code: "ACL_PROVENANCE_DRIFT",
-          object: aclObjectId(kind, displayKey, e),
-          message: `Missing explicit ACL entry on ${kind} ${displayKey} present in reference catalog: ${formatAclTuple(e)}`,
-          remediationSql: formatAclGrantorWrap(
-            `GRANT ${privSql} ON ${sqlTarget} TO ${formatAclGrantee(e.grantee)}${e.isGrantable === true ? " WITH GRANT OPTION" : ""};`,
-            e.grantor,
-            refOwner,
-          ),
-        });
-      }
+    const entries = liveMap ?? refMap;
+    if (entries === undefined) continue;
+    for (const tk of [...entries.keys()].sort()) {
+      const e = entries.get(tk);
+      if (e === undefined) continue;
+      if (liveMap !== undefined) pushExtraEntry(e);
+      else pushMissingEntry(e);
     }
   }
 }

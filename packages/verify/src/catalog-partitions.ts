@@ -348,24 +348,6 @@ export function comparePartitions(
   return { matched, liveMap, refMap };
 }
 
-function constraintSignature(c: CatalogConstraintInfo): string {
-  return JSON.stringify([
-    c.type,
-    c.columns,
-    c.definition,
-    c.refSchema,
-    c.refTable,
-    c.refColumns,
-    c.deleteAction,
-    c.deferrable,
-    c.initDeferred,
-  ]);
-}
-
-function indexSignature(i: CatalogIndexInfo): string {
-  return JSON.stringify([i.unique, i.method, i.columns, i.predicate, isExpressionIndex(i)]);
-}
-
 function triggerSignature(t: CatalogTriggerInfo): string {
   return JSON.stringify([
     t.timing,
@@ -541,6 +523,57 @@ export function compareInheritanceChildren(
 }
 
 /**
+ * Maps every live-only partition (absent from the reference) that descends from a matched table
+ * or a reference partition to the key of its nearest such ancestor. One memoized walk over the
+ * live partition forest: each relation's nearest matched ancestor (or its absence) is cached the
+ * first time a walk passes it, and a walk that meets its own path again (a cyclic hierarchy)
+ * resolves to none, so the whole map costs O(P) instead of one ancestor walk per partition and
+ * per comparison.
+ */
+export function resolveExtraPartitionAncestors(
+  livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
+  matchedTables: ReadonlySet<string>,
+): ReadonlyMap<string, string> {
+  // Nearest matched relation at or above a key; `null` when there is none.
+  const nearest = new Map<string, string | null>();
+  const resolve = (start: string): string | null => {
+    const path: string[] = [];
+    const onPath = new Set<string>();
+    let cur = start;
+    let found: string | null;
+    for (;;) {
+      const cached = nearest.get(cur);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      if (matchedTables.has(cur) || refPartitions.has(cur)) {
+        found = cur;
+        break;
+      }
+      const part = livePartitions.get(cur);
+      if (part === undefined || onPath.has(cur)) {
+        found = null;
+        break;
+      }
+      onPath.add(cur);
+      path.push(cur);
+      cur = tupleKey(part.parentSchema, part.parentName);
+    }
+    for (const key of path) nearest.set(key, found);
+    return found;
+  };
+  const out = new Map<string, string>();
+  for (const [pKey, part] of livePartitions) {
+    if (refPartitions.has(pKey)) continue;
+    const ancestor = resolve(tupleKey(part.parentSchema, part.parentName));
+    if (ancestor !== null) out.set(pKey, ancestor);
+  }
+  return out;
+}
+
+/**
  * Inspects live-only (`EXTRA_PARTITION`) descendants of matched partition roots so
  * compatible mode never misses partition-local constraints, unique/expression/partial
  * indexes, enabled triggers, disabled inherited triggers, column tightenings, incomplete
@@ -554,35 +587,19 @@ export function compareExtraPartitionsOfMatchedRoots(
   refTables: ReadonlyMap<string, CatalogTableInfo>,
   livePartitions: ReadonlyMap<string, CatalogPartitionInfo>,
   refPartitions: ReadonlyMap<string, CatalogPartitionInfo>,
-  liveEnumTypes: ReadonlySet<string>,
+  extraPartAncestors: ReadonlyMap<string, string>,
   mode: VerifyMode,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
   const extraParts: CatalogPartitionInfo[] = [];
-  for (const [pKey, part] of livePartitions) {
-    if (refPartitions.has(pKey)) continue;
-    // Walk up live partition chain to confirm whether this partition belongs to a matched root.
-    let curParentKey = tupleKey(part.parentSchema, part.parentName);
-    const seen = new Set<string>([pKey]);
-    let attachesToMatchedRoot = false;
-    while (!seen.has(curParentKey)) {
-      seen.add(curParentKey);
-      if (matchedTables.has(curParentKey) || refPartitions.has(curParentKey)) {
-        attachesToMatchedRoot = true;
-        break;
-      }
-      const parentPart = livePartitions.get(curParentKey);
-      if (parentPart === undefined) break;
-      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
-    }
-    if (attachesToMatchedRoot) {
-      extraParts.push(part);
-    }
+  for (const pKey of extraPartAncestors.keys()) {
+    const part = livePartitions.get(pKey);
+    if (part !== undefined) extraParts.push(part);
   }
   if (extraParts.length === 0) return;
 
-  const extraPartKeys = new Set(extraParts.map((p) => tupleKey(p.schema, p.name)));
+  const extraPartKeys = new Set(extraPartAncestors.keys());
   const relevantParentKeys = new Set(extraParts.map((p) => tupleKey(p.parentSchema, p.parentName)));
   const allRelevantKeys = new Set([...extraPartKeys, ...relevantParentKeys]);
 
@@ -658,20 +675,37 @@ export function compareExtraPartitionsOfMatchedRoots(
     list.push(part);
     childrenByParent.set(pk, list);
   }
-  const checkSubpartitionRouting = (
-    part: CatalogPartitionInfo,
-    visited: Set<string> = new Set(),
-  ): {
+  type SubpartitionRouting = {
     readonly ok: boolean;
     readonly kind: "expr" | "hash" | "default" | "unknown";
     readonly detail?: string;
-  } => {
+  };
+  // Results are cached per partition, but only for subtrees whose search met no partition on
+  // the active path: only those are independent of the path that led to them.
+  const routingMemo = new Map<string, SubpartitionRouting>();
+  const routingActive = new Set<string>();
+  let routingHitCycle = false;
+  const checkSubpartitionRouting = (part: CatalogPartitionInfo): SubpartitionRouting => {
     const partKey = tupleKey(part.schema, part.name);
-    if (visited.has(partKey)) {
+    const cached = routingMemo.get(partKey);
+    if (cached !== undefined) return cached;
+    if (routingActive.has(partKey)) {
+      routingHitCycle = true;
       return { ok: false, kind: "unknown", detail: "cyclic partition hierarchy" };
     }
-    visited.add(partKey);
-
+    const outerHitCycle = routingHitCycle;
+    routingHitCycle = false;
+    routingActive.add(partKey);
+    const result = evaluateSubpartitionRouting(part, partKey);
+    routingActive.delete(partKey);
+    if (!routingHitCycle) routingMemo.set(partKey, result);
+    routingHitCycle = outerHitCycle || routingHitCycle;
+    return result;
+  };
+  const evaluateSubpartitionRouting = (
+    part: CatalogPartitionInfo,
+    partKey: string,
+  ): SubpartitionRouting => {
     if (subpartitionHasExpressions(part)) {
       return {
         ok: false,
@@ -690,7 +724,7 @@ export function compareExtraPartitionsOfMatchedRoots(
       const parsedBounds: { readonly modulus: number; readonly remainder: number }[] = [];
       for (const child of children) {
         if (child.isPartitioned === true) {
-          const nested = checkSubpartitionRouting(child, new Set(visited));
+          const nested = checkSubpartitionRouting(child);
           if (!nested.ok) continue;
         }
         const parsed = parseHashPartitionBound(child.partitionBound);
@@ -738,7 +772,7 @@ export function compareExtraPartitionsOfMatchedRoots(
       for (const child of children) {
         if (child.partitionBound?.trim().toUpperCase() === "DEFAULT") {
           if (child.isPartitioned !== true) return { ok: true, kind: "default" };
-          const nested = checkSubpartitionRouting(child, new Set(visited));
+          const nested = checkSubpartitionRouting(child);
           if (nested.ok) return { ok: true, kind: "default" };
         }
       }
@@ -784,19 +818,6 @@ export function compareExtraPartitionsOfMatchedRoots(
       curPart = nextParentPart;
       curTrg = match;
       expectedName = match.parentTriggerName ?? match.name;
-    }
-    return undefined;
-  };
-
-  const findMatchedAncestorKey = (startPart: CatalogPartitionInfo): string | undefined => {
-    let curPart: CatalogPartitionInfo | undefined = startPart;
-    const visited = new Set<string>();
-    while (curPart !== undefined) {
-      const pk = tupleKey(curPart.parentSchema, curPart.parentName);
-      if (visited.has(pk)) break;
-      visited.add(pk);
-      if (matchedTables.has(pk) || refPartitions.has(pk)) return pk;
-      curPart = livePartitions.get(pk);
     }
     return undefined;
   };
@@ -862,7 +883,7 @@ export function compareExtraPartitionsOfMatchedRoots(
     //     (DEFAULT without a PK or USING INDEX without a valid index is effectively
     //     NOTHING and breaks UPDATE/DELETE under publications).
     if (part.isForeign !== true) {
-      const matchedAncKey = findMatchedAncestorKey(part);
+      const matchedAncKey = extraPartAncestors.get(pKey);
       const refAnc =
         matchedAncKey !== undefined
           ? (refTables.get(matchedAncKey) ?? refPartitions.get(matchedAncKey))
@@ -1111,7 +1132,6 @@ export function compareExtraPartitionsOfMatchedRoots(
     }
 
     // 2. Partition-local constraints (CHECK, UNIQUE, FK, EXCLUDE, local NOT NULL)
-    const parentConSigs = new Set((consByRel.get(parentKey) ?? []).map(constraintSignature));
     for (const c of consByRel.get(pKey) ?? []) {
       const displayKey = `${pDisplay}.${c.name}`;
       const qcon = quoteIdent(c.name);
@@ -1135,10 +1155,8 @@ export function compareExtraPartitionsOfMatchedRoots(
           remediationSql: `ALTER TABLE ${qt} VALIDATE CONSTRAINT ${qcon};`,
         });
       }
-      const inheritedFromParent =
-        c.isLocal === false ||
-        (c.isLocal === undefined && parentConSigs.has(constraintSignature(c)));
-      if (!inheritedFromParent) {
+      // Only an explicit `conislocal = false` proves inheritance; missing metadata is local.
+      if (c.isLocal !== false) {
         // Local FKs on extra partitions (even NOT ENFORCED) participate in TRUNCATE / TRUNCATE CASCADE.
         const writeBreaking = c.enforced || c.type === "f";
         out.push({
@@ -1157,17 +1175,14 @@ export function compareExtraPartitionsOfMatchedRoots(
     }
 
     // 3. Partition-local indexes (unique, expression, partial, unbounded, invalid)
-    const parentIdxSigs = new Set((idxsByRel.get(parentKey) ?? []).map(indexSignature));
     for (const idx of idxsByRel.get(pKey) ?? []) {
       const displayKey = `${pDisplay}.${idx.name}`;
       const hasExpr = isExpressionIndex(idx);
       const hasPred = isPartialIndex(idx);
-      const inheritedFromParent =
-        idx.isPartitionInherited === true ||
-        (idx.isPartitionInherited === undefined && parentIdxSigs.has(indexSignature(idx)));
+      const inheritedFromParent = idx.isPartitionInherited === true;
       const bounded = inheritedFromParent
         ? { safe: true }
-        : isBoundedExtraIndex(idx, colsByRel, liveEnumTypes, live.blockSize ?? reference.blockSize);
+        : isBoundedExtraIndex(idx, colsByRel, live.blockSize ?? reference.blockSize);
       const isPartChild = part.isPartitioned === true;
       if (!idx.valid || !idx.ready) {
         out.push({
@@ -1227,16 +1242,12 @@ export function compareExtraPartitionsOfMatchedRoots(
     }
 
     // 4. Partition-local & inherited triggers (compare inherited enabled state against expected ancestor)
-    const parentTrgSigs = new Set((trgsByRel.get(parentKey) ?? []).map(triggerSignature));
     const partTrgs = trgsByRel.get(pKey) ?? [];
     const matchedAncestorTrgNames = new Set<string>();
     const matchedAncestorTrgSigs = new Set<string>();
     for (const trg of partTrgs) {
       const displayKey = `${pDisplay}.${trg.name}`;
-      const inheritedFromParent =
-        trg.isPartitionInherited === true ||
-        (trg.isPartitionInherited === undefined && parentTrgSigs.has(triggerSignature(trg)));
-      if (inheritedFromParent) {
+      if (trg.isPartitionInherited === true) {
         const expectedAncestorTrg = findExpectedAncestorTrigger(part, trg);
         if (expectedAncestorTrg !== undefined) {
           matchedAncestorTrgNames.add(expectedAncestorTrg.name);
@@ -1268,7 +1279,7 @@ export function compareExtraPartitionsOfMatchedRoots(
       });
     }
     if (part.isForeign !== true) {
-      const matchedAncKey = findMatchedAncestorKey(part);
+      const matchedAncKey = extraPartAncestors.get(pKey);
       if (matchedAncKey !== undefined) {
         const expectedRowTrgs = (
           refTrgsByRel.get(matchedAncKey) ??

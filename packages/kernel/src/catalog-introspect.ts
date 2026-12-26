@@ -14,38 +14,13 @@
  * so `verifySchema` never trusts a self-snapshot of the database under test.
  */
 
+import { PgCanonInvariantError, type PgConnection, type PgDriver } from "@pgcanon/core";
+import type { CatalogSnapshot } from "@pgcanon/verify";
 import {
-  PgCanonInvariantError,
-  type PgConnection,
-  type PgDriver,
-  type PgLeasedConnection,
-} from "@pgcanon/core";
-import { safeReleaseConnection } from "@pgcanon/core/internal";
-import {
-  type CatalogColumnInfo,
-  type CatalogConstraintInfo,
-  type CatalogDefaultAclInfo,
-  type CatalogFunctionInfo,
-  type CatalogIndexInfo,
-  type CatalogMatviewInfo,
-  type CatalogPartitionInfo,
-  type CatalogPolicyInfo,
-  type CatalogPrivilegeMatrix,
-  type CatalogRoleInfo,
-  type CatalogRoleMembershipInfo,
-  type CatalogSchemaInfo,
-  type CatalogSnapshot,
-  type CatalogTableInfo,
-  type CatalogTriggerInfo,
-  type CatalogViewInfo,
-  type IntrospectCatalogRawOptions,
-  introspectCatalogRaw,
-} from "@pgcanon/verify";
-import {
-  CATALOG_SESSION_PIN_SQL,
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
   runIntrospectionOnConn,
+  withCatalogSession,
 } from "@pgcanon/verify/internal";
 import {
   type DeparsedDeclaredDefinitions,
@@ -55,33 +30,6 @@ import {
 import type { Graph } from "./types/graph-types.js";
 
 export type { DeparsedCheckInfo, DeparsedDeclaredDefinitions } from "./catalog-deparse.js";
-
-export type {
-  CatalogColumnInfo,
-  CatalogConstraintInfo,
-  CatalogDefaultAclInfo,
-  CatalogFunctionInfo,
-  CatalogIndexInfo,
-  CatalogMatviewInfo,
-  CatalogPartitionInfo,
-  CatalogPolicyInfo,
-  CatalogPrivilegeMatrix,
-  CatalogRoleInfo,
-  CatalogRoleMembershipInfo,
-  CatalogSchemaInfo,
-  CatalogSnapshot,
-  CatalogTableInfo,
-  CatalogTriggerInfo,
-  CatalogViewInfo,
-  IntrospectCatalogRawOptions,
-};
-
-export {
-  FALLBACK_RUNTIME_ROLES,
-  FALLBACK_TRACKED_ROLES,
-  introspectCatalogRaw,
-  runIntrospectionOnConn,
-};
 
 /** Graph-declared roles tracked by introspection, and the runtime (LOGIN + NOBYPASSRLS) subset. */
 export function graphRoleSets(graph: Graph): {
@@ -97,88 +45,8 @@ export function graphRoleSets(graph: Graph): {
   };
 }
 
-function isPgDriver(clientOrPool: PgDriver | PgConnection): clientOrPool is PgDriver {
-  return "connect" in clientOrPool && typeof clientOrPool.connect === "function";
-}
-
-function sqlState(err: unknown): string | undefined {
-  if (typeof err === "object" && err !== null && "code" in err) {
-    const code = (err as { readonly code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-// ---------------------------------------------------------------------------
-// Transaction-scoped catalog sessions (always rolled back; never leak a poisoned lease)
-// ---------------------------------------------------------------------------
-const SESSION_SAVEPOINT = "pgcanon_catalog_session";
-
-/**
- * Runs `fn` inside a rolled-back catalog session with `search_path = pg_catalog`.
- * - `PgDriver`: leases a connection, `BEGIN` (READ ONLY unless `readWrite`), always
- *   `ROLLBACK`, and destroys the lease on any error.
- * - `PgConnection` inside a caller transaction: isolates under a SAVEPOINT that is
- *   rolled back (restoring the caller's `search_path` and discarding scratch objects).
- * - `PgConnection` outside a transaction: opens and rolls back its own transaction.
- */
-async function withCatalogSession<T>(
-  clientOrPool: PgDriver | PgConnection,
-  readWrite: boolean,
-  fn: (conn: PgConnection) => Promise<T>,
-): Promise<T> {
-  const begin = `BEGIN ISOLATION LEVEL READ COMMITTED${readWrite ? "" : " READ ONLY"}`;
-  if (isPgDriver(clientOrPool)) {
-    const conn: PgLeasedConnection = await clientOrPool.connect();
-    let destroy = true;
-    try {
-      await conn.query(begin);
-      await conn.query(CATALOG_SESSION_PIN_SQL);
-      const result = await fn(conn);
-      await conn.query("ROLLBACK");
-      destroy = false;
-      return result;
-    } catch (err) {
-      await conn.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      safeReleaseConnection(conn, destroy);
-    }
-  }
-
-  const conn = clientOrPool;
-  let ownTransaction = false;
-  try {
-    await conn.query(`SAVEPOINT ${SESSION_SAVEPOINT}`);
-  } catch (err) {
-    if (sqlState(err) !== "25P01") throw err;
-    await conn.query(begin);
-    ownTransaction = true;
-  }
-  let result: T;
-  try {
-    await conn.query(CATALOG_SESSION_PIN_SQL);
-    result = await fn(conn);
-  } catch (err) {
-    if (ownTransaction) {
-      await conn.query("ROLLBACK").catch(() => {});
-    } else {
-      await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
-      await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`).catch(() => {});
-    }
-    throw err;
-  }
-  if (ownTransaction) {
-    await conn.query("ROLLBACK");
-  } else {
-    await conn.query(`ROLLBACK TO SAVEPOINT ${SESSION_SAVEPOINT}`);
-    await conn.query(`RELEASE SAVEPOINT ${SESSION_SAVEPOINT}`);
-  }
-  return result;
 }
 
 /**
@@ -212,8 +80,10 @@ export async function introspectCatalog(
   graph: Graph,
 ): Promise<CatalogSnapshot> {
   const { tracked, runtime } = graphRoleSets(graph);
-  return withCatalogSession(clientOrPool, false, (conn) =>
-    introspectKernelSnapshot(conn, tracked, runtime),
+  return withCatalogSession(
+    clientOrPool,
+    (conn) => introspectKernelSnapshot(conn, tracked, runtime),
+    { isolationLevel: "readCommitted", readWrite: false },
   );
 }
 
@@ -228,26 +98,30 @@ export async function introspectCatalogWithDeparse(
   graph: Graph,
 ): Promise<{ readonly snapshot: CatalogSnapshot; readonly deparsed: DeparsedDeclaredDefinitions }> {
   const { tracked, runtime } = graphRoleSets(graph);
-  return withCatalogSession(clientOrPool, true, async (conn) => {
-    const snapshot = await introspectKernelSnapshot(conn, tracked, runtime);
-    await conn.query(`SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
-    try {
-      const deparsed = await deparseOnConn(conn, graph, snapshot);
-      await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
-      await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
-      return { snapshot, deparsed };
-    } catch (err) {
-      await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
-      await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
-      return {
-        snapshot,
-        deparsed: {
-          policies: [],
-          checks: [],
-          failures: [],
-          unavailable: `scratch replay failed: ${errorMessage(err)}`,
-        },
-      };
-    }
-  });
+  return withCatalogSession(
+    clientOrPool,
+    async (conn) => {
+      const snapshot = await introspectKernelSnapshot(conn, tracked, runtime);
+      await conn.query(`SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
+      try {
+        const deparsed = await deparseOnConn(conn, graph, snapshot);
+        await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
+        await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`);
+        return { snapshot, deparsed };
+      } catch (err) {
+        await conn.query(`ROLLBACK TO SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
+        await conn.query(`RELEASE SAVEPOINT ${SCRATCH_SAVEPOINT}_outer`).catch(() => {});
+        return {
+          snapshot,
+          deparsed: {
+            policies: [],
+            checks: [],
+            failures: [],
+            unavailable: `scratch replay failed: ${errorMessage(err)}`,
+          },
+        };
+      }
+    },
+    { isolationLevel: "readCommitted", readWrite: true },
+  );
 }

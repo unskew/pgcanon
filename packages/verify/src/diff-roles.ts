@@ -5,7 +5,7 @@
  */
 
 import type { PgConnection } from "@pgcanon/core";
-import { readPgCapabilities } from "@pgcanon/core/internal";
+import type { PgServerCapabilities } from "@pgcanon/core/internal";
 import { MANAGED_INFRA_ROLES } from "./audit-rules.js";
 import { readRoleMemberships } from "./catalog-introspect-raw.js";
 import { userSchemaPredicate } from "./catalog-queries-objects.js";
@@ -69,9 +69,13 @@ const OWNED_OBJECTS_SQL = `
     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
    WHERE t.typacl IS NOT NULL AND ${notFromExtension("pg_type", "t")}`;
 
-/** Reads which roles matter to the connected database, leaving out what the diff ignores. */
+/**
+ * Reads which roles matter to the connected database, leaving out what the diff ignores.
+ * `caps` must have been read on this same session connection.
+ */
 export async function readDatabaseRoles(
   conn: PgConnection,
+  caps: PgServerCapabilities,
   ignoreSchemas: ReadonlySet<string>,
   ignoreTables: ReadonlySet<string>,
 ): Promise<DatabaseRoles> {
@@ -119,10 +123,7 @@ export async function readDatabaseRoles(
     (parsePgBool(owns) ? owners : grantees).add(role);
   }
 
-  const memberships = usableMemberships(
-    await readRoleMemberships(conn, await readPgCapabilities(conn)),
-    administrators,
-  );
+  const memberships = usableMemberships(await readRoleMemberships(conn, caps), administrators);
   const asMembers = memberships.map((m) => ({ ...m, member: m.granted, granted: m.member }));
   const direct = [...grantees, ...owners].filter((name) => !isServerRole(name));
   const members = [...rolesReachableFrom(direct, asMembers)].filter(

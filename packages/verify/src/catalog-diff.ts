@@ -27,6 +27,7 @@ import {
   compareExtraPartitionsOfMatchedRoots,
   compareInheritanceChildren,
   comparePartitions,
+  resolveExtraPartitionAncestors,
 } from "./catalog-partitions.js";
 import {
   compareExplicitAcls,
@@ -50,7 +51,6 @@ import {
   MAX_PG_TUPLE_COLUMNS,
   resolveMaxPgHeapTupleBytes,
   sameIdentitySequence,
-  UNBOUNDED_PG_BUILTIN_NAMES,
 } from "./catalog-tuple-width.js";
 import {
   assertVerifyMode,
@@ -1068,7 +1068,8 @@ function compareConstraints(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedRelations: ReadonlySet<string>,
-  extraPartKeys: ReadonlySet<string>,
+  /** Live-only partitions under a matched root, keyed to their nearest matched ancestor. */
+  extraPartKeys: ReadonlyMap<string, string>,
   safeExtraColumns: ReadonlySet<string>,
   isIgnored: (schema: string, name: string) => boolean,
   mode: VerifyMode,
@@ -1334,7 +1335,6 @@ function compareIndexes(
   ref: CatalogSnapshot,
   matchedTables: ReadonlySet<string>,
   liveColsByRel: ReadonlyMap<string, ReadonlyMap<string, CatalogColumnInfo>>,
-  liveEnumTypes: ReadonlySet<string>,
   extraSeverity: VerifySeverity,
   out: VerifyDiagnostic[],
 ): void {
@@ -1361,12 +1361,7 @@ function compareIndexes(
       const displayKey = `${qualifiedName(l.schema, l.table)}.${l.name}`;
       const isPart = partitionedOwners.has(tupleKey(l.schema, l.table));
       const refIdx = refMap.get(iKey);
-      const bounded = isBoundedExtraIndex(
-        l,
-        liveColsByRel,
-        liveEnumTypes,
-        live.blockSize ?? ref.blockSize,
-      );
+      const bounded = isBoundedExtraIndex(l, liveColsByRel, live.blockSize ?? ref.blockSize);
       const writeBreaking =
         l.unique ||
         refIdx?.unique === true ||
@@ -1500,12 +1495,7 @@ function compareIndexes(
           remediationSql: indexDropRemediation(l, isPart),
         });
       } else {
-        const bounded = isBoundedExtraIndex(
-          l,
-          liveColsByRel,
-          liveEnumTypes,
-          live.blockSize ?? ref.blockSize,
-        );
+        const bounded = isBoundedExtraIndex(l, liveColsByRel, live.blockSize ?? ref.blockSize);
         if (!bounded.safe) {
           out.push({
             severity: "error",
@@ -2119,55 +2109,8 @@ function compareViewsAndMatviews(
           : `REVOKE ALL ON ${qv} FROM PUBLIC;`,
       });
     }
-    // When full per-operation privilege matrices are present (real PG introspections),
-    // comparePrivileges compares every individual privilege (SELECT/INSERT/UPDATE/DELETE/...)
-    // and per-column grant on views. Keep the coarse selectByRole/writeByRole fallback
-    // for synthetic snapshots that omit privileges.tablePrivs[viewKey].
-    const hasViewPrivMatrix =
-      live.privileges.tablePrivs[key] !== undefined ||
-      ref.privileges.tablePrivs[key] !== undefined ||
-      live.privileges.columnPrivs[key] !== undefined ||
-      ref.privileges.columnPrivs[key] !== undefined;
-    if (!hasViewPrivMatrix) {
-      if (l.selectByRole !== undefined && r.selectByRole !== undefined) {
-        const roles = new Set([...Object.keys(l.selectByRole), ...Object.keys(r.selectByRole)]);
-        for (const role of [...roles].sort()) {
-          const liveHas = l.selectByRole[role] === true;
-          const refHas = r.selectByRole[role] === true;
-          if (liveHas !== refHas) {
-            out.push({
-              severity: "error",
-              category: "security",
-              code: "VIEW_PRIVILEGE_DRIFT",
-              object: `view:${key}:${role}`,
-              message: `View ${key} SELECT privilege for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
-              remediationSql: refHas
-                ? `GRANT SELECT ON ${qv} TO ${quoteIdent(role)};`
-                : `REVOKE SELECT ON ${qv} FROM ${quoteIdent(role)};`,
-            });
-          }
-        }
-      }
-      if (l.writeByRole !== undefined && r.writeByRole !== undefined) {
-        const roles = new Set([...Object.keys(l.writeByRole), ...Object.keys(r.writeByRole)]);
-        for (const role of [...roles].sort()) {
-          const liveHas = l.writeByRole[role] === true;
-          const refHas = r.writeByRole[role] === true;
-          if (liveHas !== refHas) {
-            out.push({
-              severity: "error",
-              category: "security",
-              code: "VIEW_WRITE_PRIVILEGE_DRIFT",
-              object: `view:${key}:${role}`,
-              message: `View ${key} write privilege (INSERT/UPDATE/DELETE) for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
-              remediationSql: refHas
-                ? `-- Align view write grants on ${qv} for ${quoteIdent(role)} with reference migrations`
-                : `REVOKE INSERT, UPDATE, DELETE ON ${qv} FROM ${quoteIdent(role)};`,
-            });
-          }
-        }
-      }
-    }
+    // Per-role view privileges (SELECT/INSERT/UPDATE/DELETE/... and per-column grants) are
+    // compared by comparePrivileges from privileges.tablePrivs / columnPrivs.
   }
   for (const [vKey, v] of liveViews) {
     if (!refViews.has(vKey)) {
@@ -2269,30 +2212,6 @@ function compareViewsAndMatviews(
           ? `-- Align PUBLIC grants on materialized view ${qm} with reference migrations`
           : `REVOKE ALL ON ${qm} FROM PUBLIC;`,
       });
-    }
-    const hasMatviewPrivMatrix =
-      live.privileges.tablePrivs[key] !== undefined ||
-      ref.privileges.tablePrivs[key] !== undefined ||
-      live.privileges.columnPrivs[key] !== undefined ||
-      ref.privileges.columnPrivs[key] !== undefined;
-    if (!hasMatviewPrivMatrix && l.selectByRole !== undefined && r.selectByRole !== undefined) {
-      const roles = new Set([...Object.keys(l.selectByRole), ...Object.keys(r.selectByRole)]);
-      for (const role of [...roles].sort()) {
-        const liveHas = l.selectByRole[role] === true;
-        const refHas = r.selectByRole[role] === true;
-        if (liveHas !== refHas) {
-          out.push({
-            severity: "error",
-            category: "security",
-            code: "MATVIEW_PRIVILEGE_DRIFT",
-            object: `matview:${key}:${role}`,
-            message: `Materialized view ${key} SELECT privilege for role "${role}" drifted (live=${liveHas}, reference=${refHas})`,
-            remediationSql: refHas
-              ? `GRANT SELECT ON ${qm} TO ${quoteIdent(role)};`
-              : `REVOKE SELECT ON ${qm} FROM ${quoteIdent(role)};`,
-          });
-        }
-      }
     }
     if (!sameStringSet(l.referencedTables, r.referencedTables)) {
       out.push({
@@ -2477,7 +2396,8 @@ function compareConstraintTriggers(
   live: CatalogSnapshot,
   ref: CatalogSnapshot,
   matchedRelations: ReadonlySet<string>,
-  extraPartKeys: ReadonlySet<string>,
+  /** Live-only partitions under a matched root, keyed to their nearest matched ancestor. */
+  extraPartKeys: ReadonlyMap<string, string>,
   mode: VerifyMode,
   out: VerifyDiagnostic[],
 ): void {
@@ -2811,22 +2731,9 @@ export function diffCatalogSnapshots(
     refMap: refPartitions,
   } = comparePartitions(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedRelations = new Set([...matched, ...matchedPartitions]);
-  const extraPartKeys = new Set<string>();
-  for (const [pKey, part] of livePartitions) {
-    if (refPartitions.has(pKey)) continue;
-    let curParentKey = tupleKey(part.parentSchema, part.parentName);
-    const seen = new Set<string>([pKey]);
-    while (!seen.has(curParentKey)) {
-      seen.add(curParentKey);
-      if (matched.has(curParentKey) || refPartitions.has(curParentKey)) {
-        extraPartKeys.add(pKey);
-        break;
-      }
-      const parentPart = livePartitions.get(curParentKey);
-      if (parentPart === undefined) break;
-      curParentKey = tupleKey(parentPart.parentSchema, parentPart.parentName);
-    }
-  }
+  // Live-only partitions under a matched root, each with its nearest matched ancestor: one
+  // memoized pass shared by every comparison below.
+  const extraPartAncestors = resolveExtraPartitionAncestors(livePartitions, refPartitions, matched);
   const { matchedViews, matchedMatviews, liveViews, refViews, liveMvs, refMvs } =
     compareViewsAndMatviews(live, reference, isIgnored, extraSeverity, ignoreOwners, diagnostics);
   const matchedIndexOwners = new Set([...matchedRelations, ...matchedMatviews]);
@@ -2850,20 +2757,6 @@ export function diffCatalogSnapshots(
       registerLiveColumn(c);
     }
   }
-  // Exact PostgreSQL `format_type`-rendered enum names (case-sensitive, preserving
-  // quoting) used ONLY as a fallback for synthetic unit-test snapshots that omit
-  // catalog-authoritative `CatalogColumnInfo.typeKind`.
-  const liveEnumTypes = new Set<string>();
-  for (const e of live.enums ?? []) {
-    liveEnumTypes.add(`${quoteIdent(e.schema)}.${quoteIdent(e.name)}`);
-    if (e.schema === "public") {
-      const qName = quoteIdent(e.name);
-      if (!UNBOUNDED_PG_BUILTIN_NAMES.has(qName.toLowerCase())) {
-        liveEnumTypes.add(qName);
-      }
-    }
-  }
-
   const safeExtraColumns = compareColumns(
     live,
     reference,
@@ -2876,24 +2769,23 @@ export function diffCatalogSnapshots(
     live,
     reference,
     matchedRelations,
-    extraPartKeys,
+    extraPartAncestors,
     safeExtraColumns,
     isIgnored,
     mode,
     extraSeverity,
     diagnostics,
   );
-  compareIndexes(
+  compareIndexes(live, reference, matchedIndexOwners, liveColsByRel, extraSeverity, diagnostics);
+  compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
+  compareConstraintTriggers(
     live,
     reference,
-    matchedIndexOwners,
-    liveColsByRel,
-    liveEnumTypes,
-    extraSeverity,
+    matchedRelations,
+    extraPartAncestors,
+    mode,
     diagnostics,
   );
-  compareTriggers(live, reference, matchedTriggerAndRuleOwners, extraSeverity, diagnostics);
-  compareConstraintTriggers(live, reference, matchedRelations, extraPartKeys, mode, diagnostics);
   compareRules(live, reference, matchedTriggerAndRuleOwners, diagnostics);
   comparePolicies(live, reference, matchedRelations, diagnostics);
   compareInheritanceChildren(live, reference, matched, liveTables, isIgnored, diagnostics);
@@ -2904,7 +2796,7 @@ export function diffCatalogSnapshots(
     refTables,
     livePartitions,
     refPartitions,
-    liveEnumTypes,
+    extraPartAncestors,
     mode,
     extraSeverity,
     diagnostics,

@@ -43,7 +43,6 @@ import {
   quoteTypeNames,
 } from "./catalog-types.js";
 import {
-  expandRuntimeRoles,
   inheritedMemberships,
   type RoleReach,
   revokeMembershipSql,
@@ -385,12 +384,15 @@ function buildContext(
       `Role(s) ${unread.map((r) => JSON.stringify(r)).join(", ")} were not read as runtime roles of this snapshot; an audit of them would pass`,
     );
   }
-  const inspected = expandRuntimeRoles(runtime, memberships, administrators);
-  const { becomes } = roleReach(
+  // An administrator can reach every role it created, by design, so what it reaches says
+  // nothing about the application (see `expandRuntimeRoles`).
+  const initialReach = roleReach(
     runtime.filter((role) => !administrators.has(role)),
     memberships,
     administrators,
   );
+  const inspected = [...new Set([...runtime, ...initialReach.uses])].sort();
+  const { becomes } = initialReach;
   const logins = snapshot.roles.filter((r) => r.login && !administrators.has(r.name));
   const noLogin = new Set(snapshot.roles.filter((r) => !r.login).map((r) => r.name));
   const usable = roleReach(
@@ -567,11 +569,41 @@ function roleSql(role: string): string {
   return role === "PUBLIC" ? "PUBLIC" : quoteIdent(role);
 }
 
-/** How many grants lie between a grantor and the owner, whose own grants have none. */
-function grantDepth(target: GrantTarget, grantor: string, seen: readonly string[] = []): number {
-  if (grantor === target.owner || seen.includes(grantor)) return 0;
-  const above = (target.grants ?? []).filter((g) => g.grantee === grantor);
-  return 1 + Math.max(0, ...above.map((g) => grantDepth(target, g.grantor, [...seen, grantor])));
+/**
+ * How many grants lie between a grantor and the owner, whose own grants have none: the longest
+ * acyclic chain of `grantee <- grantor` edges, where a role already on the chain counts as 0.
+ * Parallel grants between the same pair (several privileges or columns) are one edge, and a
+ * depth is cached only when its search met no role on the active chain, because only then is it
+ * independent of the chain that led to it; that keeps the search O(V + E) per target.
+ */
+function grantDepths(target: GrantTarget): (grantor: string) => number {
+  const grantorsByGrantee = new Map<string, Set<string>>();
+  for (const g of target.grants ?? []) {
+    const grantors = grantorsByGrantee.get(g.grantee);
+    if (grantors === undefined) grantorsByGrantee.set(g.grantee, new Set([g.grantor]));
+    else grantors.add(g.grantor);
+  }
+  const memo = new Map<string, number>();
+  const active = new Set<string>();
+  const visit = (role: string): { readonly depth: number; readonly hitCycle: boolean } => {
+    if (role === target.owner) return { depth: 0, hitCycle: false };
+    if (active.has(role)) return { depth: 0, hitCycle: true };
+    const cached = memo.get(role);
+    if (cached !== undefined) return { depth: cached, hitCycle: false };
+    active.add(role);
+    let above = 0;
+    let hitCycle = false;
+    for (const grantor of grantorsByGrantee.get(role) ?? []) {
+      const next = visit(grantor);
+      if (next.depth > above) above = next.depth;
+      if (next.hitCycle) hitCycle = true;
+    }
+    active.delete(role);
+    const depth = 1 + above;
+    if (!hitCycle) memo.set(role, depth);
+    return { depth, hitCycle };
+  };
+  return (grantor) => visit(grantor).depth;
 }
 
 /**
@@ -599,8 +631,10 @@ function revokeGrantsSql(
     const at = TABLE_PRIVILEGES.indexOf(what);
     return at === -1 ? TABLE_PRIVILEGES.length : at;
   };
+  const depthOf = grantDepths(target);
+  const passedOnBy = new Set((target.grants ?? []).map((g) => g.grantor));
   const grantors = [...byGrantor]
-    .map(([grantor, byGrantee]) => ({ grantor, byGrantee, depth: grantDepth(target, grantor) }))
+    .map(([grantor, byGrantee]) => ({ grantor, byGrantee, depth: depthOf(grantor) }))
     .sort((a, b) => b.depth - a.depth || (a.grantor < b.grantor ? -1 : 1));
   return grantors.map(({ grantor, byGrantee }) => {
     const granteesByPrivileges = new Map<string, string[]>();
@@ -612,7 +646,7 @@ function revokeGrantsSql(
       granteesByPrivileges.set(privileges, [...list, grantee]);
     }
     const statements = [...granteesByPrivileges].map(([privileges, grantees]) => {
-      const passedOn = (target.grants ?? []).some((g) => grantees.includes(g.grantor));
+      const passedOn = grantees.some((grantee) => passedOnBy.has(grantee));
       return `REVOKE ${privileges} ON ${target.sql} FROM ${grantees.map(roleSql).join(", ")}${passedOn ? " CASCADE" : ""};`;
     });
     return target.owner === undefined || grantor === target.owner

@@ -25,7 +25,7 @@ import {
   sqlIdent,
   sqlSchemaIdent,
 } from "./bootstrap-sql.js";
-import { withCatalogSession } from "./catalog-introspect-raw.js";
+import { type CatalogSessionRoleFacts, withCatalogSession } from "./catalog-introspect-raw.js";
 import { parsePgBool, parsePgTextArray, qualifiedNameSql, quoteIdent } from "./catalog-types.js";
 import { parsePinnedSearchPath, searchesTempLast } from "./search-path.js";
 
@@ -379,6 +379,32 @@ function isSoundSystemRestrictiveCeiling(
  * scope/audit functions, and (when enabled) `system_access_log` & `command_receipts`.
  */
 /**
+ * Facts already read on the same catalog session connection, so the contract need not read
+ * them again. Never carry them across leases or snapshots.
+ */
+export interface RuntimeContractSessionFacts {
+  readonly caps: PgServerCapabilities;
+  /**
+   * Role and `TEMP` facts introspection read in this same `REPEATABLE READ` snapshot; used only
+   * when they cover every kernel role (and both runtime login roles for `TEMP`).
+   */
+  readonly roleFacts?: CatalogSessionRoleFacts | undefined;
+}
+
+const KERNEL_RUNTIME_LOGIN_ROLES = ["app_web", "app_worker"] as const;
+
+/** Whether introspection was asked for every role and `TEMP` grant the contract reads. */
+function coversKernelRoleFacts(facts: CatalogSessionRoleFacts, roles: readonly string[]): boolean {
+  return (
+    roles.every((r) => facts.requestedTracked.includes(r)) &&
+    KERNEL_RUNTIME_LOGIN_ROLES.every(
+      (r) => facts.requestedRuntime.includes(r) && facts.requestedTracked.includes(r),
+    ) &&
+    facts.currentDatabase !== undefined
+  );
+}
+
+/**
  * Verifies the live pgcanon runtime contract on an already-open, search_path-pinned
  * `REPEATABLE READ READ ONLY` catalog session connection. Used by both
  * `verifyRuntimeContract` and `verifyAgainstReference` (single MVCC snapshot).
@@ -386,6 +412,7 @@ function isSoundSystemRestrictiveCeiling(
 export async function verifyRuntimeContractOnConn(
   conn: PgConnection,
   options?: VerifyRuntimeContractOptions,
+  sessionFacts?: RuntimeContractSessionFacts,
 ): Promise<VerifyRuntimeContractReport> {
   const s = CANONICAL_APP_SCHEMA;
   const ts = assertSqlIdentifier(options?.tableSchema ?? "public", "contract.tableSchema");
@@ -410,7 +437,7 @@ export async function verifyRuntimeContractOnConn(
 
   let caps: PgServerCapabilities;
   try {
-    caps = await readPgCapabilities(conn);
+    caps = sessionFacts?.caps ?? (await readPgCapabilities(conn));
   } catch (err) {
     if (!isPgCanonInvariantError(err) || err.code !== "PGCANON_PG_VERSION") throw err;
     push(
@@ -450,7 +477,7 @@ export async function verifyRuntimeContractOnConn(
     { name: "search_owner", login: false, bypassRls: expectSearchOwnerBypassRls, pinned: false },
   ] as const;
 
-  const rolesRes = await conn.query<{
+  interface KernelRoleRow {
     readonly rolname: string;
     readonly rolcanlogin: string;
     readonly rolbypassrls: string;
@@ -460,8 +487,34 @@ export async function verifyRuntimeContractOnConn(
     readonly role_config: string | null;
     readonly db_config: string | null;
     readonly current_db: string;
-  }>(
-    `SELECT r.rolname,
+  }
+  const roleFacts =
+    sessionFacts?.roleFacts !== undefined &&
+    coversKernelRoleFacts(
+      sessionFacts.roleFacts,
+      expectedRoles.map((r) => r.name),
+    )
+      ? sessionFacts.roleFacts
+      : undefined;
+  const kernelRoleNames = new Set<string>(expectedRoles.map((r) => r.name));
+  const roleRows: readonly KernelRoleRow[] =
+    roleFacts !== undefined
+      ? roleFacts.roles
+          .filter((r) => kernelRoleNames.has(r.rolname))
+          .map((r) => ({
+            rolname: r.rolname,
+            rolcanlogin: r.rolcanlogin,
+            rolbypassrls: r.rolbypassrls,
+            rolsuper: r.rolsuper,
+            rolcreaterole: r.rolcreaterole,
+            rolreplication: r.rolreplication,
+            role_config: r.role_settings,
+            db_config: r.db_settings,
+            current_db: roleFacts.currentDatabase ?? "",
+          }))
+      : (
+          await conn.query<KernelRoleRow>(
+            `SELECT r.rolname,
               r.rolcanlogin::text AS rolcanlogin,
               r.rolbypassrls::text AS rolbypassrls,
               r.rolsuper::text AS rolsuper,
@@ -477,9 +530,10 @@ export async function verifyRuntimeContractOnConn(
            ON s1.setrole = r.oid
           AND s1.setdatabase = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database())
         WHERE r.rolname = ANY($1::text[])`,
-    [expectedRoles.map((r) => r.name)],
-  );
-  const liveRoles = new Map(rolesRes.rows.map((r) => [r.rolname, r]));
+            [expectedRoles.map((r) => r.name)],
+          )
+        ).rows;
+  const liveRoles = new Map(roleRows.map((r) => [r.rolname, r]));
   for (const want of expectedRoles) {
     const have = liveRoles.get(want.name);
     if (have === undefined) {
@@ -543,20 +597,28 @@ export async function verifyRuntimeContractOnConn(
   }
 
   if (!allowRuntimeTempTables) {
-    const tempPrivRes = await conn.query<{
-      readonly public_temp: string;
-      readonly web_temp: string;
-      readonly worker_temp: string;
-    }>(
-      `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
+    const tRow =
+      roleFacts !== undefined
+        ? {
+            public_temp: String(roleFacts.publicTemp),
+            web_temp: String(roleFacts.tempRoles.has("app_web")),
+            worker_temp: String(roleFacts.tempRoles.has("app_worker")),
+          }
+        : (
+            await conn.query<{
+              readonly public_temp: string;
+              readonly web_temp: string;
+              readonly worker_temp: string;
+            }>(
+              `SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'TEMP')::text AS public_temp,
                 CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_web')
                   THEN pg_catalog.has_database_privilege('app_web', pg_catalog.current_database(), 'TEMP')::text
                   ELSE 'false' END AS web_temp,
                 CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'app_worker')
                   THEN pg_catalog.has_database_privilege('app_worker', pg_catalog.current_database(), 'TEMP')::text
                   ELSE 'false' END AS worker_temp`,
-    );
-    const tRow = tempPrivRes.rows[0];
+            )
+          ).rows[0];
     if (parsePgBool(tRow?.public_temp ?? "f")) {
       push(
         "KERNEL_DATABASE_TEMP_GRANT",
