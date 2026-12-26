@@ -86,6 +86,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { introspectCatalog, introspectCatalogWithDeparse } from "../src/catalog-introspect.js";
 import { col, defineGraph, defineTable } from "../src/graph.js";
+import { itOnPg } from "./pg-major.js";
 
 const PARENT_DEFAULT = "01960000-0000-7000-8000-000000000000";
 const JOB_ID = "01960000-0000-7000-8000-000000000099";
@@ -1268,104 +1269,108 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
     expect(executed.some((q) => q.includes("a\\''; BEGIN"))).toBe(false);
   });
 
-  it("PARN-P2-01: introspectCatalog and introspectCatalogWithDeparse work on leased PgDriver and borrowed PgConnection", async () => {
-    const dbName = `pgc_p201_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
-    const bootstrapSql = emitBootstrapSql({
-      includeSystemTables: false,
-      passwords: {
-        migrator: "pgcanon_migrator",
-        appWeb: "pgcanon_app_web",
-        appWorker: "pgcanon_app_worker",
-      },
-    });
-    const miniGraph = defineGraph({
-      items: defineTable("items", {
-        schema: "public",
-        scope: { kind: "sink" },
-        lifecycle: { kind: "mutable" },
-        columns: { id: col.uuid() },
-        primaryKey: ["id"],
-        checks: [{ name: "chk_id_not_nil", expression: "id IS NOT NULL" }],
-        grants: { app_worker: { select: true } },
-      }),
-    })
-      .relations({})
-      .policies([]);
+  itOnPg(18, "@pgcanon/kernel")(
+    "PARN-P2-01: introspectCatalog and introspectCatalogWithDeparse work on leased PgDriver and borrowed PgConnection",
+    async () => {
+      const dbName = `pgc_p201_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+      const bootstrapSql = emitBootstrapSql({
+        includeSystemTables: false,
+        passwords: {
+          migrator: "pgcanon_migrator",
+          appWeb: "pgcanon_app_web",
+          appWorker: "pgcanon_app_worker",
+        },
+      });
+      const miniGraph = defineGraph({
+        items: defineTable("items", {
+          schema: "public",
+          scope: { kind: "sink" },
+          lifecycle: { kind: "mutable" },
+          columns: { id: col.uuid() },
+          primaryKey: ["id"],
+          checks: [{ name: "chk_id_not_nil", expression: "id IS NOT NULL" }],
+          grants: { app_worker: { select: true } },
+        }),
+      })
+        .relations({})
+        .policies([]);
 
-    await withTemplateDatabase(
-      {
-        adminUrl: cluster.adminUrl,
-        templateName: `${dbName}_tpl`,
-        migrations: [{ name: "0001_bootstrap.sql", sql: bootstrapSql }],
-        connectRoles: ["app_web", "app_worker", "migrator"],
-      },
-      async (tpl) => {
-        await withClonedDatabase(tpl, { name: dbName }, async ({ driver: admin }) => {
-          await admin.query(
-            "CREATE TABLE public.items (id uuid PRIMARY KEY, CONSTRAINT chk_id_not_nil CHECK (id IS NOT NULL))",
-          );
+      await withTemplateDatabase(
+        {
+          adminUrl: cluster.adminUrl,
+          templateName: `${dbName}_tpl`,
+          migrations: [{ name: "0001_bootstrap.sql", sql: bootstrapSql }],
+          connectRoles: ["app_web", "app_worker", "migrator"],
+        },
+        async (tpl) => {
+          await withClonedDatabase(tpl, { name: dbName }, async ({ driver: admin }) => {
+            await admin.query(
+              "CREATE TABLE public.items (id uuid PRIMARY KEY, CONSTRAINT chk_id_not_nil CHECK (id IS NOT NULL))",
+            );
 
-          // 1. Leased PgDriver
-          const drvSnap = await introspectCatalog(admin, miniGraph);
-          expect(drvSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
-            true,
-          );
-          const drvDeparse = await introspectCatalogWithDeparse(admin, miniGraph);
-          expect(
-            drvDeparse.snapshot.tables.some((t) => t.schema === "public" && t.name === "items"),
-          ).toBe(true);
-          expect(drvDeparse.deparsed.unavailable).toBeNull();
-          expect(drvDeparse.deparsed.failures).toEqual([]);
-          expect(drvDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
-
-          // 2. Borrowed PgConnection inside an active tx: restores GUCs, discards scratch objects, preserves outer tx
-          const conn = await admin.connect();
-          try {
-            await conn.query("BEGIN");
-            await conn.query("SET LOCAL search_path = public");
-            await conn.query("CREATE TEMP TABLE outer_keep (v int)");
-            await conn.query("INSERT INTO outer_keep (v) VALUES (42)");
-
-            const txSnap = await introspectCatalog(conn, miniGraph);
-            expect(txSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
+            // 1. Leased PgDriver
+            const drvSnap = await introspectCatalog(admin, miniGraph);
+            expect(drvSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
               true,
             );
-            const txDeparse = await introspectCatalogWithDeparse(conn, miniGraph);
-            expect(txDeparse.deparsed.unavailable).toBeNull();
-            expect(txDeparse.deparsed.failures).toEqual([]);
-            expect(txDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
+            const drvDeparse = await introspectCatalogWithDeparse(admin, miniGraph);
+            expect(
+              drvDeparse.snapshot.tables.some((t) => t.schema === "public" && t.name === "items"),
+            ).toBe(true);
+            expect(drvDeparse.deparsed.unavailable).toBeNull();
+            expect(drvDeparse.deparsed.failures).toEqual([]);
+            expect(drvDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
 
-            const sp = await conn.query<{ readonly sp: string }>(
-              "SELECT pg_catalog.current_setting('search_path') AS sp",
-            );
-            expect(sp.rows[0]?.sp).toBe("public");
-            const kept = await conn.query<{ readonly v: string }>(
-              "SELECT v::text AS v FROM outer_keep",
-            );
-            expect(kept.rows[0]?.v).toBe("42");
-            const scratchLeft = await conn.query<{ readonly c: string }>(
-              "SELECT count(*)::text AS c FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.oid = pg_catalog.pg_my_temp_schema() AND c.relname <> 'outer_keep'",
-            );
-            expect(scratchLeft.rows[0]?.c).toBe("0");
-            await conn.query("ROLLBACK");
+            // 2. Borrowed PgConnection inside an active tx: restores GUCs, discards scratch objects, preserves outer tx
+            const conn = await admin.connect();
+            try {
+              await conn.query("BEGIN");
+              await conn.query("SET LOCAL search_path = public");
+              await conn.query("CREATE TEMP TABLE outer_keep (v int)");
+              await conn.query("INSERT INTO outer_keep (v) VALUES (42)");
 
-            // 3. Borrowed PgConnection outside a tx: opens/rolls back its own tx and leaves conn idle
-            const idleSnap = await introspectCatalog(conn, miniGraph);
-            expect(idleSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
-              true,
-            );
-            const idleDeparse = await introspectCatalogWithDeparse(conn, miniGraph);
-            expect(idleDeparse.deparsed.unavailable).toBeNull();
-            expect(idleDeparse.deparsed.failures).toEqual([]);
-            expect(idleDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
-            await expect(conn.query("SAVEPOINT _must_fail_idle")).rejects.toSatisfy(
-              (err: unknown) => isPgDatabaseError(err) && err.code === "25P01",
-            );
-          } finally {
-            conn.release(true);
-          }
-        });
-      },
-    );
-  }, 60_000);
+              const txSnap = await introspectCatalog(conn, miniGraph);
+              expect(txSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
+                true,
+              );
+              const txDeparse = await introspectCatalogWithDeparse(conn, miniGraph);
+              expect(txDeparse.deparsed.unavailable).toBeNull();
+              expect(txDeparse.deparsed.failures).toEqual([]);
+              expect(txDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
+
+              const sp = await conn.query<{ readonly sp: string }>(
+                "SELECT pg_catalog.current_setting('search_path') AS sp",
+              );
+              expect(sp.rows[0]?.sp).toBe("public");
+              const kept = await conn.query<{ readonly v: string }>(
+                "SELECT v::text AS v FROM outer_keep",
+              );
+              expect(kept.rows[0]?.v).toBe("42");
+              const scratchLeft = await conn.query<{ readonly c: string }>(
+                "SELECT count(*)::text AS c FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.oid = pg_catalog.pg_my_temp_schema() AND c.relname <> 'outer_keep'",
+              );
+              expect(scratchLeft.rows[0]?.c).toBe("0");
+              await conn.query("ROLLBACK");
+
+              // 3. Borrowed PgConnection outside a tx: opens/rolls back its own tx and leaves conn idle
+              const idleSnap = await introspectCatalog(conn, miniGraph);
+              expect(idleSnap.tables.some((t) => t.schema === "public" && t.name === "items")).toBe(
+                true,
+              );
+              const idleDeparse = await introspectCatalogWithDeparse(conn, miniGraph);
+              expect(idleDeparse.deparsed.unavailable).toBeNull();
+              expect(idleDeparse.deparsed.failures).toEqual([]);
+              expect(idleDeparse.deparsed.checks.length).toBeGreaterThanOrEqual(1);
+              await expect(conn.query("SAVEPOINT _must_fail_idle")).rejects.toSatisfy(
+                (err: unknown) => isPgDatabaseError(err) && err.code === "25P01",
+              );
+            } finally {
+              conn.release(true);
+            }
+          });
+        },
+      );
+    },
+    60_000,
+  );
 });

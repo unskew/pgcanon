@@ -1328,7 +1328,13 @@ describe("PG-W1 grant options & PG-W7 nested ignored-schema partitions", () => {
           GRANT SELECT ON public.year_2027 TO "${roleName}";
         `);
         const exposed = async (ignoreTables: readonly string[]): Promise<readonly string[]> =>
-          (await auditLiveDatabase(db, { runtimeRoles: [roleName], ignoreTables })).diagnostics
+          (
+            await auditLiveDatabase(db, {
+              trackedRoles: [roleName],
+              runtimeRoles: [roleName],
+              ignoreTables,
+            })
+          ).diagnostics
             .filter((d) => d.code === "AUDIT_PARTITION_DIRECT_EXPOSURE")
             .map((d) => d.object);
         expect(await exposed([])).toContain("public.year_2027");
