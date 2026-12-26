@@ -24,6 +24,7 @@ import {
   qTable,
   tupleKey,
 } from "./catalog-diff-helpers.js";
+import { collectDescendantRelations } from "./catalog-relations.js";
 import {
   type CatalogColumnInfo,
   type CatalogConstraintInfo,
@@ -844,9 +845,76 @@ function checkPolicies(ctx: AuditContext, rel: AuditRelation, users: readonly st
 // Tables and partitions
 // ---------------------------------------------------------------------------
 
+/** Reports unexpected `WITH GRANT OPTION` held by `PUBLIC` or inspected runtime roles. */
+function checkGrantOptions(
+  ctx: AuditContext,
+  target: GrantTarget,
+  kindLabel: string,
+  objectName: string,
+): void {
+  const flagged = (target.grants ?? []).filter(
+    (g) =>
+      g.isGrantable === true &&
+      g.grantee !== target.owner &&
+      (g.grantee === "PUBLIC" ||
+        (ctx.inspected.includes(g.grantee) &&
+          !ctx.aboveRls.has(g.grantee) &&
+          !ctx.administrators.has(g.grantee) &&
+          !MANAGED_INFRA_ROLES.has(g.grantee))),
+  );
+  if (flagged.length === 0) return;
+  const groups = new Map<
+    string,
+    {
+      readonly grantee: string;
+      readonly grantor: string;
+      readonly column: string | undefined;
+      readonly privileges: Set<string>;
+    }
+  >();
+  for (const g of flagged) {
+    const key = tupleKey(g.grantee, g.grantor, g.column ?? "");
+    let entry = groups.get(key);
+    if (entry === undefined) {
+      entry = { grantee: g.grantee, grantor: g.grantor, column: g.column, privileges: new Set() };
+      groups.set(key, entry);
+    }
+    entry.privileges.add(g.privilege);
+  }
+  for (const group of groups.values()) {
+    const privs = [...group.privileges].sort();
+    const privSql = privs
+      .map((p) => (group.column !== undefined ? `${p} (${quoteIdent(group.column)})` : p))
+      .join(", ");
+    const passedOn = (target.grants ?? []).some(
+      (g) =>
+        g.grantor === group.grantee &&
+        group.privileges.has(g.privilege) &&
+        (group.column === undefined || g.column === group.column),
+    );
+    const revokeStmt = `REVOKE GRANT OPTION FOR ${privSql} ON ${target.sql} FROM ${roleSql(group.grantee)}${passedOn ? " CASCADE" : ""};`;
+    const remediationSql =
+      target.owner === undefined || group.grantor === target.owner
+        ? revokeStmt
+        : `SET ROLE ${quoteIdent(group.grantor)}; ${revokeStmt} RESET ROLE;`;
+    const targetName = group.column !== undefined ? `${objectName}.${group.column}` : objectName;
+    ctx.report(
+      "error",
+      "AUDIT_GRANT_OPTION",
+      targetName,
+      `${kindLabel} "${targetName}" grants ${privs.join(", ")} WITH GRANT OPTION to "${group.grantee}" (granted by "${group.grantor}"), allowing it to delegate privileges to other roles.`,
+      remediationSql,
+    );
+  }
+}
+
 /** Whether the table, or a partitioned table above it, has RLS. */
 function hasRlsAbove(relations: ReadonlyMap<string, AuditRelation>, rel: AuditRelation): boolean {
+  const seen = new Set<string>();
   for (let at: AuditRelation | undefined = rel; at !== undefined; ) {
+    const key = tupleKey(at.schema, at.name);
+    if (seen.has(key)) return false;
+    seen.add(key);
     if (at.rlsEnabled) return true;
     at = at.parent === undefined ? undefined : relations.get(at.parent);
   }
@@ -1123,6 +1191,12 @@ function checkRelation(ctx: AuditContext, rel: AuditRelation): void {
     checkPgcanonSecretTable(ctx, rel);
     return;
   }
+  checkGrantOptions(
+    ctx,
+    tableTarget(rel),
+    rel.foreign ? "Foreign table" : rel.parent !== undefined ? "Partition" : "Table",
+    rel.qname,
+  );
   const users = tableUsers(ctx, rel);
   // A partition nobody can name directly is read through its parent, under the parent's policies.
   if (rel.parent !== undefined && users.length === 0 && rel.publicGrants === undefined) return;
@@ -1218,6 +1292,12 @@ function checkViews(ctx: AuditContext): number {
   for (const view of ctx.snapshot.views) {
     if (!ctx.isAudited(view.schema, view.name)) continue;
     audited += 1;
+    checkGrantOptions(
+      ctx,
+      { sql: `TABLE ${qTable(view.schema, view.name)}`, owner: view.owner, grants: view.grants },
+      "View",
+      qualifiedName(view.schema, view.name),
+    );
     const readers = [
       ...publicUser(ctx, view.schema, view.owner, publicHolds(view, ROW_COMMANDS)),
       ...heldBack(ctx, view.schema, view.owner, [
@@ -1252,6 +1332,12 @@ function checkMatviews(ctx: AuditContext): number {
   for (const mv of ctx.snapshot.matviews) {
     if (!ctx.isAudited(mv.schema, mv.name)) continue;
     audited += 1;
+    checkGrantOptions(
+      ctx,
+      { sql: `TABLE ${qTable(mv.schema, mv.name)}`, owner: mv.owner, grants: mv.grants },
+      "Materialized view",
+      qualifiedName(mv.schema, mv.name),
+    );
     const readers = [
       ...publicUser(ctx, mv.schema, mv.owner, publicHolds(mv, ["SELECT"])),
       ...heldBack(ctx, mv.schema, mv.owner, actorsWithFlag(ctx, mv.selectByRole)),
@@ -1295,9 +1381,15 @@ function checkFunctions(ctx: AuditContext): number {
   for (const fn of ctx.snapshot.functions) {
     if (!ctx.isAudited(fn.schema)) continue;
     audited += 1;
-    if (!fn.securityDefiner) continue;
     const signature = `${qualifiedName(fn.schema, fn.name)}(${fn.identityArgs})`;
     const quoted = quotedSignature(fn);
+    checkGrantOptions(
+      ctx,
+      { sql: `ROUTINE ${quoted}`, owner: fn.owner, grants: fn.executeGrants },
+      fn.kind === "p" ? "Procedure" : "Function",
+      signature,
+    );
+    if (!fn.securityDefiner) continue;
 
     const pinned = parsePinnedSearchPath(fn.proconfig);
     const ownSchemas = (pinned ?? []).filter((s) => s !== "pg_catalog" && s !== "pg_temp");
@@ -1364,7 +1456,14 @@ function checkDatabase(ctx: AuditContext): void {
     );
   }
   for (const schema of snapshot.schemaDetails ?? []) {
-    if (!schema.hasPublicCreate || !ctx.isAudited(schema.name)) continue;
+    if (!ctx.isAudited(schema.name)) continue;
+    checkGrantOptions(
+      ctx,
+      { sql: `SCHEMA ${quoteIdent(schema.name)}`, owner: schema.owner, grants: schema.grants },
+      "Schema",
+      schema.name,
+    );
+    if (!schema.hasPublicCreate) continue;
     ctx.report(
       "error",
       "AUDIT_PUBLIC_SCHEMA_CREATE",
@@ -1558,15 +1657,18 @@ export function auditAsRoles(
   const ctx = buildContext(snapshot, options, runtime, found);
 
   checkDatabase(ctx);
+  const auditedRoots = [...ctx.relations.values()]
+    .filter((rel) => ctx.isAudited(rel.schema, rel.name))
+    .map((rel) => tupleKey(rel.schema, rel.name));
+  // Any sub-partitioned descendant of an audited table still holds that table's rows,
+  // even when intermediate and leaf partitions live in ignored schemas.
+  const auditedWithDescendants = collectDescendantRelations(auditedRoots, snapshot.partitions, {
+    keyOf: (schema, name) => tupleKey(schema, name),
+  });
   for (const rel of ctx.relations.values()) {
-    const parent = rel.parent === undefined ? undefined : ctx.relations.get(rel.parent);
-    const audited =
-      ctx.isAudited(rel.schema, rel.name) ||
-      // A partition kept in an unaudited schema still holds an audited table's rows.
-      (parent !== undefined &&
-        !ctx.isAudited(rel.schema) &&
-        ctx.isAudited(parent.schema, parent.name));
-    if (audited) checkRelation(ctx, rel);
+    if (auditedWithDescendants.has(tupleKey(rel.schema, rel.name))) {
+      checkRelation(ctx, rel);
+    }
   }
   const viewsAudited = checkViews(ctx);
   const matviewsAudited = checkMatviews(ctx);

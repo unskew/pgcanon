@@ -1197,3 +1197,186 @@ describe("pgcanon audit on pgcanon's own bootstrap", () => {
     });
   });
 });
+
+describe("PG-W1 grant options & PG-W7 nested ignored-schema partitions", () => {
+  it("PG-W1: reports WITH GRANT OPTION on runtime roles across schemas, tables, columns, and functions and clears via remediation SQL", async () => {
+    const cfg = inject("pgTestConfig");
+    const dbName = `pgc_audit_w1_${process.pid}`;
+    const roleName = `pgc_w1_app_${process.pid}`;
+    const delegator = `pgc_w1_del_${process.pid}`;
+    const admin = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+      await admin.query(`CREATE DATABASE "${dbName}"`);
+      await admin.query(`CREATE ROLE "${roleName}" LOGIN NOBYPASSRLS`);
+      await admin.query(`CREATE ROLE "${delegator}" NOLOGIN NOBYPASSRLS`);
+      const url = dbUrlFor(cfg.adminUrl, dbName);
+      const db = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await db.query(`
+          CREATE SCHEMA app_w1;
+          CREATE TABLE app_w1.items (id int PRIMARY KEY, note text);
+          ALTER TABLE app_w1.items ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE app_w1.items FORCE ROW LEVEL SECURITY;
+          CREATE POLICY items_sel ON app_w1.items FOR SELECT TO "${roleName}" USING (id > 0);
+          CREATE TABLE app_w1.notes (id int PRIMARY KEY, note text);
+          ALTER TABLE app_w1.notes ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE app_w1.notes FORCE ROW LEVEL SECURITY;
+          CREATE POLICY notes_upd ON app_w1.notes FOR UPDATE TO "${roleName}" USING (id > 0) WITH CHECK (id > 0);
+          CREATE FUNCTION app_w1.helper() RETURNS int LANGUAGE sql AS 'SELECT 1';
+          REVOKE EXECUTE ON FUNCTION app_w1.helper() FROM PUBLIC;
+          GRANT USAGE ON SCHEMA app_w1 TO "${roleName}" WITH GRANT OPTION;
+          GRANT USAGE ON SCHEMA app_w1 TO "${delegator}";
+          GRANT SELECT ON app_w1.items TO "${delegator}" WITH GRANT OPTION;
+          SET ROLE "${delegator}";
+          GRANT SELECT ON app_w1.items TO "${roleName}" WITH GRANT OPTION;
+          RESET ROLE;
+          GRANT UPDATE (note) ON app_w1.notes TO "${roleName}" WITH GRANT OPTION;
+          GRANT EXECUTE ON FUNCTION app_w1.helper() TO "${roleName}" WITH GRANT OPTION;
+        `);
+
+        const before = await auditLiveDatabase(db, {
+          trackedRoles: [roleName, delegator],
+          runtimeRoles: [roleName],
+          ignoreSchemas: ["public"],
+        });
+        const grantOptFindings = before.diagnostics.filter((d) => d.code === "AUDIT_GRANT_OPTION");
+        expect(grantOptFindings.map((d) => d.object).sort()).toEqual([
+          "app_w1",
+          "app_w1.helper()",
+          "app_w1.items",
+          "app_w1.notes.note",
+        ]);
+        const delegatedFinding = grantOptFindings.find((d) => d.object === "app_w1.items");
+        expect(delegatedFinding?.remediationSql).toContain(`SET ROLE "${delegator}"`);
+
+        for (const f of grantOptFindings) {
+          await db.query(f.remediationSql);
+        }
+
+        const after = await auditLiveDatabase(db, {
+          trackedRoles: [roleName, delegator],
+          runtimeRoles: [roleName],
+          ignoreSchemas: ["public"],
+        });
+        expect(after.diagnostics.filter((d) => d.code === "AUDIT_GRANT_OPTION")).toEqual([]);
+      } finally {
+        await db.close();
+      }
+    } finally {
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS "${delegator}"`).catch(() => {});
+      await admin.close();
+    }
+  });
+
+  it("PG-W7: audits sub-partitioned leaf descendants inside ignored schemas when root ancestor is audited", async () => {
+    const cfg = inject("pgTestConfig");
+    const dbName = `pgc_audit_w7_${process.pid}`;
+    const roleName = `pgc_w7_app_${process.pid}`;
+    const admin = createPgDriver({ connectionString: cfg.adminUrl, max: 1 });
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+      await admin.query(`CREATE DATABASE "${dbName}"`);
+      await admin.query(`CREATE ROLE "${roleName}" LOGIN NOBYPASSRLS`);
+      const url = dbUrlFor(cfg.adminUrl, dbName);
+      const db = createPgDriver({ connectionString: url, max: 1 });
+      try {
+        await db.query(`
+          CREATE SCHEMA storage;
+          CREATE TABLE public.root_events (
+            year int NOT NULL,
+            month int NOT NULL,
+            tenant_id int NOT NULL
+          ) PARTITION BY RANGE (year);
+          ALTER TABLE public.root_events ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE public.root_events FORCE ROW LEVEL SECURITY;
+          CREATE POLICY root_tenant ON public.root_events
+            FOR SELECT TO "${roleName}" USING (tenant_id = 1);
+          CREATE TABLE storage.mid_events PARTITION OF public.root_events
+            FOR VALUES FROM (2026) TO (2027) PARTITION BY RANGE (month);
+          CREATE TABLE storage.leaf_events PARTITION OF storage.mid_events
+            FOR VALUES FROM (1) TO (2);
+          GRANT USAGE ON SCHEMA storage TO "${roleName}";
+          GRANT SELECT ON storage.leaf_events TO "${roleName}";
+        `);
+
+        const report = await auditLiveDatabase(db, {
+          trackedRoles: [roleName],
+          runtimeRoles: [roleName],
+          ignoreSchemas: ["storage"],
+        });
+        expect(report.diagnostics).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              severity: "error",
+              code: "AUDIT_PARTITION_DIRECT_EXPOSURE",
+              object: "storage.leaf_events",
+              message: expect.stringContaining("storage.mid_events"),
+            }),
+          ]),
+        );
+      } finally {
+        await db.close();
+      }
+    } finally {
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      await admin.close();
+    }
+  });
+
+  it("PG-W7: handles cyclic partition parent edges without infinite loops", () => {
+    const snap = baseSnapshot({
+      schemas: ["public", "storage"],
+      tables: [
+        {
+          schema: "public",
+          name: "root",
+          owner: "postgres",
+          rlsEnabled: true,
+          rlsForced: true,
+          hasPublicGrants: false,
+          comment: null,
+          isPartitioned: true,
+        },
+      ],
+      partitions: [
+        {
+          schema: "storage",
+          name: "mid",
+          parentSchema: "public",
+          parentName: "root",
+          rlsEnabled: false,
+          rlsForced: false,
+          directAppGrants: ["app_web"],
+        },
+        {
+          schema: "storage",
+          name: "a",
+          parentSchema: "storage",
+          parentName: "b",
+          rlsEnabled: false,
+          rlsForced: false,
+          directAppGrants: ["app_web"],
+        },
+        {
+          schema: "storage",
+          name: "b",
+          parentSchema: "storage",
+          parentName: "a",
+          rlsEnabled: false,
+          rlsForced: false,
+          directAppGrants: ["app_web"],
+        },
+      ],
+    });
+    const report = auditCatalogSnapshot(snap, { ignoreSchemas: ["storage"] });
+    expect(
+      report.diagnostics.some(
+        (d) => d.code === "AUDIT_PARTITION_DIRECT_EXPOSURE" && d.object === "storage.mid",
+      ),
+    ).toBe(true);
+  });
+});

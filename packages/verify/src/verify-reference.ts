@@ -615,6 +615,7 @@ export async function verifyAgainstReference(
   }
   const diffBaseOptions: CatalogDiffOptions = {
     mode,
+    ...(trackedRoles !== undefined ? { restrictToTrackedRoles: true } : {}),
     ...(options?.ignoreOwners !== undefined ? { ignoreOwners: options.ignoreOwners } : {}),
     ...(options?.checkFunctionBodies !== undefined
       ? { checkFunctionBodies: options.checkFunctionBodies }

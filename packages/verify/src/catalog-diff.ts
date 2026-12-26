@@ -29,9 +29,11 @@ import {
   comparePartitions,
 } from "./catalog-partitions.js";
 import {
+  compareExplicitAcls,
   comparePrivileges,
   compareRolesAndAcls,
   type PrivilegeRelationTarget,
+  type PrivilegeSchemaTarget,
 } from "./catalog-privileges.js";
 import { collectDescendantRelations } from "./catalog-relations.js";
 import {
@@ -87,6 +89,12 @@ export interface CatalogDiffOptions {
    */
   readonly allowedRoleMembers?: readonly string[] | undefined;
   readonly ignoreOwners?: boolean | undefined;
+  /**
+   * When true, `compareExplicitAcls` inspects only `PUBLIC`, object owners, and
+   * tracked roles (leaving untracked shared grantees untouched). Set automatically
+   * by `verifyAgainstReference` when the caller explicitly passes `trackedRoles`.
+   */
+  readonly restrictToTrackedRoles?: boolean | undefined;
   readonly checkFunctionBodies?: boolean | undefined;
   readonly checkComments?: boolean | undefined;
   readonly checkRoleSettings?: boolean | undefined;
@@ -132,7 +140,8 @@ function compareSchemas(
   extraSeverity: VerifySeverity,
   ignoreOwners: boolean,
   out: VerifyDiagnostic[],
-): void {
+): PrivilegeSchemaTarget[] {
+  const schemaTargets: PrivilegeSchemaTarget[] = [];
   const liveNames = new Set(live.schemas.filter((s) => !ignoreSchemas.has(s)));
   const refNames = new Set(ref.schemas.filter((s) => !ignoreSchemas.has(s)));
   const liveDetails = new Map<string, CatalogSchemaInfo>(
@@ -158,6 +167,7 @@ function compareSchemas(
     const ld = liveDetails.get(name);
     const rd = refDetails.get(name);
     if (ld === undefined || rd === undefined) continue;
+    const alreadyReportedGroups = new Set<string>();
 
     if (!ignoreOwners && ld.owner !== rd.owner) {
       out.push({
@@ -176,6 +186,9 @@ function compareSchemas(
       const grants: string[] = [];
       if (!ld.hasPublicUsage && rd.hasPublicUsage) grants.push("USAGE");
       if (!ld.hasPublicCreate && rd.hasPublicCreate) grants.push("CREATE");
+      for (const p of [...revokes, ...grants]) {
+        alreadyReportedGroups.add(tupleKey("PUBLIC", p, ""));
+      }
       const stmts: string[] = [];
       if (revokes.length > 0)
         stmts.push(`REVOKE ${revokes.join(", ")} ON SCHEMA ${qs} FROM PUBLIC;`);
@@ -189,11 +202,15 @@ function compareSchemas(
         remediationSql: stmts.join(" "),
       });
     }
-    const roles = new Set([...Object.keys(ld.usageByRole), ...Object.keys(rd.usageByRole)]);
+    const liveUsage = ld.usageByTrackedRole ?? ld.usageByRole;
+    const refUsage = rd.usageByTrackedRole ?? rd.usageByRole;
+    const roles = new Set([...Object.keys(liveUsage), ...Object.keys(refUsage)]);
     for (const role of [...roles].sort()) {
-      const liveHas = ld.usageByRole[role] === true;
-      const refHas = rd.usageByRole[role] === true;
+      if (ignoreOwners && (role === ld.owner || role === rd.owner)) continue;
+      const liveHas = liveUsage[role] === true;
+      const refHas = refUsage[role] === true;
       if (liveHas !== refHas) {
+        alreadyReportedGroups.add(tupleKey(role, "USAGE", ""));
         out.push({
           severity: "error",
           category: "security",
@@ -206,6 +223,14 @@ function compareSchemas(
         });
       }
     }
+    schemaTargets.push({
+      name,
+      liveOwner: ld.owner,
+      refOwner: rd.owner,
+      liveExplicitAcl: ld.explicitAcl,
+      refExplicitAcl: rd.explicitAcl,
+      alreadyReportedGroups,
+    });
   }
 
   for (const name of liveNames) {
@@ -213,7 +238,12 @@ function compareSchemas(
       const ld = liveDetails.get(name);
       const securityBearing =
         ld !== undefined &&
-        (ld.hasPublicCreate || ld.hasPublicUsage || Object.values(ld.usageByRole).some(Boolean));
+        (ld.hasPublicCreate ||
+          ld.hasPublicUsage ||
+          Object.values(ld.usageByRole).some(Boolean) ||
+          Object.entries(ld.usageByTrackedRole ?? {}).some(
+            ([role, has]) => role !== ld.owner && has,
+          ));
       const qs = quoteIdent(name);
       out.push({
         severity: securityBearing ? "error" : extraSeverity,
@@ -229,6 +259,7 @@ function compareSchemas(
       });
     }
   }
+  return schemaTargets;
 }
 
 function compareTables(
@@ -240,8 +271,30 @@ function compareTables(
   checkComments: boolean,
   ignoreOwners: boolean,
   out: VerifyDiagnostic[],
-): string[] {
+): {
+  readonly matched: string[];
+  readonly reportedGroups: Map<string, Set<string>>;
+  readonly reportedGrantees: Map<string, Set<string>>;
+} {
   const matched: string[] = [];
+  const reportedGroups = new Map<string, Set<string>>();
+  const reportedGrantees = new Map<string, Set<string>>();
+  const addGroup = (tKey: string, gKey: string): void => {
+    let set = reportedGroups.get(tKey);
+    if (set === undefined) {
+      set = new Set();
+      reportedGroups.set(tKey, set);
+    }
+    set.add(gKey);
+  };
+  const addGrantee = (tKey: string, grantee: string): void => {
+    let set = reportedGrantees.get(tKey);
+    if (set === undefined) {
+      set = new Set();
+      reportedGrantees.set(tKey, set);
+    }
+    set.add(grantee);
+  };
   const trackedRoleSet = new Set([
     ...liveSnap.roles.map((r) => r.name),
     ...refSnap.roles.map((r) => r.name),
@@ -313,6 +366,11 @@ function compareTables(
       });
     }
     if (!ref.hasPublicGrants && live.hasPublicGrants) {
+      for (const g of live.explicitAcl ?? []) {
+        if (g.grantee === "PUBLIC" && g.column === undefined) {
+          addGroup(tKey, tupleKey("PUBLIC", g.privilege, ""));
+        }
+      }
       out.push({
         severity: "error",
         category: "security",
@@ -323,6 +381,11 @@ function compareTables(
       });
     }
     if (ref.hasPublicColumnGrants !== true && live.hasPublicColumnGrants === true) {
+      for (const g of live.explicitAcl ?? []) {
+        if (g.grantee === "PUBLIC" && g.column !== undefined) {
+          addGroup(tKey, tupleKey("PUBLIC", g.privilege, g.column));
+        }
+      }
       out.push({
         severity: "error",
         category: "security",
@@ -340,6 +403,7 @@ function compareTables(
         if (grantee === "PUBLIC") continue;
         if (!isProtectedSecret && trackedRoleSet.has(grantee)) continue;
         if (!refGranteeSet.has(grantee)) {
+          addGrantee(tKey, grantee);
           out.push({
             severity: "error",
             category: "security",
@@ -354,6 +418,7 @@ function compareTables(
         if (grantee === "PUBLIC") continue;
         if (!isProtectedSecret && trackedRoleSet.has(grantee)) continue;
         if (!liveGranteeSet.has(grantee)) {
+          addGrantee(tKey, grantee);
           out.push({
             severity: "error",
             category: "integrity",
@@ -520,7 +585,7 @@ function compareTables(
     }
   }
 
-  return matched;
+  return { matched, reportedGroups, reportedGrantees };
 }
 
 function compareColumns(
@@ -1694,8 +1759,16 @@ function compareFunctions(
   checkFunctionBodies: boolean,
   extraSeverity: VerifySeverity,
   ignoreOwners: boolean,
+  restrictToTrackedRoles: boolean,
+  mode: VerifyMode,
   out: VerifyDiagnostic[],
 ): void {
+  const trackedRoleSet = new Set([
+    ...live.roles.map((r) => r.name),
+    ...ref.roles.map((r) => r.name),
+    ...live.runtimeRoles,
+    ...ref.runtimeRoles,
+  ]);
   const liveMap = new Map<string, CatalogFunctionInfo>();
   for (const f of live.functions) {
     if (!ignoreSchemas.has(f.schema)) liveMap.set(tupleKey(f.schema, f.name, f.identityArgs), f);
@@ -1781,7 +1854,10 @@ function compareFunctions(
         remediationSql: `-- Align ${kindWord.toLowerCase()} ${qsig} configuration settings with reference migrations`,
       });
     }
+    const reportedFnGroups = new Set<string>();
+    const reportedFnGrantees = new Set<string>();
     if (l.publicExecute !== r.publicExecute) {
+      reportedFnGroups.add(tupleKey("PUBLIC", "EXECUTE", ""));
       out.push({
         severity: "error",
         category: "security",
@@ -1798,6 +1874,7 @@ function compareFunctions(
       const liveCan = l.executeByRole[role] === true;
       const refCan = r.executeByRole[role] === true;
       if (liveCan !== refCan) {
+        reportedFnGroups.add(tupleKey(role, "EXECUTE", ""));
         out.push({
           severity: "error",
           category: "security",
@@ -1811,15 +1888,12 @@ function compareFunctions(
       }
     }
     if (l.nonOwnerExecuteGrantees !== undefined && r.nonOwnerExecuteGrantees !== undefined) {
-      const trackedRoleSet = new Set([
-        ...live.roles.map((r) => r.name),
-        ...ref.roles.map((r) => r.name),
-      ]);
       const refGranteeSet = new Set(r.nonOwnerExecuteGrantees);
       const liveGranteeSet = new Set(l.nonOwnerExecuteGrantees);
       for (const grantee of l.nonOwnerExecuteGrantees) {
         if (grantee === "PUBLIC" || trackedRoleSet.has(grantee)) continue;
         if (!refGranteeSet.has(grantee)) {
+          reportedFnGrantees.add(grantee);
           out.push({
             severity: "error",
             category: "security",
@@ -1833,6 +1907,7 @@ function compareFunctions(
       for (const grantee of r.nonOwnerExecuteGrantees) {
         if (grantee === "PUBLIC" || trackedRoleSet.has(grantee)) continue;
         if (!liveGranteeSet.has(grantee)) {
+          reportedFnGrantees.add(grantee);
           out.push({
             severity: "error",
             category: "integrity",
@@ -1844,6 +1919,22 @@ function compareFunctions(
         }
       }
     }
+    compareExplicitAcls({
+      kind: "function",
+      displayKey: sig,
+      sqlTarget: `${kindWord} ${qsig}`,
+      liveAcl: l.explicitAcl,
+      refAcl: r.explicitAcl,
+      liveOwner: l.owner,
+      refOwner: r.owner,
+      ignoreOwners,
+      mode,
+      trackedRoles: trackedRoleSet,
+      restrictToTrackedRoles,
+      alreadyReportedGroups: reportedFnGroups,
+      alreadyReportedGrantees: reportedFnGrantees,
+      out,
+    });
     if (checkFunctionBodies) {
       if (
         l.definition !== undefined &&
@@ -2634,6 +2725,7 @@ export function diffCatalogSnapshots(
   );
   const allowedRoleMembers = new Set(options?.allowedRoleMembers ?? []);
   const ignoreOwners = options?.ignoreOwners === true;
+  const restrictToTrackedRoles = options?.restrictToTrackedRoles === true;
   const checkFunctionBodies = options?.checkFunctionBodies ?? true;
   const checkComments = options?.checkComments ?? true;
   const checkRoleSettings = options?.checkRoleSettings ?? true;
@@ -2688,21 +2780,31 @@ export function diffCatalogSnapshots(
   }
 
   const diagnostics: VerifyDiagnostic[] = [];
-  compareSchemas(live, reference, ignoreSchemas, extraSeverity, ignoreOwners, diagnostics);
+  const schemaTargets = compareSchemas(
+    live,
+    reference,
+    ignoreSchemas,
+    extraSeverity,
+    ignoreOwners,
+    diagnostics,
+  );
   compareExtensions(live, reference, ignoreOwners, diagnostics);
   compareEnums(live, reference, ignoreSchemas, mode, extraSeverity, diagnostics);
-  const matched = new Set(
-    compareTables(
-      live,
-      reference,
-      liveTables,
-      refTables,
-      extraSeverity,
-      checkComments,
-      ignoreOwners,
-      diagnostics,
-    ),
+  const {
+    matched: matchedTableKeys,
+    reportedGroups: tableReportedGroups,
+    reportedGrantees: tableReportedGrantees,
+  } = compareTables(
+    live,
+    reference,
+    liveTables,
+    refTables,
+    extraSeverity,
+    checkComments,
+    ignoreOwners,
+    diagnostics,
   );
+  const matched = new Set(matchedTableKeys);
   const {
     matched: matchedPartitions,
     liveMap: livePartitions,
@@ -2814,6 +2916,8 @@ export function diffCatalogSnapshots(
     checkFunctionBodies,
     extraSeverity,
     ignoreOwners,
+    restrictToTrackedRoles,
+    mode,
     diagnostics,
   );
   compareRolesAndAcls(
@@ -2837,6 +2941,11 @@ export function diffCatalogSnapshots(
         name: refTbl.name,
         refOwner: refTbl.owner,
         liveOwner: liveTbl.owner,
+        refExplicitAcl: refTbl.explicitAcl,
+        liveExplicitAcl: liveTbl.explicitAcl,
+        compareAllGrantees: PROTECTED_CATALOG_TABLES.has(qualifiedName(refTbl.schema, refTbl.name)),
+        alreadyReportedGroups: tableReportedGroups.get(tKey),
+        alreadyReportedGrantees: tableReportedGrantees.get(tKey),
       });
     }
   }
@@ -2844,6 +2953,21 @@ export function diffCatalogSnapshots(
     const refPart = refPartitions.get(pKey);
     const livePart = livePartitions.get(pKey);
     if (refPart !== undefined && livePart !== undefined) {
+      const partReported = new Set<string>();
+      if (refPart.hasPublicGrants !== true && livePart.hasPublicGrants === true) {
+        for (const g of livePart.explicitAcl ?? []) {
+          if (g.grantee === "PUBLIC" && g.column === undefined) {
+            partReported.add(tupleKey("PUBLIC", g.privilege, ""));
+          }
+        }
+      }
+      if (refPart.hasPublicColumnGrants !== true && livePart.hasPublicColumnGrants === true) {
+        for (const g of livePart.explicitAcl ?? []) {
+          if (g.grantee === "PUBLIC" && g.column !== undefined) {
+            partReported.add(tupleKey("PUBLIC", g.privilege, g.column));
+          }
+        }
+      }
       privilegeTargets.push({
         kind: "partition",
         tupleKey: pKey,
@@ -2851,6 +2975,9 @@ export function diffCatalogSnapshots(
         name: refPart.name,
         refOwner: refPart.owner,
         liveOwner: livePart.owner,
+        refExplicitAcl: refPart.explicitAcl,
+        liveExplicitAcl: livePart.explicitAcl,
+        alreadyReportedGroups: partReported,
       });
     }
   }
@@ -2858,6 +2985,14 @@ export function diffCatalogSnapshots(
     const refView = refViews.get(vKey);
     const liveView = liveViews.get(vKey);
     if (refView !== undefined && liveView !== undefined) {
+      const viewReportedGrantees = new Set<string>();
+      if (
+        liveView.hasPublicGrants !== undefined &&
+        refView.hasPublicGrants !== undefined &&
+        liveView.hasPublicGrants !== refView.hasPublicGrants
+      ) {
+        viewReportedGrantees.add("PUBLIC");
+      }
       privilegeTargets.push({
         kind: "view",
         tupleKey: vKey,
@@ -2865,6 +3000,9 @@ export function diffCatalogSnapshots(
         name: refView.name,
         refOwner: refView.owner,
         liveOwner: liveView.owner,
+        refExplicitAcl: refView.explicitAcl,
+        liveExplicitAcl: liveView.explicitAcl,
+        alreadyReportedGrantees: viewReportedGrantees,
       });
     }
   }
@@ -2872,6 +3010,14 @@ export function diffCatalogSnapshots(
     const refMv = refMvs.get(mKey);
     const liveMv = liveMvs.get(mKey);
     if (refMv !== undefined && liveMv !== undefined) {
+      const mvReportedGrantees = new Set<string>();
+      if (
+        liveMv.hasPublicGrants !== undefined &&
+        refMv.hasPublicGrants !== undefined &&
+        liveMv.hasPublicGrants !== refMv.hasPublicGrants
+      ) {
+        mvReportedGrantees.add("PUBLIC");
+      }
       privilegeTargets.push({
         kind: "matview",
         tupleKey: mKey,
@@ -2879,10 +3025,23 @@ export function diffCatalogSnapshots(
         name: refMv.name,
         refOwner: refMv.owner,
         liveOwner: liveMv.owner,
+        refExplicitAcl: refMv.explicitAcl,
+        liveExplicitAcl: liveMv.explicitAcl,
+        alreadyReportedGrantees: mvReportedGrantees,
       });
     }
   }
-  comparePrivileges(live, reference, privilegeTargets, ignoreSchemas, mode, diagnostics);
+  comparePrivileges(
+    live,
+    reference,
+    privilegeTargets,
+    schemaTargets,
+    ignoreSchemas,
+    ignoreOwners,
+    restrictToTrackedRoles,
+    mode,
+    diagnostics,
+  );
 
   return buildDiffReport(mode, diagnostics);
 }

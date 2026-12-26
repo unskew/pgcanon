@@ -180,21 +180,51 @@ function classHasPublicColumnGrantsExpr(alias: string): string {
             )`;
 }
 
-/** Select-list expressions for the grantee, grantor and privilege of an `aclexplode` row. */
+/** Select-list expressions for the grantee, grantor, privilege, and grant-option flag of an `aclexplode` row. */
 export function aclRowExprs(row: string): string {
   return `CASE WHEN ${row}.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(${row}.grantee)::text END,
                          pg_catalog.pg_get_userbyid(${row}.grantor)::text,
-                         ${row}.privilege_type`;
+                         ${row}.privilege_type,
+                         ${row}.is_grantable`;
 }
 
-/** Every grant on a relation and its columns to a role other than its owner, for `parseGrants`. */
-function classGrantsExpr(alias: string): string {
+/**
+ * Effective ACL array for an object where SQL `NULL` means PostgreSQL's default ACL
+ * (`acldefault`), an empty array `'{}'` means all privileges were revoked (empty),
+ * and a 1-D array is returned verbatim.
+ */
+export function normalizedAclExpr(
+  aclSql: string,
+  objChar: "r" | "n" | "f",
+  ownerSql: string,
+): string {
+  return `(CASE
+    WHEN ${aclSql} IS NULL THEN pg_catalog.acldefault('${objChar}', ${ownerSql})
+    WHEN pg_catalog.cardinality(${aclSql}) = 0 THEN ARRAY[]::aclitem[]
+    WHEN pg_catalog.array_ndims(${aclSql}) = 1 THEN ${aclSql}
+    ELSE NULL::aclitem[]
+  END)`;
+}
+
+/** SQL subquery producing all normalized ACL rows (including owner) as JSON for `parseGrants`. */
+export function objectExplicitAclExpr(
+  aclSql: string,
+  objChar: "r" | "n" | "f",
+  ownerSql: string,
+): string {
   return `(
-              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(g.grantee, g.grantor, g.privilege, g.col))::text
+              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(${aclRowExprs("a")}))::text
+                FROM pg_catalog.aclexplode(${normalizedAclExpr(aclSql, objChar, ownerSql)}) a
+            )`;
+}
+
+/** Every normalized ACL row on a relation (incl. owner via `acldefault`) and its columns, for `parseGrants`. */
+function classExplicitAclExpr(alias: string): string {
+  return `(
+              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(g.grantee, g.grantor, g.privilege, g.is_grantable, g.col))::text
                 FROM (
                   SELECT ${aclRowExprs("a")}, NULL::text
-                    FROM pg_catalog.aclexplode(${safeAclExpr(`${alias}.relacl`)}) a
-                   WHERE a.grantee <> ${alias}.relowner
+                    FROM pg_catalog.aclexplode(${normalizedAclExpr(`${alias}.relacl`, "r", `${alias}.relowner`)}) a
                   UNION ALL
                   SELECT ${aclRowExprs("ac")}, pa.attname::text
                     FROM pg_catalog.pg_attribute pa
@@ -203,21 +233,31 @@ function classGrantsExpr(alias: string): string {
                      AND pa.attnum > 0
                      AND NOT pa.attisdropped
                      AND pa.attacl IS NOT NULL
-                     AND ac.grantee <> ${alias}.relowner
-                ) g (grantee, grantor, privilege, col)
+                ) g (grantee, grantor, privilege, is_grantable, col)
             )`;
 }
 
-/** Parses a JSON array of `[grantee, grantor, privilege, column | null]` rows. */
+/** Parses a JSON array of `[grantee, grantor, privilege, isGrantable, column?]` (or legacy `[grantee, grantor, privilege, column?]`) rows. */
 export function parseGrants(raw: string | null): readonly CatalogGrantInfo[] {
   if (raw === null) return [];
-  const rows = JSON.parse(raw) as readonly [string, string, string, (string | null)?][];
-  return rows.map(([grantee, grantor, privilege, column]) => ({
-    grantee,
-    grantor,
-    privilege,
-    ...(typeof column === "string" ? { column } : {}),
-  }));
+  const rows = JSON.parse(raw) as readonly [
+    string,
+    string,
+    string,
+    (boolean | string | null)?,
+    (string | null)?,
+  ][];
+  return rows.map(([grantee, grantor, privilege, fourth, fifth]) => {
+    const isGrantable = typeof fourth === "boolean" ? fourth : undefined;
+    const column = typeof fourth === "boolean" ? fifth : fourth;
+    return {
+      grantee,
+      grantor,
+      privilege,
+      ...(isGrantable !== undefined ? { isGrantable } : {}),
+      ...(typeof column === "string" ? { column } : {}),
+    };
+  });
 }
 
 export function granteesOf(grants: readonly CatalogGrantInfo[]): readonly string[] {
@@ -274,12 +314,17 @@ function mapIdentityKind(raw: string): "" | "a" | "d" {
   return raw === "a" || raw === "d" ? raw : "";
 }
 
-function grantInfo(raw: string | null): {
+function grantInfo(
+  raw: string | null,
+  owner: string,
+): {
   readonly nonOwnerGrantees: readonly string[];
   readonly grants: readonly CatalogGrantInfo[];
+  readonly explicitAcl: readonly CatalogGrantInfo[];
 } {
-  const grants = parseGrants(raw);
-  return { nonOwnerGrantees: granteesOf(grants), grants };
+  const explicitAcl = parseGrants(raw);
+  const grants = explicitAcl.filter((g) => g.grantee !== owner);
+  return { nonOwnerGrantees: granteesOf(grants), grants, explicitAcl };
 }
 
 export async function introspectSchemaObjects(
@@ -296,6 +341,7 @@ export async function introspectSchemaObjects(
     readonly has_public_usage: string;
     readonly has_public_create: string;
     readonly usage_roles: string | null;
+    readonly explicit_acl: string | null;
   }>(
     `SELECT n.nspname,
             r.rolname AS owner,
@@ -305,7 +351,8 @@ export async function introspectSchemaObjects(
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_schema_privilege(rr, n.oid, 'USAGE')
-            ) AS usage_roles
+            ) AS usage_roles,
+            ${objectExplicitAclExpr("n.nspacl", "n", "n.nspowner")} AS explicit_acl
        FROM pg_catalog.pg_namespace n
        JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
       WHERE ${userNs}
@@ -334,7 +381,7 @@ export async function introspectSchemaObjects(
     readonly persistence: string;
     readonly replica_identity: string;
     readonly inherits: string | null;
-    readonly grants: string | null;
+    readonly explicit_acl: string | null;
     readonly reloptions: string | null;
     readonly relnatts: string;
   }>(
@@ -360,7 +407,7 @@ export async function introspectSchemaObjects(
                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
                WHERE i.inhrelid = c.oid
             ) AS inherits,
-            ${classGrantsExpr("c")} AS grants,
+            ${classExplicitAclExpr("c")} AS explicit_acl,
             c.reloptions::text AS reloptions,
             c.relnatts::text AS relnatts
        FROM pg_catalog.pg_class c
@@ -388,7 +435,7 @@ export async function introspectSchemaObjects(
     readonly rls: string;
     readonly force_rls: string;
     readonly direct_grants: string | null;
-    readonly grants: string | null;
+    readonly explicit_acl: string | null;
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
     readonly partition_bound: string | null;
@@ -419,7 +466,7 @@ export async function introspectSchemaObjects(
                        rr, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'
                      )
             ) AS direct_grants,
-            ${classGrantsExpr("c")} AS grants,
+            ${classExplicitAclExpr("c")} AS explicit_acl,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
             pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
@@ -458,7 +505,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly write_roles: string | null;
     readonly column_defaults: string | null;
-    readonly grants: string | null;
+    readonly explicit_acl: string | null;
     readonly reads: string | null;
   }>(
     `SELECT n.nspname,
@@ -467,7 +514,7 @@ export async function introspectSchemaObjects(
             c.reloptions::text AS reloptions,
             pg_catalog.pg_get_viewdef(c.oid, true) AS definition,
             (${classHasPublicGrantsExpr("c")} OR ${classHasPublicColumnGrantsExpr("c")})::text AS has_public_grants,
-            ${classGrantsExpr("c")} AS grants,
+            ${classExplicitAclExpr("c")} AS explicit_acl,
             (
               SELECT pg_catalog.array_agg(rr ORDER BY rr)::text
                 FROM unnest($1::text[]) AS rr
@@ -528,7 +575,7 @@ export async function introspectSchemaObjects(
     readonly select_roles: string | null;
     readonly relispopulated: string;
     readonly reloptions: string | null;
-    readonly grants: string | null;
+    readonly explicit_acl: string | null;
     readonly ref_tables: string | null;
   }>(
     `WITH RECURSIVE deps(root, relid) AS (
@@ -560,7 +607,7 @@ export async function introspectSchemaObjects(
             ) AS select_roles,
             mv.relispopulated::text AS relispopulated,
             mv.reloptions::text AS reloptions,
-            ${classGrantsExpr("mv")} AS grants,
+            ${classExplicitAclExpr("mv")} AS explicit_acl,
             (
               SELECT pg_catalog.array_agg(DISTINCT ${qualifiedNameSql("refn.nspname", "refc.relname")})::text
                 FROM deps d
@@ -1197,14 +1244,14 @@ export async function introspectSchemaObjects(
     readonly owner: string;
     readonly has_public_grants: string;
     readonly has_public_col_grants: string;
-    readonly grants: string | null;
+    readonly explicit_acl: string | null;
   }>(
     `SELECT n.nspname,
             c.relname,
             r.rolname AS owner,
             ${classHasPublicGrantsExpr("c")}::text AS has_public_grants,
             ${classHasPublicColumnGrantsExpr("c")}::text AS has_public_col_grants,
-            ${classGrantsExpr("c")} AS grants
+            ${classExplicitAclExpr("c")} AS explicit_acl
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
@@ -1384,14 +1431,19 @@ export async function introspectSchemaObjects(
 
   return {
     schemas: schemasRes.rows.map((s) => s.nspname),
-    schemaDetails: schemasRes.rows.map((s) => ({
-      name: s.nspname,
-      owner: s.owner,
-      hasPublicUsage: parsePgBool(s.has_public_usage),
-      hasPublicCreate: parsePgBool(s.has_public_create),
-      usageByRole: roleFlagMap(runtimeRoles, s.usage_roles),
-      usageByTrackedRole: roleFlagMap(trackedRoles, s.usage_roles),
-    })),
+    schemaDetails: schemasRes.rows.map((s) => {
+      const schemaGrants = grantInfo(s.explicit_acl, s.owner);
+      return {
+        name: s.nspname,
+        owner: s.owner,
+        hasPublicUsage: parsePgBool(s.has_public_usage),
+        hasPublicCreate: parsePgBool(s.has_public_create),
+        usageByRole: roleFlagMap(runtimeRoles, s.usage_roles),
+        usageByTrackedRole: roleFlagMap(trackedRoles, s.usage_roles),
+        grants: schemaGrants.grants,
+        explicitAcl: schemaGrants.explicitAcl,
+      };
+    }),
     tables: tablesRes.rows.map((t) => ({
       schema: t.nspname,
       name: t.relname,
@@ -1406,7 +1458,7 @@ export async function introspectSchemaObjects(
       persistence: t.persistence === "u" ? ("u" as const) : ("p" as const),
       replicaIdentity: mapReplicaIdentity(t.replica_identity),
       inherits: parsePgTextArray(t.inherits),
-      ...grantInfo(t.grants),
+      ...grantInfo(t.explicit_acl, t.owner),
       reloptions: parsePgTextArray(t.reloptions),
       physicalAttCount: Number.parseInt(t.relnatts, 10),
     })),
@@ -1432,7 +1484,7 @@ export async function introspectSchemaObjects(
       replicaIdentity: mapReplicaIdentity(p.replica_identity),
       reloptions: parsePgTextArray(p.reloptions),
       physicalAttCount: Number.parseInt(p.relnatts, 10),
-      ...grantInfo(p.grants),
+      ...grantInfo(p.explicit_acl, p.owner),
     })),
     foreignTables: foreignTablesRes.rows.map((f) => ({
       schema: f.nspname,
@@ -1440,7 +1492,7 @@ export async function introspectSchemaObjects(
       owner: f.owner,
       hasPublicGrants: parsePgBool(f.has_public_grants),
       hasPublicColumnGrants: parsePgBool(f.has_public_col_grants),
-      ...grantInfo(f.grants),
+      ...grantInfo(f.explicit_acl, f.owner),
     })),
     foreignInheritanceChildren: foreignChildrenRes.rows.map((fc) => ({
       schema: fc.nspname,
@@ -1448,21 +1500,25 @@ export async function introspectSchemaObjects(
       parentSchema: fc.parent_schema,
       parentName: fc.parent_name,
     })),
-    views: viewsRes.rows.map((v) => ({
-      schema: v.nspname,
-      name: v.relname,
-      owner: v.owner,
-      reloptions: parsePgTextArray(v.reloptions),
-      definition: v.definition,
-      hasPublicGrants: parsePgBool(v.has_public_grants),
-      grants: parseGrants(v.grants),
-      selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
-      writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
-      columnDefaults: parseJsonStringMap(v.column_defaults),
-      reads: ((v.reads === null ? [] : JSON.parse(v.reads)) as readonly [string, string][]).map(
-        ([schema, name]) => ({ schema, name }),
-      ),
-    })),
+    views: viewsRes.rows.map((v) => {
+      const viewGrants = grantInfo(v.explicit_acl, v.owner);
+      return {
+        schema: v.nspname,
+        name: v.relname,
+        owner: v.owner,
+        reloptions: parsePgTextArray(v.reloptions),
+        definition: v.definition,
+        hasPublicGrants: parsePgBool(v.has_public_grants),
+        grants: viewGrants.grants,
+        explicitAcl: viewGrants.explicitAcl,
+        selectByRole: roleFlagMap(runtimeRoles, v.select_roles),
+        writeByRole: roleFlagMap(runtimeRoles, v.write_roles),
+        columnDefaults: parseJsonStringMap(v.column_defaults),
+        reads: ((v.reads === null ? [] : JSON.parse(v.reads)) as readonly [string, string][]).map(
+          ([schema, name]) => ({ schema, name }),
+        ),
+      };
+    }),
     matviews: matviewsRes.rows.map((m) => ({
       schema: m.nspname,
       name: m.relname,
@@ -1474,7 +1530,7 @@ export async function introspectSchemaObjects(
       referencedTables: [...parsePgTextArray(m.ref_tables)].sort(),
       reloptions: parsePgTextArray(m.reloptions),
       columns: matviewColumnsByRel.get(`${m.nspname}\0${m.relname}`) ?? [],
-      ...grantInfo(m.grants),
+      ...grantInfo(m.explicit_acl, m.owner),
     })),
     columns: tableColumns,
     policies: policiesRes.rows.map((p) => ({

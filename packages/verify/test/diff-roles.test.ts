@@ -14,7 +14,12 @@ import {
   type VerifyDiagnostic,
 } from "@pgcanon/core";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { type VerifyAgainstReferenceOptions, verifyAgainstReference } from "../src/index.js";
+import {
+  diffCatalogSnapshots,
+  introspectCatalogRaw,
+  type VerifyAgainstReferenceOptions,
+  verifyAgainstReference,
+} from "../src/index.js";
 
 const P = `pgcdiffroles${process.pid}`;
 const APP = `${P}_app`;
@@ -210,5 +215,444 @@ describe("a diff that is given role names", () => {
     expect(await codes()).toContain("TABLE_PRIVILEGE_ESCALATION");
     expect(await codes()).not.toContain("FORBIDDEN_RUNTIME_PRIVILEGE");
     expect(await codes([APP])).toContain("FORBIDDEN_RUNTIME_PRIVILEGE");
+  });
+});
+
+describe("explicit ACL provenance, grant options, column REFERENCES, and tracked schema USAGE", () => {
+  const ACL_PREFIX = `pgcacl${process.pid}`;
+  const ACL_OWNER = `${ACL_PREFIX}_owner`;
+  const ACL_APP = `${ACL_PREFIX}_app`;
+  const ACL_GRP = `${ACL_PREFIX}_grp`;
+  const ACL_DELEGATOR = `${ACL_PREFIX}_del`;
+  const ACL_ROLES = [ACL_OWNER, ACL_APP, ACL_GRP, ACL_DELEGATOR];
+
+  const ACL_SCHEMA = `
+    CREATE SCHEMA acl_s AUTHORIZATION ${ACL_OWNER};
+    CREATE SCHEMA acl_other;
+    CREATE SCHEMA acl_other_grp;
+    GRANT USAGE ON SCHEMA acl_s TO ${ACL_APP}, ${ACL_GRP}, ${ACL_DELEGATOR};
+    GRANT USAGE ON SCHEMA acl_other TO ${ACL_OWNER};
+    GRANT USAGE ON SCHEMA acl_other_grp TO ${ACL_GRP}, ${ACL_OWNER};
+    GRANT ${ACL_GRP} TO ${ACL_APP};
+    GRANT ${ACL_GRP} TO ${ACL_OWNER};
+    SET ROLE ${ACL_OWNER};
+    CREATE TABLE acl_s.items (id int PRIMARY KEY, col_a int, col_b int);
+    CREATE TABLE acl_s.untouched (id int PRIMARY KEY);
+    CREATE TABLE acl_s.col_mask (id int PRIMARY KEY, col_a int, col_b int);
+    CREATE TABLE acl_s.refs (id int PRIMARY KEY, col_a int, col_b int);
+    CREATE TABLE acl_s.tbl_grp (id int PRIMARY KEY, val int);
+    CREATE FUNCTION acl_s.fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION acl_s.fn_grp() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    REVOKE EXECUTE ON FUNCTION acl_s.fn() FROM PUBLIC;
+    REVOKE EXECUTE ON FUNCTION acl_s.fn_grp() FROM PUBLIC;
+    GRANT SELECT ON acl_s.items TO ${ACL_APP};
+    GRANT SELECT ON acl_s.items TO ${ACL_DELEGATOR} WITH GRANT OPTION;
+    GRANT SELECT (col_a) ON acl_s.col_mask TO ${ACL_APP};
+    GRANT SELECT ON acl_s.col_mask TO ${ACL_APP};
+    GRANT REFERENCES (col_a) ON acl_s.refs TO ${ACL_APP};
+    GRANT SELECT ON acl_s.tbl_grp TO ${ACL_GRP};
+    GRANT SELECT ON acl_s.tbl_grp TO ${ACL_APP};
+    GRANT EXECUTE ON FUNCTION acl_s.fn() TO ${ACL_APP};
+    GRANT EXECUTE ON FUNCTION acl_s.fn_grp() TO ${ACL_GRP};
+    GRANT EXECUTE ON FUNCTION acl_s.fn_grp() TO ${ACL_APP};
+    RESET ROLE;
+  `;
+
+  let aclLive: PgDriver;
+  let aclRef: PgDriver;
+
+  beforeAll(async () => {
+    await admin.query(
+      `CREATE ROLE ${ACL_OWNER}; CREATE ROLE ${ACL_APP}; CREATE ROLE ${ACL_GRP}; CREATE ROLE ${ACL_DELEGATOR};`,
+    );
+    await admin.query(`CREATE DATABASE ${ACL_PREFIX}_live`);
+    await admin.query(`CREATE DATABASE ${ACL_PREFIX}_ref`);
+    aclLive = connect(`${ACL_PREFIX}_live`);
+    aclRef = connect(`${ACL_PREFIX}_ref`);
+    await aclLive.query(ACL_SCHEMA);
+    await aclRef.query(ACL_SCHEMA);
+  });
+
+  afterAll(async () => {
+    await aclLive?.close();
+    await aclRef?.close();
+    await admin.query(`DROP DATABASE IF EXISTS ${ACL_PREFIX}_live WITH (FORCE)`);
+    await admin.query(`DROP DATABASE IF EXISTS ${ACL_PREFIX}_ref WITH (FORCE)`);
+    for (const role of ACL_ROLES) await admin.query(`DROP ROLE IF EXISTS ${role}`);
+  });
+
+  async function diffAcl(
+    liveChange: string,
+    refChange = "",
+    mode: "exact" | "compatible" = "exact",
+  ): Promise<readonly VerifyDiagnostic[]> {
+    const liveConn = await aclLive.connect();
+    const refConn = await aclRef.connect();
+    try {
+      await liveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await refConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      if (liveChange !== "") await liveConn.query(liveChange);
+      if (refChange !== "") await refConn.query(refChange);
+      const report = await verifyAgainstReference(
+        liveConn as PgConnection,
+        { kind: "driver", driver: refConn as PgConnection },
+        { checkRuntimeContract: "never", mode },
+      );
+      return report.diagnostics;
+    } finally {
+      await liveConn.query("ROLLBACK");
+      await refConn.query("ROLLBACK");
+      liveConn.release();
+      refConn.release();
+    }
+  }
+
+  it("PG-W1: detects WITH GRANT OPTION drift on tables, columns, functions, and schemas", async () => {
+    const tableUp = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.items TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+    );
+    expect(tableUp).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          remediationSql: expect.stringContaining("REVOKE GRANT OPTION FOR SELECT"),
+        }),
+      ]),
+    );
+    const tableUpCompat = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.items TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+      "",
+      "compatible",
+    );
+    expect(tableUpCompat).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+        }),
+      ]),
+    );
+
+    // Reverse direction: missing grant option fails exact mode and passes compatible mode.
+    const tableDownExact = await diffAcl(
+      "",
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.items TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+    );
+    expect(tableDownExact).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          remediationSql: expect.stringContaining("WITH GRANT OPTION"),
+        }),
+      ]),
+    );
+    const tableDownCompat = await diffAcl(
+      "",
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.items TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+      "compatible",
+    );
+    expect(tableDownCompat.filter((d) => d.object.includes("acl_s.items"))).toEqual([]);
+
+    const colUp = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT (col_a) ON acl_s.col_mask TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+    );
+    expect(colUp).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `column:acl_s.col_mask.col_a:${ACL_APP}`,
+          remediationSql: expect.stringContaining('REVOKE GRANT OPTION FOR SELECT ("col_a")'),
+        }),
+      ]),
+    );
+
+    const fnUp = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT EXECUTE ON FUNCTION acl_s.fn() TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+    );
+    expect(fnUp).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `function:acl_s.fn():${ACL_APP}`,
+          remediationSql: expect.stringContaining("REVOKE GRANT OPTION FOR EXECUTE"),
+        }),
+      ]),
+    );
+
+    const schemaUp = await diffAcl(`GRANT USAGE ON SCHEMA acl_s TO ${ACL_APP} WITH GRANT OPTION;`);
+    expect(schemaUp).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `schema:acl_s:${ACL_APP}`,
+          remediationSql: expect.stringContaining("REVOKE GRANT OPTION FOR USAGE"),
+        }),
+      ]),
+    );
+  });
+
+  it("PG-W2: detects masked direct grants, grantor changes, owner ACL revokes, and ignores materialized default ACLs", async () => {
+    // 1. Revoking direct table grant masked by inherited group privilege.
+    const maskedTblExact = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.tbl_grp FROM ${ACL_APP}; RESET ROLE;`,
+    );
+    expect(maskedTblExact).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.tbl_grp:${ACL_APP}`,
+        }),
+      ]),
+    );
+    const maskedTblCompat = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.tbl_grp FROM ${ACL_APP}; RESET ROLE;`,
+      "",
+      "compatible",
+    );
+    expect(maskedTblCompat.filter((d) => d.object.includes("tbl_grp"))).toEqual([]);
+
+    // 2. Changing grantor of an otherwise identical SELECT grant.
+    const grantorExact = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.items FROM ${ACL_APP}; RESET ROLE;
+       SET ROLE ${ACL_DELEGATOR}; GRANT SELECT ON acl_s.items TO ${ACL_APP}; RESET ROLE;`,
+    );
+    expect(grantorExact).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          message: expect.stringContaining(`grantor=${ACL_DELEGATOR}`),
+          remediationSql: expect.stringContaining(`SET ROLE "${ACL_DELEGATOR}"`),
+        }),
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          message: expect.stringContaining(`grantor=${ACL_OWNER}`),
+        }),
+      ]),
+    );
+    const grantorCompat = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.items FROM ${ACL_APP}; RESET ROLE;
+       SET ROLE ${ACL_DELEGATOR}; GRANT SELECT ON acl_s.items TO ${ACL_APP}; RESET ROLE;`,
+      "",
+      "compatible",
+    );
+    expect(grantorCompat.filter((d) => d.object.includes("acl_s.items"))).toEqual([]);
+
+    // 3. Owner ACL revocation must not be skipped.
+    const ownerRevoke = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE DELETE ON acl_s.items FROM ${ACL_OWNER}; RESET ROLE;`,
+    );
+    expect(ownerRevoke).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.items:${ACL_OWNER}`,
+          message: expect.stringContaining("DELETE"),
+        }),
+      ]),
+    );
+
+    // 4. Materializing default owner relacl via GRANT+REVOKE must not trigger false drift.
+    const grantThenRevoke = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT TRUNCATE ON acl_s.untouched TO ${ACL_APP}; REVOKE TRUNCATE ON acl_s.untouched FROM ${ACL_APP}; RESET ROLE;`,
+    );
+    expect(grantThenRevoke.filter((d) => d.code !== "SAME_CLUSTER_REFERENCE")).toEqual([]);
+
+    // 5. Masked direct column grant and masked direct function EXECUTE grant.
+    const maskedCol = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT (col_a) ON acl_s.col_mask FROM ${ACL_APP}; RESET ROLE;`,
+    );
+    expect(maskedCol).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `column:acl_s.col_mask.col_a:${ACL_APP}`,
+        }),
+      ]),
+    );
+
+    const maskedFn = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; REVOKE EXECUTE ON FUNCTION acl_s.fn_grp() FROM ${ACL_APP}; RESET ROLE;`,
+    );
+    expect(maskedFn).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `function:acl_s.fn_grp():${ACL_APP}`,
+        }),
+      ]),
+    );
+  });
+
+  it("PG-W3: detects moving column-level REFERENCES between columns and REFERENCES grant option drift", async () => {
+    const moveSql = `SET ROLE ${ACL_OWNER}; REVOKE REFERENCES (col_a) ON acl_s.refs FROM ${ACL_APP}; GRANT REFERENCES (col_b) ON acl_s.refs TO ${ACL_APP}; RESET ROLE;`;
+    for (const mode of ["exact", "compatible"] as const) {
+      const diags = await diffAcl(moveSql, "", mode);
+      expect(diags).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "COLUMN_PRIVILEGE_ESCALATION",
+            object: `column:acl_s.refs.col_b:${ACL_APP}`,
+          }),
+          expect.objectContaining({
+            code: "MISSING_COLUMN_PRIVILEGE",
+            object: `column:acl_s.refs.col_a:${ACL_APP}`,
+          }),
+        ]),
+      );
+    }
+
+    const refGrantOpt = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT REFERENCES (col_a) ON acl_s.refs TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+    );
+    expect(refGrantOpt).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `column:acl_s.refs.col_a:${ACL_APP}`,
+        }),
+      ]),
+    );
+  });
+
+  it("PG-W4: detects schema USAGE drift and masked explicit USAGE ACL drift on tracked owner roles", async () => {
+    const usageRevoke = await diffAcl(`REVOKE USAGE ON SCHEMA acl_other FROM ${ACL_OWNER};`);
+    expect(usageRevoke).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "SCHEMA_USAGE_DRIFT",
+          object: `schema:acl_other:${ACL_OWNER}`,
+        }),
+      ]),
+    );
+
+    const maskedSchemaUsage = await diffAcl(
+      `REVOKE USAGE ON SCHEMA acl_other_grp FROM ${ACL_OWNER};`,
+    );
+    expect(maskedSchemaUsage).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `schema:acl_other_grp:${ACL_OWNER}`,
+        }),
+      ]),
+    );
+  });
+
+  it("PG-W1/PG-W2: catches grant-option escapes in compatible mode and drift on shared untracked grantees", async () => {
+    // 1. Group-inherited SELECT on ref + direct GRANT SELECT WITH GRANT OPTION on live (compatible mode).
+    const grpGrantOptCompat = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.tbl_grp TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.tbl_grp FROM ${ACL_APP}; RESET ROLE;`,
+      "compatible",
+    );
+    expect(grpGrantOptCompat).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `table:acl_s.tbl_grp:${ACL_APP}`,
+        }),
+      ]),
+    );
+
+    // 2. Table-level SELECT on ref + column-level GRANT SELECT (col_a) WITH GRANT OPTION on live (compatible mode).
+    const colGrantOptCompat = await diffAcl(
+      `SET ROLE ${ACL_OWNER}; GRANT SELECT (col_a) ON acl_s.col_mask TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`,
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT (col_a) ON acl_s.col_mask FROM ${ACL_APP}; RESET ROLE;`,
+      "compatible",
+    );
+    expect(colGrantOptCompat).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "GRANT_OPTION_DRIFT",
+          object: `column:acl_s.col_mask.col_a:${ACL_APP}`,
+        }),
+      ]),
+    );
+
+    // 3. Shared untracked grantee U (present on both live & ref, omitted from trackedRoles):
+    //    exact mode catches grant-option, extra priv, and grantor drift; compatible mode catches grant-option.
+    const diffUntracked = async (
+      liveSql: string,
+      mode: "exact" | "compatible",
+      restrictToTrackedRoles = false,
+    ): Promise<readonly VerifyDiagnostic[]> => {
+      const liveConn = await aclLive.connect();
+      const refConn = await aclRef.connect();
+      try {
+        await liveConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await refConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await liveConn.query(liveSql);
+        const liveSnap = await introspectCatalogRaw(liveConn as PgConnection, {
+          trackedRoles: [ACL_OWNER],
+          runtimeRoles: [],
+        });
+        const refSnap = await introspectCatalogRaw(refConn as PgConnection, {
+          trackedRoles: [ACL_OWNER],
+          runtimeRoles: [],
+        });
+        return diffCatalogSnapshots(liveSnap, refSnap, {
+          mode,
+          ...(restrictToTrackedRoles ? { restrictToTrackedRoles: true } : {}),
+        }).diagnostics;
+      } finally {
+        await liveConn.query("ROLLBACK");
+        await refConn.query("ROLLBACK");
+        liveConn.release();
+        refConn.release();
+      }
+    };
+
+    const untrackedGrantOptSql = `SET ROLE ${ACL_OWNER}; GRANT SELECT ON acl_s.items TO ${ACL_APP} WITH GRANT OPTION; RESET ROLE;`;
+    for (const mode of ["exact", "compatible"] as const) {
+      const diags = await diffUntracked(untrackedGrantOptSql, mode);
+      expect(diags).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "GRANT_OPTION_DRIFT",
+            object: `table:acl_s.items:${ACL_APP}`,
+          }),
+        ]),
+      );
+    }
+
+    const untrackedExtraPriv = await diffUntracked(
+      `SET ROLE ${ACL_OWNER}; GRANT DELETE ON acl_s.items TO ${ACL_APP}; RESET ROLE;`,
+      "exact",
+    );
+    expect(untrackedExtraPriv).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          message: expect.stringContaining("DELETE"),
+        }),
+      ]),
+    );
+
+    const untrackedGrantor = await diffUntracked(
+      `SET ROLE ${ACL_OWNER}; REVOKE SELECT ON acl_s.items FROM ${ACL_APP}; RESET ROLE;
+       SET ROLE ${ACL_DELEGATOR}; GRANT SELECT ON acl_s.items TO ${ACL_APP}; RESET ROLE;`,
+      "exact",
+    );
+    expect(untrackedGrantor).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "ACL_PROVENANCE_DRIFT",
+          object: `table:acl_s.items:${ACL_APP}`,
+          message: expect.stringContaining(`grantor=${ACL_DELEGATOR}`),
+        }),
+      ]),
+    );
+
+    const restricted = await diffUntracked(
+      `SET ROLE ${ACL_OWNER}; GRANT DELETE ON acl_s.items TO ${ACL_APP}; RESET ROLE;`,
+      "exact",
+      true,
+    );
+    expect(restricted.filter((d) => d.object.includes(ACL_APP))).toEqual([]);
   });
 });

@@ -23,10 +23,10 @@ import {
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
 import {
-  aclRowExprs,
   emptyRoleMap,
   granteesOf,
   introspectSchemaObjects,
+  objectExplicitAclExpr,
   parseGrants,
   userSchemaPredicate,
 } from "./catalog-queries-objects.js";
@@ -294,7 +294,7 @@ export async function runIntrospectionOnConn(
     readonly proconfig: string | null;
     readonly pub_exec: string;
     readonly exec_roles: string | null;
-    readonly execute_grants: string | null;
+    readonly execute_acl: string | null;
   }>(
     `SELECT n.nspname,
             p.proname,
@@ -324,13 +324,7 @@ export async function runIntrospectionOnConn(
                 FROM unnest($1::text[]) AS rr
                WHERE pg_catalog.has_function_privilege(rr, p.oid, 'EXECUTE')
             ) AS exec_roles,
-            (
-              SELECT pg_catalog.json_agg(pg_catalog.json_build_array(${aclRowExprs("a")}))::text
-                FROM pg_catalog.aclexplode(
-                  CASE WHEN pg_catalog.array_ndims(p.proacl) = 1 THEN p.proacl ELSE NULL::aclitem[] END
-                ) a
-               WHERE a.grantee <> p.proowner
-            ) AS execute_grants
+            ${objectExplicitAclExpr("p.proacl", "f", "p.proowner")} AS execute_acl
        FROM pg_catalog.pg_proc p
        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
        JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
@@ -427,6 +421,7 @@ export async function runIntrospectionOnConn(
     readonly sel_cols: string | null;
     readonly ins_cols: string | null;
     readonly upd_cols: string | null;
+    readonly ref_cols: string | null;
   }>(
     `SELECT n.nspname,
             c.relname AS tablename,
@@ -454,7 +449,11 @@ export async function runIntrospectionOnConn(
             (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
                FROM pg_catalog.pg_attribute a
               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'UPDATE')) AS upd_cols
+                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'UPDATE')) AS upd_cols,
+            (SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::text
+               FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND pg_catalog.has_column_privilege(rr, c.oid, a.attnum, 'REFERENCES')) AS ref_cols
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
        CROSS JOIN unnest($1::text[]) AS rr
@@ -495,6 +494,7 @@ export async function runIntrospectionOnConn(
       SELECT: parsePgTextArray(row.sel_cols),
       INSERT: parsePgTextArray(row.ins_cols),
       UPDATE: parsePgTextArray(row.upd_cols),
+      REFERENCES: parsePgTextArray(row.ref_cols),
     };
   }
 
@@ -527,7 +527,8 @@ export async function runIntrospectionOnConn(
     functions: functionsRes.rows.map((f) => {
       const execRoles = new Set(parsePgTextArray(f.exec_roles));
       const executeByRole = emptyRoleMap<boolean>();
-      const executeGrants = parseGrants(f.execute_grants);
+      const explicitAcl = parseGrants(f.execute_acl);
+      const executeGrants = explicitAcl.filter((g) => g.grantee !== f.owner);
       for (const role of existingTracked) executeByRole[role] = execRoles.has(role);
       return {
         schema: f.nspname,
@@ -551,6 +552,7 @@ export async function runIntrospectionOnConn(
         executeByRole,
         nonOwnerExecuteGrantees: granteesOf(executeGrants),
         executeGrants,
+        explicitAcl,
       };
     }),
     defaultAcls: defaultAclRes.rows.map((d) => ({

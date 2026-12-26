@@ -23,6 +23,10 @@ export interface CatalogSchemaInfo {
   readonly usageByRole: Readonly<Record<string, boolean>>;
   /** The same for every tracked role, which `usageByRole` leaves out. */
   readonly usageByTrackedRole?: Readonly<Record<string, boolean>> | undefined;
+  /** Every non-owner grant on this schema. */
+  readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized ACL entry on this schema (including owner; SQL NULL normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
 }
 
 export interface CatalogTableInfo {
@@ -47,6 +51,8 @@ export interface CatalogTableInfo {
   readonly nonOwnerGrantees?: readonly string[] | undefined;
   /** Every table and column grant to a role other than the owner. */
   readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized table and column ACL entry (including owner; SQL NULL `relacl` normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
   /** Table storage/autovacuum relation options from `pg_class.reloptions`. */
   readonly reloptions?: readonly string[] | undefined;
   /** Physical tuple descriptor attribute count (`pg_class.relnatts`, including dropped/virtual column slots). */
@@ -90,15 +96,19 @@ export interface CatalogPartitionInfo {
   readonly nonOwnerGrantees?: readonly string[] | undefined;
   /** Every table and column grant to a role other than the owner. */
   readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized partition and column ACL entry (including owner; SQL NULL `relacl` normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
 }
 
-/** One privilege that an object's ACL gives to a role other than its owner. */
+/** One privilege that an object's ACL gives (on `explicitAcl`, including the owner). */
 export interface CatalogGrantInfo {
   /** The role, or `'PUBLIC'`. */
   readonly grantee: string;
   /** The role that gave it: a `REVOKE` takes away only what its own role granted. */
   readonly grantor: string;
   readonly privilege: string;
+  /** True when the grant carries `WITH GRANT OPTION` (`aclexplode.is_grantable`). */
+  readonly isGrantable?: boolean | undefined;
   /** Set for a grant on one column. */
   readonly column?: string | undefined;
 }
@@ -112,6 +122,8 @@ export interface CatalogForeignTableInfo {
   readonly hasPublicColumnGrants: boolean;
   readonly nonOwnerGrantees: readonly string[];
   readonly grants: readonly CatalogGrantInfo[];
+  /** Every normalized foreign-table and column ACL entry (including owner). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
 }
 
 export interface CatalogForeignChildInfo {
@@ -179,6 +191,8 @@ export interface CatalogViewInfo {
   readonly definition?: string | undefined;
   /** Every grant to a role other than the owner. */
   readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized view and column ACL entry (including owner; SQL NULL `relacl` normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
   readonly hasPublicGrants?: boolean | undefined;
   readonly selectByRole?: Readonly<Record<string, boolean>> | undefined;
   /** Runtime roles holding INSERT, UPDATE, or DELETE privileges on this view. */
@@ -208,6 +222,8 @@ export interface CatalogMatviewInfo {
   readonly nonOwnerGrantees?: readonly string[] | undefined;
   /** Every table and column grant to a role other than the owner. */
   readonly grants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized matview and column ACL entry (including owner; SQL NULL `relacl` normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
 }
 
 export interface CatalogColumnInfo {
@@ -450,6 +466,8 @@ export interface CatalogFunctionInfo {
   readonly nonOwnerExecuteGrantees?: readonly string[] | undefined;
   /** Every `EXECUTE` grant to a role other than the owner; a routine never granted has none. */
   readonly executeGrants?: readonly CatalogGrantInfo[] | undefined;
+  /** Every normalized `EXECUTE` ACL entry (including owner and PUBLIC; SQL NULL `proacl` normalized via `acldefault`). */
+  readonly explicitAcl?: readonly CatalogGrantInfo[] | undefined;
   readonly kind?: "f" | "p" | "w" | undefined;
   readonly leakproof?: boolean | undefined;
   readonly definition?: string | null | undefined;
@@ -473,6 +491,7 @@ export interface ColumnPrivilegeSets {
   readonly SELECT: readonly string[];
   readonly INSERT: readonly string[];
   readonly UPDATE: readonly string[];
+  readonly REFERENCES?: readonly string[] | undefined;
 }
 
 export interface CatalogPrivilegeMatrix {
