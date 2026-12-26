@@ -1,49 +1,32 @@
 /**
- * Private `@pgcanon/kernel` queue wrapper bridging both the public `@pgcanon/tx`
- * `QueueTableDescriptor` API (`{ row, claim }` + unified `completeQueueItem`,
- * including atomic in-transaction completion on `tx`) and legacy `Graph`-target
- * queue callers (`examples/anti-todo`, `rosetta/`).
+ * Private `@pgcanon/kernel` queue wrapper for `Graph`-target queue callers
+ * (`examples/anti-todo`, `rosetta/`). Descriptor-based callers use
+ * `@pgcanon/tx` or `@pgcanon/kernel/tx`.
  */
 
 import {
   type AnyScope,
   assertValidScope,
-  type OutputShapeSpec,
   PgCanonInvariantError,
   type PgDriver,
   type RoundTripMetrics,
 } from "@pgcanon/core";
 import type { TableLifecycle } from "@pgcanon/core/internal";
-import {
-  type ClaimedQueueItem,
-  type ClaimedQueueRowOf,
-  type ClaimQueueBatchOptions,
-  type CompleteCoalescingQueueInTxOptions,
-  type CompleteCoalescingQueueOptions,
-  type CompleteCoalescingResult,
-  type CompleteQueueItemInTxOptions,
-  type CompleteQueueItemOptions,
-  type CompleteQueueItemResult,
-  type CompleteQueueResult,
-  type CompleteStandardQueueInTxOptions,
-  type CompleteStandardQueueOptions,
-  claimQueueBatch as claimDescriptorQueueBatch,
-  completeQueueItem as completeDescriptorQueueItem,
-  type QueueColumnDef,
-  type QueueDescriptorLifecycle,
-  type QueueKeyOf,
-  type QueueMode,
-  type QueueStatusConfig,
-  type QueueTableDescriptor,
-  type ScopedTxQueryContext,
-  type TraceEvent,
+import type {
+  CompleteCoalescingResult,
+  CompleteQueueResult,
+  CompleteStandardQueueInTxOptions,
+  QueueColumnDef,
+  QueueDescriptorLifecycle,
+  QueueStatusConfig,
+  QueueTableDescriptor,
+  TraceEvent,
 } from "@pgcanon/tx";
 import {
   assertNonEmptyQueueStatus,
   compileClaimQueueBatch,
   compileCompleteCoalescing,
   compileCompleteStandard,
-  isQueueTableDescriptor,
   runInternalQueueStatement,
 } from "@pgcanon/tx/internal";
 
@@ -67,8 +50,6 @@ export interface QueueTableLike {
 export interface QueueGraphLike {
   readonly tables: Readonly<Record<string, QueueTableLike>>;
 }
-
-export type QueueTarget = QueueTableDescriptor | QueueGraphLike;
 
 export interface ClaimGraphQueueOptions {
   readonly table: string;
@@ -229,23 +210,6 @@ function resolveGraphTableAsDescriptor(
   };
 }
 
-export async function claimQueueBatch<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
-  TMode extends QueueMode = QueueMode,
-  const TSelect extends readonly (keyof TCols & string)[] | undefined = undefined,
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk, TMode>,
-  options: ClaimQueueBatchOptions<TCols, TSelect>,
-): Promise<{
-  readonly items: readonly ClaimedQueueItem<
-    ClaimedQueueRowOf<TCols, TSelect>,
-    QueueKeyOf<TCols, TPk>,
-    TMode
-  >[];
-  readonly metrics: RoundTripMetrics;
-}>;
 export async function claimQueueBatch(
   driver: PgDriver,
   graph: QueueGraphLike,
@@ -253,125 +217,50 @@ export async function claimQueueBatch(
 ): Promise<{
   readonly items: readonly Readonly<Record<string, unknown>>[];
   readonly metrics: RoundTripMetrics;
-}>;
-export async function claimQueueBatch(
-  driver: PgDriver,
-  target: QueueTarget,
-  options: ClaimQueueBatchOptions | ClaimGraphQueueOptions,
-): Promise<{
-  readonly items: readonly unknown[];
-  readonly metrics: RoundTripMetrics;
 }> {
-  if (isQueueTableDescriptor(target)) {
-    return await claimDescriptorQueueBatch(driver, target, options as ClaimQueueBatchOptions);
-  }
-  const graphOpts = options as ClaimGraphQueueOptions;
-  const validScope = assertValidScope(graphOpts.scope);
-  const desc = resolveGraphTableAsDescriptor(target, graphOpts.table, false, {
-    statusColumn: graphOpts.statusColumn,
-    availableAtColumn: graphOpts.availableAtColumn,
-    attemptsColumn: graphOpts.attemptsColumn,
-    leaseEpochColumn: graphOpts.leaseEpochColumn,
-    attemptedRevColumn: graphOpts.attemptedRevColumn,
-    deliveredAtColumn: graphOpts.deliveredAtColumn,
-    pendingStatus: graphOpts.pendingStatus,
-    processingStatus: graphOpts.processingStatus,
+  const validScope = assertValidScope(options.scope);
+  const desc = resolveGraphTableAsDescriptor(graph, options.table, false, {
+    statusColumn: options.statusColumn,
+    availableAtColumn: options.availableAtColumn,
+    attemptsColumn: options.attemptsColumn,
+    leaseEpochColumn: options.leaseEpochColumn,
+    attemptedRevColumn: options.attemptedRevColumn,
+    deliveredAtColumn: options.deliveredAtColumn,
+    pendingStatus: options.pendingStatus,
+    processingStatus: options.processingStatus,
     // Legacy Graph tables without lease_epoch still allow claim when tests opt into unfenced completion.
     unsafeAllowUnfenced: true,
   });
   const compiled = compileClaimQueueBatch(desc, {
-    limit: graphOpts.limit,
-    leaseSeconds: graphOpts.leaseSeconds,
-    maxAttempts: graphOpts.maxAttempts,
-    unsafeAllowRevisionBlindMaxAttempts: graphOpts.unsafeAllowRevisionBlindMaxAttempts,
-    selectColumns: graphOpts.selectColumns,
-    orderByColumns: graphOpts.orderByColumns,
+    limit: options.limit,
+    leaseSeconds: options.leaseSeconds,
+    maxAttempts: options.maxAttempts,
+    unsafeAllowRevisionBlindMaxAttempts: options.unsafeAllowRevisionBlindMaxAttempts,
+    selectColumns: options.selectColumns,
+    orderByColumns: options.orderByColumns,
     enforceNullability: false,
     skipDoneStatusValidation: true,
   });
   const { res, metrics } = await runInternalQueueStatement(driver, validScope, compiled, {
-    maxRetries: graphOpts.maxRetries,
-    lockTimeoutMs: graphOpts.lockTimeoutMs,
-    applicationName: graphOpts.applicationName,
-    onTrace: graphOpts.onTrace !== undefined ? graphOpts.onTrace.bind(graphOpts) : undefined,
+    maxRetries: options.maxRetries,
+    lockTimeoutMs: options.lockTimeoutMs,
+    applicationName: options.applicationName,
+    onTrace: options.onTrace !== undefined ? options.onTrace.bind(options) : undefined,
     onReleaseError:
-      graphOpts.onReleaseError !== undefined ? graphOpts.onReleaseError.bind(graphOpts) : undefined,
+      options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined,
   });
   return { items: res.map((entry) => entry.row), metrics };
 }
 
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk, "coalescing">,
-  options: CompleteCoalescingQueueOptions<TCols, TPk>,
-): Promise<CompleteCoalescingResult>;
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk, "standard">,
-  options: CompleteStandardQueueOptions<TCols, TPk>,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
-  TMode extends QueueMode = QueueMode,
->(
-  driver: PgDriver,
-  queue: QueueTableDescriptor<TCols, TPk, TMode>,
-  options: CompleteQueueItemOptions<TCols, TPk, TMode>,
-): Promise<CompleteQueueItemResult<TMode>>;
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  tx: ScopedTxQueryContext,
-  queue: QueueTableDescriptor<TCols, TPk, "coalescing">,
-  options: CompleteCoalescingQueueInTxOptions<TCols, TPk>,
-): Promise<CompleteCoalescingResult>;
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
->(
-  tx: ScopedTxQueryContext,
-  queue: QueueTableDescriptor<TCols, TPk, "standard">,
-  options: CompleteStandardQueueInTxOptions<TCols, TPk>,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem<
-  TCols extends OutputShapeSpec,
-  TPk extends readonly string[],
-  TMode extends QueueMode = QueueMode,
->(
-  tx: ScopedTxQueryContext,
-  queue: QueueTableDescriptor<TCols, TPk, TMode>,
-  options: CompleteQueueItemInTxOptions<TCols, TPk, TMode>,
-): Promise<CompleteQueueItemResult<TMode>>;
 export async function completeQueueItem(
   driver: PgDriver,
   graph: QueueGraphLike,
   options: CompleteGraphQueueOptions,
-): Promise<CompleteQueueResult>;
-export async function completeQueueItem(
-  driverOrTx: PgDriver | ScopedTxQueryContext,
-  target: QueueTarget,
-  options: CompleteQueueItemOptions | CompleteQueueItemInTxOptions | CompleteGraphQueueOptions,
-): Promise<CompleteQueueResult | CompleteCoalescingResult> {
-  if (isQueueTableDescriptor(target)) {
-    return await completeDescriptorQueueItem(
-      driverOrTx as PgDriver,
-      target,
-      options as CompleteQueueItemOptions,
-    );
-  }
-  const graphOpts = options as CompleteGraphQueueOptions;
-  const validScope = assertValidScope(graphOpts.scope);
+): Promise<CompleteQueueResult> {
+  const validScope = assertValidScope(options.scope);
   if (
-    (graphOpts.status === undefined && graphOpts.outcome === undefined) ||
-    (graphOpts.status !== undefined && graphOpts.outcome !== undefined)
+    (options.status === undefined && options.outcome === undefined) ||
+    (options.status !== undefined && options.outcome !== undefined)
   ) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_QUEUE_STATUS",
@@ -379,13 +268,13 @@ export async function completeQueueItem(
     );
   }
   let mappedOutcome: "delivered" | "failed" | "retry";
-  const overrideDoneStatus = graphOpts.doneStatus;
-  let overrideFailedStatus = graphOpts.failedStatus;
-  const overridePendingStatus = graphOpts.pendingStatus;
-  if (graphOpts.outcome !== undefined) {
-    mappedOutcome = graphOpts.outcome;
+  const overrideDoneStatus = options.doneStatus;
+  let overrideFailedStatus = options.failedStatus;
+  const overridePendingStatus = options.pendingStatus;
+  if (options.outcome !== undefined) {
+    mappedOutcome = options.outcome;
   } else {
-    const raw = assertNonEmptyQueueStatus(graphOpts.status, "status");
+    const raw = assertNonEmptyQueueStatus(options.status, "status");
     if (raw === "delivered") {
       mappedOutcome = "delivered";
     } else if (raw === "failed") {
@@ -397,84 +286,77 @@ export async function completeQueueItem(
       overrideFailedStatus = raw;
     }
   }
-  const desc = resolveGraphTableAsDescriptor(target, graphOpts.table, false, {
-    statusColumn: graphOpts.statusColumn,
-    availableAtColumn: graphOpts.availableAtColumn,
-    attemptsColumn: graphOpts.attemptsColumn,
-    leaseEpochColumn: graphOpts.leaseEpochColumn,
-    deliveredAtColumn: graphOpts.deliveredAtColumn,
-    updatedAtColumn: graphOpts.updatedAtColumn,
-    lastErrorColumn: graphOpts.lastErrorColumn,
+  const desc = resolveGraphTableAsDescriptor(graph, options.table, false, {
+    statusColumn: options.statusColumn,
+    availableAtColumn: options.availableAtColumn,
+    attemptsColumn: options.attemptsColumn,
+    leaseEpochColumn: options.leaseEpochColumn,
+    deliveredAtColumn: options.deliveredAtColumn,
+    updatedAtColumn: options.updatedAtColumn,
+    lastErrorColumn: options.lastErrorColumn,
     pendingStatus: overridePendingStatus,
-    processingStatus: graphOpts.processingStatus,
+    processingStatus: options.processingStatus,
     doneStatus: overrideDoneStatus,
     failedStatus: overrideFailedStatus,
-    unsafeAllowUnfenced: graphOpts.unsafeAllowUnfenced,
+    unsafeAllowUnfenced: options.unsafeAllowUnfenced,
   });
   const bodyOpts: CompleteStandardQueueInTxOptions =
     mappedOutcome === "retry"
       ? {
-          key: graphOpts.key,
+          key: options.key,
           outcome: "retry",
-          retryDelaySeconds: graphOpts.retryDelaySeconds ?? 0,
-          ...(graphOpts.lastError !== undefined ? { lastError: graphOpts.lastError } : {}),
-          ...(graphOpts.expectedLeaseEpoch !== undefined
-            ? { expectedLeaseEpoch: graphOpts.expectedLeaseEpoch }
+          retryDelaySeconds: options.retryDelaySeconds ?? 0,
+          ...(options.lastError !== undefined ? { lastError: options.lastError } : {}),
+          ...(options.expectedLeaseEpoch !== undefined
+            ? { expectedLeaseEpoch: options.expectedLeaseEpoch }
             : {}),
-          ...(graphOpts.expectedAttempts !== undefined
-            ? { expectedAttempts: graphOpts.expectedAttempts }
+          ...(options.expectedAttempts !== undefined
+            ? { expectedAttempts: options.expectedAttempts }
             : {}),
-          ...(graphOpts.unsafeAllowUnfenced !== undefined
-            ? { unsafeAllowUnfenced: graphOpts.unsafeAllowUnfenced }
+          ...(options.unsafeAllowUnfenced !== undefined
+            ? { unsafeAllowUnfenced: options.unsafeAllowUnfenced }
             : {}),
         }
       : mappedOutcome === "failed"
         ? {
-            key: graphOpts.key,
+            key: options.key,
             outcome: "failed",
-            ...(graphOpts.lastError !== undefined ? { lastError: graphOpts.lastError } : {}),
-            ...(graphOpts.expectedLeaseEpoch !== undefined
-              ? { expectedLeaseEpoch: graphOpts.expectedLeaseEpoch }
+            ...(options.lastError !== undefined ? { lastError: options.lastError } : {}),
+            ...(options.expectedLeaseEpoch !== undefined
+              ? { expectedLeaseEpoch: options.expectedLeaseEpoch }
               : {}),
-            ...(graphOpts.expectedAttempts !== undefined
-              ? { expectedAttempts: graphOpts.expectedAttempts }
+            ...(options.expectedAttempts !== undefined
+              ? { expectedAttempts: options.expectedAttempts }
               : {}),
-            ...(graphOpts.unsafeAllowUnfenced !== undefined
-              ? { unsafeAllowUnfenced: graphOpts.unsafeAllowUnfenced }
+            ...(options.unsafeAllowUnfenced !== undefined
+              ? { unsafeAllowUnfenced: options.unsafeAllowUnfenced }
               : {}),
           }
         : {
-            key: graphOpts.key,
+            key: options.key,
             outcome: "delivered",
-            ...(graphOpts.expectedLeaseEpoch !== undefined
-              ? { expectedLeaseEpoch: graphOpts.expectedLeaseEpoch }
+            ...(options.expectedLeaseEpoch !== undefined
+              ? { expectedLeaseEpoch: options.expectedLeaseEpoch }
               : {}),
-            ...(graphOpts.expectedAttempts !== undefined
-              ? { expectedAttempts: graphOpts.expectedAttempts }
+            ...(options.expectedAttempts !== undefined
+              ? { expectedAttempts: options.expectedAttempts }
               : {}),
-            ...(graphOpts.unsafeAllowUnfenced !== undefined
-              ? { unsafeAllowUnfenced: graphOpts.unsafeAllowUnfenced }
+            ...(options.unsafeAllowUnfenced !== undefined
+              ? { unsafeAllowUnfenced: options.unsafeAllowUnfenced }
               : {}),
           };
   const compiled = compileCompleteStandard(desc, {
     ...bodyOpts,
     skipDoneStatusValidation: mappedOutcome !== "delivered",
   });
-  const { res, metrics } = await runInternalQueueStatement(
-    driverOrTx as PgDriver,
-    validScope,
-    compiled,
-    {
-      maxRetries: graphOpts.maxRetries,
-      lockTimeoutMs: graphOpts.lockTimeoutMs,
-      applicationName: graphOpts.applicationName,
-      onTrace: graphOpts.onTrace !== undefined ? graphOpts.onTrace.bind(graphOpts) : undefined,
-      onReleaseError:
-        graphOpts.onReleaseError !== undefined
-          ? graphOpts.onReleaseError.bind(graphOpts)
-          : undefined,
-    },
-  );
+  const { res, metrics } = await runInternalQueueStatement(driver, validScope, compiled, {
+    maxRetries: options.maxRetries,
+    lockTimeoutMs: options.lockTimeoutMs,
+    applicationName: options.applicationName,
+    onTrace: options.onTrace !== undefined ? options.onTrace.bind(options) : undefined,
+    onReleaseError:
+      options.onReleaseError !== undefined ? options.onReleaseError.bind(options) : undefined,
+  });
   return { ...res, metrics };
 }
 

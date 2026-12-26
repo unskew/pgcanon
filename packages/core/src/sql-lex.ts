@@ -214,8 +214,9 @@ function trimPgAsciiWhitespace(sql: string): string {
  * tokens such as `SELECT 1 AS end;` or `CASE ... END` never prematurely close
  * the body). Empty or comment-only segments are omitted.
  */
-export function splitTopLevelSqlStatements(sql: string): readonly string[] {
-  const segments = lexSqlSegments(sql);
+function splitTopLevelSqlStatementsFromSegments(
+  segments: readonly SqlSegment[],
+): readonly string[] {
   const statements: string[] = [];
   let buf = "";
   let hasCode = false;
@@ -352,6 +353,10 @@ export function splitTopLevelSqlStatements(sql: string): readonly string[] {
   return statements;
 }
 
+export function splitTopLevelSqlStatements(sql: string): readonly string[] {
+  return splitTopLevelSqlStatementsFromSegments(lexSqlSegments(sql));
+}
+
 export type SqlStatementTokenKind = "word" | "ident" | "string" | "punct";
 
 export interface SqlStatementToken {
@@ -361,16 +366,13 @@ export interface SqlStatementToken {
 }
 
 const PG_CODE_TOKEN_RE = /[Uu]&|[\x80-\uFFFFA-Za-z_][\x80-\uFFFFA-Za-z0-9_$]*|\d+|[().,]/g;
+const STATEMENT_HEAD_TOKEN_LIMIT = 64;
 
-/**
- * Unified PostgreSQL-faithful statement-head tokenizer backed by `lexSqlSegments`.
- * Preserves double-quoted identifiers (including `U&"..."`), UTF-8 unquoted
- * identifiers (`[\x80-\uFFFFA-Za-z_]`), punctuation, and short single-quoted
- * boolean literals (e.g. `REINDEX (CONCURRENTLY 'false')`).
- */
-export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementToken[] {
+function lexSqlStatementTokensFromSegments(
+  segs: readonly SqlSegment[],
+  limit = STATEMENT_HEAD_TOKEN_LIMIT,
+): SqlStatementToken[] {
   const out: SqlStatementToken[] = [];
-  const segs = lexSqlSegments(stmt);
   for (let i = 0; i < segs.length; i += 1) {
     if (out.length >= limit) break;
     const seg = segs[i];
@@ -400,16 +402,12 @@ export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementTok
       continue;
     }
     if (seg.kind !== "code") continue;
-    const matches = [...seg.text.matchAll(PG_CODE_TOKEN_RE)];
-    for (let mIdx = 0; mIdx < matches.length; mIdx += 1) {
+    for (const m of seg.text.matchAll(PG_CODE_TOKEN_RE)) {
       if (out.length >= limit) break;
-      const m = matches[mIdx];
-      if (m === undefined) continue;
       const raw = m[0];
       // Merge PostgreSQL Unicode quoted identifier prefix `U&` directly adjacent to `"..."`
       if (
         (raw === "U&" || raw === "u&") &&
-        mIdx === matches.length - 1 &&
         m.index !== undefined &&
         m.index + raw.length === seg.text.length &&
         segs[i + 1]?.kind === "quotedIdent"
@@ -421,7 +419,7 @@ export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementTok
           upper: `${raw}${quoted}`.toUpperCase(),
         });
         i += 1;
-        continue;
+        break;
       }
       out.push({
         kind: raw === "(" || raw === ")" || raw === "." || raw === "," ? "punct" : "word",
@@ -431,6 +429,19 @@ export function lexSqlStatementTokens(stmt: string, limit = 64): SqlStatementTok
     }
   }
   return out;
+}
+
+/**
+ * Unified PostgreSQL-faithful statement-head tokenizer backed by `lexSqlSegments`.
+ * Preserves double-quoted identifiers (including `U&"..."`), UTF-8 unquoted
+ * identifiers (`[\x80-\uFFFFA-Za-z_]`), punctuation, and short single-quoted
+ * boolean literals (e.g. `REINDEX (CONCURRENTLY 'false')`).
+ */
+export function lexSqlStatementTokens(
+  stmt: string,
+  limit = STATEMENT_HEAD_TOKEN_LIMIT,
+): SqlStatementToken[] {
+  return lexSqlStatementTokensFromSegments(lexSqlSegments(stmt), limit);
 }
 
 function readQualifiedTarget(
@@ -501,8 +512,7 @@ function canonicalizeTargetForComparison(target: string): string {
     .join(".");
 }
 
-function statementRequiresNonTransactionalExecution(stmt: string): boolean {
-  const tokens = lexSqlStatementTokens(stmt, 48);
+function statementRequiresNonTransactionalExecution(tokens: readonly SqlStatementToken[]): boolean {
   const t0 = tokens[0];
   const t1 = tokens[1];
   const t2 = tokens[2];
@@ -698,7 +708,10 @@ export function parseCanonicalRelationIdentity(target: string): ParsedRelationId
   return { schema: null, name: normParts[0] ?? "" };
 }
 
-function inspectSetConfigCallsInStatement(stmt: string): {
+function inspectSetConfigCallsInStatement(
+  stmt: string,
+  getFullTokens: () => readonly SqlStatementToken[],
+): {
   readonly setsSearchPath: boolean;
   readonly hasLocalSetConfig: boolean;
 } {
@@ -708,7 +721,7 @@ function inspectSetConfigCallsInStatement(stmt: string): {
   }
   let setsSearchPath = false;
   let hasLocalSetConfig = false;
-  const tokens = lexSqlStatementTokens(stmt, Number.MAX_SAFE_INTEGER);
+  const tokens = getFullTokens();
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (
@@ -763,9 +776,11 @@ function inspectSetConfigCallsInStatement(stmt: string): {
   return { setsSearchPath, hasLocalSetConfig };
 }
 
-function extractCreatedPartitionedTableTarget(stmt: string): string | undefined {
-  // Fast head check (first 16 tokens) before running an unbounded scan on wide CREATE TABLEs.
-  const head = lexSqlStatementTokens(stmt, 16);
+function extractCreatedPartitionedTableTarget(
+  head: readonly SqlStatementToken[],
+  getFullTokens: () => readonly SqlStatementToken[],
+): string | undefined {
+  // Fast head check before running an unbounded scan on wide CREATE TABLEs.
   let idx = 0;
   if (head[idx]?.kind !== "word" || head[idx]?.upper !== "CREATE") return undefined;
   idx += 1;
@@ -795,7 +810,7 @@ function extractCreatedPartitionedTableTarget(stmt: string): string | undefined 
   if (headTarget === undefined) return undefined;
 
   // Complete unbounded structured scan so wide tables (200+ columns) are never truncated.
-  const tokens = lexSqlStatementTokens(stmt, Number.MAX_SAFE_INTEGER);
+  const tokens = getFullTokens();
   let depth = 0;
   for (let i = headTarget.nextIdx; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -816,9 +831,8 @@ function extractCreatedPartitionedTableTarget(stmt: string): string | undefined 
 }
 
 function extractCatalogDependentTargetFromStatement(
-  stmt: string,
+  tokens: readonly SqlStatementToken[],
 ): { readonly target: string; readonly isQualified: boolean } | undefined {
-  const tokens = lexSqlStatementTokens(stmt, 64);
   const t0 = tokens[0];
   if (t0 === undefined || t0.kind !== "word") return undefined;
 
@@ -863,9 +877,10 @@ function extractCatalogDependentTargetFromStatement(
  * single PostgreSQL-faithful statement tokenizer (`lexSqlStatementTokens`).
  */
 export function planMigrationStatements(sql: string): MigrationExecutionPlan {
+  const scriptSegments = lexSqlSegments(sql);
   let hasNonTxDirective = false;
   let atLineStart = true;
-  for (const seg of lexSqlSegments(sql)) {
+  for (const seg of scriptSegments) {
     if (seg.kind === "comment") {
       if (atLineStart && seg.text.startsWith("--") && NON_TX_DIRECTIVE_RE.test(seg.text)) {
         hasNonTxDirective = true;
@@ -883,7 +898,7 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
     // Header ended at the first SQL token; ignore any later comments.
     break;
   }
-  const statements = splitTopLevelSqlStatements(sql);
+  const statements = splitTopLevelSqlStatementsFromSegments(scriptSegments);
   let hasExplicitTxControl = false;
   let hasPreparedTxControl = false;
   let hasTransactionScopedOrAdvisorySql = false;
@@ -899,13 +914,26 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
     const stmt = statements[i];
     if (stmt === undefined) continue;
 
-    for (const seg of lexSqlSegments(stmt)) {
+    const stmtSegs = lexSqlSegments(stmt);
+    for (const seg of stmtSegs) {
       if (seg.kind !== "code") continue;
       if (ADVISORY_LOCK_FN_RE.test(seg.text)) {
         hasTransactionScopedOrAdvisorySql = true;
       }
     }
-    const setCfg = inspectSetConfigCallsInStatement(stmt);
+    const tokens = lexSqlStatementTokensFromSegments(stmtSegs, STATEMENT_HEAD_TOKEN_LIMIT);
+    let fullTokens: readonly SqlStatementToken[] | undefined;
+    const getFullTokens = (): readonly SqlStatementToken[] => {
+      if (fullTokens === undefined) {
+        fullTokens =
+          tokens.length < STATEMENT_HEAD_TOKEN_LIMIT
+            ? tokens
+            : lexSqlStatementTokensFromSegments(stmtSegs, Number.MAX_SAFE_INTEGER);
+      }
+      return fullTokens;
+    };
+
+    const setCfg = inspectSetConfigCallsInStatement(stmt, getFullTokens);
     if (setCfg.setsSearchPath) {
       setsSearchPath = true;
     }
@@ -913,7 +941,6 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
       hasTransactionScopedOrAdvisorySql = true;
     }
 
-    const tokens = lexSqlStatementTokens(stmt, 16);
     const t0 = tokens[0];
     const t1 = tokens[1];
     const t2 = tokens[2];
@@ -962,11 +989,11 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
       }
     }
 
-    if (statementRequiresNonTransactionalExecution(stmt)) {
+    if (statementRequiresNonTransactionalExecution(tokens)) {
       hasUnconditionalNonTx = true;
     }
 
-    const createdPart = extractCreatedPartitionedTableTarget(stmt);
+    const createdPart = extractCreatedPartitionedTableTarget(tokens, getFullTokens);
     if (createdPart !== undefined) {
       const parsedCreated = parseCanonicalRelationIdentity(createdPart);
       createdPartitionedRelations.push({
@@ -981,7 +1008,7 @@ export function planMigrationStatements(sql: string): MigrationExecutionPlan {
       }
     }
 
-    const depTarget = extractCatalogDependentTargetFromStatement(stmt);
+    const depTarget = extractCatalogDependentTargetFromStatement(tokens);
     if (depTarget !== undefined) {
       catalogDependentTargets.push({
         target: depTarget.target,

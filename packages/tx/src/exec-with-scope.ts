@@ -657,6 +657,7 @@ function assertNoTxOrRoleControl(sql: string, operation: string): void {
     lexSqlSegments(sql, { standardConformingStrings: true }),
     operation,
   );
+  if (!sql.includes("\\")) return;
   let legacySegments: ReturnType<typeof lexSqlSegments> | undefined;
   try {
     legacySegments = lexSqlSegments(sql, { standardConformingStrings: false });

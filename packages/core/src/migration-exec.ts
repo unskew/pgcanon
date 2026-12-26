@@ -183,8 +183,10 @@ function trySplitStatements(sql: string): readonly string[] | undefined {
 function summarizeSimpleQueryCommits(
   tags: readonly string[],
   scriptSql?: string,
+  preSplitStatements?: readonly string[],
 ): SimpleQueryCommitSummary {
-  const stmts = scriptSql !== undefined ? trySplitStatements(scriptSql) : undefined;
+  const stmts =
+    preSplitStatements ?? (scriptSql !== undefined ? trySplitStatements(scriptSql) : undefined);
   let pendingInBlock = 0;
   let sawSavepointInBlock = false;
   let sawSavepointRollbackInBlock = false;
@@ -194,8 +196,6 @@ function summarizeSimpleQueryCommits(
   for (let i = 0; i < tags.length; i += 1) {
     const raw = tags[i] ?? "";
     const upper = raw.trim().toUpperCase();
-    const stmt = stmts !== undefined && i < stmts.length ? stmts[i] : undefined;
-    const alignedKind = stmt !== undefined ? classifyStatementTxBoundary(stmt) : undefined;
     if (upper === "" || upper === "BEGIN" || upper === "START TRANSACTION" || upper === "RELEASE") {
       continue;
     }
@@ -217,8 +217,9 @@ function summarizeSimpleQueryCommits(
       continue;
     }
     if (upper === "ROLLBACK") {
+      const stmt = stmts !== undefined && i < stmts.length ? stmts[i] : undefined;
       const isSavepointRollback =
-        alignedKind !== undefined ? alignedKind === "other" : sawSavepointInBlock;
+        stmt !== undefined ? classifyStatementTxBoundary(stmt) === "other" : sawSavepointInBlock;
       if (isSavepointRollback) {
         sawSavepointRollbackInBlock = true;
       } else {
@@ -436,17 +437,20 @@ export async function executeSqlMigrationStep(
         const res = await conn.query(stepSql);
         const wireTags = lastQueryCommandTags(conn);
         if (wireTags !== undefined) {
-          simpleCommitSummary = summarizeSimpleQueryCommits(wireTags, stepSql);
+          simpleCommitSummary = summarizeSimpleQueryCommits(wireTags, stepSql, plan?.statements);
         } else if (res.results !== undefined) {
           simpleCommitSummary = summarizeSimpleQueryCommits(
             res.results.map((r) => r.command ?? ""),
             stepSql,
+            plan?.statements,
           );
         }
       } catch (err) {
         const wireTags = lastQueryCommandTags(conn);
         const commitSummary =
-          wireTags !== undefined ? summarizeSimpleQueryCommits(wireTags, stepSql) : undefined;
+          wireTags !== undefined
+            ? summarizeSimpleQueryCommits(wireTags, stepSql, plan?.statements)
+            : undefined;
         // The whole script is one request: with no conclusive answer it may have committed.
         if (outcomeUnknown(err, false)) {
           const known =

@@ -284,7 +284,7 @@ try {
   }
   run("pnpm", ["exec", "tsc", "-b", "--clean"]);
   run("pnpm", ["build"]);
-  run("pnpm", ["typecheck"]);
+  run("pnpm", ["run", "typecheck:tests"]);
   run("pnpm", ["lint"]);
   if (!values["skip-tests"]) {
     run("pnpm", ["test"]);

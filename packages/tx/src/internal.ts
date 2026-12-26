@@ -4,11 +4,7 @@
  * published in `publishConfig.exports` and not covered by semver guarantees.
  */
 
-export type {
-  InsertedCommandReceipt,
-  KernelReceiptDescriptor,
-  KernelReceiptLookup,
-} from "./exec-receipts.js";
+export type { KernelReceiptDescriptor } from "./exec-receipts.js";
 export {
   computeCommandFingerprint,
   insertCommandReceiptWithCanonicalJson,
@@ -19,8 +15,6 @@ export {
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 export type {
-  LocalTxSettings,
-  PreparedScopeEntryStatement,
   ReadTraceEvent,
   ScopedTxPlan,
   ScopeEntryResult,
@@ -36,32 +30,12 @@ export {
   issueSystemAuditTicket,
   prepareScopedTransaction,
   securityBreachToThrow,
-  wrapTraceObserver,
 } from "./exec-scope.js";
-export type { WithScopeBaseOptions } from "./exec-with-scope.js";
-export type {
-  CompiledQueueStatement,
-  DecodedCoalescingCompletion,
-  DecodedStandardCompletion,
-  InternalClaimedEntry,
-} from "./queue-compile.js";
 export {
   compileClaimQueueBatch,
   compileCompleteCoalescing,
   compileCompleteStandard,
 } from "./queue-compile.js";
-export type {
-  QueueStatusBinding,
-  QueueTableSpecBase,
-  ResolvedQueueContract,
-} from "./queue-descriptor.js";
-export {
-  assertDistinctEncodedQueueStatuses,
-  assertNonEmptyQueueStatus,
-  canonicalQueueStatusKey,
-  isQueueTableDescriptor,
-  resolveQueueContract,
-  resolveStatusBinding,
-} from "./queue-descriptor.js";
+export { assertNonEmptyQueueStatus } from "./queue-descriptor.js";
 export { runInternalQueueStatement } from "./queue-exec.js";
 export { classifyDispatchedCommitError, isSessionLossBeforeCommit } from "./tx-lifecycle.js";

@@ -13,28 +13,6 @@ services:
       timeout: 3s
       retries: 20
 
-  pgbouncer:
-    image: edoburu/pgbouncer:latest
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_USER: postgres
-      DB_PASSWORD: pgcanon_admin
-      POOL_MODE: transaction
-      AUTH_TYPE: scram-sha-256
-      MAX_CLIENT_CONN: "200"
-      DEFAULT_POOL_SIZE: "25"
-    ports:
-      - "56432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 || exit 0"]
-      interval: 3s
-      timeout: 3s
-      retries: 10
-
   postgres_profiles:
     image: postgres:18
     environment:
@@ -56,8 +34,6 @@ services:
         condition: service_healthy
       postgres_profiles:
         condition: service_healthy
-      pgbouncer:
-        condition: service_started
     environment:
       PGCANON_TEST_ADMIN_URL: postgres://postgres:pgcanon_admin@postgres:5432/postgres
       PGCANON_PROFILE_TEST_ADMIN_URL: postgres://postgres:pgcanon_admin@postgres_profiles:5432/postgres
