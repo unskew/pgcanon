@@ -975,6 +975,14 @@ export async function runTrial(
             .filter((c) => c.closed && c.clientPort !== undefined)
             .map((c) => c.clientPort as number),
         );
+  const resetCut = wireConnections.some(
+    ({ cutBy }) => cutBy?.action.kind === "cut" && cutBy.action.mode === "reset",
+  );
+  if (env.route === "bouncer-server" && resetCut) {
+    // The proxy sends an RST 20 ms after it marks the connection cut. Until then PgBouncer
+    // takes the link for a live one and would give it to the probe.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
   const probe = await probePooledConnections(pools, audit, expectedClosedPorts);
   const poolProblems = (await Promise.all(pools.map(endPool))).filter(
     (p): p is string => p !== undefined,
