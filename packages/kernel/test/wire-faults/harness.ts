@@ -1068,16 +1068,41 @@ export function formatFailure(result: TrialResult): string {
 }
 
 /** Waits until `pid` has left `pg_stat_activity` (bounded). */
-export async function waitForBackendExit(admin: PgDriver, pid: number): Promise<void> {
+export async function waitForBackendExit(
+  admin: PgDriver,
+  pid: number,
+  options: { readonly pollIntervalMs?: number; readonly wakeOn?: Promise<void> } = {},
+): Promise<void> {
   const deadline = Date.now() + 10_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 5;
+  let wakeFired = false;
+  const wakePromise = options.wakeOn?.then(
+    () => {
+      wakeFired = true;
+    },
+    () => {
+      wakeFired = true;
+    },
+  );
   for (;;) {
     const res = await admin.query<{ readonly n: string }>(
       "SELECT count(*)::text AS n FROM pg_catalog.pg_stat_activity WHERE pid = $1::int",
       [pid],
     );
     if (res.rows[0]?.n === "0") return;
-    if (Date.now() > deadline) throw new Error(`backend ${pid} did not exit`);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`backend ${pid} did not exit`);
+    const waitMs = Math.min(pollIntervalMs, remaining);
+    let timer: NodeJS.Timeout | undefined;
+    const timerPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    });
+    if (!wakeFired && wakePromise !== undefined) {
+      await Promise.race([timerPromise, wakePromise]);
+    } else {
+      await timerPromise;
+    }
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

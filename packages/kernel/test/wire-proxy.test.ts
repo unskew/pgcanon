@@ -687,4 +687,62 @@ describe("wire proxy", () => {
     ]);
     client2.destroy();
   });
+
+  it("resolves WireInterceptContext.upstreamClosed when the upstream socket ends or closes", async () => {
+    for (const how of ["end", "destroy"] as const) {
+      let upstreamClosedResolved = false;
+      let sawClosed!: () => void;
+      const onClosed = new Promise<void>((resolve) => {
+        sawClosed = resolve;
+      });
+      let entered!: () => void;
+      const onEntered = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      server = await fakeServer();
+      proxy = await startWireProxy({
+        targetHost: "127.0.0.1",
+        targetPort: server.port,
+        faults: [
+          {
+            direction: "frontend",
+            index: 0,
+            action: {
+              kind: "intercept",
+              run: async ({ upstreamClosed }) => {
+                void upstreamClosed.then(() => {
+                  upstreamClosedResolved = true;
+                  sawClosed();
+                });
+                entered();
+                await hold;
+              },
+            },
+          },
+        ],
+      });
+      const client = await connectClient(proxy.port);
+      client.write(startupFrame());
+      await onEntered;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(upstreamClosedResolved).toBe(false);
+      if (how === "end") {
+        server.sockets[0]?.end();
+      } else {
+        server.sockets[0]?.resetAndDestroy();
+      }
+      await onClosed;
+      expect(upstreamClosedResolved).toBe(true);
+      release();
+      await closed(client);
+      await proxy.stop();
+      await server.close();
+      proxy = undefined;
+      server = undefined;
+    }
+  });
 });

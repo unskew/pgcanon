@@ -22,7 +22,7 @@ import { promisify } from "node:util";
 import { createPgDriver, PgCanonInvariantError } from "@pgcanon/core";
 import {
   MIN_SUPPORTED_PG_MAJOR,
-  readPgCapabilities,
+  resolvePgCapabilities,
   rewritePgConnectionString,
 } from "@pgcanon/core/internal";
 
@@ -148,12 +148,16 @@ export async function verifyPgServer(
 ): Promise<{ readonly serverVersion: string; readonly serverVersionNum: number }> {
   const driver = createPgDriver({ connectionString: adminUrl, max: 1 });
   try {
-    const caps = await readPgCapabilities(driver);
-    const result = await driver.query<{ readonly server_version: string }>(
-      "SELECT pg_catalog.current_setting('server_version') AS server_version",
+    const result = await driver.query<{
+      readonly server_version: string;
+      readonly server_version_num: string;
+    }>(
+      "SELECT pg_catalog.current_setting('server_version') AS server_version, pg_catalog.current_setting('server_version_num') AS server_version_num",
     );
+    const row = result.rows[0];
+    const caps = resolvePgCapabilities(Number(row?.server_version_num), row?.server_version);
     return {
-      serverVersion: result.rows[0]?.server_version ?? String(caps.versionNum),
+      serverVersion: row?.server_version ?? String(caps.versionNum),
       serverVersionNum: caps.versionNum,
     };
   } finally {

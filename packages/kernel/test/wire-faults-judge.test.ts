@@ -24,6 +24,7 @@ import {
   waitForBackendExit,
 } from "./wire-faults/harness.js";
 import {
+  ALL_LANES,
   judgeCoalescingClaimItems,
   judgeMarkerCount,
   judgeQueueClaimItems,
@@ -31,6 +32,7 @@ import {
   plainFinalLane,
   systemLane,
 } from "./wire-faults/lanes.js";
+import { WIRE_FAULT_ROUTE_SHARDS } from "./wire-faults/suite.js";
 
 /** `plainFinalLane`, reporting `rewrite(truth)` instead of the truth. */
 function liar(name: string, rewrite: (truth: Reported) => Reported): Lane {
@@ -122,9 +124,12 @@ describe("the wire-fault judge", () => {
         index: insert.index,
         action: {
           kind: "intercept",
-          run: async ({ backendPid }) => {
+          run: async ({ backendPid, upstreamClosed }) => {
             if (backendPid === undefined) throw new Error("no backend pid to wait for");
-            await waitForBackendExit(env.admin, backendPid);
+            await waitForBackendExit(env.admin, backendPid, {
+              pollIntervalMs: 50,
+              wakeOn: upstreamClosed,
+            });
           },
         },
       },
@@ -226,6 +231,113 @@ describe("the wire-fault judge", () => {
         { fired: [splitFault], messages: [target] },
       ),
     ).toBeUndefined();
+
+    // Same-coordinate wrong split.at, wrong cut.when, and missing duplicate multiplicity must fail.
+    const wrongSplitAt: WireFault = {
+      connection: 0,
+      direction: "frontend",
+      index: 1,
+      action: { kind: "split", at: 7 },
+    };
+    expect(
+      misfire(
+        { label: "split wrong at", faults: [splitFault], targets: [target] },
+        { fired: [wrongSplitAt], messages: [target] },
+      ),
+    ).toBe("split wrong at: fault 1 never fired");
+
+    const cutBefore: WireFault = {
+      connection: 0,
+      direction: "frontend",
+      index: 1,
+      action: { kind: "cut", when: "before" },
+    };
+    const cutAfter: WireFault = {
+      connection: 0,
+      direction: "frontend",
+      index: 1,
+      action: { kind: "cut", when: "after" },
+    };
+    expect(
+      misfire(
+        { label: "cut wrong when", faults: [cutBefore], targets: [target] },
+        { fired: [cutAfter], messages: [target] },
+      ),
+    ).toBe("cut wrong when: fault 1 never fired");
+
+    expect(
+      misfire(
+        { label: "duplicate fault", faults: [splitFault, splitFault], targets: [target, target] },
+        { fired: [splitFault], messages: [target] },
+      ),
+    ).toBe("duplicate fault: fault 2 never fired");
+    expect(
+      misfire(
+        { label: "duplicate fault", faults: [splitFault, splitFault], targets: [target, target] },
+        { fired: [splitFault, splitFault], messages: [target] },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("partitions direct and bouncer-server shards with 78/78 unique (route, lane) coverage", () => {
+    const allLaneNames = new Set(ALL_LANES.map((l) => l.name));
+    expect(allLaneNames.size).toBe(ALL_LANES.length);
+    const allPairs = new Set<string>();
+
+    for (const route of ["direct", "bouncer-server", "bouncer-client"] as const) {
+      const shards = WIRE_FAULT_ROUTE_SHARDS[route];
+      if (route === "direct" || route === "bouncer-server") {
+        expect(shards).toHaveLength(2);
+      } else {
+        expect(shards).toHaveLength(1);
+      }
+      const seenForRoute = new Set<string>();
+      const seenShardIds = new Set<string>();
+      for (const shard of shards) {
+        expect(seenShardIds.has(shard.id)).toBe(false);
+        seenShardIds.add(shard.id);
+        for (const lane of shard.lanes) {
+          expect(seenForRoute.has(lane.name), `${route} duplicate lane ${lane.name}`).toBe(false);
+          seenForRoute.add(lane.name);
+          allPairs.add(`${route}:${lane.name}`);
+        }
+      }
+      expect(seenForRoute).toEqual(allLaneNames);
+      expect(seenForRoute.size).toBe(26);
+    }
+    expect(allPairs.size).toBe(78);
+  });
+
+  it("wakes waitForBackendExit early on wakeOn without busy-spinning after wakeup", async () => {
+    let calls = 0;
+    let resolveWake!: () => void;
+    const wakeOn = new Promise<void>((resolve) => {
+      resolveWake = resolve;
+    });
+    const fakeAdmin = {
+      async query<TRow = Record<string, unknown>>() {
+        calls += 1;
+        // Return "1" on first two checks (initial + immediate wake recheck), then "0".
+        return { rows: [{ n: calls >= 3 ? "0" : "1" } as TRow], rowCount: 1 };
+      },
+      async connect() {
+        throw new Error("unused");
+      },
+      async close() {},
+    };
+    const start = Date.now();
+    const waitPromise = waitForBackendExit(fakeAdmin, 4242, {
+      pollIntervalMs: 60,
+      wakeOn,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls).toBe(1);
+    resolveWake();
+    await waitPromise;
+    const elapsed = Date.now() - start;
+    // Call 2 fired immediately on wakeOn (~10ms); call 3 waited ~60ms instead of busy-spinning.
+    expect(calls).toBe(3);
+    expect(elapsed).toBeGreaterThanOrEqual(50);
   });
 
   it("awaits late async intercept rejections before resetting the proxy in runTrial (PG-T3)", async () => {

@@ -16,6 +16,8 @@ import {
   assertSqlIdentifier,
   dropDatabaseIfExists,
   formatPgGucSetValue,
+  normalizePgConnectionString,
+  type PgServerCapabilities,
   quotePgGucName,
   readPgCapabilities,
   replayMigrations,
@@ -147,6 +149,10 @@ async function connectCoordinationDriver(
   }
 }
 
+function isSameConnectionUrl(adminUrl: string, coordUrl: string): boolean {
+  return new URL(normalizePgConnectionString(adminUrl)).toString() === new URL(coordUrl).toString();
+}
+
 /**
  * Serializes lifecycle operations across one or more database names on the same
  * PostgreSQL cluster using a single configured coordination database and
@@ -155,8 +161,9 @@ async function connectCoordinationDriver(
 async function withDbLifecycleLocks<T>(
   adminUrl: string,
   dbNames: readonly string[],
-  fn: (conn: PgLeasedConnection) => Promise<T>,
+  fn: (conn: PgLeasedConnection, caps: PgServerCapabilities | undefined) => Promise<T>,
   coordinationDatabase?: string,
+  options?: { readonly readCapsBeforeLock?: boolean },
 ): Promise<T> {
   const sortedKeys = [...new Set(dbNames)].sort().map(dbLifecycleLockKey);
   const { driver, conn } = await connectCoordinationDriver(adminUrl, coordinationDatabase);
@@ -164,6 +171,8 @@ async function withDbLifecycleLocks<T>(
   let destroy = false;
   try {
     try {
+      const caps =
+        options?.readCapsBeforeLock === true ? await readPgCapabilities(conn) : undefined;
       for (const lockKey of sortedKeys) {
         await conn.query(
           "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1::text, 0))",
@@ -171,7 +180,7 @@ async function withDbLifecycleLocks<T>(
         );
         acquired.push(lockKey);
       }
-      return await fn(conn);
+      return await fn(conn, caps);
     } catch (err) {
       destroy = true;
       throw err;
@@ -200,10 +209,11 @@ async function withDbLifecycleLocks<T>(
 async function withDbLifecycleLock<T>(
   adminUrl: string,
   dbName: string,
-  fn: (conn: PgLeasedConnection) => Promise<T>,
+  fn: (conn: PgLeasedConnection, caps: PgServerCapabilities | undefined) => Promise<T>,
   coordinationDatabase?: string,
+  options?: { readonly readCapsBeforeLock?: boolean },
 ): Promise<T> {
-  return withDbLifecycleLocks(adminUrl, [dbName], fn, coordinationDatabase);
+  return withDbLifecycleLocks(adminUrl, [dbName], fn, coordinationDatabase, options);
 }
 
 async function terminateAndDropOnLockedConn(
@@ -303,7 +313,11 @@ export async function prepareTemplateDatabase(
   const migratorPassword = options.migratorPassword;
   const migrations = snapshotMigrationSteps(options.migrations);
 
-  await verifyPgServer(adminUrl);
+  const coordUrl = buildConnectionUrl(adminUrl, { database: coordinationDatabase });
+  const sameEndpoint = isSameConnectionUrl(adminUrl, coordUrl);
+  if (!sameEndpoint) {
+    await verifyPgServer(adminUrl);
+  }
 
   let templateOid: string | undefined;
 
@@ -381,6 +395,7 @@ export async function prepareTemplateDatabase(
       }
     },
     coordinationDatabase,
+    { readCapsBeforeLock: sameEndpoint },
   );
 
   if (templateOid === undefined) {
@@ -423,7 +438,11 @@ export async function cloneTemplateDatabase(
     (template.connectRoles ?? []).map((r) => assertSqlIdentifier(r, "connectRole")),
   );
 
-  await verifyPgServer(adminUrl);
+  const coordUrl = buildConnectionUrl(adminUrl, { database: coordinationDatabase });
+  const sameEndpoint = isSameConnectionUrl(adminUrl, coordUrl);
+  if (!sameEndpoint) {
+    await verifyPgServer(adminUrl);
+  }
 
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneOid: string | undefined;
@@ -434,7 +453,7 @@ export async function cloneTemplateDatabase(
   await withDbLifecycleLocks(
     adminUrl,
     [safeTemplate, safeClone],
-    async (conn) => {
+    async (conn, preLockCaps) => {
       let cloneCreated = false;
       try {
         if (expectedTemplateOid !== undefined) {
@@ -449,6 +468,7 @@ export async function cloneTemplateDatabase(
             );
           }
         }
+        const caps = preLockCaps ?? (await readPgCapabilities(conn));
         const createClone = async (method: "clone" | "copy"): Promise<void> => {
           // PG 18+ `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when
           // supported; older servers have no such setting and always copy.
@@ -459,7 +479,6 @@ export async function cloneTemplateDatabase(
           cloneCreated = true;
           fileCopyMethod = method;
         };
-        const caps = await readPgCapabilities(conn);
         try {
           await createClone(caps.fileCopyMethod ? "clone" : "copy");
         } catch (error) {
@@ -680,6 +699,7 @@ export async function cloneTemplateDatabase(
       }
     },
     coordinationDatabase,
+    { readCapsBeforeLock: true },
   );
 
   if (cloneOid === undefined) {

@@ -91,6 +91,12 @@ export interface WireInterceptContext {
    * `BackendKeyData` (for example during authentication).
    */
   readonly upstreamLocalPort: number | undefined;
+  /**
+   * Resolves once the proxy's upstream socket emits `end` or `close` (or immediately if
+   * it has already ended or been destroyed). Callers still confirm backend exit via
+   * `pg_stat_activity` when authoritative server-side teardown matters.
+   */
+  readonly upstreamClosed: Promise<void>;
 }
 
 /** Something that kept a fault (or the proxy itself) from doing what it says. */
@@ -465,6 +471,10 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     let stalled = false;
     const peerEnded = { frontend: false, backend: false };
     let serverReady = false;
+    let resolveUpstreamClosed!: () => void;
+    const upstreamClosed = new Promise<void>((resolve) => {
+      resolveUpstreamClosed = resolve;
+    });
     // Frontend frames wait for the upstream connection, so "cut after" a frame sent before
     // the connect completed still delivers it before the FIN.
     const serverConnected = new Promise<boolean>((resolve) => {
@@ -725,6 +735,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
                   message,
                   backendPid: state.backendPid,
                   upstreamLocalPort: server.localPort,
+                  upstreamClosed,
                 });
               } catch (error) {
                 if (interceptEpoch === epoch) {
@@ -826,12 +837,16 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
       if (!serverReady) fail(undefined, error);
     });
     client.on("end", () => onPeerGone("frontend"));
-    server.on("end", () => onPeerGone("backend"));
+    server.on("end", () => {
+      resolveUpstreamClosed();
+      onPeerGone("backend");
+    });
     client.on("close", () => {
       onPeerGone("frontend");
       if (server.destroyed) liveKillers.delete(kill);
     });
     server.on("close", () => {
+      resolveUpstreamClosed();
       onPeerGone("backend");
       if (client.destroyed) liveKillers.delete(kill);
     });

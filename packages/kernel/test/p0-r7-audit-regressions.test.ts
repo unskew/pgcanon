@@ -53,6 +53,7 @@ import {
   buildConnectionUrl,
   cloneTemplateDatabase,
   prepareTemplateDatabase,
+  startWireProxy,
   type TemplateDatabaseHandle,
 } from "@pgcanon/pgtest";
 import { defineQueue, withScope } from "@pgcanon/tx";
@@ -67,7 +68,7 @@ import {
 } from "@pgcanon/verify";
 import { runCli as runVerifyCli } from "@pgcanon/verify/cli";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { expectInvariant } from "./expect-invariant.js";
 import { itOnPg } from "./pg-major.js";
 
@@ -259,6 +260,141 @@ describe("Round 7 pre-0.1.0 audit regressions (Opus XHigh + Astra XHigh)", () =>
         ),
       "PGCANON_PRIVILEGE_MISCONFIG",
     );
+  });
+
+  it("H04: reuses coordination lease for version/capability validation when adminUrl == coordUrl, rejects unsupported PG major pre-lock, and validates both endpoints when they differ", async () => {
+    const parsedAdmin = new URL(adminUrl);
+    const proxy = await startWireProxy({
+      targetHost: parsedAdmin.hostname,
+      targetPort: Number(parsedAdmin.port),
+    });
+    const clusterAdmin = createPgDriver({ connectionString: adminUrl, max: 2 });
+    const tplName = `pgc_r7_h04_tpl_${process.pid}`;
+    const cloneSame = `pgc_r7_h04_same_${process.pid}`;
+    const cloneDiff = `pgc_r7_h04_diff_${process.pid}`;
+    const altAdminDb = `pgc_r7_h04_alt_${process.pid}`;
+    let h04Tpl: TemplateDatabaseHandle | undefined;
+    let sameCloneHandle: Awaited<ReturnType<typeof cloneTemplateDatabase>> | undefined;
+    let diffCloneHandle: Awaited<ReturnType<typeof cloneTemplateDatabase>> | undefined;
+
+    const countVersionQueries = () =>
+      proxy
+        .messages()
+        .filter(
+          (m) =>
+            m.direction === "frontend" &&
+            (m.type === "P" || m.type === "Q") &&
+            m.detail?.includes("current_setting('server_versio") === true,
+        ).length;
+    const countStartups = () =>
+      proxy.messages().filter((m) => m.direction === "frontend" && m.type === "startup").length;
+
+    try {
+      const proxiedAdminUrl = proxy.urlFor(adminUrl);
+
+      // (a) Same endpoint: prepareTemplateDatabase runs 1 version query (2 conns: coord + replay);
+      //     cloneTemplateDatabase runs 1 TCP connection and 1 version/capability query (down from 2 conns & 3 SQL).
+      proxy.reset();
+      h04Tpl = await prepareTemplateDatabase({
+        adminUrl: proxiedAdminUrl,
+        templateName: tplName,
+        migrations: [{ name: "0001_init.sql", sql: "CREATE TABLE public.h04 (id int);" }],
+        replaceExisting: true,
+      });
+      expect(countVersionQueries()).toBe(1);
+      expect(countStartups()).toBe(3);
+
+      proxy.reset();
+      sameCloneHandle = await cloneTemplateDatabase(h04Tpl, cloneSame);
+      expect(countStartups()).toBe(1);
+      expect(countVersionQueries()).toBe(1);
+
+      // (c) Differing adminUrl and coordinationDatabase: still opens & validates BOTH endpoints (2 conns, 2 version queries).
+      await clusterAdmin.query(`DROP DATABASE IF EXISTS "${altAdminDb}" WITH (FORCE)`);
+      await clusterAdmin.query(`CREATE DATABASE "${altAdminDb}"`);
+      const proxiedAltAdminUrl = proxy.urlFor(
+        buildConnectionUrl(adminUrl, { database: altAdminDb }),
+      );
+      proxy.reset();
+      diffCloneHandle = await cloneTemplateDatabase(
+        {
+          adminUrl: proxiedAltAdminUrl,
+          templateName: tplName,
+          templateOid: h04Tpl.templateOid,
+          coordinationDatabase: "postgres",
+        },
+        cloneDiff,
+      );
+      expect(countStartups()).toBe(2);
+      expect(countVersionQueries()).toBe(2);
+    } finally {
+      await diffCloneHandle?.drop().catch(() => {});
+      await sameCloneHandle?.drop().catch(() => {});
+      await h04Tpl?.drop().catch(() => {});
+      await clusterAdmin
+        .query(`DROP DATABASE IF EXISTS "${altAdminDb}" WITH (FORCE)`)
+        .catch(() => {});
+      await clusterAdmin.close();
+      await proxy.stop();
+    }
+
+    // (b) Unsupported PG major (< 15) still fails closed with PGCANON_PG_VERSION BEFORE any advisory lock or DDL.
+    const seenQueries: string[] = [];
+    const handleFakeQuery = async (sqlOrConfig: unknown) => {
+      const sql =
+        typeof sqlOrConfig === "string"
+          ? sqlOrConfig
+          : String((sqlOrConfig as { readonly text?: unknown }).text ?? "");
+      seenQueries.push(sql);
+      if (sql.includes("server_version_num")) {
+        return {
+          rows: [{ server_version: "14.12", server_version_num: "140012" }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    };
+    const fakeClient = {
+      query: handleFakeQuery,
+      release: () => {},
+      on: () => fakeClient,
+      removeListener: () => fakeClient,
+    };
+    const connectSpy = vi
+      .spyOn(pg.Pool.prototype, "connect")
+      .mockImplementation((async () => fakeClient) as unknown as typeof pg.Pool.prototype.connect);
+    const querySpy = vi
+      .spyOn(pg.Pool.prototype, "query")
+      .mockImplementation(handleFakeQuery as unknown as typeof pg.Pool.prototype.query);
+    try {
+      seenQueries.length = 0;
+      await expectInvariant(
+        () =>
+          prepareTemplateDatabase({
+            adminUrl,
+            templateName: `pgc_r7_h04_old_${process.pid}`,
+            migrations: [{ name: "0001.sql", sql: "SELECT 1;" }],
+          }),
+        "PGCANON_PG_VERSION",
+      );
+      expect(seenQueries).toHaveLength(1);
+      expect(seenQueries.some((q) => /pg_advisory_lock|CREATE DATABASE/i.test(q))).toBe(false);
+
+      seenQueries.length = 0;
+      await expectInvariant(
+        () =>
+          cloneTemplateDatabase(
+            { adminUrl, templateName: tplName, coordinationDatabase: "postgres" },
+            `pgc_r7_h04_old_clone_${process.pid}`,
+          ),
+        "PGCANON_PG_VERSION",
+      );
+      expect(seenQueries).toHaveLength(1);
+      expect(seenQueries.some((q) => /pg_advisory_lock|CREATE DATABASE/i.test(q))).toBe(false);
+    } finally {
+      connectSpy.mockRestore();
+      querySpy.mockRestore();
+    }
   });
 
   it("Astra M2, M4, M5, M6, L1: strict codec types, nested-array params, binary-mode rejection, queue role validation & CLI flags", async () => {

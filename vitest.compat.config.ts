@@ -137,10 +137,14 @@ export const COMPAT_TEST_MANIFEST = {
       "Uses wire-faults harness requiring private kernel Anti-Todo template (tenants_last_owner)",
     "packages/kernel/test/wire-faults-bouncer-client.test.ts":
       "Wire-fault campaign requiring private kernel Anti-Todo template (PG 18+)",
-    "packages/kernel/test/wire-faults-bouncer-server.test.ts":
-      "Wire-fault campaign requiring private kernel Anti-Todo template (PG 18+)",
-    "packages/kernel/test/wire-faults-direct.test.ts":
-      "Wire-fault campaign requiring private kernel Anti-Todo template (PG 18+)",
+    "packages/kernel/test/wire-faults-bouncer-server-a.test.ts":
+      "Wire-fault campaign shard A requiring private kernel Anti-Todo template (PG 18+)",
+    "packages/kernel/test/wire-faults-bouncer-server-b.test.ts":
+      "Wire-fault campaign shard B requiring private kernel Anti-Todo template (PG 18+)",
+    "packages/kernel/test/wire-faults-direct-a.test.ts":
+      "Wire-fault campaign shard A requiring private kernel Anti-Todo template (PG 18+)",
+    "packages/kernel/test/wire-faults-direct-b.test.ts":
+      "Wire-fault campaign shard B requiring private kernel Anti-Todo template (PG 18+)",
     "packages/kernel/test/wire-faults-judge.test.ts":
       "Wire-fault judge requiring private kernel Anti-Todo template (PG 18+)",
     "packages/kernel/test/wire-proxy.test.ts":

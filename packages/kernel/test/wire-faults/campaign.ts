@@ -206,34 +206,30 @@ export function misfire(
   result: Pick<TrialResult, "fired" | "messages">,
 ): string | undefined {
   const seen = result.messages ?? [];
-  const remainingFired = [...(result.fired ?? [])];
-  const takeFired = (fault: WireFault): boolean => {
-    const exactIdx = remainingFired.indexOf(fault);
-    if (exactIdx !== -1) {
-      remainingFired.splice(exactIdx, 1);
-      return true;
+  const firedCounts = new Map<WireFault, number>();
+  for (const fault of result.fired ?? []) {
+    firedCounts.set(fault, (firedCounts.get(fault) ?? 0) + 1);
+  }
+  const messageByKey = new Map<string, WireMessage>();
+  const startupRoleByConn = new Map<number, string>();
+  for (const m of seen) {
+    const key = `${m.connection}:${m.direction}:${m.index}`;
+    if (!messageByKey.has(key)) messageByKey.set(key, m);
+    if (
+      m.direction === "frontend" &&
+      m.type === "startup" &&
+      !startupRoleByConn.has(m.connection)
+    ) {
+      startupRoleByConn.set(m.connection, m.detail ?? "");
     }
-    const structIdx = remainingFired.findIndex(
-      (f) =>
-        (f.connection ?? 0) === (fault.connection ?? 0) &&
-        f.direction === fault.direction &&
-        f.index === fault.index &&
-        f.action.kind === fault.action.kind,
-    );
-    if (structIdx !== -1) {
-      remainingFired.splice(structIdx, 1);
-      return true;
-    }
-    return false;
-  };
+  }
   for (const [i, fault] of plan.faults.entries()) {
+    const remaining = firedCounts.get(fault) ?? 0;
+    if (remaining <= 0) return `${plan.label}: fault ${i + 1} never fired`;
+    firedCounts.set(fault, remaining - 1);
     const target = plan.targets[i];
     const connection = fault.connection ?? 0;
-    if (!takeFired(fault)) return `${plan.label}: fault ${i + 1} never fired`;
-    const hit = seen.find(
-      (m) =>
-        m.connection === connection && m.direction === fault.direction && m.index === fault.index,
-    );
+    const hit = messageByKey.get(`${connection}:${fault.direction}:${fault.index}`);
     if (hit === undefined) return `${plan.label}: fault ${i + 1} never fired`;
     if (target !== undefined && (hit.type !== target.type || hit.detail !== target.detail)) {
       return `${plan.label}: fault ${i + 1} hit ${describeFrameShort(hit)} instead of ${describeFrameShort(target)}`;
@@ -242,9 +238,7 @@ export function misfire(
     const wantRole =
       target === undefined || PRE_STARTUP.has(target.type) ? undefined : roleOfFrame.get(target);
     if (wantRole !== undefined) {
-      const role = seen.find(
-        (m) => m.connection === connection && m.direction === "frontend" && m.type === "startup",
-      )?.detail;
+      const role = startupRoleByConn.get(connection);
       if ((role ?? "") !== wantRole) {
         return `${plan.label}: fault ${i + 1} hit c${connection} opened as "${role ?? "?"}", recorded as "${wantRole}"`;
       }
@@ -281,8 +275,9 @@ export async function sweepLane(
   const run = async (plan: Plan, attempt = 1): Promise<TrialResult | undefined> => {
     if (failures.length >= maxFailures) return undefined;
     const trial = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
+    const problem = misfire(plan, trial);
     const timeoutProblem =
-      plan.expectServerTimeoutOn !== undefined && misfire(plan, trial) === undefined
+      plan.expectServerTimeoutOn !== undefined && problem === undefined
         ? serverTimeoutViolation(
             plan.lane ?? lane,
             trial.reported,
@@ -300,7 +295,6 @@ export async function sweepLane(
     outcomes[key] = (outcomes[key] ?? 0) + 1;
     options.onTrial?.(result);
     if (result.violations.length > 0) failures.push(result);
-    const problem = misfire(plan, result);
     if (problem === undefined) return result;
     // A server timeout counts idle time on a busy machine too, so it can end the session a
     // frame or two before the planned fault. That run was judged above, but it did not
@@ -426,9 +420,12 @@ export async function sweepLane(
     ] as const;
     const waitForTimeout: WireFault["action"] = {
       kind: "intercept",
-      run: async ({ backendPid }) => {
+      run: async ({ backendPid, upstreamClosed }) => {
         if (backendPid === undefined) throw new Error("no backend pid to wait for");
-        await waitForBackendExit(env.admin, backendPid);
+        await waitForBackendExit(env.admin, backendPid, {
+          pollIntervalMs: 50,
+          wakeOn: upstreamClosed,
+        });
       },
     };
     for (const [name, serverOptions, expectedCode] of settings) {
