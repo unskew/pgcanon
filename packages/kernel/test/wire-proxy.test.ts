@@ -8,9 +8,14 @@
  * so it needs no PostgreSQL.
  */
 
+import { createRequire } from "node:module";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { startWireProxy, type WireFault, type WireProxyHandle } from "../src/testing/index.js";
+
+const parsePgConnectionString = createRequire(new URL("../../core/package.json", import.meta.url))(
+  "pg-connection-string",
+).parse as (url: string) => Record<string, unknown>;
 
 function startupFrame(): Buffer {
   const body = Buffer.from("user\0wire\0database\0wire\0\0", "utf8");
@@ -427,5 +432,259 @@ describe("wire proxy", () => {
     client.destroy();
     await expect.poll(() => proxy?.connections()[0]?.closed).toBe(true);
     await expect.poll(timers).toBeLessThanOrEqual(before);
+  });
+
+  it("reports aborted delay delivery and removes it from firedFaults (PG-J20)", async () => {
+    server = await fakeServer((socket) => {
+      socket.once("data", () => socket.write(typedFrame("Z", "I")));
+    });
+    const fault: WireFault = {
+      direction: "backend",
+      index: 0,
+      action: { kind: "delay", ms: 500 },
+    };
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [fault],
+    });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await expect.poll(() => proxy?.firedFaults().length).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Close the receiver socket mid-delay.
+    client.destroy();
+    await expect.poll(() => proxy?.connections()[0]?.closed).toBe(true);
+    await expect.poll(() => proxy?.failures().length).toBe(1);
+    expect(proxy.firedFaults()).toEqual([]);
+    expect(proxy.failures()[0]?.fault).toEqual(fault);
+    expect(String(proxy.failures()[0]?.error)).toContain("never delivered");
+  });
+
+  it("reports aborted split delivery and removes it from firedFaults (PG-J20)", async () => {
+    let resolveFirst!: () => void;
+    const gotFirst = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    server = await fakeServer((socket) => {
+      let seen = 0;
+      socket.on("data", (chunk: Buffer) => {
+        seen += chunk.length;
+        if (seen > startupFrame().length) {
+          // Drop the receiving socket right after reading the first half of the split frame.
+          socket.destroy();
+          resolveFirst();
+        }
+      });
+    });
+    const frame = queryFrame("SELECT 'split abort regression payload'");
+    const fault: WireFault = {
+      direction: "frontend",
+      index: 1,
+      action: { kind: "split", at: 3 },
+    };
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [fault],
+    });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await expect.poll(() => bytes(server?.reads[0]).length).toBe(startupFrame().length);
+    client.write(frame);
+    await gotFirst;
+    await closed(client);
+    await expect.poll(() => proxy?.failures().length).toBe(1);
+    expect(proxy.firedFaults()).toEqual([]);
+    expect(proxy.failures()[0]?.fault).toEqual(fault);
+    expect(String(proxy.failures()[0]?.error)).toContain("partially delivered");
+  });
+
+  it("records only the single split fault that executed when multiple splits match (PG-J21)", async () => {
+    server = await fakeServer();
+    const frame = queryFrame("SELECT 'duplicate split rule payload'");
+    const firstSplit: WireFault = {
+      direction: "frontend",
+      index: 1,
+      action: { kind: "split", at: 3 },
+    };
+    const secondSplit: WireFault = {
+      direction: "frontend",
+      index: 1,
+      action: { kind: "split", at: 7 },
+    };
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [firstSplit, secondSplit],
+    });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await expect.poll(() => bytes(server?.reads[0]).length).toBe(startupFrame().length);
+    const before = server.reads[0]?.length ?? 0;
+    client.write(frame);
+    await expect
+      .poll(() => bytes(server?.reads[0]).length)
+      .toBe(startupFrame().length + frame.length);
+    const pieces = (server.reads[0] ?? []).slice(before);
+    expect(pieces.length).toBe(2);
+    expect(pieces[0]?.length).toBe(3);
+    expect(proxy.firedFaults()).toEqual([firstSplit]);
+    expect(proxy.failures()).toEqual([]);
+    client.destroy();
+  });
+
+  it("strips host/port query overrides and rejects multi-host URLs in urlFor (PG-J25)", async () => {
+    server = await fakeServer();
+    proxy = await startWireProxy({ targetHost: "127.0.0.1", targetPort: server.port });
+    const rewritten = proxy.urlFor(
+      "postgres://u:p@db:5432/app?host=realhost&port=5432&HOST=other&PORT=9999&host=dup&application_name=myapp",
+    );
+    const parsed = parsePgConnectionString(rewritten);
+    expect(parsed["host"]).toBe(proxy.host);
+    expect(parsed["port"]).toBe(String(proxy.port));
+    expect(parsed["database"]).toBe("app");
+    expect(parsed["user"]).toBe("u");
+    expect(parsed["password"]).toBe("p");
+    expect(parsed["application_name"]).toBe("myapp");
+
+    const encodedRewritten = proxy.urlFor("postgres://u:p@db:5432/app?%68ost=evil&%70ort=9999");
+    const encodedParsed = parsePgConnectionString(encodedRewritten);
+    expect(encodedParsed["host"]).toBe(proxy.host);
+    expect(encodedParsed["port"]).toBe(String(proxy.port));
+
+    for (const bad of [
+      "postgres://u:p@db:5432/app?host=h1,h2&port=5432",
+      "postgres://u:p@db:5432/app?port=5432,5433",
+      "postgres://u:p@db:5432/app?hostaddr=10.0.0.1",
+      "socket:/var/run/postgresql?db=app",
+      "/var/run/postgresql app",
+      "http://db:5432/app",
+    ]) {
+      expect(() => proxy?.urlFor(bad), bad).toThrow(/PGCANON_WIRE_PROXY_URL|Wire proxy urlFor/);
+    }
+    expect(() => proxy?.urlFor("postgres://u:p@h1:5432,h2:5433/app")).toThrow();
+  });
+
+  it("fences pre-reset queued frames so they never match the new epoch plan (PG-W34)", async () => {
+    server = await fakeServer();
+    let releaseHold!: () => void;
+    let enteredHold!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    const inHold = new Promise<void>((resolve) => {
+      enteredHold = resolve;
+    });
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [
+        {
+          direction: "frontend",
+          index: 0,
+          action: {
+            kind: "intercept",
+            run: async () => {
+              enteredHold();
+              await hold;
+            },
+          },
+        },
+      ],
+    });
+    const client = await connectClient(proxy.port);
+    // Both frames arrive in one chunk so frame 1 is queued behind held frame 0.
+    const both = Buffer.concat([startupFrame(), queryFrame("SELECT 1")]);
+    client.write(both);
+    await inHold;
+
+    const newFault: WireFault = {
+      connection: 0,
+      direction: "frontend",
+      index: 0,
+      action: { kind: "cut", when: "before" },
+    };
+    proxy.reset([newFault]);
+    releaseHold();
+    await expect.poll(() => bytes(server?.reads[0]).length).toBe(both.length);
+    // Frame 1 was queued before reset(): it must not enter the new epoch or trigger newFault.
+    expect(proxy.messages()).toEqual([]);
+    expect(proxy.connections()).toEqual([]);
+    expect(proxy.firedFaults()).toEqual([]);
+
+    // A brand-new frame sent after reset() still re-arms cleanly as c0 index 0.
+    client.write(queryFrame("SELECT 2"));
+    await closed(client);
+    expect(proxy.firedFaults()).toEqual([newFault]);
+    expect(proxy.messages().map((m) => [m.connection, m.index, m.detail])).toEqual([
+      [0, 0, "SELECT 2"],
+    ]);
+  });
+
+  it("quiesce awaits in-flight intercepts and never discards late rejections (PG-T3)", async () => {
+    server = await fakeServer();
+    let started!: () => void;
+    const onStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    proxy = await startWireProxy({
+      targetHost: "127.0.0.1",
+      targetPort: server.port,
+      faults: [
+        {
+          direction: "frontend",
+          index: 0,
+          action: {
+            kind: "intercept",
+            run: async () => {
+              started();
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              throw new Error("late interceptor boom");
+            },
+          },
+        },
+      ],
+    });
+    const client = await connectClient(proxy.port);
+    client.write(startupFrame());
+    await onStarted;
+    expect(await proxy.quiesce(2_000)).toBe(true);
+    expect(proxy.failures().map((f) => String(f.error))).toEqual(["Error: late interceptor boom"]);
+
+    // Even if reset() runs while an intercept is still pending, its rejection is never dropped.
+    let started2!: () => void;
+    const onStarted2 = new Promise<void>((resolve) => {
+      started2 = resolve;
+    });
+    let failNow!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      failNow = resolve;
+    });
+    proxy.reset([
+      {
+        direction: "frontend",
+        index: 0,
+        action: {
+          kind: "intercept",
+          run: async () => {
+            started2();
+            await gate;
+            throw new Error("post-reset interceptor boom");
+          },
+        },
+      },
+    ]);
+    const client2 = await connectClient(proxy.port);
+    client2.write(startupFrame());
+    await onStarted2;
+    expect(await proxy.quiesce(10)).toBe(false);
+    proxy.reset([]);
+    failNow();
+    expect(await proxy.quiesce(2_000)).toBe(true);
+    expect(proxy.failures().map((f) => String(f.error))).toEqual([
+      "Error: post-reset interceptor boom",
+    ]);
+    client2.destroy();
   });
 });

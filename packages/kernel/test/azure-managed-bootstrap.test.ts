@@ -80,7 +80,7 @@ async function cleanupAzureFixture(
 // Kernel roles are cluster-wide and this creates and drops them, so it needs a cluster of its
 // own: one it boots, or an external one that `pnpm test:compat` declares untouched.
 const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
-describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] === undefined)(
+describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
   "Azure Database for PostgreSQL restricted-role bootstrap",
   () => {
     it("supports azure_pg_admin without BYPASSRLS using pre-provisioned roles", async () => {

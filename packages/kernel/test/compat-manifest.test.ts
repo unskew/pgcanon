@@ -6,12 +6,16 @@
  * 15/16/17/19 compatibility coverage.
  */
 
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { COMPAT_TEST_MANIFEST } from "../../../vitest.compat.config.js";
+import { COMPAT_TEST_MANIFEST, resolveCompatConfig } from "../../../vitest.compat.config.js";
 import vitestConfig from "../../../vitest.config.js";
+
+const runExecFile = promisify(execFile);
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../../..");
@@ -115,5 +119,67 @@ describe("vitest.compat.config.ts explicit test manifest", () => {
       unclassified,
       `Unclassified test files missing from COMPAT_TEST_MANIFEST in vitest.compat.config.ts: ${unclassified.join(", ")}`,
     ).toEqual([]);
+  });
+
+  it("treats only PGCANON_TEST_PRISTINE=1 as pristine mode and clears inherited env in test-compat.mjs (PG-J28)", async () => {
+    expect(resolveCompatConfig({})).toMatchObject({
+      pristine: false,
+      include: [...COMPAT_TEST_MANIFEST.suite],
+    });
+    expect(resolveCompatConfig({ PGCANON_TEST_PRISTINE: "0" })).toMatchObject({
+      pristine: false,
+      include: [...COMPAT_TEST_MANIFEST.suite],
+    });
+    expect(resolveCompatConfig({ PGCANON_TEST_PRISTINE: "" })).toMatchObject({
+      pristine: false,
+      include: [...COMPAT_TEST_MANIFEST.suite],
+    });
+    expect(resolveCompatConfig({ PGCANON_TEST_PRISTINE: "1" })).toMatchObject({
+      pristine: true,
+      include: [...COMPAT_TEST_MANIFEST.pristine],
+      globalSetup: [],
+    });
+
+    const scriptPath = join(REPO_ROOT, "scripts/test-compat.mjs");
+    const { stdout } = await runExecFile(process.execPath, [scriptPath, "--dry-run"], {
+      env: {
+        ...process.env,
+        PGCANON_TEST_PRISTINE: "0",
+        VITEST_MAX_WORKERS: "1",
+      },
+    });
+    const dryRun = JSON.parse(stdout) as {
+      readonly pristine: {
+        readonly expectedFiles: readonly string[];
+        readonly PGCANON_TEST_PRISTINE: string | null;
+        readonly VITEST_MAX_WORKERS: string | null;
+      };
+      readonly suite: {
+        readonly expectedFiles: readonly string[];
+        readonly PGCANON_TEST_PRISTINE: string | null;
+        readonly VITEST_MAX_WORKERS: string | null;
+      };
+    };
+    expect(dryRun.pristine.PGCANON_TEST_PRISTINE).toBe("1");
+    expect(dryRun.pristine.VITEST_MAX_WORKERS).toBe("1");
+    expect(dryRun.pristine.expectedFiles).toEqual([...COMPAT_TEST_MANIFEST.pristine]);
+    expect(dryRun.suite.PGCANON_TEST_PRISTINE).toBeNull();
+    expect(dryRun.suite.VITEST_MAX_WORKERS).toBeNull();
+    expect(dryRun.suite.expectedFiles).toEqual([...COMPAT_TEST_MANIFEST.suite]);
+
+    const firstPristine = COMPAT_TEST_MANIFEST.pristine[0];
+    if (firstPristine === undefined) {
+      throw new Error("COMPAT_TEST_MANIFEST.pristine must not be empty");
+    }
+    await expect(
+      runExecFile(process.execPath, [
+        "--input-type=module",
+        "-e",
+        [
+          `import { verifyCompatBucketReport } from ${JSON.stringify(`file://${scriptPath}`)};`,
+          `verifyCompatBucketReport("suite", { testResults: [{ name: ${JSON.stringify(join(REPO_ROOT, firstPristine))} }] }, ${JSON.stringify([...COMPAT_TEST_MANIFEST.suite])}, ${JSON.stringify(REPO_ROOT)});`,
+        ].join("\n"),
+      ]),
+    ).rejects.toThrow(/executed 1 test file\(s\), expected/);
   });
 });

@@ -8,7 +8,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { executeSqlMigrationStep } from "@pgcanon/core/internal";
+import {
+  executeSqlMigrationStep,
+  isCommitOutcomeUnknownSqlState,
+  isKnownPgSqlStateClass,
+} from "@pgcanon/core/internal";
 import {
   asSystem,
   asTenant,
@@ -40,7 +44,145 @@ import {
 
 const tenantScope = asTenant(TENANT, OWNER);
 const workerScope = asWorker("wire-worker");
-const systemScope = asSystem("wire-auditor", TENANT, "wire fault campaign");
+const SYSTEM_ACTOR = "wire-auditor";
+const systemReasonFor = (id: string): string => `wire fault campaign ${id}`;
+const systemScopeFor = (reason: string) => asSystem(SYSTEM_ACTOR, TENANT, reason);
+
+export interface SystemAccessLogRow {
+  readonly tenant_id: string;
+  readonly actor: string;
+  readonly reason: string;
+}
+
+export interface SystemAuditWireStats {
+  readonly sentCount: number;
+  readonly preTicketCutOnly: boolean;
+  readonly firstAuditUninterrupted: boolean;
+  readonly reissuedAfterReply: boolean;
+}
+
+async function readSystemAccessLog(
+  env: TrialContext["env"],
+  reason: string,
+): Promise<readonly SystemAccessLogRow[]> {
+  const res = await env.admin.query<SystemAccessLogRow>(
+    "SELECT tenant_id::text AS tenant_id, actor, reason FROM public.system_access_log WHERE reason = $1::text",
+    [reason],
+  );
+  return res.rows;
+}
+
+function analyzeSystemAuditWire(evidence: TrialEvidence): SystemAuditWireStats {
+  const auditFrames = evidence.messages.filter(
+    (m) => m.direction === "frontend" && m.type === "P" && m.detail?.includes("audit_id") === true,
+  );
+  const sentCount = auditFrames.length;
+  const firedCutBeforeOn = new Set(
+    evidence.fired
+      .filter(
+        (f) => (f.action.kind === "cut" || f.action.kind === "stall") && f.action.when === "before",
+      )
+      .map((f) => `${f.connection ?? 0}:${f.direction}:${f.index}`),
+  );
+  const preTicketCutOnly =
+    sentCount === 1 &&
+    auditFrames[0] !== undefined &&
+    firedCutBeforeOn.has(
+      `${auditFrames[0].connection}:${auditFrames[0].direction}:${auditFrames[0].index}`,
+    );
+
+  // Track connections where `issue_system_audit` received both CommandComplete and ReadyForQuery
+  // with no fault firing on that connection up to that point (meaning the client received its ticket).
+  const completedCleanConns = new Set<number>();
+  const faultedConns = new Set<number>();
+  const activeAuditConns = new Set<number>();
+  const auditSawComplete = new Set<number>();
+  let reissuedAfterReply = false;
+  let firstAuditUninterrupted = false;
+
+  const isFaulted = (connection: number, direction: string, index: number): boolean =>
+    evidence.fired.some(
+      (f) => (f.connection ?? 0) === connection && f.direction === direction && f.index === index,
+    );
+
+  for (const m of evidence.messages) {
+    if (isFaulted(m.connection, m.direction, m.index)) {
+      faultedConns.add(m.connection);
+    }
+    if (m.direction === "frontend" && m.type === "P" && m.detail?.includes("audit_id") === true) {
+      if (completedCleanConns.size > 0) reissuedAfterReply = true;
+      activeAuditConns.add(m.connection);
+      continue;
+    }
+    if (m.direction !== "backend" || !activeAuditConns.has(m.connection)) continue;
+    if (m.type === "C" && /^SELECT\s+1$/i.test(m.detail ?? "")) {
+      auditSawComplete.add(m.connection);
+    } else if (m.type === "Z" && auditSawComplete.has(m.connection)) {
+      activeAuditConns.delete(m.connection);
+      auditSawComplete.delete(m.connection);
+      if (!faultedConns.has(m.connection)) {
+        if (m.connection === auditFrames[0]?.connection) firstAuditUninterrupted = true;
+        completedCleanConns.add(m.connection);
+      }
+    }
+  }
+  return { sentCount, preTicketCutOnly, firstAuditUninterrupted, reissuedAfterReply };
+}
+
+export function judgeSystemAccessLog(
+  rows: readonly SystemAccessLogRow[],
+  expected: { readonly tenantId: string; readonly actor: string; readonly reason: string },
+  reported: Reported,
+  wireStats: SystemAuditWireStats,
+): string[] {
+  const v: string[] = [];
+  for (const row of rows) {
+    if (
+      row.tenant_id !== expected.tenantId ||
+      row.actor !== expected.actor ||
+      row.reason !== expected.reason
+    ) {
+      v.push(
+        `system_access_log row custody mismatch: got (${row.tenant_id}, ${row.actor}, ${JSON.stringify(row.reason)}), expected (${expected.tenantId}, ${expected.actor}, ${JSON.stringify(expected.reason)})`,
+      );
+    }
+  }
+  if (wireStats.reissuedAfterReply) {
+    v.push(
+      `system audit ticket was reissued after server already replied for reason ${JSON.stringify(expected.reason)}`,
+    );
+  }
+  if (rows.length > wireStats.sentCount) {
+    v.push(
+      `system_access_log has ${rows.length} row(s) for reason ${JSON.stringify(expected.reason)}, more than ${wireStats.sentCount} issue_system_audit call(s)`,
+    );
+  }
+  if (reported.kind === "applied") {
+    if (rows.length === 0) {
+      v.push(
+        `system operation reported applied but system_access_log has 0 rows for reason ${JSON.stringify(expected.reason)}`,
+      );
+    } else if (
+      (wireStats.sentCount <= 1 || wireStats.firstAuditUninterrupted) &&
+      rows.length !== 1
+    ) {
+      v.push(
+        `expected 1 system_access_log row for reason ${JSON.stringify(expected.reason)}, found ${rows.length}`,
+      );
+    }
+  } else if (reported.kind === "rejected" || reported.kind === "threw") {
+    if ((wireStats.sentCount === 0 || wireStats.preTicketCutOnly) && rows.length !== 0) {
+      v.push(
+        `expected 0 system_access_log rows on pre-ticket failure for reason ${JSON.stringify(expected.reason)}, found ${rows.length}`,
+      );
+    } else if (wireStats.firstAuditUninterrupted && rows.length !== 1) {
+      v.push(
+        `expected 1 system_access_log row after ticket was issued for reason ${JSON.stringify(expected.reason)}, found ${rows.length}`,
+      );
+    }
+  }
+  return v;
+}
 
 const markerOutput = outputShape({ marker: codecs.text });
 
@@ -59,8 +201,61 @@ function retried(evidence: TrialEvidence): boolean {
   return transactionConnections(evidence.messages).size > 1;
 }
 
+/**
+ * Whether every connection that transmitted `COMMIT` on the wire received a definite
+ * server-side rejection (`ROLLBACK` tag, `25P03`/`25P04`, or a non-unknown PostgreSQL SQLSTATE).
+ */
+export function hasDefiniteCommitRejection(
+  messages: readonly TrialEvidence["messages"][number][],
+): boolean {
+  const commitConnections = new Set<number>();
+  const unresolvedCommitConnections = new Set<number>();
+  let sawDefiniteRejection = false;
+  for (const m of messages) {
+    if (
+      m.direction === "frontend" &&
+      m.type === "Q" &&
+      m.detail
+        ?.replace(/\/\*[\s\S]*?\*\//g, "")
+        .trim()
+        .toUpperCase() === "COMMIT"
+    ) {
+      commitConnections.add(m.connection);
+      unresolvedCommitConnections.add(m.connection);
+      continue;
+    }
+    if (m.direction !== "backend") continue;
+    if (m.type === "E" && (m.detail === "25P03" || m.detail === "25P04")) {
+      unresolvedCommitConnections.delete(m.connection);
+      sawDefiniteRejection = true;
+      continue;
+    }
+    if (!commitConnections.has(m.connection)) continue;
+    if (m.type === "C" && m.detail?.toUpperCase() === "ROLLBACK") {
+      unresolvedCommitConnections.delete(m.connection);
+      sawDefiniteRejection = true;
+      continue;
+    }
+    if (
+      m.type === "E" &&
+      m.detail !== undefined &&
+      !isCommitOutcomeUnknownSqlState(m.detail) &&
+      isKnownPgSqlStateClass(m.detail)
+    ) {
+      unresolvedCommitConnections.delete(m.connection);
+      sawDefiniteRejection = true;
+    }
+  }
+  return sawDefiniteRejection && unresolvedCommitConnections.size === 0;
+}
+
 /** Generic rule for a single marker write (`keyed`: the request carries an idempotency key). */
-function judgeMarkerCount(reported: Reported, count: number, keyed = false): string[] {
+export function judgeMarkerCount(
+  reported: Reported,
+  count: number,
+  keyed = false,
+  options: { readonly commitSent?: boolean; readonly definiteServerRejection?: boolean } = {},
+): string[] {
   const v: string[] = [];
   const said = describeReported(reported);
   if (count > 1) v.push(`marker committed ${count} times (reported ${said})`);
@@ -73,6 +268,16 @@ function judgeMarkerCount(reported: Reported, count: number, keyed = false): str
     case "previewed":
     case "rejected":
       if (count !== 0) v.push(`reported ${said} but the marker committed`);
+      if (
+        reported.kind === "rejected" &&
+        !keyed &&
+        options.commitSent === true &&
+        options.definiteServerRejection !== true
+      ) {
+        v.push(
+          `reported ${said} after COMMIT was transmitted without a definite server rejection; expected commit_unknown`,
+        );
+      }
       break;
     case "threw":
       if (!reported.commitUnknown && count !== 0) {
@@ -92,7 +297,11 @@ function markerLane(
   run: (driver: PgDriver, marker: string) => Promise<Reported>,
   options: {
     readonly neverCommits?: boolean;
-    readonly extraJudge?: (ctx: TrialContext, reported: Reported) => Promise<string[]>;
+    readonly extraJudge?: (
+      ctx: TrialContext,
+      reported: Reported,
+      evidence: TrialEvidence,
+    ) => Promise<string[]>;
     readonly expectOutcomes?: readonly string[];
     readonly minRetryConnections?: number;
   } = {},
@@ -106,16 +315,21 @@ function markerLane(
     async run(ctx) {
       return run(ctx.driver(role), ctx.id);
     },
-    async judge(ctx, reported) {
+    async judge(ctx, reported, evidence) {
       const count = await countMarkers(ctx.env, ctx.id);
-      const v = judgeMarkerCount(reported, count);
+      const v = judgeMarkerCount(reported, count, false, {
+        commitSent: (evidence.commitsSent ?? 0) > 0,
+        definiteServerRejection: hasDefiniteCommitRejection(evidence.messages),
+      });
       if (options.neverCommits === true && count !== 0) {
         v.push(`a ${name} operation must never commit, but the marker committed`);
       }
       if (reported.kind === "threw" && reported.commitUnknown) {
         v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
       }
-      if (options.extraJudge !== undefined) v.push(...(await options.extraJudge(ctx, reported)));
+      if (options.extraJudge !== undefined) {
+        v.push(...(await options.extraJudge(ctx, reported, evidence)));
+      }
       return v;
     },
   };
@@ -131,7 +345,7 @@ const scopeRun =
     try {
       const res = await withScope(
         driver,
-        scopeKind === "tenant" ? tenantScope : systemScope,
+        scopeKind === "tenant" ? tenantScope : systemScopeFor(systemReasonFor(marker)),
         { operation: "wire.op", ...options } as never,
         (tx) => body(tx as never, marker),
       );
@@ -220,7 +434,10 @@ export const sideConnectionLane: Lane = {
   },
   async judge(ctx, reported, evidence) {
     const count = await countMarkers(ctx.env, ctx.id);
-    const v = judgeMarkerCount(reported, count);
+    const v = judgeMarkerCount(reported, count, false, {
+      commitSent: (evidence.commitsSent ?? 0) > 0,
+      definiteServerRejection: hasDefiniteCommitRejection(evidence.messages),
+    });
     if (reported.kind === "threw" && reported.commitUnknown) {
       v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
     }
@@ -258,6 +475,18 @@ export const systemLane: Lane = {
     "system",
     "worker",
     scopeRun("system", {}, (tx, marker) => insertMarker(tx, marker)),
+    {
+      async extraJudge(ctx, reported, evidence) {
+        const reason = systemReasonFor(ctx.id);
+        const rows = await readSystemAccessLog(ctx.env, reason);
+        return judgeSystemAccessLog(
+          rows,
+          { tenantId: TENANT, actor: SYSTEM_ACTOR, reason },
+          reported,
+          analyzeSystemAuditWire(evidence),
+        );
+      },
+    },
   ),
   expectOutcomes: ["applied", "commit_unknown"],
 };
@@ -329,11 +558,13 @@ export const rejectLane = markerLane(
 );
 
 function keyedRun(scopeKind: "tenant" | "system", maxRetries?: number) {
-  return async (driver: PgDriver, key: string): Promise<Reported> => {
+  return async (driver: PgDriver, key: string, reasonOverride?: string): Promise<Reported> => {
     try {
       const res = await withScope(
         driver,
-        scopeKind === "tenant" ? tenantScope : systemScope,
+        scopeKind === "tenant"
+          ? tenantScope
+          : systemScopeFor(reasonOverride ?? systemReasonFor(key)),
         {
           operation: "wire.keyed",
           idempotency: () => ({ key, canonicalInput: { key } }),
@@ -372,7 +603,7 @@ function keyedLane(
     async run(ctx) {
       return run(ctx.driver(role), ctx.id);
     },
-    async judge(ctx, reported) {
+    async judge(ctx, reported, evidence) {
       const v: string[] = [];
       const said = describeReported(reported);
       const count = await countMarkers(ctx.env, ctx.id);
@@ -392,11 +623,24 @@ function keyedLane(
       if (reported.kind === "threw" && reported.commitUnknown) {
         v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
       }
+      if (scopeKind === "system") {
+        const reason = systemReasonFor(ctx.id);
+        const rows = await readSystemAccessLog(ctx.env, reason);
+        v.push(
+          ...judgeSystemAccessLog(
+            rows,
+            { tenantId: TENANT, actor: SYSTEM_ACTOR, reason },
+            reported,
+            analyzeSystemAuditWire(evidence),
+          ),
+        );
+      }
       // `applied` with `replayed: true` is legitimate here: withScope resolved its own
       // unknown COMMIT by retrying the key and finding the committed receipt.
       // Whatever happened, a retry with the same key on a healthy connection must converge
       // on exactly one committed execution and replay it faithfully.
-      const retry = await retryOnHealthyConnection(ctx.env.direct(role), ctx.id);
+      const retryReason = `${systemReasonFor(ctx.id)}:retry`;
+      const retry = await retryOnHealthyConnection(ctx.env.direct(role), ctx.id, retryReason);
       const after = await countMarkers(ctx.env, ctx.id);
       if (retry.kind !== "applied") {
         v.push(`retry with the same key reported ${describeReported(retry)} (expected applied)`);
@@ -412,6 +656,22 @@ function keyedLane(
       }
       if (after !== 1)
         v.push(`after a same-key retry ${after} marker rows exist (expected exactly 1)`);
+      if (scopeKind === "system") {
+        const retryRows = await readSystemAccessLog(ctx.env, retryReason);
+        v.push(
+          ...judgeSystemAccessLog(
+            retryRows,
+            { tenantId: TENANT, actor: SYSTEM_ACTOR, reason: retryReason },
+            retry,
+            {
+              sentCount: 1,
+              preTicketCutOnly: false,
+              firstAuditUninterrupted: true,
+              reissuedAfterReply: false,
+            },
+          ),
+        );
+      }
       return v;
     },
   };
@@ -566,6 +826,80 @@ async function recoverAndDeliver(ctx: TrialContext, jobId: string): Promise<stri
   return v;
 }
 
+export interface ClaimItemLike {
+  readonly row?: Readonly<Record<string, unknown>>;
+  readonly claim: unknown;
+}
+
+function claimKeyId(claim: unknown): unknown {
+  const key = (claim as { readonly key?: Readonly<Record<string, unknown>> } | null)?.key;
+  return key?.["id"];
+}
+
+function claimRev(claim: unknown): unknown {
+  return (claim as { readonly rev?: unknown } | null)?.rev;
+}
+
+export function judgeQueueClaimItems(
+  items: readonly ClaimItemLike[],
+  expectedId: string,
+  job: JobRow,
+  before: JobRow,
+  options: { readonly requireAdvancedFromBefore?: boolean; readonly retried?: boolean } = {},
+): string[] {
+  const v: string[] = [];
+  const label = options.requireAdvancedFromBefore === true ? "reclaim" : "claim";
+  const untouched = sameJob(job, before);
+  if (items.length === 0) {
+    if (!untouched) {
+      v.push(`${label} returned no items but the job changed (${showJob(job)})`);
+    } else if (options.retried !== true) {
+      v.push(
+        options.requireAdvancedFromBefore === true
+          ? `reclaim of an expired lease returned no items without any retry (${showJob(job)})`
+          : "claim of a claimable job returned no items without any retry",
+      );
+    }
+    return v;
+  }
+  if (items.length !== 1) {
+    v.push(`${label} returned ${items.length} items (expected 1)`);
+    return v;
+  }
+  const first = items[0];
+  if (first === undefined) {
+    v.push(`${label} returned an undefined item entry`);
+    return v;
+  }
+  const keyId = claimKeyId(first.claim);
+  if (keyId !== expectedId || (first.row !== undefined && first.row["id"] !== expectedId)) {
+    v.push(
+      `${label} returned job id ${String(keyId)} (row=${String(first.row?.["id"])}), expected ${expectedId}`,
+    );
+  }
+  const fence = claimFence(first.claim);
+  if (
+    job.status !== "processing" ||
+    job.lease_epoch !== fence.leaseEpoch ||
+    job.attempts !== fence.attempts
+  ) {
+    v.push(
+      `${label} returned lease ${fence.leaseEpoch}/attempts=${fence.attempts} but PostgreSQL holds ${showJob(job)}`,
+    );
+  }
+  if (options.requireAdvancedFromBefore === true) {
+    if (job.lease_epoch === null || job.lease_epoch === before.lease_epoch) {
+      v.push(
+        `reclaim did not advance lease_epoch (${before.lease_epoch ?? "null"} -> ${job.lease_epoch ?? "null"})`,
+      );
+    }
+    if (job.attempts !== before.attempts + 1) {
+      v.push(`reclaim did not increment attempts by 1 (${before.attempts} -> ${job.attempts})`);
+    }
+  }
+  return v;
+}
+
 /** `claimQueueBatch` under faults. */
 export const queueClaimLane: Lane = {
   name: "queue-claim",
@@ -592,27 +926,29 @@ export const queueClaimLane: Lane = {
   async judge(ctx, reported, evidence) {
     const v: string[] = [];
     const jobId = String(ctx.scratch["jobId"]);
+    const before = ctx.scratch["before"] as JobRow;
     const job = await readJob(ctx, jobId);
-    const untouched = sameJob(job, ctx.scratch["before"] as JobRow);
+    const untouched = sameJob(job, before);
     const said = describeReported(reported);
     if (reported.kind === "applied") {
-      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
-      const first = items[0];
-      if (first === undefined) {
-        if (!untouched) v.push(`claim returned no items but the job changed (${showJob(job)})`);
-        else if (!retried(evidence)) {
-          v.push("claim of a claimable job returned no items without any retry");
+      const items = (ctx.scratch["items"] ?? []) as readonly ClaimItemLike[];
+      const itemViolations = judgeQueueClaimItems(items, jobId, job, before, {
+        retried: retried(evidence),
+      });
+      v.push(...itemViolations);
+      const first = items.length === 1 ? items[0] : undefined;
+      if (first !== undefined && itemViolations.length === 0) {
+        const done = (await completeQueueItem(ctx.env.directWorker, jobsQueue, {
+          scope: workerScope,
+          claim: first.claim,
+          outcome: "delivered",
+        } as never)) as { readonly updated: boolean };
+        if (!done.updated) {
+          v.push("completion using the returned claim fence was not applied");
         }
-      } else {
-        const fence = claimFence(first.claim);
-        if (
-          job.status !== "processing" ||
-          job.lease_epoch !== fence.leaseEpoch ||
-          job.attempts !== fence.attempts
-        ) {
-          v.push(
-            `claim returned lease ${fence.leaseEpoch}/attempts=${fence.attempts} but PostgreSQL holds ${showJob(job)}`,
-          );
+        const completed = await readJob(ctx, jobId);
+        if (!completed.delivered || completed.status !== "delivered") {
+          v.push(`returned claim did not deliver the job (${showJob(completed)})`);
         }
       }
     } else if (reported.kind === "threw" && reported.commitUnknown) {
@@ -781,24 +1117,16 @@ export const queueReclaimLane: Lane = {
     const before = ctx.scratch["before"] as JobRow;
     const job = await readJob(ctx, jobId);
     const said = describeReported(reported);
+    let claimedItems: readonly ClaimItemLike[] = [];
+    let reclaimItemValid = false;
     if (reported.kind === "applied") {
-      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
-      const first = items[0];
-      if (first === undefined) {
-        // SKIP LOCKED may skip a row an aborted first attempt still has locked on a retry.
-        if (!sameJob(job, before)) {
-          v.push(`reclaim returned no items but the job changed (${showJob(job)})`);
-        } else if (!retried(evidence)) {
-          v.push(
-            `reclaim of an expired lease returned no items without any retry (${showJob(job)})`,
-          );
-        }
-      } else {
-        const fence = claimFence(first.claim);
-        if (job.lease_epoch !== fence.leaseEpoch || job.attempts !== fence.attempts) {
-          v.push(`reclaim returned lease ${fence.leaseEpoch} but PostgreSQL holds ${showJob(job)}`);
-        }
-      }
+      claimedItems = (ctx.scratch["items"] ?? []) as readonly ClaimItemLike[];
+      const itemViolations = judgeQueueClaimItems(claimedItems, jobId, job, before, {
+        requireAdvancedFromBefore: true,
+        retried: retried(evidence),
+      });
+      v.push(...itemViolations);
+      reclaimItemValid = claimedItems.length === 1 && itemViolations.length === 0;
     } else if (reported.kind === "threw" && reported.commitUnknown) {
       // Either the reclaim did not commit, or it committed exactly one new lease.
       if (
@@ -824,13 +1152,28 @@ export const queueReclaimLane: Lane = {
       outcome: "delivered",
     } as never)) as { readonly updated: boolean };
     const afterLate = await readJob(ctx, jobId);
-    if (reclaimed && late.updated) {
+    if ((reclaimed || (reported.kind === "applied" && claimedItems.length === 1)) && late.updated) {
       v.push(
         `worker A finished with a superseded lease (${showJob(job)} -> ${showJob(afterLate)})`,
       );
     }
     if (reclaimed && !sameJob(afterLate, job)) {
       v.push(`a superseded lease changed the job: ${showJob(job)} -> ${showJob(afterLate)}`);
+    }
+    const reclaimedItem = reclaimItemValid ? claimedItems[0] : undefined;
+    if (reclaimedItem !== undefined && !afterLate.delivered) {
+      const done = (await completeQueueItem(ctx.env.directWorker, jobsQueue, {
+        scope: workerScope,
+        claim: reclaimedItem.claim,
+        outcome: "delivered",
+      } as never)) as { readonly updated: boolean };
+      if (!done.updated) {
+        v.push("completion using the reclaimed claim fence was not applied");
+      }
+      const completed = await readJob(ctx, jobId);
+      if (!completed.delivered || completed.status !== "delivered") {
+        v.push(`reclaimed claim did not deliver the job (${showJob(completed)})`);
+      }
     }
     v.push(...(await recoverAndDeliver(ctx, jobId)));
     return v;
@@ -870,7 +1213,7 @@ function inTxLane(name: string, stale: boolean): Lane {
         return reportedFromError(error);
       }
     },
-    async judge(ctx, reported) {
+    async judge(ctx, reported, evidence) {
       const v: string[] = [];
       const jobId = String(ctx.scratch["jobId"]);
       const before = ctx.scratch["before"] as JobRow;
@@ -880,7 +1223,12 @@ function inTxLane(name: string, stale: boolean): Lane {
       if (reported.kind === "threw" && reported.commitUnknown) {
         v.push("withScope threw CommitUnknown instead of returning status commit_unknown");
       }
-      v.push(...judgeMarkerCount(reported, markers));
+      v.push(
+        ...judgeMarkerCount(reported, markers, false, {
+          commitSent: (evidence.commitsSent ?? 0) > 0,
+          definiteServerRejection: hasDefiniteCommitRejection(evidence.messages),
+        }),
+      );
       if (markers === 1 && !delivered)
         v.push(`marker committed without the completion (${showJob(job)})`);
       if (markers === 0 && !sameJob(job, before)) {
@@ -1149,6 +1497,68 @@ function claimedTileMatches(tile: TileRow, claim: unknown): boolean {
   );
 }
 
+export function judgeCoalescingClaimItems(
+  items: readonly ClaimItemLike[],
+  expectedId: string,
+  expectedRev: string,
+  tile: TileRow,
+  before: TileRow,
+  options: { readonly requireAdvancedFromBefore?: boolean; readonly retried?: boolean } = {},
+): string[] {
+  const v: string[] = [];
+  const label = options.requireAdvancedFromBefore === true ? "reclaim" : "claim";
+  const untouched = sameTile(tile, before);
+  if (items.length === 0) {
+    if (!untouched) {
+      v.push(`${label} returned no items but the tile changed (${showTile(tile)})`);
+    } else if (options.retried !== true) {
+      v.push(
+        options.requireAdvancedFromBefore === true
+          ? `reclaim of an expired tile lease returned no items without any retry (${showTile(tile)})`
+          : `claim of a pending tile returned no items without any retry (${showTile(tile)})`,
+      );
+    }
+    return v;
+  }
+  if (items.length !== 1) {
+    v.push(`${label} returned ${items.length} items (expected 1)`);
+    return v;
+  }
+  const first = items[0];
+  if (first === undefined) {
+    v.push(`${label} returned an undefined item entry`);
+    return v;
+  }
+  const keyId = claimKeyId(first.claim);
+  if (keyId !== expectedId || (first.row !== undefined && first.row["id"] !== expectedId)) {
+    v.push(
+      `${label} returned tile id ${String(keyId)} (row=${String(first.row?.["id"])}), expected ${expectedId}`,
+    );
+  }
+  const rev = claimRev(first.claim);
+  if (rev === undefined || String(rev) !== expectedRev || tile.dirty_rev !== expectedRev) {
+    v.push(
+      `${label} returned rev=${String(rev)} (tile dirty_rev=${tile.dirty_rev}), expected rev=${expectedRev}`,
+    );
+  }
+  if (!claimedTileMatches(tile, first.claim)) {
+    v.push(
+      `${label} returned lease ${claimFence(first.claim).leaseEpoch}/attempts=${claimFence(first.claim).attempts} but PostgreSQL holds ${showTile(tile)}`,
+    );
+  }
+  if (options.requireAdvancedFromBefore === true) {
+    if (BigInt(tile.lease_epoch) <= BigInt(before.lease_epoch)) {
+      v.push(
+        `reclaim did not strictly advance lease_epoch (${before.lease_epoch} -> ${tile.lease_epoch})`,
+      );
+    }
+    if (tile.attempts !== before.attempts + 1) {
+      v.push(`reclaim did not increment attempts by 1 (${before.attempts} -> ${tile.attempts})`);
+    }
+  }
+  return v;
+}
+
 /** A coalescing claim under faults (one worker). */
 export const coalescingClaimLane: Lane = {
   name: "coalescing-claim",
@@ -1178,17 +1588,20 @@ export const coalescingClaimLane: Lane = {
     const tile = await readTile(ctx, id);
     const untouched = sameTile(tile, before);
     if (reported.kind === "applied") {
-      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
-      const first = items[0];
-      if (first === undefined) {
-        if (!untouched) v.push(`claim returned no items but the tile changed (${showTile(tile)})`);
-        else if (!retried(evidence)) {
-          v.push(`claim of a pending tile returned no items without any retry (${showTile(tile)})`);
+      const items = (ctx.scratch["items"] ?? []) as readonly ClaimItemLike[];
+      const itemViolations = judgeCoalescingClaimItems(items, id, before.dirty_rev, tile, before, {
+        retried: retried(evidence),
+      });
+      v.push(...itemViolations);
+      const first = items.length === 1 ? items[0] : undefined;
+      if (first !== undefined && itemViolations.length === 0) {
+        if (!(await completeTile(ctx.env.directWorker, first.claim))) {
+          v.push("completion using the returned tile claim fence was not applied");
         }
-      } else if (!claimedTileMatches(tile, first.claim)) {
-        v.push(
-          `claim returned lease ${claimFence(first.claim).leaseEpoch} but PostgreSQL holds ${showTile(tile)}`,
-        );
+        const completed = await readTile(ctx, id);
+        if (completed.status !== "done") {
+          v.push(`returned tile claim did not finish the tile (${showTile(completed)})`);
+        }
       }
     } else if (reported.kind === "threw" && reported.commitUnknown) {
       if (!untouched && !(tile.status === "processing" && tile.attempts === before.attempts + 1)) {
@@ -1276,22 +1689,23 @@ export const coalescingReclaimLane: Lane = {
     const id = String(ctx.scratch["tileId"]);
     const before = ctx.scratch["before"] as TileRow;
     const tile = await readTile(ctx, id);
+    let claimedItems: readonly ClaimItemLike[] = [];
+    let reclaimItemValid = false;
     if (reported.kind === "applied") {
-      const items = (ctx.scratch["items"] ?? []) as ReadonlyArray<{ readonly claim: unknown }>;
-      const first = items[0];
-      if (first === undefined) {
-        if (!sameTile(tile, before)) {
-          v.push(`reclaim returned no items but the tile changed (${showTile(tile)})`);
-        } else if (!retried(evidence)) {
-          v.push(
-            `reclaim of an expired tile lease returned no items without any retry (${showTile(tile)})`,
-          );
-        }
-      } else if (!claimedTileMatches(tile, first.claim)) {
-        v.push(
-          `reclaim returned lease ${claimFence(first.claim).leaseEpoch} but PostgreSQL holds ${showTile(tile)}`,
-        );
-      }
+      claimedItems = (ctx.scratch["items"] ?? []) as readonly ClaimItemLike[];
+      const itemViolations = judgeCoalescingClaimItems(
+        claimedItems,
+        id,
+        before.dirty_rev,
+        tile,
+        before,
+        {
+          requireAdvancedFromBefore: true,
+          retried: retried(evidence),
+        },
+      );
+      v.push(...itemViolations);
+      reclaimItemValid = claimedItems.length === 1 && itemViolations.length === 0;
     } else if (reported.kind === "threw" && reported.commitUnknown) {
       // Either the reclaim did not commit, or it committed exactly one new lease.
       if (
@@ -1315,13 +1729,23 @@ export const coalescingReclaimLane: Lane = {
     // Worker A finishes late: only allowed if nobody took the lease over.
     const late = await completeTile(ctx.env.directWorker, ctx.scratch["claimA"]);
     const afterLate = await readTile(ctx, id);
-    if (reclaimed && late) {
+    if ((reclaimed || (reported.kind === "applied" && claimedItems.length === 1)) && late) {
       v.push(
         `worker A finished with a superseded lease (${showTile(tile)} -> ${showTile(afterLate)})`,
       );
     }
     if (reclaimed && !sameTile(afterLate, tile)) {
       v.push(`a superseded lease changed the tile: ${showTile(tile)} -> ${showTile(afterLate)}`);
+    }
+    const reclaimedTile = reclaimItemValid ? claimedItems[0] : undefined;
+    if (reclaimedTile !== undefined && afterLate.status !== "done") {
+      if (!(await completeTile(ctx.env.directWorker, reclaimedTile.claim))) {
+        v.push("completion using the reclaimed tile claim fence was not applied");
+      }
+      const completed = await readTile(ctx, id);
+      if (completed.status !== "done") {
+        v.push(`reclaimed tile claim did not finish the tile (${showTile(completed)})`);
+      }
     }
     v.push(...(await recoverTile(ctx, id)));
     return v;
@@ -1412,7 +1836,7 @@ export const migrationBlockScriptLane = migrationLane(
   "migration-block-script",
   (m) => `BEGIN;\n${migrationRow(m, 1)}\nCOMMIT;\n${migrationRow(m, 2)}`,
   [[], [1], [1, 2]],
-  {},
+  { 1: [1] },
   ["applied", "threw:CommitUnknown"],
 );
 

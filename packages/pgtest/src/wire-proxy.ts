@@ -127,7 +127,7 @@ export interface StartWireProxyOptions {
 export interface WireProxyHandle {
   readonly host: string;
   readonly port: number;
-  /** Rewrites `url`'s host and port to point at this proxy. */
+  /** Rewrites `url`'s host and port to point at this proxy, stripping `host`/`port` query overrides. */
   urlFor(url: string): string;
   /**
    * Replaces the fault plan, restarts connection ordinals at `0`, and clears the log.
@@ -151,6 +151,11 @@ export interface WireProxyHandle {
   firedFaults(): readonly WireFault[];
   /** Faults that could not do what they say (and proxy errors) since the last `reset()`. */
   failures(): readonly WireProxyFailure[];
+  /**
+   * Waits for any in-flight async `intercept` hooks to settle (and record failures) up to
+   * `timeoutMs`. Returns `true` when all settled, or `false` if the timeout expired.
+   */
+  quiesce(timeoutMs?: number): Promise<boolean>;
   /** Destroys every open connection (without counting as a fault). */
   destroyAll(): void;
   stop(): Promise<void>;
@@ -412,6 +417,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
   let failures: WireProxyFailure[] = [];
   let states: MutableConnState[] = [];
   const liveKillers = new Set<() => void>();
+  const inFlightIntercepts = new Set<Promise<void>>();
 
   const setFaults = (next: readonly WireFault[] | undefined): void => {
     const copy = [...(next ?? [])];
@@ -444,8 +450,16 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     };
     const counters = { frontend: 0, backend: 0 };
     const queues = {
-      frontend: [] as Array<{ readonly type: string; readonly frame: Buffer }>,
-      backend: [] as Array<{ readonly type: string; readonly frame: Buffer }>,
+      frontend: [] as Array<{
+        readonly type: string;
+        readonly frame: Buffer;
+        readonly arrivalEpoch: number;
+      }>,
+      backend: [] as Array<{
+        readonly type: string;
+        readonly frame: Buffer;
+        readonly arrivalEpoch: number;
+      }>,
     };
     const pumping = { frontend: false, backend: false };
     let stalled = false;
@@ -599,7 +613,10 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
         while (queue.length > 0 && !state.closed && !stalled) {
           const next = queue.shift();
           if (next === undefined) break;
-          const message = observe(direction, next.type, next.frame);
+          // Frames queued before `reset()` belong to the previous epoch and must never
+          // re-arm the connection or match the new fault plan.
+          const message =
+            next.arrivalEpoch !== epoch ? undefined : observe(direction, next.type, next.frame);
           if (message === undefined) {
             if (await writeTo(direction, next.frame)) {
               noteForwarded(direction, next.type, next.frame);
@@ -621,13 +638,38 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
             return;
           }
           const matched = faults.filter((f) => faultMatches(f, message));
+          const pushedFired: WireFault[] = [];
+          const recordFired = (fault: WireFault): void => {
+            fired.push(fault);
+            pushedFired.push(fault);
+          };
+          const revokeFired = (fault: WireFault): void => {
+            if (connEpoch !== epoch) return;
+            const idx = fired.lastIndexOf(fault);
+            if (idx !== -1) fired.splice(idx, 1);
+          };
+          const failAbortedDelivery = (reason: string): void => {
+            for (const fault of pushedFired) {
+              if (fault.action.kind === "intercept") continue;
+              if (fault.action.kind === "delay" || fault.action.kind === "split") {
+                revokeFired(fault);
+              }
+              fail(
+                fault,
+                new PgCanonInvariantError(
+                  "PGCANON_WIRE_PROXY_FAULT",
+                  `${direction} frame ${message.index} (${message.type}) ${reason}`,
+                ),
+              );
+            }
+          };
           let cutAfter: WireCutMode | undefined;
           let stallAfter = false;
           let split: number | undefined;
           for (const fault of matched) {
-            fired.push(fault);
             const action = fault.action;
             if (action.kind === "cut") {
+              recordFired(fault);
               state.cutBy = fault;
               if (action.when === "before") {
                 shutdown(action.mode ?? "close");
@@ -635,6 +677,7 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
               }
               cutAfter = action.mode ?? "close";
             } else if (action.kind === "stall") {
+              recordFired(fault);
               state.cutBy = fault;
               if (action.when === "before") {
                 stalled = true;
@@ -642,14 +685,20 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
               }
               stallAfter = true;
             } else if (action.kind === "delay") {
+              recordFired(fault);
               await sleep(action.ms);
               // A stall from the other direction while this frame was held stops it too.
-              if (state.closed || stalled) return;
+              if (state.closed || stalled) {
+                if (state.closed && !stalled) {
+                  failAbortedDelivery(
+                    "was never delivered: the receiving socket closed during delay",
+                  );
+                }
+                return;
+              }
             } else if (action.kind === "split") {
               const at = action.at ?? Math.floor(next.frame.length / 2);
-              if (Number.isInteger(at) && at >= 1 && at < next.frame.length) {
-                split = at;
-              } else {
+              if (!Number.isInteger(at) || at < 1 || at >= next.frame.length) {
                 fail(
                   fault,
                   new PgCanonInvariantError(
@@ -657,8 +706,18 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
                     `Split point ${String(at)} is outside a ${next.frame.length}-byte ${direction} frame`,
                   ),
                 );
+              } else if (split === undefined) {
+                split = at;
+                recordFired(fault);
               }
             } else {
+              recordFired(fault);
+              const interceptEpoch = epoch;
+              let resolveIntercept!: () => void;
+              const interceptTask = new Promise<void>((resolve) => {
+                resolveIntercept = resolve;
+              });
+              inFlightIntercepts.add(interceptTask);
               try {
                 // The upstream socket's port is known once it has connected.
                 if (!serverReady) await serverConnected;
@@ -668,37 +727,48 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
                   upstreamLocalPort: server.localPort,
                 });
               } catch (error) {
-                fail(fault, error);
-                state.cutBy = fault;
-                shutdown("close");
+                if (interceptEpoch === epoch) {
+                  fail(fault, error);
+                } else {
+                  // Never silently discard a late interceptor rejection after reset().
+                  failures.push({ connection: ordinal, fault, error });
+                }
+                if (connEpoch === interceptEpoch) {
+                  state.cutBy = fault;
+                  shutdown("close");
+                }
                 return;
+              } finally {
+                inFlightIntercepts.delete(interceptTask);
+                resolveIntercept();
               }
               if (state.closed || stalled) return;
             }
           }
           let delivered: boolean;
           if (split !== undefined) {
-            await writeTo(direction, next.frame.subarray(0, split));
-            await sleep(SPLIT_PAUSE_MS);
-            if (state.closed || stalled) return;
-            delivered = await writeTo(direction, next.frame.subarray(split));
+            const firstDelivered = await writeTo(direction, next.frame.subarray(0, split));
+            if (!firstDelivered) {
+              delivered = false;
+            } else {
+              await sleep(SPLIT_PAUSE_MS);
+              if (state.closed || stalled) {
+                if (state.closed && !stalled) {
+                  failAbortedDelivery(
+                    "was only partially delivered: the receiving socket closed before the split finished",
+                  );
+                }
+                return;
+              }
+              delivered = await writeTo(direction, next.frame.subarray(split));
+            }
           } else {
             delivered = await writeTo(direction, next.frame);
           }
           if (delivered) {
             noteForwarded(direction, next.type, next.frame);
           } else {
-            for (const fault of matched) {
-              // It did what it says once `run` returned, which may well be ending the receiver.
-              if (fault.action.kind === "intercept") continue;
-              fail(
-                fault,
-                new PgCanonInvariantError(
-                  "PGCANON_WIRE_PROXY_FAULT",
-                  `${direction} frame ${message.index} (${message.type}) was never delivered: the receiving socket was already closed`,
-                ),
-              );
-            }
+            failAbortedDelivery("was never delivered: the receiving socket was already closed");
           }
           if (cutAfter !== undefined) {
             shutdown(cutAfter);
@@ -727,7 +797,8 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
         shutdown("reset");
         return;
       }
-      for (const f of frames) queues[direction].push(f);
+      const arrivalEpoch = epoch;
+      for (const f of frames) queues[direction].push({ ...f, arrivalEpoch });
       void pump(direction).catch((error: unknown) => {
         fail(undefined, error);
         shutdown("reset");
@@ -790,7 +861,47 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     host: listenHost,
     port,
     urlFor(url: string): string {
+      if (url.trimStart().startsWith("/") || !url.includes("://")) {
+        throw new PgCanonInvariantError(
+          "PGCANON_WIRE_PROXY_URL",
+          `Wire proxy urlFor() requires a postgres:// or postgresql:// URL, got ${JSON.stringify(url)}`,
+        );
+      }
       const parsed = new URL(url);
+      if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+        throw new PgCanonInvariantError(
+          "PGCANON_WIRE_PROXY_URL",
+          `Wire proxy urlFor() requires postgres:// or postgresql:// protocol, got ${JSON.stringify(parsed.protocol)}`,
+        );
+      }
+      if (parsed.hostname.length === 0 || parsed.hostname.includes(",")) {
+        throw new PgCanonInvariantError(
+          "PGCANON_WIRE_PROXY_URL",
+          `Wire proxy urlFor() does not support empty or multi-host connection URLs`,
+        );
+      }
+      const keysToDelete: string[] = [];
+      for (const [key, value] of parsed.searchParams.entries()) {
+        const lower = key.toLowerCase();
+        if (lower === "hostaddr") {
+          throw new PgCanonInvariantError(
+            "PGCANON_WIRE_PROXY_URL",
+            `Wire proxy urlFor() does not support query parameter "${key}"`,
+          );
+        }
+        if (lower === "host" || lower === "port") {
+          if (value.includes(",")) {
+            throw new PgCanonInvariantError(
+              "PGCANON_WIRE_PROXY_URL",
+              `Wire proxy urlFor() does not support multi-host "${key}" query parameter`,
+            );
+          }
+          keysToDelete.push(key);
+        }
+      }
+      for (const key of keysToDelete) {
+        parsed.searchParams.delete(key);
+      }
       parsed.hostname = listenHost;
       parsed.port = String(port);
       return parsed.toString();
@@ -819,6 +930,23 @@ export async function startWireProxy(options: StartWireProxyOptions): Promise<Wi
     },
     failures(): readonly WireProxyFailure[] {
       return [...failures];
+    },
+    async quiesce(timeoutMs = 5_000): Promise<boolean> {
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (inFlightIntercepts.size > 0) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        let timer: NodeJS.Timeout | undefined;
+        const settled = await Promise.race([
+          Promise.allSettled([...inFlightIntercepts]).then(() => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), remaining);
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+        if (!settled) return false;
+      }
+      return true;
     },
     destroyAll,
     async stop(): Promise<void> {

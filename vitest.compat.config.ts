@@ -158,7 +158,20 @@ export const COMPAT_TEST_MANIFEST = {
   readonly excluded: Readonly<Record<string, string>>;
 };
 
-const pristine = process.env["PGCANON_TEST_PRISTINE"] !== undefined;
+export function resolveCompatConfig(env: NodeJS.ProcessEnv = process.env): {
+  readonly pristine: boolean;
+  readonly include: string[];
+  readonly globalSetup: string[];
+} {
+  const pristine = env["PGCANON_TEST_PRISTINE"] === "1";
+  return {
+    pristine,
+    include: pristine ? [...COMPAT_TEST_MANIFEST.pristine] : [...COMPAT_TEST_MANIFEST.suite],
+    globalSetup: pristine ? [] : ["packages/kernel/test/compat-global-setup.ts"],
+  };
+}
+
+const resolved = resolveCompatConfig(process.env);
 
 export default defineConfig({
   resolve: {
@@ -166,9 +179,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: pristine ? [...COMPAT_TEST_MANIFEST.pristine] : [...COMPAT_TEST_MANIFEST.suite],
+    include: resolved.include,
     exclude: ["**/node_modules/**"],
-    globalSetup: pristine ? [] : ["packages/kernel/test/compat-global-setup.ts"],
+    globalSetup: resolved.globalSetup,
     testTimeout: 60_000,
     hookTimeout: 60_000,
     pool: "forks",

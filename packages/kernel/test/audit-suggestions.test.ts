@@ -44,9 +44,7 @@ const KERNEL_ROLES = [
 // fail the runtime contract and the catalog diff of every other database on the server, so they
 // need a cluster of their own: one they boot, or one that `pnpm test:compat` runs them on alone.
 const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
-const describeAlone = describe.skipIf(
-  external && process.env["PGCANON_TEST_PRISTINE"] === undefined,
-);
+const describeAlone = describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1");
 
 let cluster: PgClusterHandle;
 let admin: PgDriver;

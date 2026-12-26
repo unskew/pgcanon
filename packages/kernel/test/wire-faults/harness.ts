@@ -11,6 +11,7 @@
 
 import {
   fromPgPool,
+  isConnectionLossError,
   isPgCanonCommitUnknownError,
   isPgCanonInvariantError,
   type PgDriver,
@@ -189,6 +190,8 @@ export interface TrialEvidence {
   /** Faults that matched a frame. */
   readonly fired: readonly WireFault[];
   readonly messages: readonly WireMessage[];
+  /** Number of simple-query `COMMIT` statements the trial's clients wrote to their sockets. */
+  readonly commitsSent?: number;
 }
 
 /** Proxied connections that opened a transaction (sent `BEGIN`) during the trial. */
@@ -214,6 +217,8 @@ export interface TrialResult {
   readonly reported: Reported;
   readonly violations: readonly string[];
   readonly firedFaults: number;
+  /** Exact fault entries that matched a frame during the trial. */
+  readonly fired?: readonly WireFault[];
   readonly messages?: readonly WireMessage[];
   /** Pooled releases the audit checked, and idle connections the probe asked. */
   readonly audited: { readonly releasesForReuse: number; readonly probed: number };
@@ -581,16 +586,23 @@ class ReleaseAudit {
 const TRIAL_DEADLINE_MS = 45_000;
 const PROBE_DEADLINE_MS = 5_000;
 
+export interface ProbeAuditView {
+  readonly views: WeakMap<pg.PoolClient, ClientWireView>;
+}
+
 /**
  * Asks the server about every connection a pool still holds idle once the operation has
  * returned: each one runs a query and the server's own `ReadyForQuery` status must say
- * idle. A connection the cut already killed cannot carry a transaction, so it is skipped.
+ * idle. Only a verified healthy round-trip increments `probed`. Connection-loss errors are
+ * tolerated solely on client ports explicitly recorded as closed by a fault.
  */
-async function probePooledConnections(
+export async function probePooledConnections(
   pools: readonly pg.Pool[],
-  audit: ReleaseAudit,
+  audit: ProbeAuditView,
+  expectedClosedPorts?: ReadonlySet<number>,
 ): Promise<{ readonly problems: string[]; readonly probed: number }> {
   const problems: string[] = [];
+  let probed = 0;
   const idle: Array<{ readonly client: pg.PoolClient }> = [];
   for (const pool of pools) {
     const entries = (pool as unknown as { readonly _idle?: unknown })._idle;
@@ -620,7 +632,9 @@ async function probePooledConnections(
             ? ({ kind: "silent" } as const)
             : {
                 kind: "failed" as const,
-                code: (error as { readonly code?: unknown }).code,
+                error,
+                code: (error as { readonly code?: unknown } | null)?.code,
+                message: error instanceof Error ? error.message : String(error),
               },
       ),
       new Promise<{ readonly kind: "silent" }>((resolve) => {
@@ -630,15 +644,27 @@ async function probePooledConnections(
     if (timer !== undefined) clearTimeout(timer);
     if (outcome.kind === "silent") {
       problems.push("a connection the pool holds idle did not answer a probe query");
-    } else if (outcome.kind === "failed" && outcome.code === "25P02") {
-      problems.push("a connection the pool holds idle is inside an aborted transaction");
-    } else if (outcome.kind === "answered" && view !== undefined && view.lastReady !== "I") {
+    } else if (outcome.kind === "failed") {
+      const expectedPostFaultClose =
+        view?.port !== undefined &&
+        expectedClosedPorts?.has(view.port) === true &&
+        isConnectionLossError(outcome.error);
+      if (outcome.code === "25P02") {
+        problems.push("a connection the pool holds idle is inside an aborted transaction");
+      } else if (!expectedPostFaultClose) {
+        problems.push(
+          `a connection the pool holds idle failed a probe query (${String(outcome.code ?? "no-code")}: ${outcome.message})`,
+        );
+      }
+    } else if (view !== undefined && view.lastReady !== "I") {
       problems.push(
         `a connection the pool holds idle reports ReadyForQuery status ${String(view.lastReady)} to a probe`,
       );
+    } else {
+      probed += 1;
     }
   }
-  return { problems, probed: idle.length };
+  return { problems, probed };
 }
 
 async function waitUntilSettled(
@@ -855,13 +881,23 @@ export async function runTrial(
   }
 
   const hangEvidence = reported.kind === "hung" ? await describeHang(env, pools) : undefined;
+  // Wait for any in-flight async intercept hooks to settle before reading failures or resetting epoch.
+  const interceptsSettled = await env.proxy.quiesce(5_000);
   const wireConnections = env.proxy.connections();
   const fired = env.proxy.firedFaults();
   const proxyFailures = env.proxy.failures();
   const messages = env.proxy.messages();
   // Disarm faults first so a probe cannot trip a plan the operation never reached.
   env.proxy.reset([]);
-  const probe = await probePooledConnections(pools, audit);
+  const expectedClosedPorts =
+    env.route === "bouncer-server"
+      ? undefined
+      : new Set(
+          wireConnections
+            .filter((c) => c.closed && c.clientPort !== undefined)
+            .map((c) => c.clientPort as number),
+        );
+  const probe = await probePooledConnections(pools, audit, expectedClosedPorts);
   const poolProblems = (await Promise.all(pools.map(endPool))).filter(
     (p): p is string => p !== undefined,
   );
@@ -873,6 +909,9 @@ export async function runTrial(
   env.proxy.reset([]);
 
   const violations: string[] = [...audit.violations];
+  if (!interceptsSettled) {
+    violations.push("in-flight wire-proxy intercept(s) did not settle within 5000ms");
+  }
   // An unknown outcome is true only for a COMMIT that was sent: before that, PostgreSQL
   // has rolled back and the library must say so (or retry).
   const saidUnknown =
@@ -880,11 +919,11 @@ export async function runTrial(
   if (saidUnknown && audit.commitsSent === 0 && lane.commitsImplicitly !== true) {
     violations.push(`reported ${describeReported(reported)} although no client sent COMMIT`);
   }
+  // A fault that could not do what it says (a kill that failed, an invalid split) makes
+  // the trial meaningless; never let it pass as if the fault had happened.
   if (reported.kind === "hung") {
     violations.push(`operation did not finish (hung); evidence: ${hangEvidence ?? "none"}`);
   }
-  // A fault that could not do what it says (a kill that failed, an invalid split) makes
-  // the trial meaningless; never let it pass as if the fault had happened.
   for (const failure of proxyFailures) {
     violations.push(
       `fault on c${failure.connection} could not be applied: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`,
@@ -893,7 +932,14 @@ export async function runTrial(
   violations.push(...probe.problems);
   violations.push(...poolProblems);
   if (settleProblem !== undefined) violations.push(settleProblem);
-  violations.push(...(await lane.judge(ctx, reported, { faults, fired, messages })));
+  violations.push(
+    ...(await lane.judge(ctx, reported, {
+      faults,
+      fired,
+      messages,
+      commitsSent: audit.commitsSent,
+    })),
+  );
   return {
     lane: lane.name,
     route: env.route,
@@ -902,6 +948,7 @@ export async function runTrial(
     reported,
     violations,
     firedFaults: fired.length,
+    fired,
     messages,
     audited: { releasesForReuse: audit.releasesForReuse, probed: probe.probed },
   };

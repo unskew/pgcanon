@@ -28,7 +28,7 @@ const BOOTSTRAP = emitBootstrapSql({
 // Kernel roles are cluster-wide and this creates and drops them, so it needs a cluster of its
 // own: one it boots, or an external one that `pnpm test:compat` declares untouched.
 const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
-describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] === undefined)(
+describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
   "bootstrap by a non-superuser admin that creates the roles",
   () => {
     it.each([

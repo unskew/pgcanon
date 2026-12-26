@@ -13,7 +13,7 @@ const DB = "cleanup_busy";
 
 const external = process.env["PGCANON_TEST_ADMIN_URL"] !== undefined;
 // Changes a server-wide setting, so it needs a cluster no other suite is using.
-describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] === undefined)(
+describe.skipIf(external && process.env["PGCANON_TEST_PRISTINE"] !== "1")(
   "database cleanup by a non-superuser",
   () => {
     it("drops a database that a client and an autovacuum worker are using", async () => {

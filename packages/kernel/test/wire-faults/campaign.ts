@@ -67,9 +67,12 @@ interface Plan {
   readonly targets: readonly WireMessage[];
   /**
    * When every fault fired, a server timeout ended this connection's session inside the
-   * transaction, and the operation must report it as one (`serverTimeoutViolation`).
+   * transaction with this exact SQLSTATE, and the operation must report it (`serverTimeoutViolation`).
    */
-  readonly expectServerTimeoutOn?: number;
+  readonly expectServerTimeoutOn?: {
+    readonly connection: number;
+    readonly code: "25P03" | "25P04";
+  };
   readonly lane?: Lane;
 }
 
@@ -82,36 +85,45 @@ export function outcomeKey(r: TrialResult): string {
 }
 
 /**
- * The operation's report must name the server timeout that ended `connection`'s session:
- * `rejected: TimedOut` with the SQLSTATE PostgreSQL sent, or (for a lane whose
+ * The operation's report must name the exact expected server timeout SQLSTATE (`25P03` for
+ * `idle_in_transaction_session_timeout`, `25P04` for `transaction_timeout`) that ended
+ * `connection`'s session: `rejected: TimedOut` with that SQLSTATE, or (for a lane whose
  * `serverTimeoutReport` is `"threw"`) that error thrown as it is, or (`"wrapped"`) as the
- * cause of the operation's own error. Returns the violation,
- * or `undefined` when the report is right or no timeout was seen on `connection`.
+ * cause of the operation's own error. Returns a violation whenever that exact SQLSTATE was
+ * not observed or was misreported.
  */
 export function serverTimeoutViolation(
   lane: Lane,
   reported: Reported,
   messages: readonly WireMessage[],
   connection: number,
+  expectedCode: "25P03" | "25P04",
 ): string | undefined {
-  const code = messages.find(
+  const seenCode = messages.find(
     (m) =>
       m.connection === connection &&
       m.direction === "backend" &&
       m.type === "E" &&
       (m.detail === "25P03" || m.detail === "25P04"),
   )?.detail;
-  if (code === undefined) return undefined;
+  if (seenCode === undefined) {
+    return `expected PostgreSQL to end c${connection}'s session with ${expectedCode}, but no server timeout error was observed (operation reported ${describeReported(reported)})`;
+  }
+  if (seenCode !== expectedCode) {
+    return `expected PostgreSQL to end c${connection}'s session with ${expectedCode}, but saw ${seenCode} (operation reported ${describeReported(reported)})`;
+  }
   const report = lane.serverTimeoutReport ?? "rejected";
   const ok =
     report === "rejected"
-      ? reported.kind === "rejected" && reported.reason === "TimedOut" && reported.code === code
+      ? reported.kind === "rejected" &&
+        reported.reason === "TimedOut" &&
+        reported.code === expectedCode
       : reported.kind === "threw" &&
         !reported.commitUnknown &&
-        (report === "threw" ? reported.code : reported.causeCode) === code;
+        (report === "threw" ? reported.code : reported.causeCode) === expectedCode;
   return ok
     ? undefined
-    : `PostgreSQL ended c${connection}'s session with ${code}, but the operation reported ${describeReported(reported)}`;
+    : `PostgreSQL ended c${connection}'s session with ${expectedCode}, but the operation reported ${describeReported(reported)}`;
 }
 
 /** In-transaction client boundaries: the server is idle inside a transaction when this frame arrives. */
@@ -178,16 +190,46 @@ function endedByServerTimeout(seen: readonly WireMessage[], connection: number):
   );
 }
 
+export interface MisfirePlan {
+  readonly label: string;
+  readonly faults: readonly WireFault[];
+  readonly targets: readonly WireMessage[];
+}
+
 /**
- * Where each fault of `plan` landed in `result`: `undefined` when every fault hit its
- * recorded frame on a connection of the same role, otherwise why the plan did not test
- * what its label says.
+ * Where each fault of `plan` landed in `result`: `undefined` when every expected fault
+ * actually fired in `result.fired` and hit its recorded frame on a connection of the same
+ * role, otherwise why the plan did not test what its label says.
  */
-function misfire(plan: Plan, result: TrialResult): string | undefined {
+export function misfire(
+  plan: MisfirePlan,
+  result: Pick<TrialResult, "fired" | "messages">,
+): string | undefined {
   const seen = result.messages ?? [];
+  const remainingFired = [...(result.fired ?? [])];
+  const takeFired = (fault: WireFault): boolean => {
+    const exactIdx = remainingFired.indexOf(fault);
+    if (exactIdx !== -1) {
+      remainingFired.splice(exactIdx, 1);
+      return true;
+    }
+    const structIdx = remainingFired.findIndex(
+      (f) =>
+        (f.connection ?? 0) === (fault.connection ?? 0) &&
+        f.direction === fault.direction &&
+        f.index === fault.index &&
+        f.action.kind === fault.action.kind,
+    );
+    if (structIdx !== -1) {
+      remainingFired.splice(structIdx, 1);
+      return true;
+    }
+    return false;
+  };
   for (const [i, fault] of plan.faults.entries()) {
     const target = plan.targets[i];
     const connection = fault.connection ?? 0;
+    if (!takeFired(fault)) return `${plan.label}: fault ${i + 1} never fired`;
     const hit = seen.find(
       (m) =>
         m.connection === connection && m.direction === fault.direction && m.index === fault.index,
@@ -240,12 +282,13 @@ export async function sweepLane(
     if (failures.length >= maxFailures) return undefined;
     const trial = await runTrial(env, plan.lane ?? lane, plan.faults, plan.label);
     const timeoutProblem =
-      plan.expectServerTimeoutOn !== undefined && trial.firedFaults === plan.faults.length
+      plan.expectServerTimeoutOn !== undefined && misfire(plan, trial) === undefined
         ? serverTimeoutViolation(
             plan.lane ?? lane,
             trial.reported,
             trial.messages ?? [],
-            plan.expectServerTimeoutOn,
+            plan.expectServerTimeoutOn.connection,
+            plan.expectServerTimeoutOn.code,
           )
         : undefined;
     const result =
@@ -374,8 +417,12 @@ export async function sweepLane(
   //    first connection and on the retry connection after each retry prefix.
   if (options.serverTimeouts === true && env.route === "direct") {
     const settings = [
-      ["idle_in_transaction_session_timeout", "-c idle_in_transaction_session_timeout=150"],
-      ["transaction_timeout", "-c transaction_timeout=600"],
+      [
+        "idle_in_transaction_session_timeout",
+        "-c idle_in_transaction_session_timeout=150",
+        "25P03",
+      ],
+      ["transaction_timeout", "-c transaction_timeout=600", "25P04"],
     ] as const;
     const waitForTimeout: WireFault["action"] = {
       kind: "intercept",
@@ -384,7 +431,7 @@ export async function sweepLane(
         await waitForBackendExit(env.admin, backendPid);
       },
     };
-    for (const [name, serverOptions] of settings) {
+    for (const [name, serverOptions, expectedCode] of settings) {
       const timedLane: Lane = { ...lane, pool: { ...lane.pool, serverOptions } };
       for (const prefix of [undefined, ...prefixes]) {
         const prefixFaults = prefix === undefined ? [] : prefix.plan.faults;
@@ -411,7 +458,7 @@ export async function sweepLane(
             // ROLLBACK comes after the operation already failed for another reason; a held
             // ROLLBACK TO SAVEPOINT does not (the body goes on after it).
             ...(prefix === undefined && !/^\s*ROLLBACK\s*;?\s*$/i.test(m.detail ?? "")
-              ? { expectServerTimeoutOn: connection }
+              ? { expectServerTimeoutOn: { connection, code: expectedCode } }
               : {}),
           });
         }
