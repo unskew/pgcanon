@@ -24,6 +24,7 @@ import {
   startPgBouncer,
   startWireProxy,
   type TemplateDatabaseHandle,
+  withPgCluster,
 } from "@pgcanon/pgtest";
 import { withScope } from "@pgcanon/tx";
 import { emitBootstrapSql, emitTenantEntrySql } from "@pgcanon/verify";
@@ -497,35 +498,38 @@ describe("Daybreak Blue Batch 4 security regressions (PGC-01..PGC-08)", () => {
     }
 
     // Live PG execution with standard_conforming_strings = off AND on must set the exact password.
-    const clone = await cloneTemplateDatabase(baseTemplate, `pgc_sec02_${Date.now().toString(36)}`);
-    const admin = createPgDriver({ connectionString: clone.urlFor("postgres"), max: 1 });
-    try {
-      for (const scsMode of ["off", "on"] as const) {
-        if (scsMode === "off" && inject("pgTestConfig").serverVersionNum >= 190_000) continue;
-        const conn = await admin.connect();
-        try {
-          await conn.query(`SET standard_conforming_strings = ${scsMode}`);
-          await conn.execScript?.(bootstrapSql);
-        } finally {
-          conn.release(true);
+    // Roles are cluster-wide, so on the shared server every other file's `app_web` login would
+    // fail (28P01) for as long as this password is in place.
+    await withPgCluster(async (cluster) => {
+      const admin = createPgDriver({ connectionString: cluster.adminUrl, max: 1 });
+      try {
+        for (const scsMode of ["off", "on"] as const) {
+          if (scsMode === "off" && cluster.serverVersionNum >= 190_000) continue;
+          const conn = await admin.connect();
+          try {
+            await conn.query(`SET standard_conforming_strings = ${scsMode}`);
+            await conn.execScript?.(bootstrapSql);
+          } finally {
+            conn.release(true);
+          }
+          const authDriver = createPgDriver({
+            connectionString: rewritePgConnectionString(cluster.adminUrl, {
+              user: "app_web",
+              password: trickyPw,
+            }),
+            max: 1,
+          });
+          try {
+            const ok = await authDriver.query<{ readonly u: string }>("SELECT current_user AS u");
+            expect(ok.rows[0]?.u).toBe("app_web");
+          } finally {
+            await authDriver.close();
+          }
         }
-        const authDriver = createPgDriver({
-          connectionString: clone.urlFor("app_web", trickyPw),
-          max: 1,
-        });
-        try {
-          const ok = await authDriver.query<{ readonly u: string }>("SELECT current_user AS u");
-          expect(ok.rows[0]?.u).toBe("app_web");
-        } finally {
-          await authDriver.close();
-        }
+      } finally {
+        await admin.close();
       }
-    } finally {
-      // Roles are cluster-wide; restore the standard test password for sibling test files.
-      await admin.query(`ALTER ROLE app_web WITH PASSWORD '${APP_WEB_PW}'`);
-      await admin.close();
-      await clone.drop();
-    }
+    });
   });
 
   it("PGC-03: clears inherited authority and query-param passwords when overrides.user changes", async () => {
