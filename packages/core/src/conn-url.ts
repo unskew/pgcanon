@@ -181,7 +181,7 @@ function parseLibpqConnString(input: string): LibpqEntry[] {
     if (!LIBPQ_KEY_RE.test(key)) {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_CONN_STRING",
-        `Invalid PostgreSQL connection string: expected URI (postgres://...) or libpq key=value syntax near "${key}"`,
+        `Invalid PostgreSQL connection string: expected URI (postgres://...) or libpq key=value syntax at offset ${keyStart}`,
       );
     }
 
@@ -189,7 +189,7 @@ function parseLibpqConnString(input: string): LibpqEntry[] {
     if (input[i] !== "=") {
       throw new PgCanonInvariantError(
         "PGCANON_INVALID_CONN_STRING",
-        `Invalid libpq connection string: missing '=' after key "${key}"`,
+        `Invalid libpq connection string: missing '=' after key at offset ${keyStart}`,
       );
     }
     i += 1;
@@ -240,14 +240,14 @@ function libpqEntriesToUri(entries: readonly LibpqEntry[]): string {
     }
   }
 
-  const useQueryCredentials = host === undefined || host.startsWith("/");
+  const useQueryCredentials = host === undefined || host === "" || host.startsWith("/");
   let auth = "";
   let authority = "";
-  if (host === undefined || host.startsWith("/")) {
+  if (host === undefined || host === "" || host.startsWith("/")) {
     // Unix socket paths and hostless libpq strings cannot carry authority credentials in
     // WHATWG URLs (`postgresql://user@/db` throws ERR_INVALID_URL). Pass them as query
     // parameters, which both WHATWG URL and node-postgres (`pg-connection-string`) accept.
-    if (host !== undefined) queryParams.set("host", host);
+    if (host !== undefined && host !== "") queryParams.set("host", host);
     if (port !== undefined) queryParams.set("port", port);
     if (user !== undefined) queryParams.set("user", user);
     if (password !== undefined) queryParams.set("password", password);
@@ -275,24 +275,22 @@ function safeDecodeUriComponent(raw: string): string {
   }
 }
 
-function hasQueryParamCaseInsensitive(params: URLSearchParams, targetLower: string): boolean {
-  for (const key of params.keys()) {
-    if (key.toLowerCase() === targetLower) return true;
-  }
-  return false;
+/** Mirrors pg-connection-string: exact-case key, last occurrence wins, empty means unset. */
+function effectiveQueryParam(params: URLSearchParams, key: string): string | undefined {
+  const value = params.getAll(key).at(-1);
+  return value === undefined || value === "" ? undefined : value;
 }
 
-function getLastQueryParamCaseInsensitive(
-  params: URLSearchParams,
-  targetLower: string,
-): string | undefined {
-  let found: string | undefined;
-  for (const [key, value] of params.entries()) {
-    if (key.toLowerCase() === targetLower) {
-      found = value;
-    }
+function parsePgUrl(uri: string): URL {
+  try {
+    return new URL(uri);
+  } catch {
+    // Do not attach `cause`: Node's ERR_INVALID_URL retains the raw URL (including credentials) in `.input`.
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_CONN_STRING",
+      "Invalid PostgreSQL connection URI: not parseable as a single-host URL",
+    );
   }
-  return found;
 }
 
 function deleteQueryParamsCaseInsensitive(
@@ -321,15 +319,18 @@ function normalizePgUri(uri: string): string {
   const sep = emptyHostMatch[3] ?? "";
   const rest = emptyHostMatch[4] ?? "";
   const baseUri = `${scheme}${sep === "" ? "/" : `${sep}${rest}`}`;
-  const url = new URL(baseUri);
+  const url = parsePgUrl(baseUri);
 
   const colonIdx = userInfo.indexOf(":");
   const rawUser = colonIdx === -1 ? userInfo : userInfo.slice(0, colonIdx);
   const rawPassword = colonIdx === -1 ? undefined : userInfo.slice(colonIdx + 1);
-  if (rawUser.length > 0 && !hasQueryParamCaseInsensitive(url.searchParams, "user")) {
+  if (rawUser.length > 0 && effectiveQueryParam(url.searchParams, "user") === undefined) {
     url.searchParams.set("user", safeDecodeUriComponent(rawUser));
   }
-  if (rawPassword !== undefined && !hasQueryParamCaseInsensitive(url.searchParams, "password")) {
+  if (
+    rawPassword !== undefined &&
+    effectiveQueryParam(url.searchParams, "password") === undefined
+  ) {
     url.searchParams.set("password", safeDecodeUriComponent(rawPassword));
   }
   return url.toString();
@@ -359,13 +360,11 @@ export function rewritePgConnectionString(
   overrides: PgConnectionStringOverrides,
 ): string {
   const normalized = normalizePgConnectionString(baseConnStr);
-  const url = new URL(normalized);
+  const url = parsePgUrl(normalized);
   const hasHost = url.hostname.length > 0;
-  const queryUser = getLastQueryParamCaseInsensitive(url.searchParams, "user");
   const authorityUser =
     hasHost && url.username.length > 0 ? safeDecodeUriComponent(url.username) : undefined;
-  const baseUser =
-    queryUser !== undefined ? (queryUser.length > 0 ? queryUser : undefined) : authorityUser;
+  const baseUser = effectiveQueryParam(url.searchParams, "user") ?? authorityUser;
 
   if (overrides.database !== undefined) {
     deleteQueryParamsCaseInsensitive(url.searchParams, ["dbname", "database"]);
