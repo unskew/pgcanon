@@ -313,6 +313,23 @@ export async function executeSqlMigrationStep(
   if (containsPreparedTxControl(stepSql)) throw preparedTxUnsupported();
   const plan = executionMode === "transactional" ? undefined : planMigrationStatements(stepSql);
   if (plan?.hasPreparedTxControl === true) throw preparedTxUnsupported();
+  if (
+    (executionMode ?? "auto") === "auto" &&
+    plan !== undefined &&
+    !plan.hasNonTxDirective &&
+    !plan.hasExplicitTxControl &&
+    plan.hasUnconditionalNonTx &&
+    plan.hasTransactionScopedOrAdvisorySql
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_MIGRATION_CONFLICTING_TX_MODE",
+      `Migration "${stepName}" combines non-transactional SQL with transaction-scoped statements or advisory locks. No statements were sent.`,
+      {
+        remediation:
+          "Move non-transactional statements to a separate migration. If each statement may commit independently, explicitly select statement-by-statement execution.",
+      },
+    );
+  }
   const conn = await driver.connect();
   try {
     let splitStatements = false;

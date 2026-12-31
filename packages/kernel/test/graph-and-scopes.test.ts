@@ -405,6 +405,105 @@ describe("Iteration 1 — Pure Graph Validations, WeakSet Scopes & Guard Diffing
     expect(sql).toContain("REVOKE REFERENCES ON TABLE public.items FROM app_web;");
     expect(sql).toContain("REVOKE UPDATE ON TABLE public.items FROM app_web;");
     expect(sql).not.toContain("GRANT SELECT ON TABLE public.items TO app_web;");
+
+    const reference = driftedSnap.policies[0];
+    if (reference === undefined) throw new Error("Missing policy fixture");
+    const crossSchema = emitCatalogGuards(graph, {
+      existingCatalog: driftedSnap,
+      expectedPolicies: [reference, { ...reference, schema: "elsewhere", qual: "false" }],
+    });
+    expect(crossSchema.toSql()).not.toContain("ALTER POLICY items_web_select");
+    expectInvariantCode(
+      () =>
+        emitCatalogGuards(graph, {
+          existingCatalog: driftedSnap,
+          expectedPolicies: [reference, reference],
+        }),
+      "PGCANON_DUPLICATE_EXPECTED_POLICY",
+    );
+    expectInvariantCode(
+      () =>
+        emitCatalogGuards(graph, {
+          existingCatalog: driftedSnap,
+          referenceCatalog: { ...driftedSnap, serverVersionNum: 170_000 },
+        }),
+      "PGCANON_PG_MAJOR_MISMATCH",
+    );
+
+    const literalGraph = defineGraph({ items }).policies([
+      {
+        name: "items_web_select",
+        table: "items",
+        permissive: true,
+        command: "SELECT",
+        roles: ["app_web"],
+        using: "current_user = 'Name  Here'",
+      },
+    ]);
+    const changedLiteral = emitCatalogGuards(literalGraph, {
+      existingCatalog: {
+        ...driftedSnap,
+        policies: [{ ...reference, qual: "current_user = 'name here'" }],
+      },
+    });
+    expect(changedLiteral.toSql()).toContain("USING (current_user = 'Name  Here')");
+
+    const publicColumns = emitCatalogGuards(graph, {
+      existingCatalog: {
+        ...driftedSnap,
+        tables: driftedSnap.tables.map((table) => ({
+          ...table,
+          hasPublicColumnGrants: true,
+          explicitAcl: [
+            { grantee: "app_web", grantor: "migrator", privilege: "SELECT", column: "tenant_id" },
+            { grantee: "PUBLIC", grantor: "migrator", privilege: "SELECT", column: "id" },
+          ],
+        })),
+      },
+    }).toSql();
+    expect(publicColumns).toContain("REVOKE ALL ON TABLE public.items FROM PUBLIC;");
+    expect(publicColumns).toContain("GRANT SELECT ON TABLE public.items TO app_web;");
+  });
+
+  it("quotes guard identifiers and renders declared UPDATE OF and WHEN restrictions", () => {
+    const table = defineTable("select", {
+      schema: "Mixed Case",
+      scope: { kind: "tenant" },
+      lifecycle: { kind: "mutable" },
+      columns: { tenant_id: col.uuid(), id: col.uuid(), "A B": col.text(), values: col.uuid() },
+      primaryKey: ["tenant_id", "id"],
+      grants: { "Role One": { select: ["id", "A B", "values"] } },
+      triggers: [
+        {
+          name: 'Filter"rows',
+          functionName: "app.CheckChanges",
+          timing: "BEFORE",
+          events: ["UPDATE"],
+          updateOf: ["A B"],
+          when: '(old."A B" IS DISTINCT FROM new."A B")',
+        },
+      ],
+    });
+    const sql = emitCatalogGuards(
+      defineGraph({ select: table }).policies([
+        {
+          name: "select policy",
+          table: "select",
+          command: "SELECT",
+          permissive: true,
+          roles: ["Role One"],
+          using: "true",
+        },
+      ]),
+    ).toSql();
+    expect(sql).toContain(
+      'GRANT SELECT (id, "A B", "values") ON TABLE "Mixed Case"."select" TO "Role One";',
+    );
+    expect(sql).toContain('CREATE POLICY "select policy" ON "Mixed Case"."select"');
+    expect(sql).toContain('TRIGGER "Filter""rows" BEFORE UPDATE OF "A B" ON "Mixed Case"."select"');
+    expect(sql).toContain(
+      'WHEN ((old."A B" IS DISTINCT FROM new."A B")) EXECUTE FUNCTION app."CheckChanges"();',
+    );
   });
 
   it("supports scope: 'world', asGuest/asActor, definerOnly, companionOf, coalescing queue, freezePayload, and lockOrder", () => {

@@ -16,12 +16,10 @@ import {
   toPrivilegeMisconfigError,
 } from "@pgcanon/core";
 import { sessionEndedError } from "@pgcanon/core/internal";
-import type { KernelReceiptDescriptor } from "@pgcanon/tx/internal";
 import { classifyDispatchedCommitError } from "@pgcanon/tx/internal";
 import type { Graph } from "./types/graph-types.js";
 import type { TransitionFailure } from "./types/kernel-result-types.js";
-import type { ScopeRuntimeContext } from "./types/projection-types.js";
-import type { AnyTransition, IdempotencyDescriptor } from "./types/transition-types.js";
+import type { AnyTransition } from "./types/transition-types.js";
 
 export { FATAL_TIMEOUT_CODES } from "@pgcanon/core/internal";
 export { type BodyOutcome, executeTransitionBody } from "./exec-effects.js";
@@ -221,42 +219,4 @@ export function mapWriteSqlState<TGuard extends string, TConstraint extends stri
     default:
       return undefined;
   }
-}
-
-export function toKernelReceiptDescriptor(
-  scope: AnyScope,
-  runtime: ScopeRuntimeContext,
-  transitionName: string,
-  idem: IdempotencyDescriptor,
-  store: ReceiptStoreConfig = {
-    table: DEFAULT_RECEIPT_TABLE,
-    uniqueConstraint: RECEIPT_UNIQUE_CONSTRAINT,
-  },
-): KernelReceiptDescriptor {
-  if (scope.kind !== "tenant" && scope.kind !== "system") {
-    throw new PgCanonInvariantError(
-      "PGCANON_RECEIPT_SCOPE",
-      `Idempotency receipts require tenant or system scope, got "${scope.kind}"`,
-    );
-  }
-  const tenantId = runtime.tenantId;
-  if (tenantId === undefined) {
-    throw new PgCanonInvariantError("PGCANON_MISSING_TENANT_ID", "Missing tenantId for receipt");
-  }
-  const principalKey =
-    idem.scope === "shared"
-      ? null
-      : scope.kind === "tenant"
-        ? `user:${scope.userId}`
-        : `actor:${scope.actor}`;
-  return {
-    tenantId,
-    scopeKind: scope.kind,
-    principalKey,
-    transitionName,
-    idempotencyKey: idem.key,
-    canonicalInput: idem.canonicalInput,
-    outcomeSchemaVersion: idem.outcomeSchemaVersion ?? 1,
-    table: store.table,
-  };
 }

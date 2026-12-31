@@ -6,11 +6,12 @@
  */
 
 import type { PgConnection, PgQueryResult } from "@pgcanon/core";
-import { PgCanonInvariantError } from "@pgcanon/core";
+import { canonicalJsonStringify, PgCanonInvariantError } from "@pgcanon/core";
 import { mintUuidV7 } from "@pgcanon/tx/internal";
 import { assertReadOnlySql, compileCteStatementWithAnalysis } from "./compile-cte.js";
+import { buildTenantWhereForTable, getTableOrThrow, type HeldLock } from "./compile-locks.js";
 import { compileEffect, compileLockStatement, createEffectBuilders } from "./compile-write.js";
-import { assertCounterAnchorsLocked } from "./exec-locks.js";
+import { assertCounterAnchorsLocked, type TableAnchor } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
 import { assertQualifiedFunctionName, ParamCollector } from "./format-sql.js";
 import type { TransitionFailure } from "./types/kernel-result-types.js";
@@ -19,7 +20,6 @@ import type {
   CanReadExecutor,
   CteStageSpec,
   EffectNode,
-  LockSpec,
   SqlTraceEvent,
   Transition,
   TransitionContext,
@@ -39,6 +39,112 @@ function assertTouchDeclared(transition: AnyTransition, table: string, via: stri
   }
 }
 
+/** The compiler and the anchor check must read the same values, including accessor-backed inputs. */
+function snapshotAnchorEffect(request: EffectNode): EffectNode {
+  const effect = { ...request };
+  switch (effect.kind) {
+    case "insert":
+      return { ...effect, values: { ...effect.values } };
+    case "insertMany":
+      return {
+        ...effect,
+        columns: [...effect.columns],
+        rows: effect.rows.map((row) => ({ ...row })),
+      };
+    case "delete":
+      return { ...effect, where: { ...effect.where } };
+    case "update":
+      return {
+        ...effect,
+        where: { ...effect.where },
+        set: { ...effect.set },
+        ...(effect.setExprs === undefined ? {} : { setExprs: { ...effect.setExprs } }),
+      };
+    case "reconcileChildren":
+      return {
+        ...effect,
+        parentKey: { ...effect.parentKey },
+        columns: [...effect.columns],
+        rows: effect.rows.map((row) => ({ id: row.id, values: { ...row.values } })),
+      };
+  }
+}
+
+/** The structured write must identify each old and new FK target it can affect. */
+function effectAnchorKeys(
+  effect: EffectNode,
+  columns: readonly string[],
+): readonly Readonly<Record<string, unknown>>[] {
+  switch (effect.kind) {
+    case "insert":
+      return [effect.values];
+    case "insertMany":
+      return effect.rows.map((row) =>
+        Object.fromEntries(effect.columns.map((col) => [col, row[col]])),
+      );
+    case "delete":
+      return [effect.where];
+    case "update": {
+      const next = { ...effect.where };
+      for (const col of columns) {
+        if (effect.set[col] !== undefined) next[col] = effect.set[col];
+        if (effect.setExprs?.[col] !== undefined) next[col] = undefined;
+      }
+      return [effect.where, next];
+    }
+    case "reconcileChildren":
+      return [
+        effect.parentKey,
+        ...effect.rows.map((row) => ({
+          ...effect.parentKey,
+          ...Object.fromEntries(effect.columns.map((col) => [col, row.values[col]])),
+        })),
+      ];
+  }
+}
+
+function assertEffectAnchors(
+  transition: AnyTransition,
+  ctx: TransitionContext<unknown>,
+  effect: EffectNode,
+  anchors: readonly TableAnchor[],
+  locks: readonly HeldLock[],
+): void {
+  for (const { sourceTable, anchorTable, foreignKey } of anchors) {
+    if (sourceTable !== effect.table || foreignKey === undefined) continue;
+    const source = getTableOrThrow(transition.graph, sourceTable);
+    const anchor = getTableOrThrow(transition.graph, anchorTable);
+    const missing = () =>
+      new PgCanonInvariantError(
+        "PGCANON_MISSING_ANCHOR_LOCK",
+        `Transition "${transition.name}" must acquire the "${anchorTable}" row referenced by "${sourceTable}.${foreignKey.name}" before ${effect.kind}`,
+      );
+    const acquired = new Set<string>();
+    for (const lock of locks) {
+      if (lock.kind === "advisoryLock" || lock.table !== anchorTable) continue;
+      for (const row of lock.acquiredRows ?? []) {
+        const key = foreignKey.referencesColumns.map((name) => {
+          const column = anchor.columns[name];
+          const raw = row[name];
+          if (column === undefined || raw == null) throw missing();
+          return column.codec.encode(column.codec.decode(raw));
+        });
+        acquired.add(canonicalJsonStringify(key));
+      }
+    }
+    for (const values of effectAnchorKeys(effect, foreignKey.columns)) {
+      const scoped = buildTenantWhereForTable(source, values, ctx.scope, ctx.runtime);
+      const target = foreignKey.columns.map((name) => {
+        const column = source.columns[name];
+        const value = scoped[name];
+        if (column === undefined || value == null) throw missing();
+        return column.codec.encode(value);
+      });
+      if (target.length === 0 || !acquired.has(canonicalJsonStringify(target))) throw missing();
+    }
+  }
+}
+
 export async function executeTransitionBody<
   TInput,
   TValue,
@@ -53,7 +159,8 @@ export async function executeTransitionBody<
   onBodyQuery: () => void,
   onTrace?: (event: SqlTraceEvent) => void,
   options?: {
-    readonly heldLocks?: readonly LockSpec[] | undefined;
+    readonly heldLocks?: readonly HeldLock[] | undefined;
+    readonly anchors?: readonly TableAnchor[];
     readonly effectiveIsolation?: TransitionIsolation | undefined;
   },
 ): Promise<BodyOutcome<TValue, TGuard, TConstraint>> {
@@ -175,9 +282,11 @@ export async function executeTransitionBody<
   };
 
   const runEffect = (
-    effect: EffectNode,
+    request: EffectNode,
   ): Promise<readonly Readonly<Record<string, string | null>>[]> =>
-    trackOp(`runEffect(${effect.kind})`, async () => {
+    trackOp(`runEffect(${request.kind})`, async () => {
+      const anchors = options?.anchors ?? [];
+      const effect = anchors.length === 0 ? request : snapshotAnchorEffect(request);
       assertTouchDeclared(anyTransition, effect.table, `runEffect(${effect.kind})`);
       const queries = compileEffect(
         transition.graph,
@@ -189,6 +298,12 @@ export async function executeTransitionBody<
       );
       if (queries.length === 0) {
         return [];
+      }
+      try {
+        assertEffectAnchors(anyTransition, txCtx, effect, anchors, heldLocks ?? []);
+      } catch (error) {
+        poison ??= { error };
+        throw error;
       }
       const expectedUpdateCount =
         effect.kind === "reconcileChildren" ? effect.rows.filter((r) => r.id !== null).length : 0;

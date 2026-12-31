@@ -605,13 +605,124 @@ describe("nested transactions and tx.savepoint", () => {
     expect(outcomes.undoneSteps).toBeGreaterThan(40);
   }, 60_000);
 
+  it("reserves internal savepoint names across guarded query paths, even when the trace reveals the nonce", async () => {
+    const traces: string[] = [];
+    const result = await withScope(
+      web,
+      scope,
+      {
+        operation: "sp.shadow",
+        onTrace(event) {
+          if (event.phase === "body") traces.push(event.sql);
+        },
+      },
+      async (tx) => {
+        await tx
+          .savepoint(async () => {
+            const name = traces[0]?.split(" ")[1];
+            expect(name).toMatch(/^pgcanon_sp_[0-9a-f]{8}_1$/);
+            await insertBatch(tx, "UNDONE");
+            for (const sql of [
+              `SAVEPOINT ${name}`,
+              `RELEASE /* comment */ SAVEPOINT "${name}"`,
+              "ROLLBACK TRANSACTION TO SAVEPOINT PGCANON_SP_1",
+              String.raw`SAVEPOINT U&"pgcanon\005fsp_1"`,
+              `RELEASE U&"pgcanonZ005fsp_1" UESCAPE 'Z'`,
+            ]) {
+              expect(await codeOf(tx.query(sql))).toBe("PGCANON_TX_CONTROL_FORBIDDEN");
+              expect(await codeOf(tx.pgClient.query(sql))).toBe("PGCANON_TX_CONTROL_FORBIDDEN");
+              expect(await codeOf(Promise.resolve(tx.conn.pipeline?.([{ sql }])))).toBe(
+                "PGCANON_TX_CONTROL_FORBIDDEN",
+              );
+            }
+            throw new Error("undo");
+          })
+          .catch((error: unknown) => expect(error).toMatchObject({ message: "undo" }));
+        await insertBatch(tx, "KEPT");
+      },
+    );
+    expect(result.status).toBe("applied");
+    expect(result.metrics.bodyRoundTrips).toBe(5);
+    expect(traces).toHaveLength(5);
+    expect(await committed()).toEqual(["KEPT"]);
+  });
+
+  it.each(["body", "savepoint"])(
+    "a caught client read timeout in the %s poisons the attempt before RELEASE or COMMIT",
+    async (where) => {
+      const driver = createPgDriver({
+        connectionString: clone.urlFor("app_web", "pgcanon_app_web"),
+        max: 1,
+        query_timeout: 300,
+      });
+      const statements: string[] = [];
+      try {
+        const run = withScope(
+          driver,
+          scope,
+          {
+            operation: "sp.unanswered",
+            maxRetries: 0,
+            onTrace(event) {
+              statements.push(event.sql);
+            },
+          },
+          async (tx) => {
+            await insertBatch(tx, "BEFORE");
+            const timedOut = async () => {
+              await insertBatch(tx, "STEP");
+              await expect(tx.pgClient.query("SELECT pg_catalog.pg_sleep(0.5)")).rejects.toThrow(
+                "Query read timeout",
+              );
+            };
+            if (where === "body") await timedOut();
+            else await tx.savepoint(timedOut).catch(() => {});
+          },
+        );
+        await expect(run).rejects.toThrow("Query read timeout");
+        expect(statements.some((sql) => /^(COMMIT|RELEASE)/.test(sql))).toBe(false);
+        expect(await committed()).toEqual([]);
+      } finally {
+        await driver.close();
+      }
+    },
+  );
+
+  it("preserves a confirmed outcome and destroys the lease when txStatus throws during reset", async () => {
+    const releases: boolean[] = [];
+    const driver: PgDriver = {
+      ...web,
+      async connect() {
+        const conn = await web.connect();
+        return {
+          ...conn,
+          txStatus() {
+            throw new Error("broken status hook");
+          },
+          release(destroy = false) {
+            releases.push(destroy);
+            conn.release(destroy);
+          },
+        };
+      },
+    };
+    const result = await withScope(driver, scope, { operation: "sp.bad_status" }, (tx) =>
+      insertBatch(tx, "APPLIED"),
+    );
+    expect(result.status).toBe("applied");
+    expect(releases).toEqual([true]);
+    expect(await committed()).toEqual(["APPLIED"]);
+  });
+
   it("never commits when a savepoint could not be rolled back, even if the error is caught", async () => {
     const boom = new Error("boom");
     const outcome = await withScope(web, scope, { operation: "sp.broken" }, async (tx) => {
+      await tx.query("SAVEPOINT outer_manual");
       await tx
         .savepoint(async () => {
           await insertBatch(tx, "STRANDED");
-          await tx.query("RELEASE SAVEPOINT pgcanon_sp_1");
+          // Releasing the enclosing manual savepoint also removes its child.
+          await tx.query("RELEASE SAVEPOINT outer_manual");
           throw boom;
         })
         .catch(() => {});

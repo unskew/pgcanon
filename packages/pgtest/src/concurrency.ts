@@ -23,13 +23,18 @@ export interface ActiveLockRow {
 
 export interface SyncBarrier {
   arrive(): Promise<void>;
+  /** Reject all current and future arrivals if the barrier has not opened yet. */
+  abort(reason?: unknown): void;
 }
 
 /**
  * Deterministic N-party in-process barrier for interleaving multi-connection
  * schedules (especially negative controls proving unanchored snapshots race).
  */
-export function createBarrier(parties: number): SyncBarrier {
+export function createBarrier(
+  parties: number,
+  options?: { readonly timeoutMs?: number | undefined },
+): SyncBarrier {
   if (!Number.isInteger(parties) || parties < 2) {
     throw new PgCanonInvariantError(
       "PGCANON_INVALID_BARRIER",
@@ -37,19 +42,52 @@ export function createBarrier(parties: number): SyncBarrier {
     );
   }
 
+  const timeoutMs = options?.timeoutMs;
+  if (
+    timeoutMs !== undefined &&
+    (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_BARRIER",
+      "Barrier timeoutMs must be a positive timer duration",
+    );
+  }
   let arrived = 0;
-  let releaseAll: (() => void) | undefined;
-  const gate = new Promise<void>((resolve) => {
-    releaseAll = resolve;
-  });
-
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gate = Promise.withResolvers<void>();
+  // abort() may precede the first arrival, including during failure cleanup.
+  void gate.promise.catch(() => {});
+  const abort = (
+    reason: unknown = new PgCanonInvariantError("PGCANON_BARRIER_ABORTED", "Barrier aborted"),
+  ) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    gate.reject(reason);
+  };
   return {
-    async arrive(): Promise<void> {
+    abort,
+    arrive() {
+      if (finished) return gate.promise;
       arrived += 1;
       if (arrived === parties) {
-        releaseAll?.();
+        finished = true;
+        clearTimeout(timer);
+        gate.resolve();
+      } else if (arrived === 1 && timeoutMs !== undefined) {
+        timer = setTimeout(
+          () =>
+            abort(
+              new PgCanonInvariantError(
+                "PGCANON_BARRIER_TIMEOUT",
+                `Only ${arrived} of ${parties} parties reached the barrier in ${timeoutMs}ms`,
+              ),
+            ),
+          timeoutMs,
+        );
       }
-      await gate;
+      return gate.promise;
     },
   };
 }
@@ -106,18 +144,19 @@ const OBSERVER_TIMEOUT = Symbol("pgcanon.observerTimeout");
 
 async function raceWithTimeoutAndSettlement<T, TEarly>(
   operationPromise: Promise<T>,
-  settledPromise: Promise<TEarly>,
+  settledPromise: Promise<TEarly> | undefined,
   remainingMs: number,
 ): Promise<T | TEarly | typeof OBSERVER_TIMEOUT> {
   // Suppress unhandled rejection if the underlying operation fails after timeout or early settlement wins.
   operationPromise.catch(() => {});
+  if (remainingMs <= 0) return OBSERVER_TIMEOUT;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      settledPromise,
+      ...(settledPromise === undefined ? [] : [settledPromise]),
       operationPromise,
       new Promise<typeof OBSERVER_TIMEOUT>((resolve) => {
-        timer = setTimeout(() => resolve(OBSERVER_TIMEOUT), Math.max(1, remainingMs));
+        timer = setTimeout(() => resolve(OBSERVER_TIMEOUT), remainingMs);
       }),
     ]);
   } finally {
@@ -215,58 +254,86 @@ export async function waitUntilBlockedBy(options: WaitBlockedOptions): Promise<r
   // without issuing an observer query or arming any timer.
   await Promise.resolve();
 
-  while (Date.now() < deadline) {
+  const blockTimeout = () =>
+    new PgCanonInvariantError(
+      "PGCANON_BLOCK_TIMEOUT",
+      `Timed out after ${timeoutMs}ms waiting for pid ${options.blockedPid} to be blocked by pid ${expectedDesc}`,
+      {
+        remediation:
+          "Ensure the observer uses an independent connection or a pool with max >= 3 when two connections are already leased by the racing transactions.",
+      },
+    );
+  if (settledEarly) return throwDidNotBlock();
+  let observerLease: PgLeasedConnection | undefined;
+  let destroy = true;
+  try {
+    if ("connect" in options.observer && "close" in options.observer) {
+      const checkout = options.observer.connect();
+      const winner = await raceWithTimeoutAndSettlement(
+        checkout,
+        settledPromise,
+        deadline - Date.now(),
+      );
+      if (winner === OBSERVER_TIMEOUT || winner === EARLY_SETTLED) {
+        void checkout.then(
+          (late) => safeReleaseConnection(late, true),
+          () => {},
+        );
+        if (settledEarly) return throwDidNotBlock();
+        throw blockTimeout();
+      }
+      observerLease = winner;
+    }
+    const observer = observerLease ?? options.observer;
+    while (Date.now() < deadline) {
+      if (settledEarly) {
+        throwDidNotBlock();
+      }
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+
+      const queryPromise = observer.query<{ readonly blockers: string }>(
+        "SELECT pg_blocking_pids($1::int)::text AS blockers",
+        [options.blockedPid],
+      );
+
+      const res = await raceWithTimeoutAndSettlement(queryPromise, settledPromise, remainingMs);
+      if (res === EARLY_SETTLED) {
+        return throwDidNotBlock();
+      }
+      if (res === OBSERVER_TIMEOUT) {
+        if (settledEarly) {
+          return throwDidNotBlock();
+        }
+        break;
+      }
+      if (settledEarly) {
+        return throwDidNotBlock();
+      }
+      const blockers = parseIntArray(res.rows[0]?.blockers ?? "{}");
+      if (expectedPids.some((pid) => blockers.includes(pid))) {
+        destroy = false;
+        return blockers;
+      }
+
+      const sleepMs = Math.min(10, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) {
+        const slept = await sleepOrEarlySettle(sleepMs, settledPromise);
+        if (slept === EARLY_SETTLED || settledEarly) {
+          throwDidNotBlock();
+        }
+      }
+    }
+
     if (settledEarly) {
       throwDidNotBlock();
     }
 
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) break;
-
-    const queryPromise = options.observer.query<{ readonly blockers: string }>(
-      "SELECT pg_blocking_pids($1::int)::text AS blockers",
-      [options.blockedPid],
-    );
-
-    const res = await raceWithTimeoutAndSettlement(queryPromise, settledPromise, remainingMs);
-    if (res === EARLY_SETTLED) {
-      return throwDidNotBlock();
-    }
-    if (res === OBSERVER_TIMEOUT) {
-      if (settledEarly) {
-        return throwDidNotBlock();
-      }
-      break;
-    }
-    if (settledEarly) {
-      return throwDidNotBlock();
-    }
-    const blockers = parseIntArray(res.rows[0]?.blockers ?? "{}");
-    if (expectedPids.some((pid) => blockers.includes(pid))) {
-      return blockers;
-    }
-
-    const sleepMs = Math.min(10, Math.max(0, deadline - Date.now()));
-    if (sleepMs > 0) {
-      const slept = await sleepOrEarlySettle(sleepMs, settledPromise);
-      if (slept === EARLY_SETTLED || settledEarly) {
-        throwDidNotBlock();
-      }
-    }
+    throw blockTimeout();
+  } finally {
+    safeReleaseConnection(observerLease, destroy);
   }
-
-  if (settledEarly) {
-    throwDidNotBlock();
-  }
-
-  throw new PgCanonInvariantError(
-    "PGCANON_BLOCK_TIMEOUT",
-    `Timed out after ${timeoutMs}ms waiting for pid ${options.blockedPid} to be blocked by pid ${expectedDesc}`,
-    {
-      remediation:
-        "Ensure the observer uses an independent connection or a pool with max >= 3 when two connections are already leased by the racing transactions.",
-    },
-  );
 }
 
 export async function inspectActiveLocks(
@@ -317,51 +384,33 @@ export interface TwoConnectionsContext {
 }
 
 export interface WithTwoConnectionsOptions {
-  /** Maximum milliseconds to wait for each connection lease (default `10_000`). */
+  /** Total milliseconds to lease both connections and read both backend PIDs (default `10_000`). */
   readonly acquireTimeoutMs?: number | undefined;
   /** Unified teardown deadline covering rollback and tracked query settlement (default `3_000`). */
   readonly teardownTimeoutMs?: number | undefined;
 }
 
-const ACQUIRE_TIMEOUT = Symbol("pgcanon.acquireTimeout");
-
-async function connectBounded(driver: PgDriver, timeoutMs: number): Promise<PgLeasedConnection> {
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const connectPromise = driver.connect();
-  // If checkout completes after timeout, release it immediately so the pool slot never leaks.
-  connectPromise.then(
-    (lateConn) => {
-      if (timedOut) {
-        safeReleaseConnection(lateConn, false);
-      }
-    },
-    () => {},
+async function acquireBounded<T>(
+  work: Promise<T>,
+  deadline: number,
+  timeoutMs: number,
+  onLate?: (value: T) => void,
+): Promise<T> {
+  const winner = await raceWithTimeoutAndSettlement<T, never>(
+    work,
+    undefined,
+    deadline - Date.now(),
   );
-  try {
-    const winner = await Promise.race([
-      connectPromise,
-      new Promise<typeof ACQUIRE_TIMEOUT>((resolve) => {
-        timer = setTimeout(() => resolve(ACQUIRE_TIMEOUT), Math.max(1, timeoutMs));
-      }),
-    ]);
-    if (winner === ACQUIRE_TIMEOUT) {
-      timedOut = true;
-      throw new PgCanonInvariantError(
-        "PGCANON_CONCURRENCY_ACQUIRE_TIMEOUT",
-        `withTwoConnections timed out after ${timeoutMs}ms acquiring a connection from the pool`,
-        {
-          remediation:
-            "Configure the test PgDriver with max >= 3 (2 racing connections plus observer headroom).",
-        },
-      );
-    }
-    return winner;
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
+  if (winner !== OBSERVER_TIMEOUT) return winner;
+  if (onLate !== undefined) void work.then(onLate, () => {});
+  throw new PgCanonInvariantError(
+    "PGCANON_CONCURRENCY_ACQUIRE_TIMEOUT",
+    `withTwoConnections timed out after ${timeoutMs}ms acquiring two connections and their backend PIDs`,
+    {
+      remediation:
+        "Configure the test PgDriver with max >= 3 (2 racing connections plus observer headroom).",
+    },
+  );
 }
 
 /**
@@ -377,7 +426,13 @@ export async function withTwoConnections<T>(
 ): Promise<T> {
   const acquireTimeoutMs = options?.acquireTimeoutMs ?? 10_000;
   const teardownTimeoutMs = options?.teardownTimeoutMs ?? 3_000;
-  const c1 = await connectBounded(driver, acquireTimeoutMs);
+  const deadline = Date.now() + acquireTimeoutMs;
+  const connect = () =>
+    acquireBounded(driver.connect(), deadline, acquireTimeoutMs, (late) =>
+      safeReleaseConnection(late, false),
+    );
+  const c1 = await connect();
+  let acquired = false;
   let c2: PgLeasedConnection | undefined;
   let c1Destroy = true;
   let c2Destroy = true;
@@ -405,23 +460,22 @@ export async function withTwoConnections<T>(
   };
 
   try {
-    c2 = await connectBounded(driver, acquireTimeoutMs);
-    const [pid1Res, pid2Res] = await Promise.allSettled([getBackendPid(c1), getBackendPid(c2)]);
-    if (pid1Res.status === "rejected") {
-      throw pid1Res.reason;
-    }
-    if (pid2Res.status === "rejected") {
-      throw pid2Res.reason;
-    }
-    result = await fn({ c1, c2, pid1: pid1Res.value, pid2: pid2Res.value, track });
+    c2 = await connect();
+    const [pid1, pid2] = await acquireBounded(
+      Promise.all([getBackendPid(c1), getBackendPid(c2)]),
+      deadline,
+      acquireTimeoutMs,
+    );
+    acquired = true;
+    result = await fn({ c1, c2, pid1, pid2, track });
   } catch (err) {
     hadError = true;
     throw err;
   } finally {
     const runBoundedCleanup = async (): Promise<void> => {
-      if (ownershipEnded) {
-        return;
-      }
+      // A PID read may still be pending. Destroy both leases immediately
+      // instead of queuing rollback behind an unanswered query.
+      if (!acquired || ownershipEnded) return;
       if (trackedPending.size > 0) {
         c1Destroy = true;
         c2Destroy = true;

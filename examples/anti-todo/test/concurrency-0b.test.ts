@@ -10,24 +10,12 @@
  */
 
 import { createPgDriver, isPgDatabaseError } from "@pgcanon/kernel";
-import {
-  createBarrier,
-  getBackendPid,
-  inspectActiveLocks,
-  waitUntilBlockedBy,
-} from "@pgcanon/kernel/testing";
+import { createBarrier } from "@pgcanon/kernel/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRawPgOracle, seedScenario } from "../src/index.js";
+import { assertLedgerShareLocks, runBlockedPair } from "./concurrency-schedules.js";
 import type { TestDbContext } from "./helpers.js";
 import { openTestDatabase } from "./helpers.js";
-
-function createDeferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
-  let resolveFn: (() => void) | undefined;
-  const promise = new Promise<void>((resolve) => {
-    resolveFn = resolve;
-  });
-  return { promise, resolve: () => resolveFn?.() };
-}
 
 describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Controls (Retries OFF)", () => {
   let ctx: TestDbContext | undefined;
@@ -61,108 +49,11 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
     const cashId = seeded.ledgerAccounts.cash.id;
     const revId = seeded.ledgerAccounts.rev.id;
 
-    // 1. Reverse-order account pairs ([cash, rev] vs [rev, cash]) run SIMULTANEOUSLY under FOR SHARE
-    //    without blocking each other (both PIDs hold granted RowShareLock simultaneously in pg_locks!).
-    const bothLocked = createBarrier(2);
-    const releaseBoth = createDeferred();
-    const pids: number[] = [];
-
-    const txA = db.oracle.postLedgerTransaction(
-      {
-        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
-        description: "Hot post A",
-        legs: [
-          { accountId: cashId, amountMinor: 100n, currency: "USD" },
-          { accountId: revId, amountMinor: -100n, currency: "USD" },
-        ],
-      },
-      {
-        testHooks: {
-          afterAnchorLock: async (hookCtx) => {
-            pids.push(await hookCtx.getBackendPid());
-            await bothLocked.arrive();
-            await releaseBoth.promise;
-          },
-        },
-      },
+    await assertLedgerShareLocks(db, acmeId, aliceId, cashId, revId, (input, afterAnchorLock) =>
+      db.oracle.postLedgerTransaction(input, { testHooks: { afterAnchorLock } }),
     );
 
-    const txB = db.oracle.postLedgerTransaction(
-      {
-        scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
-        description: "Hot post B (reversed leg order)",
-        legs: [
-          { accountId: revId, amountMinor: -200n, currency: "USD" },
-          { accountId: cashId, amountMinor: 200n, currency: "USD" },
-        ],
-      },
-      {
-        testHooks: {
-          afterAnchorLock: async (hookCtx) => {
-            pids.push(await hookCtx.getBackendPid());
-            await bothLocked.arrive();
-            await releaseBoth.promise;
-          },
-        },
-      },
-    );
-
-    // Wait until BOTH transactions hold FOR SHARE on the exact same accounts simultaneously!
-    const archConn = await db.web.connect();
-    try {
-      const deadline = Date.now() + 5_000;
-      while (pids.length < 2 && Date.now() < deadline) {
-        await new Promise<void>((r) => setTimeout(r, 10));
-      }
-      expect(pids).toHaveLength(2);
-
-      // Verify in pg_locks that BOTH PIDs hold granted locks on ledger_accounts simultaneously!
-      const locks = await inspectActiveLocks(db.admin, pids);
-      const grantedAccountLocks = locks.filter(
-        (l) => l.relation === "ledger_accounts" && l.mode === "RowShareLock" && l.granted,
-      );
-      expect(new Set(grantedAccountLocks.map((l) => l.pid)).size).toBe(2);
-
-      // Meanwhile, attempting to archive `cash` (FOR NO KEY UPDATE) deterministically BLOCKS on pids[0]/pids[1]!
-      const archPid = await getBackendPid(archConn);
-      await archConn.query("BEGIN");
-      await archConn.query(
-        "SELECT * FROM app.enter_tenant_user($1::uuid, $2::uuid, ARRAY['owner']::text[])",
-        [acmeId, aliceId],
-      );
-      const archUpdatePromise = archConn.query(
-        "UPDATE public.ledger_accounts SET archived_at = pg_catalog.now() WHERE tenant_id = $1::uuid AND id = $2::uuid",
-        [acmeId, cashId],
-      );
-
-      // MultiXactIdWait blocks on whichever FOR SHARE member appears first in the MultiXact.
-      const blockers = await waitUntilBlockedBy({
-        observer: db.admin,
-        blockedPid: archPid,
-        expectedBlockerPid: pids,
-        racingPromise: archUpdatePromise,
-      });
-      expect(blockers.length).toBeGreaterThanOrEqual(1);
-
-      releaseBoth.resolve();
-      const [resA, resB] = await Promise.all([txA, txB]);
-      expect(resA.status).toBe("applied");
-      expect(resB.status).toBe("applied");
-
-      await archUpdatePromise;
-      await archConn.query("ROLLBACK");
-    } finally {
-      releaseBoth.resolve();
-      archConn.release();
-    }
-
-    // 2. Concurrent W3 idempotency race: second request blocks on advisory lock and cleanly replays!
-    let idemPid1 = 0;
-    let idemPid2 = 0;
-    const idem1Locked = createDeferred();
-    const idem2Entered = createDeferred();
-    const releaseIdem1 = createDeferred();
-
+    // The second request blocks on the advisory lock and replays the committed receipt.
     const idemReq = {
       scope: { kind: "tenant" as const, tenantId: acmeId, userId: aliceId },
       description: "Idempotent concurrent post",
@@ -173,40 +64,21 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
       ],
     };
 
-    const p1 = db.oracle.postLedgerTransaction(idemReq, {
-      testHooks: {
-        afterAnchorLock: async (hookCtx) => {
-          idemPid1 = await hookCtx.getBackendPid();
-          idem1Locked.resolve();
-          await releaseIdem1.promise;
-        },
-      },
-    });
-    const p2 = (async () => {
-      await idem1Locked.promise;
-      return await db.oracle.postLedgerTransaction(idemReq, {
-        testHooks: {
-          afterEntry: async (hookCtx) => {
-            idemPid2 = await hookCtx.getBackendPid();
-            idem2Entered.resolve();
+    const [ir1, ir2] = await runBlockedPair(
+      db.admin,
+      (afterAnchorLock) =>
+        db.oracle.postLedgerTransaction(idemReq, {
+          testHooks: {
+            afterAnchorLock,
           },
-        },
-      });
-    })();
-
-    try {
-      await idem2Entered.promise;
-      await waitUntilBlockedBy({
-        observer: db.admin,
-        blockedPid: idemPid2,
-        expectedBlockerPid: idemPid1,
-        racingPromise: p2,
-      });
-    } finally {
-      releaseIdem1.resolve();
-    }
-
-    const [ir1, ir2] = await Promise.all([p1, p2]);
+        }),
+      (afterEntry) =>
+        db.oracle.postLedgerTransaction(idemReq, {
+          testHooks: {
+            afterEntry,
+          },
+        }),
+    );
     expect(ir1.status).toBe("applied");
     expect(ir2.status).toBe("replayed");
     if (ir1.status === "applied" && ir2.status === "replayed") {
@@ -246,74 +118,47 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
     expect(lineId).toBeDefined();
     if (lineId === undefined) return;
 
-    let w4Pid = 0;
-    let w6Pid = 0;
-    const w4Locked = createDeferred();
-    const w6Entered = createDeferred();
-    const releaseW4 = createDeferred();
-
-    // W4 issues 7,000 credit while W6 concurrently lowers total_minor from 10,000 -> 5,000!
-    const w4Promise = db.oracle.issueCreditAdjustment(
-      {
-        tenantId: acmeId,
-        userId: aliceId,
-        proposalId: prop.id,
-        amountMinor: 7_000n,
-        reason: "Concurrent credit",
-      },
-      {
-        testHooks: {
-          afterAnchorLock: async (hookCtx) => {
-            w4Pid = await hookCtx.getBackendPid();
-            w4Locked.resolve();
-            await releaseW4.promise;
+    const [r4, r6] = await runBlockedPair(
+      db.admin,
+      (afterAnchorLock) =>
+        db.oracle.issueCreditAdjustment(
+          {
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: prop.id,
+            amountMinor: 7_000n,
+            reason: "Concurrent credit",
           },
-        },
-      },
+          {
+            testHooks: {
+              afterAnchorLock,
+            },
+          },
+        ),
+      (afterEntry) =>
+        db.oracle.editDraftProposal(
+          {
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: prop.id,
+            expectedVersion: 1,
+            lines: [
+              {
+                id: lineId,
+                position: 1,
+                description: "Reduced",
+                qtyFixed4: 10_000n,
+                unitPriceMinor: 5_000n,
+              },
+            ],
+          },
+          {
+            testHooks: {
+              afterEntry,
+            },
+          },
+        ),
     );
-
-    const w6Promise = (async () => {
-      await w4Locked.promise;
-      return await db.oracle.editDraftProposal(
-        {
-          tenantId: acmeId,
-          userId: aliceId,
-          proposalId: prop.id,
-          expectedVersion: 1,
-          lines: [
-            {
-              id: lineId,
-              position: 1,
-              description: "Reduced",
-              qtyFixed4: 10_000n,
-              unitPriceMinor: 5_000n,
-            },
-          ],
-        },
-        {
-          testHooks: {
-            afterEntry: async (hookCtx) => {
-              w6Pid = await hookCtx.getBackendPid();
-              w6Entered.resolve();
-            },
-          },
-        },
-      );
-    })();
-
-    try {
-      await w6Entered.promise;
-      await waitUntilBlockedBy({
-        observer: db.admin,
-        blockedPid: w6Pid,
-        expectedBlockerPid: w4Pid,
-        racingPromise: w6Promise,
-      });
-    } finally {
-      releaseW4.resolve();
-    }
-
-    const [r4, r6] = await Promise.all([w4Promise, w6Promise]);
     expect(r4.status).toBe("applied");
     expect(r6.status).toBe("rejected");
     if (r6.status === "rejected") {
@@ -321,7 +166,7 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
     }
 
     // Negative control: unanchored writers passing naive read checks concurrently still hit DB CHECK proposals_credited_le_total!
-    const barrier = createBarrier(2);
+    const barrier = createBarrier(2, { timeoutMs: 5_000 });
     const runNaiveCredit = async (): Promise<"committed" | "cap_23514"> => {
       const conn = await db.migrator.connect();
       try {
@@ -355,8 +200,14 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
       }
     };
 
-    const negOutcomes = await Promise.all([runNaiveCredit(), runNaiveCredit()]);
-    expect(negOutcomes.sort()).toEqual(["cap_23514", "committed"]);
+    const writers = [runNaiveCredit(), runNaiveCredit()];
+    try {
+      const negOutcomes = await Promise.all(writers);
+      expect(negOutcomes.sort()).toEqual(["cap_23514", "committed"]);
+    } finally {
+      barrier.abort();
+      await Promise.allSettled(writers);
+    }
   });
 
   it("W5 concurrent seals of two different batches & W6 concurrent draft edits (StaleVersion): zero 40P01", async () => {
@@ -395,52 +246,27 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
     const aliceId = seeded.users.alice.id;
 
     // 1. W5: Concurrent seals of BATCH-A and BATCH-B serialize on tenant advisory lock.
-    let s1Pid = 0;
-    let s2Pid = 0;
-    const s1Locked = createDeferred();
-    const s2Entered = createDeferred();
-    const releaseS1 = createDeferred();
-
-    const sealA = db.oracle.sealExportBatch(
-      { tenantId: acmeId, userId: aliceId, batchCode: "BATCH-A" },
-      {
-        testHooks: {
-          afterAnchorLock: async (hookCtx) => {
-            s1Pid = await hookCtx.getBackendPid();
-            s1Locked.resolve();
-            await releaseS1.promise;
-          },
-        },
-      },
-    );
-    const sealB = (async () => {
-      await s1Locked.promise;
-      return await db.oracle.sealExportBatch(
-        { tenantId: acmeId, userId: aliceId, batchCode: "BATCH-B" },
-        {
-          testHooks: {
-            afterEntry: async (hookCtx) => {
-              s2Pid = await hookCtx.getBackendPid();
-              s2Entered.resolve();
+    const [srA, srB] = await runBlockedPair(
+      db.admin,
+      (afterAnchorLock) =>
+        db.oracle.sealExportBatch(
+          { tenantId: acmeId, userId: aliceId, batchCode: "BATCH-A" },
+          {
+            testHooks: {
+              afterAnchorLock,
             },
           },
-        },
-      );
-    })();
-
-    try {
-      await s2Entered.promise;
-      await waitUntilBlockedBy({
-        observer: db.admin,
-        blockedPid: s2Pid,
-        expectedBlockerPid: s1Pid,
-        racingPromise: sealB,
-      });
-    } finally {
-      releaseS1.resolve();
-    }
-
-    const [srA, srB] = await Promise.all([sealA, sealB]);
+        ),
+      (afterEntry) =>
+        db.oracle.sealExportBatch(
+          { tenantId: acmeId, userId: aliceId, batchCode: "BATCH-B" },
+          {
+            testHooks: {
+              afterEntry,
+            },
+          },
+        ),
+    );
     expect(srA.status).toBe("applied");
     expect(srB.status).toBe("rejected");
     if (srB.status === "rejected") {
@@ -448,64 +274,39 @@ describe("Iteration 0b — Deterministic 2-Connection Concurrency & Negative Con
     }
 
     // 2. W6: Two concurrent draft edits at expectedVersion=1 -> winner v2, loser StaleVersion!
-    let e1Pid = 0;
-    let e2Pid = 0;
-    const e1Locked = createDeferred();
-    const e2Entered = createDeferred();
-    const releaseE1 = createDeferred();
-
-    const edit1 = db.oracle.editDraftProposal(
-      {
-        tenantId: acmeId,
-        userId: aliceId,
-        proposalId: seeded.proposals.prop.id,
-        expectedVersion: 1,
-        title: "Winner Title",
-      },
-      {
-        testHooks: {
-          afterAnchorLock: async (hookCtx) => {
-            e1Pid = await hookCtx.getBackendPid();
-            e1Locked.resolve();
-            await releaseE1.promise;
+    const [er1, er2] = await runBlockedPair(
+      db.admin,
+      (afterAnchorLock) =>
+        db.oracle.editDraftProposal(
+          {
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: seeded.proposals.prop.id,
+            expectedVersion: 1,
+            title: "Winner Title",
           },
-        },
-      },
-    );
-    const edit2 = (async () => {
-      await e1Locked.promise;
-      return await db.oracle.editDraftProposal(
-        {
-          tenantId: acmeId,
-          userId: aliceId,
-          proposalId: seeded.proposals.prop.id,
-          expectedVersion: 1,
-          title: "Loser Title",
-        },
-        {
-          testHooks: {
-            afterEntry: async (hookCtx) => {
-              e2Pid = await hookCtx.getBackendPid();
-              e2Entered.resolve();
+          {
+            testHooks: {
+              afterAnchorLock,
             },
           },
-        },
-      );
-    })();
-
-    try {
-      await e2Entered.promise;
-      await waitUntilBlockedBy({
-        observer: db.admin,
-        blockedPid: e2Pid,
-        expectedBlockerPid: e1Pid,
-        racingPromise: edit2,
-      });
-    } finally {
-      releaseE1.resolve();
-    }
-
-    const [er1, er2] = await Promise.all([edit1, edit2]);
+        ),
+      (afterEntry) =>
+        db.oracle.editDraftProposal(
+          {
+            tenantId: acmeId,
+            userId: aliceId,
+            proposalId: seeded.proposals.prop.id,
+            expectedVersion: 1,
+            title: "Loser Title",
+          },
+          {
+            testHooks: {
+              afterEntry,
+            },
+          },
+        ),
+    );
     expect(er1.status).toBe("applied");
     expect(er2.status).toBe("rejected");
     if (er2.status === "rejected") {

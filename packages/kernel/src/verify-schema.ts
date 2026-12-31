@@ -11,6 +11,7 @@
  */
 
 import type { PgConnection, PgDriver } from "@pgcanon/core";
+import { assertSamePgMajor } from "@pgcanon/core/internal";
 import type { CatalogPolicyInfo, CatalogSnapshot } from "@pgcanon/verify";
 import { assertVerifyMode, isSecurityInvokerView, qualifiedName } from "@pgcanon/verify/internal";
 import type {
@@ -19,7 +20,7 @@ import type {
   DeparsedIndexPredicateInfo,
 } from "./catalog-deparse.js";
 import { introspectCatalog, introspectCatalogWithDeparse } from "./catalog-introspect.js";
-import { expectedTableComment } from "./emit-guards.js";
+import { expectedTableComment, indexExpectedPolicies } from "./emit-guards.js";
 import { validateGraph } from "./graph.js";
 import type { AnyTableDef, Graph, PolicyDef } from "./types/graph-types.js";
 import { checkConstraintsTriggersIndexes } from "./verify-checks-integrity.js";
@@ -39,6 +40,8 @@ export interface VerifySchemaOptions {
    * scratch tables and deparsed by the live server itself.
    */
   readonly referenceCatalog?: CatalogSnapshot;
+  /** Opt in to weaker isolation only for a caller-owned transaction. */
+  readonly allowNonRepeatableSnapshot?: boolean | undefined;
 }
 
 export interface VerifySchemaReport {
@@ -333,7 +336,7 @@ function checkPolicies(
   const livePols = new Map(
     snap.policies.map((p) => [`${qualifiedName(p.schema, p.table)}.${p.name}`, p]),
   );
-  const expectedPols = new Map(expected.map((p) => [`${p.table}.${p.name}`, p]));
+  const expectedPols = indexExpectedPolicies(expected);
   const declaredKeys = new Set<string>();
   const liveTables = new Set(snap.tables.map((t) => qualifiedName(t.schema, t.name)));
 
@@ -394,7 +397,7 @@ function checkPolicies(
 
       // Independent expression comparison against PostgreSQL's own deparse of the declared strings.
       const objectKey = `policy:${tbl.name}.${decPol.name}`;
-      const refPol = expectedPols.get(`${tbl.name}.${decPol.name}`);
+      const refPol = expectedPols.get(`${tkey}.${decPol.name}`);
       if (refPol === undefined) {
         if (
           deparsed !== undefined &&
@@ -558,13 +561,20 @@ export async function verifySchema(
   let expectedPolicies: readonly CatalogPolicyInfo[];
   let deparsed: DeparsedDeclaredDefinitions | undefined;
   if (options.referenceCatalog !== undefined) {
-    snapshot = await introspectCatalog(clientOrPool, graph);
-    const declared = new Set(graph.spec.policies.map((p) => `${p.table}.${p.name}`));
+    snapshot = await introspectCatalog(clientOrPool, graph, options);
+    assertSamePgMajor(snapshot.serverVersionNum, options.referenceCatalog.serverVersionNum);
+    const declared = new Set(
+      Object.values(graph.tables).flatMap((tbl) =>
+        graph.spec.policies
+          .filter((p) => p.table === tbl.name)
+          .map((p) => `${qualifiedName(tbl.schema, tbl.name)}.${p.name}`),
+      ),
+    );
     expectedPolicies = options.referenceCatalog.policies.filter((p) =>
-      declared.has(`${p.table}.${p.name}`),
+      declared.has(`${qualifiedName(p.schema, p.table)}.${p.name}`),
     );
   } else {
-    const result = await introspectCatalogWithDeparse(clientOrPool, graph);
+    const result = await introspectCatalogWithDeparse(clientOrPool, graph, options);
     snapshot = result.snapshot;
     deparsed = result.deparsed;
     expectedPolicies = deparsed.policies;

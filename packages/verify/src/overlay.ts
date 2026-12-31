@@ -42,6 +42,7 @@ import {
   type CatalogSnapshot,
   type CatalogTriggerInfo,
   finishDiagnostics,
+  isUnconditionalBeforeTrigger,
   qualifiedName,
   quoteIdent,
 } from "./catalog-types.js";
@@ -1090,7 +1091,7 @@ export function verifyOverlay(
           t.timing === "BEFORE" &&
           t.events.includes(event),
       );
-      const guarded = matching.some((t) => !isNeuteredTrigger(t));
+      const guarded = matching.some((t) => isUnconditionalBeforeTrigger(t, event));
       if (!guarded) {
         for (const neutered of matching) {
           if (isNeuteredTrigger(neutered)) {

@@ -1092,11 +1092,24 @@ void runDrizzle;
           `overrides:\n  "@pgcanon/core": ${JSON.stringify(tgzByPkg["@pgcanon/core"])}\n`,
           "utf8",
         );
-        await execFile(
-          "pnpm",
-          ["install", "--offline", "--ignore-scripts", "--no-lockfile", "--prefer-offline"],
-          { cwd: pmInstallDir },
-        );
+        try {
+          await execFile(
+            "pnpm",
+            ["install", "--offline", "--ignore-scripts", "--no-lockfile", "--prefer-offline"],
+            { cwd: pmInstallDir },
+          );
+        } catch (err) {
+          const text =
+            String((err as { stderr?: string; stdout?: string; message?: string })?.stderr ?? "") +
+            String((err as { stdout?: string })?.stdout ?? "") +
+            String((err as { message?: string })?.message ?? "");
+          if (!text.includes("ERR_PNPM_NO_OFFLINE_META")) throw err;
+          await execFile(
+            "pnpm",
+            ["install", "--prefer-offline", "--ignore-scripts", "--no-lockfile"],
+            { cwd: pmInstallDir },
+          );
+        }
         const pmRun = await execFile(
           process.execPath,
           [

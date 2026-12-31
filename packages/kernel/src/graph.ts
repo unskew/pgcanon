@@ -201,6 +201,29 @@ export function validateGraph(graph: Graph): void {
       }
     }
 
+    for (const trigger of tbl.triggers) {
+      const columns = trigger.updateOf;
+      if (
+        columns !== undefined &&
+        (!trigger.events.includes("UPDATE") ||
+          columns.length === 0 ||
+          columns.some((name) => !colNames.has(name)) ||
+          new Set(columns).size !== columns.length ||
+          trigger.referencing !== undefined)
+      ) {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_TRIGGER_UPDATE_OF",
+          `Trigger ${tbl.name}.${trigger.name} needs distinct UPDATE OF columns on an UPDATE trigger without transition tables`,
+        );
+      }
+      if (trigger.when?.trim() === "") {
+        throw new PgCanonInvariantError(
+          "PGCANON_GRAPH_TRIGGER_WHEN",
+          `Trigger ${tbl.name}.${trigger.name} cannot declare an empty WHEN condition`,
+        );
+      }
+    }
+
     // Scope-specific structural invariants
     switch (tbl.scope.kind) {
       case "tenant": {

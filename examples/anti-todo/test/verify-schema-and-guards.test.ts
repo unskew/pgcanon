@@ -43,7 +43,7 @@ async function expectPlantedViolation(
 ): Promise<VerifySchemaReport> {
   const conn = await db.admin.connect();
   try {
-    await conn.query("BEGIN");
+    await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
     await conn.query(plantSql);
     // Deliberately NO referenceCatalog — verifySchema must catch every defect independently!
     const report = await verifySchema(conn as PgConnection, antiTodoGraph, {
@@ -127,6 +127,10 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       GRANT UPDATE (owner_count) ON TABLE public.tenants TO app_web;
       GRANT TRIGGER ON TABLE public.proposals TO app_web;
       GRANT DELETE ON TABLE public.proposals TO app_web;
+      REVOKE SELECT ON TABLE public.proposals FROM app_web;
+      GRANT SELECT ON TABLE public.proposals TO PUBLIC;
+      REVOKE EXECUTE ON FUNCTION app.enter_user(uuid) FROM app_web;
+      GRANT EXECUTE ON FUNCTION app.enter_user(uuid) TO PUBLIC;
       DROP TRIGGER ledger_entries_forbid_mutation ON public.ledger_entries;
     `);
 
@@ -148,6 +152,10 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       "ALTER VIEW public.proposal_credit_summary SET (security_invoker = true);",
     );
     expect(fullSql).toContain("REVOKE UPDATE (owner_count) ON TABLE public.tenants FROM app_web;");
+    expect(fullSql).toContain("REVOKE ALL ON TABLE public.proposals FROM PUBLIC;");
+    expect(fullSql).toContain("GRANT SELECT ON TABLE public.proposals TO app_web;");
+    expect(fullSql).toContain("REVOKE ALL ON FUNCTION app.enter_user(uuid) FROM PUBLIC;");
+    expect(fullSql).toContain("GRANT EXECUTE ON FUNCTION app.enter_user(uuid) TO app_web;");
     expect(fullSql).toContain("REVOKE TRIGGER ON TABLE public.proposals FROM app_web;");
     expect(fullSql).toContain("REVOKE DELETE ON TABLE public.proposals FROM app_web;");
     expect(fullSql).toContain(
@@ -287,6 +295,25 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
       "TRIGGER_DEFINITION_DRIFT",
       "security",
     );
+
+    for (const restriction of ["UPDATE OF amount_minor OR DELETE", "UPDATE OR DELETE"]) {
+      const condition = restriction.includes(" OF ") ? "" : "WHEN (OLD.amount_minor > 0)";
+      const report = await expectPlantedViolation(
+        db,
+        `CREATE OR REPLACE TRIGGER ledger_entries_forbid_mutation BEFORE ${restriction}
+           ON public.ledger_entries FOR EACH ROW ${condition} EXECUTE FUNCTION app.forbid_mutation();`,
+        "APPEND_ONLY_GUARD_MISSING",
+        "security",
+      );
+      expect(report.errors.some((error) => error.code === "TRIGGER_DEFINITION_DRIFT")).toBe(true);
+      const repair = emitCatalogGuards(antiTodoGraph, {
+        existingCatalog: report.snapshot,
+        expectedPolicies: report.expectedPolicies,
+      }).toSql();
+      expect(repair).toContain(
+        "TRIGGER ledger_entries_forbid_mutation BEFORE UPDATE OR DELETE ON public.ledger_entries FOR EACH ROW EXECUTE FUNCTION app.forbid_mutation()",
+      );
+    }
 
     // 14. Public EXECUTE granted on a definer function
     await expectPlantedViolation(
@@ -534,18 +561,34 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
 
     // 39. Reference catalog CHECK comparison catches drifted expression even without inline Graph expression!
     const refCatalog = await introspectCatalog(db.admin, antiTodoGraph);
+    await expect(
+      verifySchema(db.admin, antiTodoGraph, {
+        mode: "exact",
+        referenceCatalog: { ...refCatalog, serverVersionNum: 170_000 },
+      }),
+    ).rejects.toMatchObject({ code: "PGCANON_PG_MAJOR_MISMATCH" });
     const refConn = await db.admin.connect();
     try {
-      await refConn.query("BEGIN");
+      await refConn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await refConn.query(`
         ALTER TABLE public.proposals DROP CONSTRAINT proposals_credited_le_total;
         ALTER TABLE public.proposals ADD CONSTRAINT proposals_credited_le_total CHECK (credited_minor <= total_minor + 1);
       `);
       const refReport = await verifySchema(refConn as PgConnection, antiTodoGraph, {
         mode: "exact",
-        referenceCatalog: refCatalog,
+        referenceCatalog: {
+          ...refCatalog,
+          policies: [
+            ...refCatalog.policies,
+            ...refCatalog.policies.map((policy) => ({ ...policy, schema: "other", qual: "false" })),
+          ],
+        },
       });
       expect(refReport.ok).toBe(false);
+      expect(refReport.expectedPolicies.every((policy) => policy.schema !== "other")).toBe(true);
+      expect(refReport.errors.some((error) => error.code === "POLICY_EXPRESSION_DRIFT")).toBe(
+        false,
+      );
       expect(
         refReport.errors.some(
           (e) =>
@@ -590,7 +633,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     // Security regression MUST still fail compatible mode!
     const conn = await db.admin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query("ALTER POLICY tenants_web_scope_ceiling ON public.tenants USING (true);");
       const afterSec = await verifySchema(conn as PgConnection, antiTodoGraph, {
         mode: "compatible",
@@ -660,7 +703,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
 
     const conn = await db.admin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query("SET LOCAL IntervalStyle = 'iso_8601'");
       await conn.query(`
         ALTER TABLE public.proposals ADD COLUMN expand_note text;
@@ -743,7 +786,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
     // 1. Restricted role with no TEMP and no CREATE on any schema must fail closed.
     const conn = await db.admin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query("SET LOCAL IntervalStyle = 'iso_8601'");
       await conn.query(`
         CREATE ROLE pgc_readonly_probe NOLOGIN;
@@ -790,7 +833,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
 
     const conn = await db.admin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query(`
         CREATE TABLE public.ext_codec_probe (
           id uuid PRIMARY KEY,
@@ -978,7 +1021,7 @@ describe("Iteration 1 — emitCatalogGuards, verifySchema & Planted-Violation Se
 
     const conn = await db.admin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query(`
         CREATE TABLE public.zero_grant_probe (
           id uuid PRIMARY KEY

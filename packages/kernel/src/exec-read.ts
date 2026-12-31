@@ -41,6 +41,7 @@ import {
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
+  validateRetryAndLockTimeout,
 } from "@pgcanon/tx/internal";
 import { assertOperationLabel, opComment } from "./format-sql.js";
 import { validateStandardSchema } from "./standard-schema.js";
@@ -380,6 +381,7 @@ async function runWithReadRetries<TValue>(
   } | null>,
 ): Promise<RunReadResult<TValue>> {
   assertOperationLabel(config.operation);
+  validateRetryAndLockTimeout(config.operation, config.maxRetries, undefined);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   const onEnvelope = (): void => {

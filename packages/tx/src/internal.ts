@@ -6,10 +6,15 @@
 
 export type { KernelReceiptDescriptor } from "./exec-receipts.js";
 export {
+  assertReceiptIsolation,
+  bindReceiptCodec,
   computeCommandFingerprint,
   insertCommandReceiptWithCanonicalJson,
+  isReceiptCollision,
+  type LockedIdempotency,
   lockAndLookupReceipt,
   mintUuidV7,
+  pinIdempotency,
   type ReceiptQueryObserver,
   receiptAdvisoryKey,
   serializeReceiptOutcome,
@@ -38,4 +43,5 @@ export {
 } from "./queue-compile.js";
 export { assertNonEmptyQueueStatus } from "./queue-descriptor.js";
 export { runInternalQueueStatement } from "./queue-exec.js";
+export { validateRetryAndLockTimeout } from "./tx-attempt.js";
 export { classifyDispatchedCommitError, isSessionLossBeforeCommit } from "./tx-lifecycle.js";

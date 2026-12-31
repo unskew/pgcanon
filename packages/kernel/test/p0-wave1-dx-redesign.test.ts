@@ -32,6 +32,8 @@ import {
   type PgQueryResult,
 } from "@pgcanon/core";
 import {
+  createBarrier,
+  waitUntilBlockedBy,
   withClonedDatabase,
   withPgCluster,
   withTemplateDatabase,
@@ -273,6 +275,57 @@ describe("Wave 1 DX redesign — pure unit & contract guarantees", () => {
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
+  });
+
+  it("bounds PID reads and disposes a dedicated observer even when its query hangs", async () => {
+    const released: boolean[] = [];
+    const driver: PgDriver = {
+      async query() {
+        throw new Error("observer must lease");
+      },
+      async connect() {
+        return {
+          query: () => new Promise(() => {}),
+          txStatus: () => "I",
+          release(destroy) {
+            released.push(destroy === true);
+          },
+        };
+      },
+      async close() {},
+    };
+    await expect(
+      withTwoConnections(driver, async () => "never", { acquireTimeoutMs: 50 }),
+    ).rejects.toMatchObject({ code: "PGCANON_CONCURRENCY_ACQUIRE_TIMEOUT" });
+    expect(released).toEqual([true, true]);
+    await expect(
+      waitUntilBlockedBy({
+        observer: driver,
+        blockedPid: 1,
+        expectedBlockerPid: 2,
+        racingPromise: new Promise(() => {}),
+        timeoutMs: 50,
+      }),
+    ).rejects.toMatchObject({ code: "PGCANON_BLOCK_TIMEOUT" });
+    expect(released).toEqual([true, true, true]);
+  });
+
+  it("aborts waiting and late arrivals, times out an incomplete barrier and leaves a completed one open", async () => {
+    const stopped = createBarrier(3);
+    const pending = stopped.arrive();
+    const reason = new Error("participant failed");
+    stopped.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    await expect(stopped.arrive()).rejects.toBe(reason);
+    const early = createBarrier(2);
+    early.abort();
+    await expect(early.arrive()).rejects.toMatchObject({ code: "PGCANON_BARRIER_ABORTED" });
+    const timed = createBarrier(2, { timeoutMs: 25 });
+    await expect(timed.arrive()).rejects.toMatchObject({ code: "PGCANON_BARRIER_TIMEOUT" });
+    const complete = createBarrier(2, { timeoutMs: 100 });
+    await Promise.all([complete.arrive(), complete.arrive()]);
+    complete.abort();
+    await expect(complete.arrive()).resolves.toBeUndefined();
   });
 
   it("withTwoConnections enforces bounded acquireTimeoutMs on hung connect()", async () => {

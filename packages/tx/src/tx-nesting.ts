@@ -9,6 +9,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 import { PgCanonInvariantError } from "@pgcanon/core";
 
 interface CallbackFrame {
@@ -19,7 +20,7 @@ interface CallbackFrame {
 
 /** The callback itself, or one `tx.savepoint(...)` inside it. */
 interface TxLevel {
-  state: "open" | "released" | "undone";
+  state: "opening" | "open" | "released" | "undone";
   /** Statements (or pipelines) this level has started that have not been answered yet. */
   inFlight: number;
 }
@@ -71,14 +72,11 @@ export interface TxNesting {
   hasOpenSavepoint(): boolean;
   /** Runs `body` between `SAVEPOINT` and `RELEASE`, rolling back to the savepoint on error. */
   savepoint<T>(
-    execute: (sql: string) => Promise<unknown>,
+    runSavepointControl: (sql: string) => Promise<unknown>,
     onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
     body: () => Promise<T>,
   ): Promise<T>;
 }
-
-/** `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` belong to no level. */
-const SAVEPOINT_CONTROL: TxWork = { assertLevelOpen() {}, end() {} };
 
 const SAVEPOINT_REMEDIATION =
   "Await each tx.savepoint(...), and everything started inside it, before using tx again; do not run it in Promise.all or Promise.race with other work on the same tx.";
@@ -96,7 +94,7 @@ export function createTxNesting(
   /** The callback, then every savepoint not yet closed on the server, outermost first. */
   const levels: TxLevel[] = [root];
   let savepointCount = 0;
-  let sendingControl = false;
+  let nonce: string | undefined;
 
   const callerLevel = (): TxLevel => {
     for (let ctx = callbackContext.getStore(); ctx !== undefined; ctx = ctx.parent) {
@@ -119,6 +117,9 @@ export function createTxNesting(
   };
 
   const assertMaySend = (level: TxLevel): void => {
+    if (level.state === "opening") {
+      throw misuse("used tx before SAVEPOINT was acknowledged");
+    }
     if (level.state === "undone") {
       // The savepoint failed as a whole and its caller has the error: nothing is left out.
       throw refuse("used tx from a tx.savepoint(...) that was already rolled back");
@@ -147,7 +148,6 @@ export function createTxNesting(
     },
 
     beginWork(): TxWork {
-      if (sendingControl) return SAVEPOINT_CONTROL;
       const level = callerLevel();
       assertMaySend(level);
       level.inFlight += 1;
@@ -162,7 +162,7 @@ export function createTxNesting(
     hasOpenSavepoint: () => levels.length > 1,
 
     async savepoint<T>(
-      execute: (sql: string) => Promise<unknown>,
+      runSavepointControl: (sql: string) => Promise<unknown>,
       onRollbackFailed: (bodyError: unknown, rollbackError: unknown) => void,
       body: () => Promise<T>,
     ): Promise<T> {
@@ -173,26 +173,21 @@ export function createTxNesting(
           "started a tx.savepoint(...) while other work on tx was still running; part of that work would be undone if the savepoint rolled back",
         );
       }
-      const level: TxLevel = { state: "open", inFlight: 0 };
+      const level: TxLevel = { state: "opening", inFlight: 0 };
       levels.push(level);
       savepointCount += 1;
-      const name = `pgcanon_sp_${savepointCount}`;
+      nonce ??= randomBytes(4).toString("hex");
+      const name = `pgcanon_sp_${nonce}_${savepointCount}`;
       // An enclosing savepoint that rolls back takes this one with it, on the server as well.
       const endedByEnclosing = (): boolean => !levels.includes(level);
-      const control = (verb: string): Promise<unknown> => {
-        sendingControl = true;
-        try {
-          return execute(`${verb} ${name}`);
-        } finally {
-          sendingControl = false;
-        }
-      };
+      const control = (verb: string) => runSavepointControl(`${verb} ${name}`);
 
       return callbackContext.run(
         { frame, level, parent: callbackContext.getStore() },
         async (): Promise<T> => {
           try {
             await control("SAVEPOINT");
+            if (!endedByEnclosing()) level.state = "open";
             try {
               assertMaySend(level);
               const value = await body();

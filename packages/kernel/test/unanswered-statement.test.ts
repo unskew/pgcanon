@@ -65,6 +65,33 @@ describe("statements PostgreSQL never answered", () => {
     }
   });
 
+  it("destroys active and open transaction leases but keeps an untouched checkout reusable", async () => {
+    env.proxy.reset([]);
+    const db = createPgDriver({ connectionString: env.urlFor("worker"), max: 1 });
+    try {
+      const idle = await pidOf(db);
+      (await db.connect()).release();
+      expect(await pidOf(db)).toBe(idle);
+      for (const mode of ["active", "open", "failed"]) {
+        const conn = await db.connect();
+        const pid = await pidOf(conn);
+        let pending: Promise<unknown> | undefined;
+        if (mode === "active") {
+          pending = conn.query("SELECT pg_catalog.pg_sleep(0.1)").catch(() => {});
+        } else {
+          await conn.query("BEGIN");
+          if (mode === "failed")
+            await expect(conn.query("SELECT 1/0")).rejects.toMatchObject({ code: "22012" });
+        }
+        conn.release();
+        await pending;
+        expect(await pidOf(db)).not.toBe(pid);
+      }
+    } finally {
+      await db.close();
+    }
+  });
+
   it("asSystem does not return a connection whose audit statement got no answer", async () => {
     const db = createPgDriver({
       connectionString: env.urlFor("worker"),

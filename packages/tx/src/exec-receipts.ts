@@ -8,14 +8,20 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import {
+  type AnyScope,
   canonicalJsonStringify,
+  type IdempotencyDescriptor,
   PgCanonInvariantError,
   type PgConnection,
+  type PgDatabaseError,
   type PgQueryResult,
+  type ScopeRuntimeContext,
+  type TxIsolation,
 } from "@pgcanon/core";
 import {
   CANONICAL_FINGERPRINT_VERSION,
   quoteDoubleIdent,
+  type ResolvedReceiptStore,
   resolveReceiptStoreSpec,
 } from "@pgcanon/core/internal";
 import { assertWellFormedNoNul, type TraceEvent } from "./exec-scope.js";
@@ -53,6 +59,146 @@ export interface KernelReceiptDescriptor {
   readonly outcomeSchemaVersion?: number | undefined;
   /** Schema-qualified receipt table (validated by `resolveReceiptStore`); defaults to `public.command_receipts`. */
   readonly table?: string | undefined;
+}
+
+/**
+ * Lossless wire codec contract for keyed `withScope` idempotency receipts.
+ * Satisfied structurally by `outputShape({ ... })` (`CodecObjectShape`).
+ */
+export interface ScopeOutputCodec<TValue, TWire = unknown> {
+  readonly toWire: (value: TValue) => TWire;
+  readonly fromWire: (wire: unknown) => TValue;
+}
+
+/** Capture the callable methods before a caller can change the codec between attempts. */
+export function bindReceiptCodec<TValue, TWire>(
+  codec: ScopeOutputCodec<TValue, TWire>,
+): ScopeOutputCodec<TValue, TWire> {
+  return Object.freeze({ toWire: codec.toWire.bind(codec), fromWire: codec.fromWire.bind(codec) });
+}
+
+export type LockedIdempotency<TOutput> =
+  | { readonly hasIdempotency: false }
+  | {
+      readonly hasIdempotency: true;
+      readonly desc: KernelReceiptDescriptor;
+      readonly fingerprint: string;
+      readonly output: TOutput;
+    };
+
+export function assertReceiptIsolation(isolation: TxIsolation, label: string): void {
+  if (isolation === "SERIALIZABLE") {
+    throw new PgCanonInvariantError(
+      "PGCANON_SERIALIZABLE_IDEMPOTENCY_UNSUPPORTED",
+      `${label} cannot combine isolation: "SERIALIZABLE" with idempotency receipts`,
+      {
+        remediation:
+          'Use isolation: "READ COMMITTED" for keyed operations. Scope entry freezes a SERIALIZABLE snapshot before the advisory lock, hiding concurrent receipts.',
+      },
+    );
+  }
+}
+
+export function isReceiptCollision(
+  error: PgDatabaseError,
+  store: ResolvedReceiptStore,
+  insertingReceipt: boolean,
+): boolean {
+  if (!insertingReceipt || error.code !== "23505" || error.constraint !== store.uniqueConstraint)
+    return false;
+  const [schema, table] = store.table.split(".");
+  return (
+    (error.table === undefined || error.table === table) &&
+    (error.schema === undefined || error.schema === schema)
+  );
+}
+
+/** Called once after successful scope entry. Absence is a decision too. */
+export function pinIdempotency<TOutput>(
+  scope: AnyScope,
+  runtime: ScopeRuntimeContext,
+  operation: string,
+  idem: IdempotencyDescriptor | undefined,
+  store: ResolvedReceiptStore,
+  output: TOutput | undefined,
+): LockedIdempotency<TOutput> {
+  if (idem === undefined) return { hasIdempotency: false };
+  if (output === undefined) {
+    throw new PgCanonInvariantError(
+      "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
+      `Operation "${operation}" specified idempotency without a canonical output codec shape`,
+    );
+  }
+  const desc = Object.freeze(toReceiptDescriptor(scope, runtime, operation, idem, store));
+  return {
+    hasIdempotency: true,
+    desc,
+    fingerprint: computeCommandFingerprint(desc.canonicalInput),
+    output,
+  };
+}
+
+function toReceiptDescriptor(
+  scope: AnyScope,
+  runtime: ScopeRuntimeContext,
+  operation: string,
+  idem: IdempotencyDescriptor,
+  store: ResolvedReceiptStore,
+): KernelReceiptDescriptor {
+  if (scope.kind !== "tenant" && scope.kind !== "system") {
+    throw new PgCanonInvariantError(
+      "PGCANON_RECEIPT_SCOPE",
+      `Idempotency receipts require tenant or system scope, got "${scope.kind}"`,
+    );
+  }
+  const tenantId = runtime.tenantId;
+  if (tenantId === undefined) {
+    throw new PgCanonInvariantError("PGCANON_MISSING_TENANT_ID", "Missing tenantId for receipt");
+  }
+  if (typeof idem.key !== "string" || idem.key.trim().length === 0) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_KEY",
+      `Idempotency key for "${operation}" must be a non-empty string`,
+    );
+  }
+  assertWellFormedNoNul(
+    idem.key,
+    "PGCANON_INVALID_RECEIPT_KEY",
+    `Idempotency key for "${operation}"`,
+  );
+  if (idem.scope !== undefined && idem.scope !== "principal" && idem.scope !== "shared") {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_SCOPE",
+      `Idempotency scope for "${operation}" must be "principal" or "shared", got ${JSON.stringify(idem.scope)}`,
+    );
+  }
+  const outcomeSchemaVersion = idem.outcomeSchemaVersion ?? 1;
+  if (
+    !Number.isInteger(outcomeSchemaVersion) ||
+    outcomeSchemaVersion < 1 ||
+    outcomeSchemaVersion > 2_147_483_647
+  ) {
+    throw new PgCanonInvariantError(
+      "PGCANON_INVALID_RECEIPT_VERSION",
+      `Idempotency outcomeSchemaVersion for "${operation}" must be a positive 32-bit integer (1..2147483647), got ${String(outcomeSchemaVersion)}`,
+    );
+  }
+  const principalKey =
+    idem.scope === "shared"
+      ? null
+      : scope.kind === "tenant"
+        ? `user:${scope.userId}`
+        : `actor:${scope.actor}`;
+  return {
+    tenantId,
+    scopeKind: scope.kind,
+    principalKey,
+    transitionName: operation,
+    idempotencyKey: idem.key,
+    canonicalInput: idem.canonicalInput,
+    outcomeSchemaVersion,
+    table: store.table,
+  };
 }
 
 const UNQUOTED_RECEIPT_SCHEMAS = new Set(["public", "app"]);

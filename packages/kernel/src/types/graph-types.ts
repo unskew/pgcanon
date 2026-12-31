@@ -107,6 +107,10 @@ export interface TriggerContractSpec {
   readonly functionName: string;
   readonly timing: "BEFORE" | "AFTER";
   readonly events: readonly ("INSERT" | "UPDATE" | "DELETE" | "TRUNCATE")[];
+  /** UPDATE OF columns. Omit for unrestricted UPDATE. */
+  readonly updateOf?: readonly string[];
+  /** PostgreSQL-deparsed WHEN expression, without the enclosing WHEN (...). */
+  readonly when?: string;
   readonly deferrable?: "IMMEDIATE" | "DEFERRED";
   /**
    * `FOR EACH ROW` / `FOR EACH STATEMENT`. When omitted, `verifySchema` only pins

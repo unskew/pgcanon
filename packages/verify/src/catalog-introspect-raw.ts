@@ -76,7 +76,7 @@ export interface IntrospectCatalogRawOptions {
 
 export interface WithCatalogSessionOptions {
   readonly allowNonRepeatableSnapshot?: boolean | undefined;
-  /** Default: `"repeatableRead"`. Kernel Graph verification uses `"readCommitted"`. */
+  /** Default: `"repeatableRead"`, including kernel Graph verification. */
   readonly isolationLevel?: "repeatableRead" | "readCommitted" | undefined;
   /** Default: `false` (`READ ONLY`). Kernel scratch deparse uses `true`. */
   readonly readWrite?: boolean | undefined;
@@ -708,10 +708,9 @@ export async function withCatalogSession<T>(
   options?: WithCatalogSessionOptions,
 ): Promise<T> {
   const isReadCommitted = options?.isolationLevel === "readCommitted";
-  // REPEATABLE READ READ ONLY gives every catalog query a single coherent committed snapshot.
-  const begin = isReadCommitted
-    ? `BEGIN ISOLATION LEVEL READ COMMITTED${options?.readWrite === true ? "" : " READ ONLY"}`
-    : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+  const isolation = isReadCommitted ? "READ COMMITTED" : "REPEATABLE READ";
+  const access = options?.readWrite === true ? "READ WRITE" : "READ ONLY";
+  const begin = `BEGIN ISOLATION LEVEL ${isolation} ${access}`;
   if (isPgDriver(clientOrPool)) {
     const conn: PgLeasedConnection = await clientOrPool.connect();
     let destroy = true;

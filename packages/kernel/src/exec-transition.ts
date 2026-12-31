@@ -18,24 +18,29 @@ import {
 import { FATAL_TIMEOUT_CODES, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
+  assertReceiptIsolation,
+  bindReceiptCodec,
   enterScopeOnConn,
   insertCommandReceiptWithCanonicalJson,
+  isReceiptCollision,
   isSessionLossBeforeCommit,
-  type KernelReceiptDescriptor,
+  type LockedIdempotency,
   lockAndLookupReceipt,
+  pinIdempotency,
   prepareScopedTransaction,
   type ReceiptQueryObserver,
   type ScopeEntryResult,
   type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
+  validateRetryAndLockTimeout,
 } from "@pgcanon/tx/internal";
-import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
 import {
   assertCounterAnchorsLocked,
   executeLocksOnConn,
   getBackendPidOnConn,
+  snapshotLocks,
 } from "./exec-locks.js";
 import { runProjectionOnConn } from "./exec-read.js";
 import {
@@ -47,7 +52,6 @@ import {
   resolveReceiptStore,
   rollbackAfterDurableOutcome,
   throwIfSessionEnded,
-  toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import {
   assertOperationLabel,
@@ -279,6 +283,13 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 > {
   const validScope = assertValidScope(scope);
   assertOperationLabel(transition.name);
+  const maxRetries = options?.maxRetries ?? (mode === "preview" ? 0 : 2);
+  const lockTimeoutMs = options?.lockTimeoutMs ?? (mode === "preview" ? 500 : undefined);
+  validateRetryAndLockTimeout(transition.name, maxRetries, lockTimeoutMs);
+  const idempotency = transition.spec.idempotency?.bind(transition.spec);
+  if (idempotency !== undefined) assertReceiptIsolation(transition.isolation, transition.name);
+  const output = bindReceiptCodec(transition.output);
+  let lockedIdempotency: LockedIdempotency<typeof output> | undefined;
   if (!transition.scopes.includes(validScope.kind)) {
     throw new PgCanonInvariantError(
       "PGCANON_SCOPE_NOT_ALLOWED",
@@ -312,7 +323,6 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     validatedInput = check.value;
   }
 
-  const maxRetries = options?.maxRetries ?? (mode === "preview" ? 0 : 2);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
@@ -323,7 +333,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
     let destroyOnRelease = false;
     let txOpen = false;
     let commitSent = false;
-    let isKeyedIdempotent = false;
+    let insertingReceipt = false;
 
     const onEnvelope = (): void => {
       envelopeRoundTrips += 1;
@@ -356,7 +366,6 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       );
       txOpen = true;
 
-      const lockTimeoutMs = options?.lockTimeoutMs ?? (mode === "preview" ? 500 : undefined);
       if (lockTimeoutMs !== undefined) {
         onEnvelope();
         await conn.query("SELECT pg_catalog.set_config('lock_timeout', $1::text, true)", [
@@ -409,27 +418,29 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       await options?.testHooks?.afterEntry?.(hookCtx);
 
       // Phases 4–5: Advisory idempotency lock + receipt lookup.
-      let receiptDesc: KernelReceiptDescriptor | undefined;
-      let fingerprint: string | undefined;
-      const idem = transition.spec.idempotency?.({
-        scope: effectiveScope,
-        runtime: entry.runtimeContext,
-        input: validatedInput,
-      });
-      if (idem !== undefined) {
-        isKeyedIdempotent = true;
-        receiptDesc = toKernelReceiptDescriptor(
-          effectiveScope,
-          entry.runtimeContext,
-          transition.name,
-          idem,
-          receiptStore,
-        );
+      lockedIdempotency ??= pinIdempotency(
+        effectiveScope,
+        entry.runtimeContext,
+        transition.name,
+        idempotency?.({
+          scope: effectiveScope,
+          runtime: entry.runtimeContext,
+          input: validatedInput,
+        }),
+        receiptStore,
+        output,
+      );
+      if (lockedIdempotency.hasIdempotency) {
+        const { desc: receiptDesc, fingerprint, output: codec } = lockedIdempotency;
         const lookup = await lockAndLookupReceipt(
           conn,
           receiptDesc,
-          (w) => transition.output.fromWire(w) as TValue,
-          { preview: mode === "preview", observer: receiptObserver },
+          (wire) => codec.fromWire(wire) as TValue,
+          {
+            preview: mode === "preview",
+            observer: receiptObserver,
+            precomputedFingerprint: fingerprint,
+          },
         );
         if (lookup.kind === "contended") {
           onEnvelope();
@@ -450,7 +461,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           txOpen = false;
           return {
             status: "rejected",
-            reason: { kind: "IdempotencyConflict", key: idem.key },
+            reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -466,7 +477,6 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        fingerprint = lookup.fingerprint;
       }
 
       const txCtx: TransitionContext<TInput> = {
@@ -478,55 +488,41 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       };
 
       // Phases 6–7: Anchor pre-locks + row/peer locks in topological + lockOrder order.
-      let lockedRows: readonly (readonly Readonly<Record<string, string | null>>[])[] = [];
-      const rawLocks =
+      const rawLocks = snapshotLocks(
         transition.spec.tier === "sql"
           ? (transition.spec.locks?.(txCtx) ?? [])
           : transition.spec.tier === "locked"
             ? transition.spec.locks(txCtx)
-            : [];
+            : [],
+      );
 
-      assertCounterAnchorsLocked(
+      const anchors = assertCounterAnchorsLocked(
         transition as AnyTransition,
         rawLocks,
         effectiveScope.kind,
         entry.runtimeContext,
       );
-      const orderedPlan = planLockOrderWithIndices(transition.graph, rawLocks, {
-        strictDeclaredOrder: true,
-      });
-      const orderedLocks = orderedPlan.map((item) => item.lock);
-
-      if (orderedPlan.length > 0) {
-        const lockOutcome = await executeLocksOnConn(
-          conn,
-          transition as AnyTransition,
-          orderedLocks,
-          effectiveScope,
-          entry.runtimeContext,
-          onBody,
-          options?.onTrace,
-        );
-        if (!lockOutcome.ok) {
-          onEnvelope();
-          await conn.query("ROLLBACK");
-          txOpen = false;
-          return {
-            status: "rejected",
-            reason: lockOutcome.reason,
-            metrics: { envelopeRoundTrips, bodyRoundTrips },
-          };
-        }
-        const rowsByDeclaredOrder: (readonly Readonly<Record<string, string | null>>[])[] =
-          new Array(rawLocks.length);
-        for (let i = 0; i < orderedPlan.length; i += 1) {
-          const item = orderedPlan[i];
-          const rows = lockOutcome.rows[i];
-          if (item !== undefined && rows !== undefined) {
-            rowsByDeclaredOrder[item.originalIndex] = rows;
-          }
-        }
-        lockedRows = rowsByDeclaredOrder;
+      const lockOutcome = await executeLocksOnConn(
+        conn,
+        transition.graph,
+        transition.name,
+        rawLocks,
+        anchors,
+        effectiveScope,
+        entry.runtimeContext,
+        onBody,
+        options?.onTrace,
+        true,
+      );
+      if (!lockOutcome.ok) {
+        onEnvelope();
+        await conn.query("ROLLBACK");
+        txOpen = false;
+        return {
+          status: "rejected",
+          reason: lockOutcome.reason,
+          metrics: { envelopeRoundTrips, bodyRoundTrips },
+        };
       }
       await options?.testHooks?.afterAnchorLock?.(hookCtx);
 
@@ -535,11 +531,11 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
         conn,
         transition,
         txCtx,
-        lockedRows,
+        lockOutcome.rows,
         mode,
         onBody,
         options?.onTrace,
-        { heldLocks: orderedLocks, effectiveIsolation: transition.isolation },
+        { heldLocks: lockOutcome.heldLocks, anchors, effectiveIsolation: transition.isolation },
       );
 
       if (bodyOutcome.kind === "rejected") {
@@ -570,10 +566,12 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
 
       let receiptId: string | undefined;
       let appliedValue = bodyOutcome.value;
-      if (receiptDesc !== undefined && fingerprint !== undefined) {
-        const wireOutcome = transition.output.toWire(bodyOutcome.value as never);
+      if (lockedIdempotency.hasIdempotency) {
+        const { desc: receiptDesc, fingerprint, output: codec } = lockedIdempotency;
+        const wireOutcome = codec.toWire(bodyOutcome.value as never);
         const serializedOutcome = serializeReceiptOutcome(wireOutcome);
-        transition.output.fromWire(JSON.parse(serializedOutcome));
+        codec.fromWire(JSON.parse(serializedOutcome));
+        insertingReceipt = true;
         const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
           conn,
           receiptDesc,
@@ -581,10 +579,9 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
           serializedOutcome,
           receiptObserver,
         );
+        insertingReceipt = false;
         receiptId = insertedReceipt.id;
-        appliedValue = transition.output.fromWire(
-          JSON.parse(insertedReceipt.outcomeJson),
-        ) as TValue;
+        appliedValue = codec.fromWire(JSON.parse(insertedReceipt.outcomeJson)) as TValue;
       }
 
       await options?.testHooks?.beforeCommit?.(hookCtx);
@@ -667,7 +664,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        if (isKeyedIdempotent && attempt < maxRetries) {
+        if (lockedIdempotency?.hasIdempotency && attempt < maxRetries) {
           continue;
         }
         return {
@@ -692,11 +689,7 @@ async function executeTransition<TInput, TValue, TGuard extends string, TConstra
       }
 
       if (isPgDatabaseError(error)) {
-        if (
-          error.code === "23505" &&
-          error.constraint === receiptStore.uniqueConstraint &&
-          attempt < maxRetries
-        ) {
+        if (isReceiptCollision(error, receiptStore, insertingReceipt) && attempt < maxRetries) {
           continue;
         }
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {

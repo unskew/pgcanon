@@ -72,6 +72,7 @@ export const tenancyAndSystemTables = {
     triggers: [
       {
         name: "tenants_last_owner",
+        updateOf: ["owner_count"],
         functionName: "app.check_tenants_last_owner",
         timing: "AFTER",
         events: ["INSERT", "UPDATE"],
@@ -118,6 +119,7 @@ export const tenancyAndSystemTables = {
     triggers: [
       {
         name: "tenant_members_sync_owner_count",
+        updateOf: ["role"],
         functionName: "app.sync_tenant_owner_count",
         timing: "AFTER",
         events: ["INSERT", "UPDATE", "DELETE"],

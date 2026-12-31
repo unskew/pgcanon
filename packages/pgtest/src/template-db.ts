@@ -272,6 +272,53 @@ export function isRecoverableCloneMethodError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * CREATE runs outside a transaction. Reacquiring the same lifecycle lock on
+ * a fresh session waits out any outstanding CREATE before inspecting its result.
+ * A caller-supplied name alone never proves that we own a database.
+ */
+async function reconcileUnansweredCreate(
+  adminUrl: string,
+  coordinationDatabase: string,
+  name: string,
+  ownership: "template" | "uniqueClone" | "namedClone" | "preexisting",
+  cause: unknown,
+): Promise<never> {
+  const kind = ownership === "template" ? "TEMPLATE" : "CLONE";
+  try {
+    await withDbLifecycleLock(
+      adminUrl,
+      name,
+      async (fresh) => {
+        const check = await fresh.query<{ oid: string; allowed: string }>(
+          "SELECT oid::text AS oid, datallowconn::text AS allowed FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [name],
+        );
+        const database = check.rows[0];
+        if (database === undefined) return;
+        if (
+          ownership !== "uniqueClone" &&
+          !(ownership === "namedClone" && database.allowed === "false")
+        ) {
+          throw new Error("ownership could not be confirmed, so the database was left untouched");
+        }
+        await terminateAndDropOnLockedConn(fresh, name, database.oid);
+      },
+      coordinationDatabase,
+    );
+  } catch (error) {
+    throw new PgCanonInvariantError(
+      `PGCANON_${kind}_CREATE_OUTCOME_UNKNOWN`,
+      `CREATE DATABASE "${name}" received no answer and reconciliation failed: ${error instanceof Error ? error.message : String(error)}`,
+      {
+        cause,
+        remediation: `Inspect pg_database for "${name}" and confirm ownership before any cleanup.`,
+      },
+    );
+  }
+  throw cause;
+}
+
 function createIdempotentDropper(
   adminUrl: string,
   dbName: string,
@@ -320,6 +367,7 @@ export async function prepareTemplateDatabase(
   }
 
   let templateOid: string | undefined;
+  let templateCreatePending = false;
 
   // Hold the per-database lifecycle lock across the entire creation, OID capture,
   // migration, ACL, and connection-termination flow so concurrent `replaceExisting`
@@ -343,7 +391,9 @@ export async function prepareTemplateDatabase(
           }
           await terminateAndDropOnLockedConn(lockConn, templateName);
         }
+        templateCreatePending = true;
         await lockConn.query(`CREATE DATABASE "${templateName}"`);
+        templateCreatePending = false;
         created = true;
         const oidRes = await lockConn.query<{ readonly oid: string }>(
           "SELECT oid::text AS oid FROM pg_catalog.pg_database WHERE datname = $1::text",
@@ -396,7 +446,16 @@ export async function prepareTemplateDatabase(
     },
     coordinationDatabase,
     { readCapsBeforeLock: sameEndpoint },
-  );
+  ).catch((error: unknown) => {
+    if (!templateCreatePending || isPgDatabaseError(error)) throw error;
+    return reconcileUnansweredCreate(
+      adminUrl,
+      coordinationDatabase,
+      templateName,
+      "template",
+      error,
+    );
+  });
 
   if (templateOid === undefined) {
     throw new PgCanonInvariantError(
@@ -425,9 +484,16 @@ export async function cloneTemplateDatabase(
   },
   dbName: string,
 ): Promise<ClonedDatabaseHandle> {
+  return cloneDatabase(template, assertSqlIdentifier(dbName, "cloneDbName"), false);
+}
+
+async function cloneDatabase(
+  template: Parameters<typeof cloneTemplateDatabase>[0],
+  safeClone: string,
+  autoNamed: boolean,
+): Promise<ClonedDatabaseHandle> {
   // Snapshot all caller-owned template fields synchronously before the first `await`.
   const adminUrl = template.adminUrl;
-  const safeClone = assertSqlIdentifier(dbName, "cloneDbName");
   const safeTemplate = assertSqlIdentifier(template.templateName, "templateName");
   const expectedTemplateOid = template.templateOid;
   const coordinationDatabase = assertSqlIdentifier(
@@ -446,6 +512,8 @@ export async function cloneTemplateDatabase(
 
   let fileCopyMethod: "clone" | "copy" = "clone";
   let cloneOid: string | undefined;
+  let cloneCreatePending = false;
+  let destinationWasAbsent = false;
 
   // Acquire both source template and destination clone locks in canonical order on the
   // cluster coordination database so the template cannot be replaced between OID check,
@@ -468,14 +536,23 @@ export async function cloneTemplateDatabase(
             );
           }
         }
+        // A lost duplicate-database error must not make an existing disabled
+        // database look like our freshly created, unpublished clone.
+        const before = await conn.query(
+          "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1::text",
+          [safeClone],
+        );
+        destinationWasAbsent = before.rows.length === 0;
         const caps = preLockCaps ?? (await readPgCapabilities(conn));
         const createClone = async (method: "clone" | "copy"): Promise<void> => {
           // PG 18+ `file_copy_method = clone` uses APFS clonefile(2) / Linux reflink when
           // supported; older servers have no such setting and always copy.
           if (caps.fileCopyMethod) await conn.query(`SET file_copy_method = '${method}'`);
+          cloneCreatePending = true;
           await conn.query(
             `CREATE DATABASE "${safeClone}" TEMPLATE "${safeTemplate}" STRATEGY FILE_COPY ALLOW_CONNECTIONS false`,
           );
+          cloneCreatePending = false;
           cloneCreated = true;
           fileCopyMethod = method;
         };
@@ -487,6 +564,7 @@ export async function cloneTemplateDatabase(
           // destination state before re-running `CREATE DATABASE` so we never overwrite an
           // existing database.
           if (!caps.fileCopyMethod || !isRecoverableCloneMethodError(error)) throw error;
+          cloneCreatePending = false;
           const destCheck = await conn.query<{ readonly exists_flag: string }>(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1::text)::text AS exists_flag",
             [safeClone],
@@ -702,7 +780,16 @@ export async function cloneTemplateDatabase(
     },
     coordinationDatabase,
     { readCapsBeforeLock: true },
-  );
+  ).catch((error: unknown) => {
+    if (!cloneCreatePending || isPgDatabaseError(error)) throw error;
+    return reconcileUnansweredCreate(
+      adminUrl,
+      coordinationDatabase,
+      safeClone,
+      !destinationWasAbsent ? "preexisting" : autoNamed ? "uniqueClone" : "namedClone",
+      error,
+    );
+  });
 
   if (cloneOid === undefined) {
     throw new PgCanonInvariantError(
@@ -799,11 +886,13 @@ export async function withClonedDatabase<T>(
       "withClonedDatabase requires a callback function",
     );
   }
-  const dbName = options?.name ?? generateCloneDbName();
+  const name = options?.name;
+  const dbName =
+    name === undefined ? generateCloneDbName() : assertSqlIdentifier(name, "cloneDbName");
   const role = options?.role;
   const password = options?.password;
   const max = options?.max ?? 4;
-  const clone = await cloneTemplateDatabase(template, dbName);
+  const clone = await cloneDatabase(template, dbName, name === undefined);
   let driver: ReturnType<typeof createPgDriver> | undefined;
   let result!: T;
   const teardownErrors: unknown[] = [];

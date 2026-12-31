@@ -196,6 +196,12 @@ export interface MisfirePlan {
   readonly targets: readonly WireMessage[];
 }
 
+/** Normalize per-transaction random savepoint nonces (`pgcanon_sp_<8hex>_<depth>`) so replay frame matching stays exact on operation and nesting depth. */
+function normalizeFrameDetail(detail: string | undefined): string | undefined {
+  if (detail === undefined) return undefined;
+  return detail.replace(/\bpgcanon_sp_[0-9a-f]{8}_(\d+)\b/g, "pgcanon_sp_<nonce>_$1");
+}
+
 /**
  * Where each fault of `plan` landed in `result`: `undefined` when every expected fault
  * actually fired in `result.fired` and hit its recorded frame on a connection of the same
@@ -231,7 +237,11 @@ export function misfire(
     const connection = fault.connection ?? 0;
     const hit = messageByKey.get(`${connection}:${fault.direction}:${fault.index}`);
     if (hit === undefined) return `${plan.label}: fault ${i + 1} never fired`;
-    if (target !== undefined && (hit.type !== target.type || hit.detail !== target.detail)) {
+    if (
+      target !== undefined &&
+      (hit.type !== target.type ||
+        normalizeFrameDetail(hit.detail) !== normalizeFrameDetail(target.detail))
+    ) {
       return `${plan.label}: fault ${i + 1} hit ${describeFrameShort(hit)} instead of ${describeFrameShort(target)}`;
     }
     // A cut at or before the SSL negotiation ends the connection before it names a role.

@@ -119,6 +119,21 @@ const contractGraph = defineGraph({
   }),
 });
 
+const lineAnchorGraph = contractGraph.invariants([
+  {
+    kind: "counterOnAnchor",
+    name: "total",
+    sourceTable: "proposal_lines",
+    anchorTable: "proposals",
+    counterColumn: "total_minor",
+    ownerRole: "invariant_owner",
+    triggerName: "sync_total",
+    constraintName: "total",
+    readPredicateSql: "total_minor >= 0",
+    recomputeSql: "SELECT 1",
+  },
+]);
+
 const okShape = outputShape({ ok: codecs.boolean });
 
 function inferCommandTag(sql: string): string {
@@ -970,6 +985,126 @@ describe("Slice A live PG 18 regressions: H1, H3, H4", () => {
     }
   });
 
+  it("groups intersecting scope and peer requests across apply and atomic before projecting each result", async () => {
+    const db = await openAntiTodoClone("group_locks");
+    activeDb = db;
+    const { tenantId, userId, proposalId, otherProposalId } = await seedProposalAndBatch(
+      db.migrator,
+      db.web,
+    );
+    const scope = asTenant(tenantId, userId);
+    const pair = {
+      kind: "lockPeers" as const,
+      table: "proposals",
+      strength: "FOR NO KEY UPDATE" as const,
+      keys: [{ id: otherProposalId }, { id: proposalId }, { id: proposalId }],
+      selectColumns: ["title"],
+    };
+    const single = { kind: "scopeLock" as const, table: "proposals", where: { id: proposalId } };
+    const groups: string[] = [];
+    const seen: unknown[] = [];
+    const step = (name: string, locks: readonly (typeof pair | typeof single)[]) =>
+      sqlTransition(contractGraph, {
+        name,
+        scopes: ["tenant"],
+        touchesTables: ["proposals"],
+        output: okShape,
+        locks: () => locks,
+        execute: async ({ lockedRows }) => {
+          seen.push(...lockedRows);
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+    const trace = ({ sql }: { readonly sql: string }) => {
+      if (sql.includes("FROM public.proposals")) groups.push(sql);
+    };
+    const applied = await apply(
+      db.web,
+      step("group.single", [single, pair]),
+      scope,
+      {},
+      { onTrace: trace },
+    );
+    expect(applied.status).toBe("applied");
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toContain("ORDER BY t.tenant_id ASC, t.id ASC");
+    const titles =
+      proposalId < otherProposalId
+        ? [{ title: "P1" }, { title: "P2" }]
+        : [{ title: "P2" }, { title: "P1" }];
+    expect(seen).toEqual([[{ locked: "1" }], titles]);
+
+    const composed = await atomic(
+      db.web,
+      scope,
+      [
+        [step("group.first", [pair]), {}],
+        [step("group.second", [single]), {}],
+      ],
+      { onTrace: trace },
+    );
+    expect(composed.status).toBe("applied");
+    expect(groups).toHaveLength(2);
+    expect(seen.slice(2)).toEqual([titles, [{ locked: "1" }]]);
+  });
+
+  it("requires every anchor key before the body and checks the FK target of a structured write", async () => {
+    const db = await openAntiTodoClone("anchor_keys");
+    activeDb = db;
+    const seeded = await seedProposalAndBatch(db.migrator, db.web);
+    const scope = asTenant(seeded.tenantId, seeded.userId);
+    let bodies = 0;
+    const write = (ids: readonly string[], target: string) =>
+      sqlTransition(lineAnchorGraph, {
+        name: "anchor.write",
+        scopes: ["tenant"],
+        touchesTables: ["proposal_lines"],
+        output: okShape,
+        locks: () => [
+          {
+            kind: "lockPeers",
+            table: "proposals",
+            strength: "FOR NO KEY UPDATE",
+            keys: ids.map((id) => ({ id })),
+          },
+        ],
+        execute: async ({ runEffect, lockedRows }) => {
+          bodies++;
+          expect(lockedRows).toEqual([[{ locked: "1" }]]);
+          await runEffect({
+            kind: "update",
+            table: "proposal_lines",
+            where: { proposal_id: target, id: seeded.line1Id },
+            set: { description: "verified" },
+          });
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+    for (const ids of [[ID_UNKNOWN], [seeded.proposalId, ID_UNKNOWN]]) {
+      await expectAsyncInvariantCode(
+        () => apply(db.web, write(ids, seeded.proposalId), scope, {}),
+        "PGCANON_ANCHOR_LOCK_CARDINALITY",
+      );
+      await expectAsyncInvariantCode(
+        () => atomic(db.web, scope, [[write(ids, seeded.proposalId), {}]]),
+        "PGCANON_ANCHOR_LOCK_CARDINALITY",
+      );
+    }
+    expect(bodies).toBe(0);
+    await expectAsyncInvariantCode(
+      () => apply(db.web, write([seeded.otherProposalId], seeded.proposalId), scope, {}),
+      "PGCANON_MISSING_ANCHOR_LOCK",
+    );
+    const result = await apply(
+      db.web,
+      write([seeded.proposalId, seeded.proposalId], seeded.proposalId),
+      scope,
+      {},
+    );
+    expect(result.status).toBe("applied");
+    expect(bodies).toBe(2);
+  });
+
   it("H4: wired heldLocks rejects FOR SHARE updates and FOR NO KEY UPDATE on unique-key columns at runtime", async () => {
     const db = await openAntiTodoClone("h4");
     activeDb = db;
@@ -1436,7 +1571,8 @@ describe("Cycle 2 Slice 1 unit regressions", () => {
         return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
       }
       if (sql.includes("FROM public.proposals")) {
-        return { rows: [{ id: ID_A }], rowCount: 1 };
+        const slots = sql.includes("__pgcanon_slots") ? { __pgcanon_slots: "[1,2]" } : {};
+        return { rows: [{ id: ID_A, ...slots }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
     });
@@ -1447,6 +1583,122 @@ describe("Cycle 2 Slice 1 unit regressions", () => {
     expect(atomicRes.status).toBe("applied");
     expect(capturedStepRows).toEqual([[[{ id: ID_A }]], [[{ id: ID_A }]]]);
     expect(entryRequiredRoles).toEqual([["owner"]]);
+  });
+
+  it("binds structured FK checks to the acquired rows across grouped requests and prevents reparenting to an unlocked key", async () => {
+    const fake = makeFakeDriver(async (sql) => {
+      if (sql.includes("app.enter_tenant_user"))
+        return { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 };
+      if (sql.includes("FROM public.proposals")) {
+        expect(sql).toContain("FOR NO KEY UPDATE OF t");
+        return {
+          rows: [{ id: ID_A, tenant_id: TENANT_ID, __pgcanon_slots: "[1,2,3]" }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const lock = {
+      kind: "scopeLock" as const,
+      table: "proposals",
+      where: { id: ID_A },
+      selectColumns: ["id"],
+    };
+    let reads = 0;
+    const attempts = [
+      {
+        kind: "insert",
+        table: "proposal_lines",
+        values: {
+          get proposal_id() {
+            return ++reads === 1 ? ID_B : ID_A;
+          },
+        },
+      },
+      {
+        kind: "insertMany",
+        table: "proposal_lines",
+        columns: ["proposal_id"],
+        rows: [{ proposal_id: ID_A }, { proposal_id: ID_B }],
+      },
+      {
+        kind: "update",
+        table: "proposal_lines",
+        where: { id: USER_ID, proposal_id: ID_A },
+        set: { proposal_id: ID_B },
+      },
+      { kind: "delete", table: "proposal_lines", where: { id: USER_ID, proposal_id: ID_B } },
+    ] as const;
+    for (const effect of attempts) {
+      const step = sqlTransition(lineAnchorGraph, {
+        name: "anchor.effects",
+        scopes: ["tenant"],
+        touchesTables: ["proposal_lines"],
+        output: okShape,
+        locks: () => [
+          lock,
+          {
+            kind: "lockPeers",
+            table: "proposals",
+            strength: "FOR NO KEY UPDATE",
+            keys: [{ id: ID_A }, { id: ID_A }],
+          },
+        ],
+        execute: async ({ runEffect, lockedRows }) => {
+          expect(lockedRows).toEqual([[{ id: ID_A }], [{ locked: "1" }]]);
+          await runEffect(effect).catch(() => {});
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+      await expectAsyncInvariantCode(
+        () => apply(fake.driver, step, scope, {}),
+        "PGCANON_MISSING_ANCHOR_LOCK",
+      );
+    }
+    expect(reads).toBe(1);
+    expect(
+      fake.queries.some((sql) => sql.includes("public.proposal_lines") || sql === "COMMIT"),
+    ).toBe(false);
+  });
+
+  it("rejects incompatible same-table requests before sending any lock and empty held locks before UPDATE", async () => {
+    const fake = makeFakeDriver(async (sql) =>
+      sql.includes("app.enter_tenant_user")
+        ? { rows: [{ now_utc: NOW, actor_role: "owner" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    );
+    const step = (strength: "FOR SHARE" | "FOR UPDATE", write = false) =>
+      sqlTransition(contractGraph, {
+        name: "group.incompatible",
+        scopes: ["tenant"],
+        touchesTables: ["proposals"],
+        output: okShape,
+        locks: () => [{ kind: "lockPeers", table: "proposals", keys: [{ id: ID_A }], strength }],
+        execute: async ({ runEffect }) => {
+          if (write)
+            await runEffect({
+              kind: "update",
+              table: "proposals",
+              where: { id: ID_A },
+              set: { title: "no" },
+            });
+          return { kind: "applied", value: { ok: true } };
+        },
+      });
+    await expectAsyncInvariantCode(
+      () =>
+        atomic(fake.driver, scope, [
+          [step("FOR SHARE"), {}],
+          [step("FOR UPDATE"), {}],
+        ]),
+      "PGCANON_SPLIT_TABLE_LOCK",
+    );
+    expect(fake.queries.some((sql) => sql.includes("FROM public.proposals"))).toBe(false);
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, step("FOR UPDATE", true), scope, {}),
+      "PGCANON_ANCHOR_LOCK_CARDINALITY",
+    );
+    expect(fake.queries.some((sql) => sql.includes("UPDATE public.proposals"))).toBe(false);
   });
 
   it("H4 & L1: blocks incompatible SERIALIZABLE footprint/advisory mixing and enforces footprint under invite scope", async () => {

@@ -17,6 +17,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   createPgDriver,
+  isPgDatabaseError,
   PgCanonInvariantError,
   type PgConnection,
   type PgDriver,
@@ -34,6 +35,7 @@ import {
   replayMigrations,
   resolveReceiptStoreSpec,
   rewritePgConnectionString,
+  safeReleaseConnection,
   snapshotMigrationSteps,
   terminateDatabaseSessions,
 } from "@pgcanon/core/internal";
@@ -403,7 +405,7 @@ async function withEphemeralReferenceDb<T>(
   allowSameCluster: boolean,
   fn: (refDriver: PgDriver) => Promise<T>,
 ): Promise<{ readonly value: T; readonly clusterWarning?: "same" | "unknown" | undefined }> {
-  const dbName = `pgc_ref_${process.pid}_${randomUUID().slice(0, 8)}`;
+  const dbName = `pgc_ref_${process.pid}_${randomUUID().replaceAll("-", "")}`;
   const connectRoles = (source.connectRoles ?? []).map((r) =>
     assertSqlIdentifier(r, "connectRole"),
   );
@@ -413,7 +415,7 @@ async function withEphemeralReferenceDb<T>(
     max: 1,
     applicationName: "pgcanon-ref-admin",
   });
-  let created = false;
+  let createOutcome: "absent" | "unanswered" | "created" = "absent";
   let clusterWarning: "same" | "unknown" | undefined;
   let hasPrimaryError = false;
   let hasCleanupError = false;
@@ -447,8 +449,25 @@ async function withEphemeralReferenceDb<T>(
       clusterWarning = "unknown";
     }
 
-    await adminDriver.query(`CREATE DATABASE "${dbName}"`);
-    created = true;
+    // A session lock lets cleanup wait for CREATE to finish if a client
+    // timeout or transport loss races the server's commit. Never replay CREATE.
+    const creator = await adminDriver.connect();
+    try {
+      await creator.query(
+        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1::text, 0))",
+        [dbName],
+      );
+      createOutcome = "unanswered";
+      try {
+        await creator.query(`CREATE DATABASE "${dbName}"`);
+        createOutcome = "created";
+      } catch (error) {
+        if (isPgDatabaseError(error)) createOutcome = "absent";
+        throw error;
+      }
+    } finally {
+      safeReleaseConnection(creator, true);
+    }
 
     await replayMigrations({
       adminUrl: source.adminUrl,
@@ -472,9 +491,17 @@ async function withEphemeralReferenceDb<T>(
     hasPrimaryError = true;
     primaryError = err;
   } finally {
-    if (created) {
-      await terminateDatabaseSessions(adminDriver, dbName).catch(() => {});
+    if (createOutcome !== "absent") {
       try {
+        if (createOutcome === "unanswered") {
+          // This name is generated privately for this call. A new lease can
+          // safely remove it once the creator no longer holds the lock.
+          await adminDriver.query(
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text, 0))",
+            [dbName],
+          );
+        }
+        await terminateDatabaseSessions(adminDriver, dbName).catch(() => {});
         await dropDatabaseIfExists(adminDriver, dbName);
       } catch (err) {
         hasCleanupError = true;
@@ -486,6 +513,16 @@ async function withEphemeralReferenceDb<T>(
     } else {
       await adminDriver.close();
     }
+  }
+  if (createOutcome === "unanswered" && hasCleanupError) {
+    throw new PgCanonInvariantError(
+      "PGCANON_REFERENCE_CREATE_OUTCOME_UNKNOWN",
+      `CREATE DATABASE "${dbName}" received no answer and cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+      {
+        cause: primaryError,
+        remediation: `Check for the ephemeral reference database "${dbName}" before retrying.`,
+      },
+    );
   }
   if (hasPrimaryError && hasCleanupError) {
     throw new PgCanonInvariantError(

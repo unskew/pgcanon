@@ -3,6 +3,8 @@
  * SQL-parsing primitives shared with `@pgcanon/kernel`. Not covered by semver.
  */
 
+export { sqlIdent } from "./bootstrap-sql.js";
+export { parsePgQualifiedIdent } from "./catalog-diff-helpers.js";
 export type { WithCatalogSessionOptions } from "./catalog-introspect-raw.js";
 export {
   FALLBACK_RUNTIME_ROLES,
@@ -13,12 +15,15 @@ export {
 export { userSchemaPredicate } from "./catalog-queries-objects.js";
 export {
   assertVerifyMode,
+  displayText,
   isSecurityInvokerView,
+  isUnconditionalBeforeTrigger,
   mapPgPolicyCmd,
   parsePgBool,
   parsePgTextArray,
   qualifiedName,
   quoteIdent,
+  quoteTypeNames,
 } from "./catalog-types.js";
 export {
   extractAllFlagValues,

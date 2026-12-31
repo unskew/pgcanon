@@ -26,7 +26,11 @@ import {
   sqlTransition,
   unsafeSql,
 } from "@pgcanon/kernel";
-import { createBarrier, inspectActiveLocks, waitUntilBlockedBy } from "@pgcanon/kernel/testing";
+import {
+  createBarrier,
+  type PgLeasedConnection,
+  withTwoConnections,
+} from "@pgcanon/kernel/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   antiTodoGraph,
@@ -53,16 +57,9 @@ import {
 } from "../src/index.js";
 import { decideEditDraftProposal } from "../src/oracles/w6-edit-proposal.js";
 import type { ProposalLinePatchInput } from "../src/port.js";
+import { assertLedgerShareLocks, runBlockedPair } from "./concurrency-schedules.js";
 import type { TestDbContext } from "./helpers.js";
 import { openTestDatabase } from "./helpers.js";
-
-function createDeferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
-  let resolveFn: (() => void) | undefined;
-  const promise = new Promise<void>((resolve) => {
-    resolveFn = resolve;
-  });
-  return { promise, resolve: () => resolveFn?.() };
-}
 
 describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & Concurrency", () => {
   let ctx: TestDbContext | undefined;
@@ -1089,198 +1086,90 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
 
     // 1. W1 3-owner stale-role race: Alice demotes Bob while Bob tries to demote Carol!
     {
-      const aliceLocked = createDeferred();
-      const releaseAlice = createDeferred();
-      let alicePid = 0;
-      let bobPid = 0;
-
-      const aliceTx = runW1ChangeRoleTransition(
-        db.web,
-        { tenantId: acmeId, actorUserId: aliceId, targetUserId: bobId, newRole: "member" },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterAnchorLock: async (h) => {
-              alicePid = await h.getBackendPid();
-              aliceLocked.resolve();
-              await releaseAlice.promise;
+      const [resA, resB] = await runBlockedPair(
+        db.admin,
+        (afterAnchorLock) =>
+          runW1ChangeRoleTransition(
+            db.web,
+            { tenantId: acmeId, actorUserId: aliceId, targetUserId: bobId, newRole: "member" },
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterAnchorLock,
+              },
             },
-          },
-        },
-      );
-      await aliceLocked.promise;
-
-      const bobEntered = createDeferred();
-      const bobTx = runW1ChangeRoleTransition(
-        db.web,
-        { tenantId: acmeId, actorUserId: bobId, targetUserId: carolId, newRole: "member" },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterEntry: async (h) => {
-              bobPid = await h.getBackendPid();
-              bobEntered.resolve();
+          ),
+        (afterEntry) =>
+          runW1ChangeRoleTransition(
+            db.web,
+            { tenantId: acmeId, actorUserId: bobId, targetUserId: carolId, newRole: "member" },
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterEntry,
+              },
             },
-          },
-        },
+          ),
       );
-      await bobEntered.promise;
-      try {
-        await waitUntilBlockedBy({
-          observer: db.migrator,
-          blockedPid: bobPid,
-          expectedBlockerPid: alicePid,
-          racingPromise: bobTx,
-        });
-      } finally {
-        releaseAlice.resolve();
-      }
-
-      const [resA, resB] = await Promise.all([aliceTx, bobTx]);
       expect(resA.status).toBe("applied");
       expect(resB.status).toBe("rejected");
       if (resB.status === "rejected") expect(resB.reason).toEqual({ kind: "Forbidden" });
     }
 
-    // 2. W3 FOR SHARE non-blocking proof (pg_locks) + reverse-order account pairs (zero 40P01!)
-    {
-      const bothLocked = createBarrier(3);
-      const releaseBoth = createDeferred();
-      const pids: number[] = [];
-
-      const txA = runW3Transition(
-        { web: db.web, worker: db.worker },
-        {
-          scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
-          description: "Concurrent A",
-          legs: [
-            { accountId: cashId, amountMinor: 100n, currency: "USD" },
-            { accountId: revId, amountMinor: -100n, currency: "USD" },
-          ],
-        },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterAnchorLock: async (h) => {
-              pids.push(await h.getBackendPid());
-              await bothLocked.arrive();
-              await releaseBoth.promise;
-            },
-          },
-        },
-      );
-      const txB = runW3Transition(
-        { web: db.web, worker: db.worker },
-        {
-          scope: { kind: "tenant", tenantId: acmeId, userId: aliceId },
-          description: "Concurrent B reversed",
-          legs: [
-            { accountId: revId, amountMinor: -200n, currency: "USD" },
-            { accountId: cashId, amountMinor: 200n, currency: "USD" },
-          ],
-        },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterAnchorLock: async (h) => {
-              pids.push(await h.getBackendPid());
-              await bothLocked.arrive();
-              await releaseBoth.promise;
-            },
-          },
-        },
-      );
-
-      try {
-        await bothLocked.arrive();
-        const locks = await inspectActiveLocks(db.migrator, pids);
-        const grantedSharePids = new Set(
-          locks
-            .filter(
-              (l) => l.relation === "ledger_accounts" && l.mode === "RowShareLock" && l.granted,
-            )
-            .map((l) => l.pid),
-        );
-        expect(grantedSharePids.size).toBe(2);
-      } finally {
-        releaseBoth.resolve();
-      }
-
-      const [rA, rB] = await Promise.all([txA, txB]);
-      expect(rA.status).toBe("applied");
-      expect(rB.status).toBe("applied");
-    }
+    await assertLedgerShareLocks(db, acmeId, aliceId, cashId, revId, (input, afterAnchorLock) =>
+      runW3Transition({ web: db.web, worker: db.worker }, input, {
+        maxRetries: 0,
+        testHooks: { afterAnchorLock },
+      }),
+    );
 
     // 3. W4 vs W6 concurrent race on same proposal anchor (retries OFF, zero 40P01!)
     {
-      const w4Locked = createDeferred();
-      const releaseW4 = createDeferred();
-      let w4Pid = 0;
-      let w6Pid = 0;
-
-      const w4Tx = runW4Transition(
-        db.web,
-        {
-          tenantId: acmeId,
-          userId: aliceId,
-          proposalId: p1.id,
-          amountMinor: 800n,
-          reason: "Racing credit",
-        },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterAnchorLock: async (h) => {
-              w4Pid = await h.getBackendPid();
-              w4Locked.resolve();
-              await releaseW4.promise;
-            },
-          },
-        },
-      );
-      await w4Locked.promise;
-
-      const w6Entered = createDeferred();
-      const w6Tx = runW6Transition(
-        db.web,
-        {
-          tenantId: acmeId,
-          userId: aliceId,
-          proposalId: p1.id,
-          expectedVersion: 1,
-          lines: [
+      const [res4, res6] = await runBlockedPair(
+        db.admin,
+        (afterAnchorLock) =>
+          runW4Transition(
+            db.web,
             {
-              id: line1Id,
-              position: 1,
-              description: "Reduced below credit",
-              qtyFixed4: 10_000n,
-              unitPriceMinor: 500n,
+              tenantId: acmeId,
+              userId: aliceId,
+              proposalId: p1.id,
+              amountMinor: 800n,
+              reason: "Racing credit",
             },
-          ],
-        },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterEntry: async (h) => {
-              w6Pid = await h.getBackendPid();
-              w6Entered.resolve();
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterAnchorLock,
+              },
             },
-          },
-        },
+          ),
+        (afterEntry) =>
+          runW6Transition(
+            db.web,
+            {
+              tenantId: acmeId,
+              userId: aliceId,
+              proposalId: p1.id,
+              expectedVersion: 1,
+              lines: [
+                {
+                  id: line1Id,
+                  position: 1,
+                  description: "Reduced below credit",
+                  qtyFixed4: 10_000n,
+                  unitPriceMinor: 500n,
+                },
+              ],
+            },
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterEntry,
+              },
+            },
+          ),
       );
-      await w6Entered.promise;
-      try {
-        await waitUntilBlockedBy({
-          observer: db.migrator,
-          blockedPid: w6Pid,
-          expectedBlockerPid: w4Pid,
-          racingPromise: w6Tx,
-        });
-      } finally {
-        releaseW4.resolve();
-      }
-
-      const [res4, res6] = await Promise.all([w4Tx, w6Tx]);
       expect(res4.status).toBe("applied");
       expect(res6.status).toBe("rejected");
       if (res6.status === "rejected") {
@@ -1293,54 +1182,31 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
 
     // 4. W5 concurrent seals of 2 different batch codes (retries OFF: 1 applied, 1 nothingToSeal, zero 23505/40P01!)
     {
-      const s1Locked = createDeferred();
-      const releaseS1 = createDeferred();
-      let s1Pid = 0;
-      let s2Pid = 0;
-
-      const s1 = runW5Transition(
-        db.web,
-        { tenantId: acmeId, userId: aliceId, batchCode: "CONC-A" },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterAnchorLock: async (h) => {
-              s1Pid = await h.getBackendPid();
-              s1Locked.resolve();
-              await releaseS1.promise;
+      const [r1, r2] = await runBlockedPair(
+        db.admin,
+        (afterAnchorLock) =>
+          runW5Transition(
+            db.web,
+            { tenantId: acmeId, userId: aliceId, batchCode: "CONC-A" },
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterAnchorLock,
+              },
             },
-          },
-        },
-      );
-      await s1Locked.promise;
-
-      const s2Entered = createDeferred();
-      const s2 = runW5Transition(
-        db.web,
-        { tenantId: acmeId, userId: aliceId, batchCode: "CONC-B" },
-        {
-          maxRetries: 0,
-          testHooks: {
-            afterEntry: async (h) => {
-              s2Pid = await h.getBackendPid();
-              s2Entered.resolve();
+          ),
+        (afterEntry) =>
+          runW5Transition(
+            db.web,
+            { tenantId: acmeId, userId: aliceId, batchCode: "CONC-B" },
+            {
+              maxRetries: 0,
+              testHooks: {
+                afterEntry,
+              },
             },
-          },
-        },
+          ),
       );
-      await s2Entered.promise;
-      try {
-        await waitUntilBlockedBy({
-          observer: db.migrator,
-          blockedPid: s2Pid,
-          expectedBlockerPid: s1Pid,
-          racingPromise: s2,
-        });
-      } finally {
-        releaseS1.resolve();
-      }
-
-      const [r1, r2] = await Promise.all([s1, s2]);
       expect(r1.status).toBe("applied");
       expect(r2.status).toBe("rejected");
       if (r2.status === "rejected") {
@@ -1351,6 +1217,14 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
 
     // 5. 50-worker concurrent smoke burst (`maxRetries: 0`) asserting ZERO 40P01 deadlocks!
     {
+      const ledgerCount = async () => {
+        const result = await db.migrator.query<{ readonly count: string }>(
+          "SELECT count(*)::text AS count FROM public.ledger_transactions WHERE tenant_id = $1::uuid",
+          [acmeId],
+        );
+        return Number(result.rows[0]?.count);
+      };
+      const before = await ledgerCount();
       const tasks = Array.from({ length: 50 }, (_, idx) => {
         if (idx % 2 === 0) {
           return runW1ChangeRoleTransition(
@@ -1384,12 +1258,27 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
         );
       });
 
-      const results = await Promise.all(tasks);
-      for (const r of results) {
-        if (r.status === "rejected" && r.reason.kind === "Contended") {
-          expect(r.reason.code, "Unexpected deadlock under retries OFF").not.toBe("40P01");
+      const results = await Promise.allSettled(tasks);
+      let rolesApplied = 0;
+      let postsApplied = 0;
+      for (const [index, result] of results.entries()) {
+        if (result.status === "rejected") throw result.reason;
+        const outcome = result.value;
+        if (index % 2 === 1) {
+          expect(outcome, `W3 worker ${index}`).toMatchObject({ status: "applied" });
+          postsApplied++;
+        } else if (outcome.status === "applied") {
+          rolesApplied++;
+        } else {
+          expect(outcome, `W1 worker ${index}`).toMatchObject({
+            status: "rejected",
+            reason: { kind: "GuardFailed", guard: "sameRole" },
+          });
         }
       }
+      expect(rolesApplied).toBeGreaterThan(0);
+      expect(postsApplied).toBe(25);
+      expect(await ledgerCount()).toBe(before + postsApplied);
       // Verify tenants.owner_count remains strictly synchronized with actual owner rows!
       const check = await db.migrator.query<{
         readonly owner_count: string;
@@ -1819,11 +1708,9 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
     const accB = seeded.ledgerAccounts.accB.id;
 
     // 1. Negative control: two direct connections lock (accA -> accB) vs (accB -> accA)
-    const conn1 = await db.web.connect();
-    const conn2 = await db.web.connect();
-    const firstLocked = createBarrier(2);
+    const firstLocked = createBarrier(2, { timeoutMs: 5_000 });
     const runUnsorted = async (
-      conn: typeof conn1,
+      conn: PgLeasedConnection,
       firstId: string,
       secondId: string,
     ): Promise<"ok" | string> => {
@@ -1845,20 +1732,20 @@ describe("Iteration 3 — Live PG 18.7 W0–W6 Transitions, Verbs, atomic(), & C
         await conn.query("COMMIT");
         return "ok";
       } catch (err) {
+        firstLocked.abort(err);
         await conn.query("ROLLBACK").catch(() => {});
         return isPgDatabaseError(err) ? (err.code ?? "unknown") : String(err);
       }
     };
-    let outcomes: ["ok" | string, "ok" | string];
-    try {
-      outcomes = await Promise.all([
-        runUnsorted(conn1, accA, accB),
-        runUnsorted(conn2, accB, accA),
-      ]);
-    } finally {
-      conn1.release();
-      conn2.release();
-    }
+    const outcomes = await withTwoConnections(db.web, async ({ c1, c2 }) => {
+      const tasks = [runUnsorted(c1, accA, accB), runUnsorted(c2, accB, accA)];
+      try {
+        return await Promise.all(tasks);
+      } finally {
+        firstLocked.abort();
+        await Promise.allSettled(tasks);
+      }
+    });
     expect([...outcomes].sort()).toEqual(["40P01", "ok"]);
 
     // 2. Positive control: @pgcanon/kernel lockPeers sorts keys deterministically (zero 40P01, retries OFF)

@@ -14,11 +14,12 @@ import {
   assertDiscriminatingWhere,
   assertLockStrengthCoversUpdate,
   buildTenantWhereForTable,
-  deriveLockStrength,
   encodeColValue,
   formatReturningSelectList,
   getTableOrThrow,
+  type HeldLock,
   isAppendOnlyTable,
+  rowLockStrength,
 } from "./compile-locks.js";
 import { compileReconcileChildren } from "./compile-reconcile.js";
 import {
@@ -42,7 +43,6 @@ import type {
   EffectNode,
   InsertEffectNode,
   InsertManyEffectNode,
-  LockSpec,
   ReconcileChildrenEffectNode,
   UpdateEffectNode,
 } from "./types/transition-types.js";
@@ -60,15 +60,12 @@ export {
 
 function assertHeldLockNotShare(
   tbl: AnyTableDef,
-  heldLocks: readonly LockSpec[],
+  heldLocks: readonly HeldLock[],
   op: "DELETE" | "reconcileChildren",
 ): void {
   for (const lock of heldLocks) {
     if (lock.kind === "advisoryLock" || lock.table !== tbl.name) continue;
-    const held =
-      lock.kind === "scopeLock"
-        ? (lock.strength ?? deriveLockStrength(tbl, "update"))
-        : lock.strength;
+    const held = rowLockStrength(lock);
     if (held === "FOR SHARE") {
       throw new PgCanonInvariantError(
         "PGCANON_LOCK_STRENGTH_TOO_WEAK",
@@ -247,7 +244,7 @@ function compileUpdate(
   scope: AnyScope,
   runtimeCtx: ScopeRuntimeContext,
   operation: string,
-  heldLocks?: readonly LockSpec[],
+  heldLocks?: readonly HeldLock[],
 ): CompiledSqlQuery[] {
   const tbl = getTableOrThrow(graph, effect.table);
 
@@ -337,7 +334,7 @@ function compileDelete(
   scope: AnyScope,
   runtimeCtx: ScopeRuntimeContext,
   operation: string,
-  heldLocks?: readonly LockSpec[],
+  heldLocks?: readonly HeldLock[],
 ): CompiledSqlQuery {
   const tbl = getTableOrThrow(graph, effect.table);
   assertMutationAllowed(graph, tbl, "delete", scope);
@@ -381,7 +378,7 @@ export function compileEffect(
   scope: AnyScope,
   runtimeCtx: ScopeRuntimeContext,
   operation: string,
-  heldLocks?: readonly LockSpec[],
+  heldLocks?: readonly HeldLock[],
 ): readonly CompiledSqlQuery[] {
   switch (effect.kind) {
     case "insert":

@@ -20,6 +20,7 @@ import {
   FALLBACK_RUNTIME_ROLES,
   FALLBACK_TRACKED_ROLES,
   runIntrospectionOnConn,
+  type WithCatalogSessionOptions,
   withCatalogSession,
 } from "@pgcanon/verify/internal";
 import {
@@ -71,19 +72,20 @@ async function introspectKernelSnapshot(
 
 /**
  * Reads a full PG 18 catalog snapshot under `SET LOCAL search_path = pg_catalog`.
- * Works on both a `PgDriver` pool (opens a rolled-back `READ ONLY` tx and destroys
+ * Works on both a `PgDriver` pool (opens a rolled-back `REPEATABLE READ READ ONLY` tx and destroys
  * the lease on error) and an existing `PgConnection` (isolated under a rolled-back
  * SAVEPOINT inside the caller's transaction, or its own rolled-back transaction).
  */
 export async function introspectCatalog(
   clientOrPool: PgDriver | PgConnection,
   graph: Graph,
+  options?: Pick<WithCatalogSessionOptions, "allowNonRepeatableSnapshot">,
 ): Promise<CatalogSnapshot> {
   const { tracked, runtime } = graphRoleSets(graph);
   return withCatalogSession(
     clientOrPool,
     (conn) => introspectKernelSnapshot(conn, tracked, runtime),
-    { isolationLevel: "readCommitted", readWrite: false },
+    { allowNonRepeatableSnapshot: options?.allowNonRepeatableSnapshot, readWrite: false },
   );
 }
 
@@ -96,6 +98,7 @@ export async function introspectCatalog(
 export async function introspectCatalogWithDeparse(
   clientOrPool: PgDriver | PgConnection,
   graph: Graph,
+  options?: Pick<WithCatalogSessionOptions, "allowNonRepeatableSnapshot">,
 ): Promise<{ readonly snapshot: CatalogSnapshot; readonly deparsed: DeparsedDeclaredDefinitions }> {
   const { tracked, runtime } = graphRoleSets(graph);
   return withCatalogSession(
@@ -122,6 +125,6 @@ export async function introspectCatalogWithDeparse(
         };
       }
     },
-    { isolationLevel: "readCommitted", readWrite: true },
+    { allowNonRepeatableSnapshot: options?.allowNonRepeatableSnapshot, readWrite: true },
   );
 }

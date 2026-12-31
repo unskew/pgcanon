@@ -369,10 +369,26 @@ export interface CatalogTriggerInfo {
   readonly definition?: string | undefined;
   /** Deparsed `pg_trigger.tgqual` (`WHEN (...)` predicate) separate from trigger arguments, or `null` if unconditional. */
   readonly whenClause?: string | null | undefined;
+  /** UPDATE OF target columns (pg_trigger.tgattr), empty for unrestricted UPDATE. */
+  readonly updateOf?: readonly string[] | undefined;
   /** True when `pg_trigger.tgparentid <> 0` (inherited from a partitioned parent). */
   readonly isPartitionInherited?: boolean | undefined;
   /** Parent trigger name (`pg_trigger.tgparentid -> parent.tgname`) when inherited from a partitioned parent. */
   readonly parentTriggerName?: string | null | undefined;
+}
+
+/** Only an enabled, unconditional trigger can guard every mutation of this kind. */
+export function isUnconditionalBeforeTrigger(
+  trigger: CatalogTriggerInfo,
+  event: TriggerEvent,
+): boolean {
+  return (
+    (trigger.enabled === "O" || trigger.enabled === "A") &&
+    trigger.timing === "BEFORE" &&
+    trigger.events.includes(event) &&
+    trigger.whenClause === null &&
+    (event !== "UPDATE" || (trigger.updateOf?.length ?? 0) === 0)
+  );
 }
 
 /** Internal PostgreSQL constraint trigger execution state (OID-free, keyed by constraint & relation). */

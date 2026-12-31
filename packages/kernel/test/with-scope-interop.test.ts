@@ -933,6 +933,82 @@ describe("Slice B — queryRaw, asPgClient, and withScope", () => {
     );
   });
 
+  it("keeps savepoint control private even during a reentrant trace callback", async () => {
+    const sent: string[] = [];
+    const driver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onQuery: async (sql) => {
+          sent.push(sql);
+          return scopeEntryReply(sql) ?? { rows: [], rowCount: null, command: sql };
+        },
+      }),
+    );
+    let reenter: (() => Promise<unknown>) | undefined;
+    let refused: Promise<unknown> | undefined;
+    const result = withScope(
+      driver,
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.reentrant_savepoint",
+        onTrace(event) {
+          if (event.sql.startsWith("SAVEPOINT pgcanon_sp_")) refused = reenter?.();
+        },
+      },
+      async (tx) => {
+        await tx.query("SAVEPOINT sp1");
+        await tx.query("RELEASE SAVEPOINT sp1");
+        reenter = () => tx.query("COMMIT");
+        await tx.savepoint(async () => {
+          await expect(refused).rejects.toMatchObject({ code: "PGCANON_CONCURRENT_SAVEPOINT" });
+        });
+      },
+    );
+    await expect(result).rejects.toMatchObject({ code: "PGCANON_CONCURRENT_SAVEPOINT" });
+    expect(sent).toContain("RELEASE SAVEPOINT sp1");
+    expect(sent).not.toContain("COMMIT");
+  });
+
+  it("retains an unanswered statement even when a queued query succeeds and the callback catches both results", async () => {
+    const sent: string[] = [];
+    const released: boolean[] = [];
+    const timeout = new Error("Query read timeout");
+    const driver = makeMockDriver(async () =>
+      makeScopeMockConn({
+        onQuery: async (sql) => {
+          sent.push(sql);
+          if (sql === "SELECT slow_write()") throw timeout;
+          return scopeEntryReply(sql) ?? { rows: [], rowCount: null, command: sql };
+        },
+        onRelease: (destroy) => released.push(destroy),
+      }),
+    );
+    const result = withScope(
+      driver,
+      asTenant(TENANT_A, USER_OWNER),
+      {
+        operation: "ws.missing_answer",
+        maxRetries: 0,
+      },
+      async (tx) => {
+        await tx
+          .savepoint(async () => {
+            const results = await Promise.allSettled([
+              tx.query("SELECT slow_write()"),
+              tx.query("SELECT 1"),
+            ]);
+            expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled"]);
+          })
+          .catch(() => {});
+        await expect(tx.query("SELECT 2")).rejects.toBe(timeout);
+      },
+    );
+    await expect(result).rejects.toBe(timeout);
+    expect(sent).toContain("SELECT 1");
+    expect(sent).not.toContain("SELECT 2");
+    expect(sent.some((sql) => /^(COMMIT|RELEASE|ROLLBACK)/.test(sql))).toBe(false);
+    expect(released).toEqual([true]);
+  });
+
   it("never masks PGCANON_UNAWAITED_EFFECT behind its cause, prioritizes PGCxx, and skips ROLLBACK when destroying", async () => {
     // 1. Unawaited query + body throwing retryable 40001 -> PGCANON_UNAWAITED_EFFECT (never retried).
     let attempts = 0;

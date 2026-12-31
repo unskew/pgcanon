@@ -1760,6 +1760,159 @@ describe("Audit remediation: atomic isolation + shared receipts (D2) and receipt
       execute: async () => ({ kind: "applied", value: { ok: true } }),
     });
 
+  it("rejects serializable receipt lookups and invalid retry/timeout options before checkout", async () => {
+    const fake = makeFakeDriver(async () => EMPTY);
+    const keyedSerializable = sqlTransition(testGraph, {
+      name: "wave4b.serial_key",
+      scopes: ["tenant"],
+      isolation: "SERIALIZABLE",
+      touchesTables: ["proposals"],
+      output: okShape,
+      idempotency: () => ({ key: "serial", canonicalInput: {} }),
+      execute: async () => ({ kind: "applied", value: { ok: true } }),
+    });
+    for (const run of [
+      () => apply(fake.driver, keyedSerializable, scope, {}),
+      () =>
+        atomic(fake.driver, scope, [
+          [serializableStep as never, {}],
+          [keyedStep("x") as never, {}],
+        ]),
+      () =>
+        atomic(fake.driver, scope, [[serializableStep as never, {}]], {
+          idempotency: { key: "serial", canonicalInput: {} },
+        }),
+    ]) {
+      await expect(run()).rejects.toMatchObject({
+        code: "PGCANON_SERIALIZABLE_IDEMPOTENCY_UNSUPPORTED",
+      });
+    }
+    await expectAsyncInvariantCode(
+      () => apply(fake.driver, rcStep, scope, {}, { maxRetries: -1 }),
+      "PGCANON_INVALID_MAX_RETRIES",
+    );
+    await expectAsyncInvariantCode(
+      () => preview(fake.driver, rcStep, scope, {}, { lockTimeoutMs: 0 }),
+      "PGCANON_INVALID_LOCK_TIMEOUT",
+    );
+    await expectAsyncInvariantCode(
+      () =>
+        atomic(fake.driver, scope, [[rcStep as never, {}]], {
+          maxRetries: Number.POSITIVE_INFINITY,
+        }),
+      "PGCANON_INVALID_MAX_RETRIES",
+    );
+    expect(fake.destroyed).toEqual([]);
+  });
+
+  it.each(["apply", "atomic"])(
+    "pins the first receipt decision, codec, and fingerprint across %s retries",
+    async (mode) => {
+      for (const keyed of [true, false]) {
+        let decisions = 0;
+        const canonicalInput = { version: 1 };
+        const output = { ...okShape };
+        const step = sqlTransition(testGraph, {
+          name: "wave4b.receipt",
+          scopes: ["tenant"],
+          touchesTables: ["proposals"],
+          output,
+          idempotency: () => {
+            decisions++;
+            return (decisions === 1) === keyed ? { key: "first", canonicalInput } : undefined;
+          },
+          execute: async () => ({ kind: "applied", value: { ok: true } }),
+        });
+        const fake = makeFakeDriver(async (sql, _params, attempt) => {
+          if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+          if (sql.includes("receipt.insert")) return { rows: [{ id: ID_B }], rowCount: 1 };
+          if (sql === "COMMIT" && attempt === 0) {
+            canonicalInput.version++;
+            output.toWire = () => {
+              throw new Error("changed output codec");
+            };
+            output.fromWire = () => {
+              throw new Error("changed output codec");
+            };
+            throw Object.assign(new Error("serialization"), { code: "40001" });
+          }
+          return EMPTY;
+        });
+        const result =
+          mode === "apply"
+            ? await apply(fake.driver, step, scope, {})
+            : await atomic(fake.driver, scope, [[step as never, {}]]);
+        expect(result.status).toBe("applied");
+        expect(decisions).toBe(1);
+        const inserts = fake.calls.filter((call) => call.sql.includes("receipt.insert"));
+        expect(inserts).toHaveLength(keyed ? 2 : 0);
+        for (const insert of inserts) {
+          expect(insert.params?.[4]).toBe("first");
+          expect(insert.params?.[5]).toBe(
+            computeCommandFingerprint(
+              mode === "apply"
+                ? { version: 1 }
+                : {
+                    compositionKeyInput: { version: 1 },
+                    steps: [{ transition: step.name, input: {} }],
+                  },
+            ),
+          );
+        }
+      }
+    },
+  );
+
+  it.each(["apply", "atomic"])(
+    "limits %s receipt retries to inserts on the configured schema and table",
+    async (mode) => {
+      // A different table can have an identically named unique constraint.
+      const graph = testGraph.receipts({
+        table: "billing.receipts",
+        uniqueConstraint: "la_tenant_code_unique",
+      });
+      for (const fault of ["body", "schema", "table", "commit", "receipt"]) {
+        const collision = Object.assign(new Error("duplicate"), {
+          code: "23505",
+          constraint: "la_tenant_code_unique",
+          schema: fault === "schema" ? "elsewhere" : "billing",
+          table: fault === "table" ? "other_receipts" : "receipts",
+        });
+        const step = sqlTransition(graph, {
+          name: "wave4b.collision",
+          scopes: ["tenant"],
+          touchesTables: ["proposals"],
+          output: okShape,
+          idempotency: () => ({ key: "same", canonicalInput: {} }),
+          onConstraint: { la_tenant_code_unique: "duplicate" },
+          execute: async () => {
+            if (fault === "body") throw collision;
+            return { kind: "applied", value: { ok: true } };
+          },
+        });
+        const fake = makeFakeDriver(async (sql, _params, attempt) => {
+          if (sql.includes("app.enter_tenant_user")) return tenantEntry("owner");
+          if (sql === "COMMIT" && fault === "commit") throw collision;
+          if (sql.includes("receipt.insert")) {
+            if (attempt === 0 && fault !== "commit") throw collision;
+            return { rows: [{ id: ID_B }], rowCount: 1 };
+          }
+          return EMPTY;
+        });
+        const result =
+          mode === "apply"
+            ? await apply(fake.driver, step, scope, {})
+            : await atomic(fake.driver, scope, [[step as never, {}]]);
+        expect(fake.destroyed, fault).toHaveLength(fault === "receipt" ? 2 : 1);
+        expect(result).toMatchObject(
+          fault === "receipt"
+            ? { status: "applied" }
+            : { status: "rejected", reason: { kind: "ConstraintViolation", code: "duplicate" } },
+        );
+      }
+    },
+  );
+
   it("runs SERIALIZABLE when any step requires it", async () => {
     const fake = makeFakeDriver(async (sql) =>
       sql.includes("app.enter_tenant_user") ? tenantEntry("owner") : EMPTY,
@@ -1939,6 +2092,15 @@ describe("Wave A runtime: 42501 classification, minLsn replica lag, pipeline, an
       await read.query("SELECT id FROM public.proposals LIMIT 1");
       return { allowed: true };
     },
+  });
+
+  it("rejects invalid read retries before checkout", async () => {
+    const fake = makeFakeDriver(async () => EMPTY);
+    await expectAsyncInvariantCode(
+      () => runProjection(fake.driver, simpleProj, scope, {}, { maxRetries: 1.5 }),
+      "PGCANON_INVALID_MAX_RETRIES",
+    );
+    expect(fake.destroyed).toEqual([]);
   });
 
   it("classifies 42501 RLS/auth denials as forbidden and broken GRANTs as misconfig loudly", async () => {

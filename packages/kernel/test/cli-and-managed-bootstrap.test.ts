@@ -815,7 +815,7 @@ describe("pgcanon CLI & managed bootstrap — live PostgreSQL 18 proof", () => {
     const probeGraph = buildProbeGraph(enterWorkerHash);
     const conn = await managedAdmin.connect();
     try {
-      await conn.query("BEGIN");
+      await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
       await conn.query(`
         CREATE TABLE app.v_probe (
           id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),

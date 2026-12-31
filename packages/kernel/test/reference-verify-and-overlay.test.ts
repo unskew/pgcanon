@@ -393,6 +393,87 @@ async function execCli(
 }
 
 describe("diffCatalogSnapshots & SemanticOverlay — pure unit tests", () => {
+  it("rejects asymmetric catalog evidence and changed policy dependencies even in compatible mode", () => {
+    const ref = makeBaseSnapshot();
+    const columns = ref.columns.map((column) => ({ ...column, defaultExpr: null }));
+    const triggers = ref.triggers.map((trigger) => ({
+      ...trigger,
+      definition: "CREATE TRIGGER ...",
+    }));
+    const policies = ref.policies.map((policy) => ({ ...policy, referencedFunctions: [] }));
+    for (const [snapshot, code] of [
+      [{ ...ref, columns }, "COLUMN_DEFAULT_DRIFT"],
+      [{ ...ref, triggers }, "TRIGGER_DEFINITION_DRIFT"],
+      [{ ...ref, policies }, "POLICY_DRIFT"],
+    ] as const) {
+      for (const [live, reference] of [
+        [ref, snapshot],
+        [snapshot, ref],
+      ] as const) {
+        expect(
+          diffCatalogSnapshots(live, reference, { mode: "compatible" }).errors.map((d) => d.code),
+        ).toContain(code);
+      }
+    }
+    const dependsOn = (...names: string[]) => ({
+      ...ref,
+      policies: ref.policies.map((policy) => ({ ...policy, referencedFunctions: names })),
+    });
+    const expected = dependsOn("app.scope_kind", "app.proof");
+    expect(
+      diffCatalogSnapshots(dependsOn("app.proof", "app.scope_kind", "app.proof"), expected).ok,
+    ).toBe(true);
+    expect(
+      diffCatalogSnapshots(dependsOn("app.scope_kind", "other.proof"), expected).errors.map(
+        (d) => d.code,
+      ),
+    ).toContain("POLICY_DRIFT");
+  });
+
+  it("checks tuple padding on a pure reorder without rejecting small compatible reorders", () => {
+    const ref = makeBaseSnapshot();
+    const bools = Array.from({ length: 600 }, (_, index) => ({
+      schema: "public",
+      table: "tenants",
+      name: `flag_${index}`,
+      pgType: "boolean",
+      typeKind: "b",
+      typeLen: 1,
+      typeAlign: "c" as const,
+      typeName: "bool",
+      typeSchema: "pg_catalog",
+      typeMod: -1,
+      notNull: true,
+      hasDefault: false,
+      generated: false,
+    }));
+    const bigintColumn = (column: (typeof bools)[number], index: number) => ({
+      ...column,
+      name: `value_${index}`,
+      pgType: "bigint",
+      typeLen: 8,
+      typeName: "int8",
+      typeAlign: "d" as const,
+    });
+    const reference = { ...ref, columns: [...bools, ...bools.map(bigintColumn)] };
+    const live = {
+      ...ref,
+      columns: bools.flatMap((flag, index) => [flag, bigintColumn(flag, index)]),
+    };
+    const report = diffCatalogSnapshots(live, reference, { mode: "compatible" });
+    expect(report.errors).toContainEqual(
+      expect.objectContaining({
+        code: "INCOMPATIBLE_TABLE_TUPLE_WIDTH",
+        message: expect.stringContaining("reordered"),
+      }),
+    );
+    expect(
+      diffCatalogSnapshots({ ...ref, columns: [...ref.columns].reverse() }, ref, {
+        mode: "compatible",
+      }).ok,
+    ).toBe(true);
+  });
+
   it("reports ok=true on identical snapshots and distinguishes exact vs compatible for expand-phase drift", () => {
     const ref = makeBaseSnapshot();
     expect(diffCatalogSnapshots(ref, ref)).toMatchObject({ ok: true, errors: [], warnings: [] });

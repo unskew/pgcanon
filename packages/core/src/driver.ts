@@ -477,6 +477,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
      * connection, unless a later answer shows that this one was read too.
      */
     let unanswered = false;
+    let activeOps = 0;
     let released = false;
     const assertUsable = (action: string): void => {
       if (released) {
@@ -491,6 +492,7 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
     };
     const runLeasedOp = async <T>(action: string, fn: () => Promise<T>): Promise<T> => {
       assertUsable(action);
+      activeOps += 1;
       currentQueryCommandTags = hasCommandCompleteHook ? [] : undefined;
       sawDiscardAllInCurrentQuery = false;
       try {
@@ -523,6 +525,8 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
           throw asyncFatalError;
         }
         throw error;
+      } finally {
+        activeOps -= 1;
       }
     };
 
@@ -629,6 +633,8 @@ function wrapPgPool(pool: pg.Pool, closePoolOnClose: boolean): PgDriver {
             reportedStandardConformingStrings !== "on");
         const shouldDestroy =
           destroy ||
+          activeOps > 0 ||
+          (lastReadyForQueryStatus !== undefined && lastReadyForQueryStatus !== "I") ||
           unanswered ||
           asyncFatalError !== undefined ||
           sessionGucPoisoned ||

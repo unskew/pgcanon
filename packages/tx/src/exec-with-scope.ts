@@ -34,7 +34,6 @@ import {
   type ReceiptStoreSpec,
   type RoundTripMetrics,
   type ScopeKind,
-  type ScopeRuntimeContext,
   type ScopeRuntimeContextFor,
   type SemanticOverlay,
   type TxIsolation,
@@ -47,21 +46,24 @@ import {
   isSessionEndedError,
   lastQueryCommandTags,
   lexSqlSegments,
-  type ResolvedReceiptStore,
   resolveReceiptStoreSpec,
   safeReleaseConnection,
 } from "@pgcanon/core/internal";
 import {
-  computeCommandFingerprint,
+  assertReceiptIsolation,
+  bindReceiptCodec,
   insertCommandReceiptWithCanonicalJson,
+  isReceiptCollision,
   type KernelReceiptDescriptor,
+  type LockedIdempotency,
   lockAndLookupReceipt,
+  pinIdempotency,
   type ReceiptQueryObserver,
+  type ScopeOutputCodec,
   serializeReceiptOutcome,
 } from "./exec-receipts.js";
 import {
   assertScopeTextBoundaries,
-  assertWellFormedNoNul,
   type SystemAuditTicket,
   securityBreachToThrow,
   type TraceEvent,
@@ -120,14 +122,7 @@ function isRejectSignal(value: unknown): value is WithScopeRejectSignal {
   );
 }
 
-/**
- * Lossless wire codec contract for keyed `withScope` idempotency receipts.
- * Satisfied structurally by `outputShape({ ... })` (`CodecObjectShape`).
- */
-export interface ScopeOutputCodec<TValue, TWire = unknown> {
-  readonly toWire: (value: TValue) => TWire;
-  readonly fromWire: (wire: unknown) => TValue;
-}
+export type { ScopeOutputCodec } from "./exec-receipts.js";
 
 /**
  * Definitive rollback failure union for `withScope`. Every `status: "rejected"`
@@ -452,69 +447,6 @@ function mapWriteSqlState<TGuard extends string, TConstraint extends string>(
   }
 }
 
-function toReceiptDescriptor(
-  scope: AnyScope,
-  runtime: ScopeRuntimeContext,
-  operation: string,
-  idem: IdempotencyDescriptor,
-  store: ResolvedReceiptStore,
-): KernelReceiptDescriptor {
-  if (scope.kind !== "tenant" && scope.kind !== "system") {
-    throw new PgCanonInvariantError(
-      "PGCANON_RECEIPT_SCOPE",
-      `Idempotency receipts require tenant or system scope, got "${scope.kind}"`,
-    );
-  }
-  const tenantId = runtime.tenantId;
-  if (tenantId === undefined) {
-    throw new PgCanonInvariantError("PGCANON_MISSING_TENANT_ID", "Missing tenantId for receipt");
-  }
-  if (typeof idem.key !== "string" || idem.key.trim().length === 0) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_KEY",
-      `Idempotency key for "${operation}" must be a non-empty string`,
-    );
-  }
-  assertWellFormedNoNul(
-    idem.key,
-    "PGCANON_INVALID_RECEIPT_KEY",
-    `Idempotency key for "${operation}"`,
-  );
-  if (idem.scope !== undefined && idem.scope !== "principal" && idem.scope !== "shared") {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_SCOPE",
-      `Idempotency scope for "${operation}" must be "principal" or "shared", got ${JSON.stringify(idem.scope)}`,
-    );
-  }
-  const outcomeSchemaVersion = idem.outcomeSchemaVersion ?? 1;
-  if (
-    !Number.isInteger(outcomeSchemaVersion) ||
-    outcomeSchemaVersion < 1 ||
-    outcomeSchemaVersion > 2_147_483_647
-  ) {
-    throw new PgCanonInvariantError(
-      "PGCANON_INVALID_RECEIPT_VERSION",
-      `Idempotency outcomeSchemaVersion for "${operation}" must be a positive 32-bit integer (1..2147483647), got ${String(outcomeSchemaVersion)}`,
-    );
-  }
-  const principalKey =
-    idem.scope === "shared"
-      ? null
-      : scope.kind === "tenant"
-        ? `user:${scope.userId}`
-        : `actor:${scope.actor}`;
-  return {
-    tenantId,
-    scopeKind: scope.kind,
-    principalKey,
-    transitionName: operation,
-    idempotencyKey: idem.key,
-    canonicalInput: idem.canonicalInput,
-    outcomeSchemaVersion,
-    table: store.table,
-  };
-}
-
 function checkForbiddenStatementHead(words: readonly string[], operation: string): void {
   const [w0, w1, w2, w3, w4] = words;
   if (w0 === undefined) return;
@@ -525,11 +457,17 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
       `Operation "${operation}" attempted forbidden transaction/role control statement "${stmt}" inside withScope`,
       {
         remediation:
-          "Let withScope manage BEGIN/COMMIT/ROLLBACK and role scoping. Only SAVEPOINT, RELEASE [SAVEPOINT], and ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] are allowed inside the callback.",
+          "Let withScope manage BEGIN/COMMIT/ROLLBACK and role scoping. Only SAVEPOINT, RELEASE [SAVEPOINT], and ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] are allowed inside the callback. Names beginning with pgcanon_sp_ are reserved for tx.savepoint.",
       },
     );
   };
 
+  if (
+    (w0 === "savepoint" || w0 === "release" || w0 === "rollback") &&
+    words.some((word) => word.startsWith("pgcanon_sp_"))
+  ) {
+    reject("reserved savepoint pgcanon_sp_*");
+  }
   if (w0 === "begin") reject("BEGIN");
   if (w0 === "start" && w1 === "transaction") reject("START TRANSACTION");
   if (w0 === "commit") reject("COMMIT");
@@ -600,8 +538,16 @@ function scanSegmentsForTxOrRoleControl(
 ): void {
   let words: string[] = [];
   let nextQuotedIdentIsUnicode = false;
+  let unicodeSavepointName = false;
 
   const flushStatement = (): void => {
+    if (unicodeSavepointName && words.includes("uescape")) {
+      throw new PgCanonInvariantError(
+        "PGCANON_TX_CONTROL_FORBIDDEN",
+        `Operation "${operation}" must use the default Unicode escape for savepoint names`,
+      );
+    }
+    unicodeSavepointName = false;
     checkForbiddenStatementHead(words, operation);
     words = [];
     nextQuotedIdentIsUnicode = false;
@@ -617,11 +563,17 @@ function scanSegmentsForTxOrRoleControl(
       const unquoted = nextQuotedIdentIsUnicode
         ? decodeUnicodeIdentEscapes(unquotedRaw)
         : unquotedRaw;
+      // A custom UESCAPE changes how the server decodes a name. Refuse that
+      // ambiguous form for savepoint control rather than guessing its target.
+      if (
+        nextQuotedIdentIsUnicode &&
+        ["savepoint", "release", "rollback"].includes(words[0] ?? "")
+      ) {
+        unicodeSavepointName = true;
+      }
       nextQuotedIdentIsUnicode = false;
       if (words.length < 5) {
-        words.push(
-          /^[A-Za-z_][A-Za-z0-9_$]*$/.test(unquoted) ? unquoted.toLowerCase() : "<non_keyword>",
-        );
+        words.push(unquoted.toLowerCase());
       }
       continue;
     }
@@ -641,10 +593,10 @@ function scanSegmentsForTxOrRoleControl(
         nextQuotedIdentIsUnicode = true;
         part = part.slice(0, -2);
       }
-      if (words.length >= 5) continue;
+      if (words.length >= 6) continue;
       for (const match of part.matchAll(/[A-Za-z_][A-Za-z0-9_$]*/g)) {
         words.push(match[0].toLowerCase());
-        if (words.length >= 5) break;
+        if (words.length >= 6) break;
       }
     }
   }
@@ -688,8 +640,10 @@ function createGuardedConnection(
   onBodyQuery: (count?: number) => void,
   onTrace: ((event: TraceEvent) => void) | undefined,
   beginWork: () => TxWork,
+  onUnanswered: (error: unknown) => void,
 ): {
   readonly guarded: PgConnection;
+  runSavepointControl(sql: string): Promise<unknown>;
   markFinished(): void;
   getInFlightCount(): number;
   drainPending(): Promise<readonly PromiseSettledResult<unknown>[]>;
@@ -699,8 +653,13 @@ function createGuardedConnection(
   let inFlight = 0;
   const pendingOps = new Set<Promise<unknown>>();
   let fatalBreach: PgCanonInvariantError | undefined;
+  let unanswered: { error: unknown } | undefined;
 
-  const track = <T>(label: string, fn: (work: TxWork) => Promise<T>): Promise<T> => {
+  const track = <T>(
+    label: string,
+    fn: (work: TxWork) => Promise<T>,
+    startWork = beginWork,
+  ): Promise<T> => {
     if (bodyFinished) {
       return Promise.reject(
         new PgCanonInvariantError(
@@ -711,7 +670,8 @@ function createGuardedConnection(
     }
     let work: TxWork;
     try {
-      work = beginWork();
+      if (unanswered !== undefined) throw unanswered.error;
+      work = startWork();
     } catch (refusal) {
       // Never an unhandled rejection: the operation fails anyway, or the savepoint this
       // belonged to has already failed.
@@ -738,7 +698,13 @@ function createGuardedConnection(
     return op;
   };
 
-  const captureBreach = (error: unknown): void => {
+  const captureStatementError = (error: unknown): void => {
+    // Another answer can prove the socket is synchronized, but cannot tell
+    // us whether the missing statement wrote. This attempt may never commit.
+    if (!isPgDatabaseError(error) && !(error instanceof PgCanonInvariantError)) {
+      unanswered ??= { error };
+      onUnanswered(error);
+    }
     const breach = securityBreachToThrow(error);
     if (breach !== undefined && fatalBreach === undefined) {
       fatalBreach = breach;
@@ -778,6 +744,28 @@ function createGuardedConnection(
     return out;
   };
 
+  const runStatement = async <TRow>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PgQueryResult<TRow>> => {
+    onTrace?.({
+      operation,
+      label: `${operation}.body`,
+      sql,
+      redactedParams: (params ?? []).map(() => "[REDACTED]"),
+      phase: "body",
+    });
+    onBodyQuery();
+    try {
+      return singleStmtFn !== undefined
+        ? ((await singleStmtFn.call(conn, sql, params)) as PgQueryResult<TRow>)
+        : await conn.query<TRow>(sql, params);
+    } catch (error) {
+      captureStatementError(error);
+      throw error;
+    }
+  };
+
   const guarded: PgConnection = {
     query<TRow = Record<string, unknown>>(
       sql: string,
@@ -785,22 +773,7 @@ function createGuardedConnection(
     ): Promise<PgQueryResult<TRow>> {
       return track("tx.query", async () => {
         assertNoTxOrRoleControl(sql, operation);
-        onTrace?.({
-          operation,
-          label: `${operation}.body`,
-          sql,
-          redactedParams: (params ?? []).map(() => "[REDACTED]"),
-          phase: "body",
-        });
-        onBodyQuery();
-        try {
-          return singleStmtFn !== undefined
-            ? ((await singleStmtFn.call(conn, sql, params)) as PgQueryResult<TRow>)
-            : await conn.query<TRow>(sql, params);
-        } catch (error) {
-          captureBreach(error);
-          throw error;
-        }
+        return runStatement<TRow>(sql, params);
       });
     },
     ...(rawFn !== undefined
@@ -810,12 +783,13 @@ function createGuardedConnection(
             params?: readonly unknown[],
           ): Promise<PgRawQueryResult<TRow>> {
             return track("tx.queryRaw", async () => {
-              assertNoTxOrRoleControl(config.text, operation);
+              const { name: _omitName, ...unnamedConfig } = config;
+              assertNoTxOrRoleControl(unnamedConfig.text, operation);
               onTrace?.({
                 operation,
                 label: `${operation}.body`,
-                sql: config.text,
-                redactedParams: (params ?? config.values ?? []).map(() => "[REDACTED]"),
+                sql: unnamedConfig.text,
+                redactedParams: (params ?? unnamedConfig.values ?? []).map(() => "[REDACTED]"),
                 phase: "body",
               });
               onBodyQuery();
@@ -823,14 +797,13 @@ function createGuardedConnection(
                 // Always force single-statement unnamed Extended Query Protocol so
                 // PostgreSQL's parser rejects multi-statement smuggling with 42601
                 // and PgBouncer transaction pooling never sees named statements.
-                const { name: _omitName, ...unnamedConfig } = config;
                 return (await rawFn.call(
                   conn,
                   { ...unnamedConfig, singleStatement: true },
                   params,
                 )) as PgRawQueryResult<TRow>;
               } catch (error) {
-                captureBreach(error);
+                captureStatementError(error);
                 throw error;
               }
             });
@@ -848,12 +821,11 @@ function createGuardedConnection(
                 return [];
               }
               const snapshot: PgStatement[] = queries.map((stmt) => {
-                assertNoTxOrRoleControl(stmt.sql, operation);
+                const { sql, params } = stmt;
+                assertNoTxOrRoleControl(sql, operation);
                 return {
-                  sql: stmt.sql,
-                  ...(stmt.params !== undefined
-                    ? { params: snapshotPipelineParams(stmt.params) }
-                    : {}),
+                  sql,
+                  ...(params !== undefined ? { params: snapshotPipelineParams(params) } : {}),
                   singleStatement: true as const,
                 };
               });
@@ -873,7 +845,7 @@ function createGuardedConnection(
                 try {
                   return await pipelineFn.call(conn, snapshot);
                 } catch (error) {
-                  captureBreach(error);
+                  captureStatementError(error);
                   throw error;
                 }
               }
@@ -898,7 +870,7 @@ function createGuardedConnection(
                       : await conn.query(stmt.sql, stmt.params);
                   results.push(res as PgQueryResult);
                 } catch (error) {
-                  captureBreach(error);
+                  captureStatementError(error);
                   throw error;
                 }
               }
@@ -911,6 +883,18 @@ function createGuardedConnection(
 
   return {
     guarded,
+    runSavepointControl(sql) {
+      // Only the nesting implementation gets this capability. Controls still
+      // count as pending body queries, but do not belong to a caller's level.
+      return track(
+        "tx.savepoint",
+        () => runStatement(sql),
+        () => ({
+          assertLevelOpen() {},
+          end() {},
+        }),
+      );
+    },
     markFinished(): void {
       bodyFinished = true;
     },
@@ -933,17 +917,17 @@ async function resetPooledSession(
   onEnvelope: () => void,
   onTrace: ((event: TraceEvent) => void) | undefined,
 ): Promise<void> {
-  if (conn.txStatus !== undefined && conn.txStatus() !== "I") {
-    lease.markPoisoned();
-    return;
-  }
   try {
-    emitEnvelopeTrace(onTrace, operation, `${operation}.reset_session`, "DISCARD ALL", []);
-  } catch {
-    // A throwing trace observer must never prevent resetting session state.
-  }
-  onEnvelope();
-  try {
+    if (conn.txStatus !== undefined && conn.txStatus() !== "I") {
+      lease.markPoisoned();
+      return;
+    }
+    try {
+      emitEnvelopeTrace(onTrace, operation, `${operation}.reset_session`, "DISCARD ALL", []);
+    } catch {
+      // A throwing trace observer must never prevent resetting session state.
+    }
+    onEnvelope();
     const res =
       conn.querySingleStatement !== undefined
         ? await conn.querySingleStatement("DISCARD ALL")
@@ -1087,16 +1071,7 @@ export async function withScope<
         `withScope("${options.operation}") cannot use idempotency receipts inside a READ ONLY transaction`,
       );
     }
-    if (isolation === "SERIALIZABLE") {
-      throw new PgCanonInvariantError(
-        "PGCANON_SERIALIZABLE_IDEMPOTENCY_UNSUPPORTED",
-        `withScope("${options.operation}") cannot combine isolation: "SERIALIZABLE" with idempotency receipts`,
-        {
-          remediation:
-            'Use isolation: "READ COMMITTED" for keyed idempotent operations; enterScopeOnConn freezes a SERIALIZABLE snapshot before pg_advisory_xact_lock, making receipt lookup blind to concurrent commits.',
-        },
-      );
-    }
+    assertReceiptIsolation(isolation, `withScope("${options.operation}")`);
   }
 
   // Snapshot all caller-owned option fields upfront before any async boundary so
@@ -1106,13 +1081,7 @@ export async function withScope<
   const rawOutputCodec = options.output;
   // Snapshot callable hooks upfront so even a non-frozen custom output codec object
   // mutated mid-execution cannot alter receipt persistence or replay serialization.
-  const outputCodec =
-    rawOutputCodec !== undefined
-      ? Object.freeze({
-          toWire: rawOutputCodec.toWire.bind(rawOutputCodec),
-          fromWire: rawOutputCodec.fromWire.bind(rawOutputCodec),
-        })
-      : undefined;
+  const outputCodec = rawOutputCodec === undefined ? undefined : bindReceiptCodec(rawOutputCodec);
   const idempotencyFn =
     options.idempotency !== undefined ? options.idempotency.bind(options) : undefined;
   const requiredRoles =
@@ -1129,10 +1098,6 @@ export async function withScope<
     options.onConstraint !== undefined ? Object.freeze({ ...options.onConstraint }) : undefined;
 
   const receiptStore = resolveReceiptStoreSpec(options.receipts ?? boundOverlay?.spec.receipts);
-  const receiptDot = receiptStore.table.indexOf(".");
-  const receiptSchemaName = receiptDot === -1 ? "public" : receiptStore.table.slice(0, receiptDot);
-  const receiptTableName =
-    receiptDot === -1 ? receiptStore.table : receiptStore.table.slice(receiptDot + 1);
   const maxRetries = options.maxRetries ?? (isPreview ? 0 : 2);
   const lockTimeoutMs = options.lockTimeoutMs ?? (isPreview ? 500 : undefined);
   validateRetryAndLockTimeout(`withScope("${operation}")`, maxRetries, lockTimeoutMs);
@@ -1143,15 +1108,7 @@ export async function withScope<
   let commitUnknownError: PgCanonCommitUnknownError | undefined;
   // Lock resolved idempotency identity, canonical fingerprint, AND output codec on first
   // evaluation so retries or caller options mutation can never skip receipt insertion.
-  let lockedIdempotency:
-    | {
-        readonly hasIdempotency: true;
-        readonly desc: KernelReceiptDescriptor;
-        readonly fingerprint: string;
-        readonly output: NonNullable<typeof outputCodec>;
-      }
-    | { readonly hasIdempotency: false }
-    | undefined;
+  let lockedIdempotency: LockedIdempotency<NonNullable<typeof outputCodec>> | undefined;
 
   const onEnvelope = (): void => {
     envelopeRoundTrips += 1;
@@ -1259,30 +1216,14 @@ export async function withScope<
               scope: effectiveScope as EffectiveScope<TScope>,
               runtime: entry.runtimeContext as ScopeRuntimeContextFor<TScope>,
             });
-            if (idem !== undefined) {
-              if (outputCodec === undefined) {
-                throw new PgCanonInvariantError(
-                  "PGCANON_IDEMPOTENCY_REQUIRES_OUTPUT",
-                  `withScope("${operation}") specified idempotency without a canonical output codec shape`,
-                );
-              }
-              const desc = toReceiptDescriptor(
-                effectiveScope,
-                entry.runtimeContext,
-                operation,
-                idem,
-                receiptStore,
-              );
-              const fp = computeCommandFingerprint(desc.canonicalInput);
-              lockedIdempotency = {
-                hasIdempotency: true,
-                desc,
-                fingerprint: fp,
-                output: outputCodec,
-              };
-            } else {
-              lockedIdempotency = { hasIdempotency: false };
-            }
+            lockedIdempotency = pinIdempotency(
+              effectiveScope,
+              entry.runtimeContext,
+              operation,
+              idem,
+              receiptStore,
+              outputCodec,
+            );
           }
           if (lockedIdempotency.hasIdempotency) {
             const activeOutput = lockedIdempotency.output;
@@ -1380,6 +1321,10 @@ export async function withScope<
             onBody,
             onTrace,
             nesting.beginWork,
+            (error) => {
+              lease.markPoisoned();
+              latchFatal(error);
+            },
           );
           const tx: ScopedTxContext<TGuard, TScope, TOverlay> = {
             conn: guard.guarded,
@@ -1413,7 +1358,7 @@ export async function withScope<
             }) as ScopedTxQueryContext<TScope, TOverlay>["acquireLocks"],
             savepoint<T>(savepointBody: () => Promise<T>): Promise<T> {
               return nesting.savepoint(
-                (sql) => guard.guarded.query(sql),
+                guard.runSavepointControl,
                 (bodyError, rollbackError) => {
                   // A reject signal already rejects the whole operation via `latchedReject`.
                   if (hasLatchedFatalError || isRejectSignal(bodyError)) return;
@@ -1828,14 +1773,7 @@ export async function withScope<
           }
 
           if (pgError !== undefined) {
-            const isReceiptCollision =
-              insertingReceipt &&
-              isKeyedIdempotent &&
-              pgError.code === "23505" &&
-              pgError.constraint === receiptStore.uniqueConstraint &&
-              (pgError.table === undefined || pgError.table === receiptTableName) &&
-              (pgError.schema === undefined || pgError.schema === receiptSchemaName);
-            if (isReceiptCollision) {
+            if (isReceiptCollision(pgError, receiptStore, insertingReceipt && isKeyedIdempotent)) {
               if (attempt < maxRetries) {
                 return RETRY_ATTEMPT;
               }
@@ -1898,8 +1836,11 @@ export async function withScope<
 
           throw error;
         } finally {
-          await finalizeSession();
-          safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
+          try {
+            await finalizeSession();
+          } finally {
+            safeReleaseConnection(rawConn, lease.shouldDestroy(), onReleaseError);
+          }
         }
       })();
     if (attemptOutcome !== RETRY_ATTEMPT) {

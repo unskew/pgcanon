@@ -9,7 +9,13 @@
 
 import type { AnyScope } from "@pgcanon/core";
 import { canonicalJsonStringify, PgCanonInvariantError } from "@pgcanon/core";
-import { assertSqlIdentifier, opComment, ParamCollector, quoteDoubleIdent } from "./format-sql.js";
+import {
+  assertPgTypeName,
+  assertSqlIdentifier,
+  opComment,
+  ParamCollector,
+  quoteDoubleIdent,
+} from "./format-sql.js";
 import type { AnyTableDef, Graph } from "./types/graph-types.js";
 import type { CompiledSqlQuery, ScopeRuntimeContext } from "./types/projection-types.js";
 import type { LockSpec, LockStrength } from "./types/transition-types.js";
@@ -476,6 +482,73 @@ export function planLockOrder(
   return planLockOrderWithIndices(graph, locks, options).map((item) => item.lock);
 }
 
+type RowLock = Exclude<LockSpec, { readonly kind: "advisoryLock" }>;
+
+export function rowLockStrength(lock: RowLock): LockStrength {
+  return lock.strength ?? "FOR NO KEY UPDATE";
+}
+
+function primaryKeyOrder(tbl: AnyTableDef, alias: string): string {
+  return tbl.primaryKey
+    .map((pkCol) => {
+      const ident = `${alias}.${assertSqlIdentifier(pkCol, "pkOrder")}`;
+      return tbl.columns[pkCol]?.codec.pgType === "text"
+        ? `${ident} COLLATE "C" ASC`
+        : `${ident} ASC`;
+    })
+    .join(", ");
+}
+
+function peerSelectList(tbl: AnyTableDef, columns: readonly string[] = []): string {
+  if (columns.length === 0) return "1::text AS locked";
+  return columns
+    .map((name) => {
+      const col = tbl.columns[name];
+      if (col === undefined) {
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_COLUMN",
+          `Unknown column "${tbl.name}.${name}"`,
+        );
+      }
+      return `${col.codec.sqlExpr(`t.${assertSqlIdentifier(name, "lockSel")}`)} AS ${quoteDoubleIdent(name)}`;
+    })
+    .join(", ");
+}
+
+/** Tenant weaving must never turn an empty peer key into a lock on the whole tenant. */
+function peerKeyColumns(
+  tbl: AnyTableDef,
+  keys: readonly Readonly<Record<string, unknown>>[],
+): string[] {
+  const tenant = tbl.scope.kind === "tenant" ? (tbl.scope.tenantKey ?? "tenant_id") : undefined;
+  const names = Object.keys(keys[0] ?? {}).filter((name) => name !== tenant);
+  if (!names.length) {
+    throw new PgCanonInvariantError(
+      "PGCANON_EMPTY_LOCK_PEERS",
+      `lockPeers on "${tbl.name}" requires at least one non-tenant key column`,
+    );
+  }
+  for (const key of keys) {
+    if (
+      names.length !== Object.keys(key).filter((name) => name !== tenant).length ||
+      names.some((name) => !Object.hasOwn(key, name))
+    ) {
+      throw new PgCanonInvariantError(
+        "PGCANON_SPLIT_TABLE_LOCK",
+        `lockPeers on "${tbl.name}" must use the same key columns for every tuple`,
+      );
+    }
+    for (const name of names) {
+      if (key[name] == null)
+        throw new PgCanonInvariantError(
+          "PGCANON_UNDEFINED_PARAM",
+          `Null/undefined lockPeers key "${name}"`,
+        );
+    }
+  }
+  return names;
+}
+
 export function compileLockStatement(
   graph: Graph,
   lock: LockSpec,
@@ -522,14 +595,9 @@ export function compileLockStatement(
       lock.selectColumns !== undefined && lock.selectColumns.length > 0
         ? formatReturningSelectList(tbl, lock.selectColumns, undefined, undefined)
         : "1::text AS locked";
-    const strength = lock.strength ?? deriveLockStrength(tbl, "update");
+    const strength = rowLockStrength(lock);
     // Deterministic PK order on (possibly multi-row) scope locks; table-qualified so output
     // aliases (e.g. `id::text AS "id"`) never shadow the key columns.
-    const orderBy = tbl.primaryKey.map((pkCol) => {
-      const colDef = tbl.columns[pkCol];
-      const ident = `${tbl.name}.${assertSqlIdentifier(pkCol, "pkOrder")}`;
-      return colDef?.codec.pgType === "text" ? `${ident} COLLATE "C" ASC` : `${ident} ASC`;
-    });
     return {
       label: `${operation}.lock.${tbl.name}`,
       sql: [
@@ -537,7 +605,7 @@ export function compileLockStatement(
         `SELECT ${selectList}`,
         `FROM ${tbl.schema}.${tbl.name}`,
         `WHERE ${whereParts.join(" AND ")}`,
-        ...(orderBy.length > 0 ? [`ORDER BY ${orderBy.join(", ")}`] : []),
+        `ORDER BY ${primaryKeyOrder(tbl, tbl.name)}`,
         `  ${strength}`,
       ].join("\n"),
       params: params.params,
@@ -546,13 +614,7 @@ export function compileLockStatement(
   }
 
   // lockPeers: canonical PK ordering (`COLLATE "C"` on text columns ONLY, never uuid!)
-  if (lock.keys.length === 0) {
-    throw new PgCanonInvariantError(
-      "PGCANON_EMPTY_LOCK_PEERS",
-      `lockPeers on "${tbl.name}" requires at least one key tuple`,
-    );
-  }
-
+  const keyCols = peerKeyColumns(tbl, lock.keys);
   const tenantKey = tbl.scope.kind === "tenant" ? (tbl.scope.tenantKey ?? "tenant_id") : undefined;
   const whereParts: string[] = [];
   if (
@@ -570,15 +632,6 @@ export function compileLockStatement(
         assertTenantKeyMatchesScope(tbl, tenantKey, k[tenantKey], runtimeCtx.tenantId);
     }
   }
-  const firstKeyObj = lock.keys[0] ?? {};
-  const keyCols = Object.keys(firstKeyObj).filter((k) => k !== tenantKey);
-  if (keyCols.length === 0) {
-    throw new PgCanonInvariantError(
-      "PGCANON_EMPTY_LOCK_PEERS",
-      `lockPeers on "${tbl.name}" has no non-tenant key columns`,
-    );
-  }
-
   let joinClause = "";
   if (keyCols.length === 1 && keyCols[0] !== undefined) {
     const colName = keyCols[0];
@@ -590,18 +643,7 @@ export function compileLockStatement(
       );
     }
     const distinctSorted = [
-      ...new Set(
-        lock.keys.map((k) => {
-          const v = k[colName];
-          if (v === undefined || v === null) {
-            throw new PgCanonInvariantError(
-              "PGCANON_UNDEFINED_PARAM",
-              `Null/undefined lockPeers key "${colName}"`,
-            );
-          }
-          return colDef.codec.encode(v);
-        }),
-      ),
+      ...new Set(lock.keys.map((key) => colDef.codec.encode(key[colName]))),
     ].sort((a, b) => compareCodeUnits(String(a), String(b)));
     const arrParam = params.add(distinctSorted, `${colDef.codec.pgType}[]`, colDef.isSensitive);
     whereParts.push(`t.${assertSqlIdentifier(colName, "peerKey")} = ANY(${arrParam})`);
@@ -629,28 +671,7 @@ export function compileLockStatement(
     joinClause = `INNER JOIN unnest(${unnestArgs.join(", ")}) AS __peers(${aliasCols.join(", ")}) ON ${onParts.join(" AND ")}`;
   }
 
-  const orderByParts = tbl.primaryKey.map((pkCol) => {
-    const colDef = tbl.columns[pkCol];
-    const ident = `t.${assertSqlIdentifier(pkCol, "pkOrder")}`;
-    return colDef?.codec.pgType === "text" ? `${ident} COLLATE "C" ASC` : `${ident} ASC`;
-  });
-
-  const selectList =
-    lock.selectColumns !== undefined && lock.selectColumns.length > 0
-      ? lock.selectColumns
-          .map((c) => {
-            const colDef = tbl.columns[c];
-            if (colDef === undefined) {
-              throw new PgCanonInvariantError(
-                "PGCANON_UNKNOWN_COLUMN",
-                `Unknown column "${tbl.name}.${c}"`,
-              );
-            }
-            const ident = `t.${assertSqlIdentifier(c, "lockSel")}`;
-            return `${colDef.codec.sqlExpr(ident)} AS ${quoteDoubleIdent(c)}`;
-          })
-          .join(", ")
-      : "1::text AS locked";
+  const selectList = peerSelectList(tbl, lock.selectColumns);
 
   const sqlLines = [
     opComment(`${operation}.lock_peers.${tbl.name}`),
@@ -658,7 +679,7 @@ export function compileLockStatement(
     `FROM ${tbl.schema}.${tbl.name} t`,
     ...(joinClause !== "" ? [joinClause] : []),
     ...(whereParts.length > 0 ? [`WHERE ${whereParts.join(" AND ")}`] : []),
-    `ORDER BY ${orderByParts.join(", ")}`,
+    `ORDER BY ${primaryKeyOrder(tbl, "t")}`,
     `  ${lock.strength}`,
   ];
   return {
@@ -669,6 +690,155 @@ export function compileLockStatement(
   };
 }
 
+export interface CompiledLockGroup {
+  readonly statement: CompiledSqlQuery;
+  readonly members: readonly PlannedLockWithIndex[];
+  /** PostgreSQL reports the input ordinals matching each acquired row. */
+  readonly matches?: { readonly alias: string; readonly owners: readonly number[] };
+}
+
+/**
+ * A sorted list of queries is not a total row order when the ranges interleave.
+ * Collapse compatible requests by table. Let PostgreSQL match and deduplicate the
+ * keys, preserving its own equality rules and the original request for each key.
+ */
+export function compileGroupedLocks(
+  graph: Graph,
+  plan: readonly PlannedLockWithIndex[],
+  scope: AnyScope,
+  runtime: ScopeRuntimeContext,
+  operation: string,
+  anchorColumns: ReadonlyMap<string, ReadonlySet<string>>,
+): readonly CompiledLockGroup[] {
+  const groups: CompiledLockGroup[] = [];
+  for (let start = 0; start < plan.length; ) {
+    const first = plan[start];
+    if (first === undefined) break;
+    const lock = first.lock;
+    if (lock.kind === "advisoryLock") {
+      groups.push({
+        members: [first],
+        statement: compileLockStatement(graph, lock, scope, runtime, operation),
+      });
+      start++;
+      continue;
+    }
+    const table = getTableOrThrow(graph, lock.table);
+    const members: PlannedLockWithIndex[] = [];
+    const columns = new Set<string>();
+    const anchors = anchorColumns.get(table.name);
+    const strength = rowLockStrength(lock);
+    const incompatible = () =>
+      new PgCanonInvariantError(
+        "PGCANON_SPLIT_TABLE_LOCK",
+        `Row locks on "${table.name}" must share strength and key columns to acquire rows in one primary-key order`,
+      );
+    while (start < plan.length) {
+      const member = plan[start];
+      if (
+        member === undefined ||
+        member.lock.kind === "advisoryLock" ||
+        member.lock.table !== table.name
+      )
+        break;
+      if (rowLockStrength(member.lock) !== strength) throw incompatible();
+      members.push(member);
+      for (const name of member.lock.selectColumns ?? []) columns.add(name);
+      start++;
+    }
+    for (const name of anchors ?? []) columns.add(name);
+    // Keep the compact single-lock SQL where no per-key membership is needed.
+    if (members.length === 1 && (lock.kind === "scopeLock" || anchors === undefined)) {
+      groups.push({
+        members,
+        statement: compileLockStatement(
+          graph,
+          { ...lock, selectColumns: [...columns] },
+          scope,
+          runtime,
+          operation,
+        ),
+      });
+      continue;
+    }
+
+    const keys: Readonly<Record<string, unknown>>[] = [];
+    const owners: number[] = [];
+    let keyColumns: readonly string[] | undefined;
+    for (const member of members) {
+      const request = member.lock;
+      if (request.kind === "advisoryLock") throw incompatible();
+      const tuples = request.kind === "scopeLock" ? [request.where] : request.keys;
+      if (request.kind === "lockPeers") peerKeyColumns(table, tuples);
+      for (const tuple of tuples) {
+        const key = buildTenantWhereForTable(table, tuple, scope, runtime);
+        const names = Object.keys(key).sort(compareCodeUnits);
+        keyColumns ??= names;
+        if (
+          names.length === 0 ||
+          names.length !== keyColumns.length ||
+          names.some((name, i) => name !== keyColumns?.[i])
+        )
+          throw incompatible();
+        keys.push(key);
+        owners.push(member.originalIndex);
+      }
+    }
+    if (keyColumns === undefined) throw incompatible();
+    const params = new ParamCollector();
+    const aliases = keyColumns.map((_, i) => `k${i}`);
+    const keyExpressions: string[] = [];
+    const arrays = keyColumns.map((name, i) => {
+      const col = table.columns[name];
+      if (col === undefined)
+        throw new PgCanonInvariantError(
+          "PGCANON_UNKNOWN_COLUMN",
+          `Unknown key "${table.name}.${name}"`,
+        );
+      const values = keys.map((key) => encodeColValue(table, name, key[name]).encoded);
+      // unnest flattens multidimensional arrays. Bind array literals as text and
+      // cast each back to its declared type before PostgreSQL groups the keys.
+      const type = assertPgTypeName(col.codec.pgType, name);
+      const isArray = type.endsWith("[]");
+      keyExpressions.push(isArray ? `k${i}::${type} AS k${i}` : `k${i}`);
+      return params.add(values, isArray ? "text[]" : `${type}[]`, col.isSensitive);
+    });
+    const predicates = keyColumns.map(
+      (name, i) => `t.${assertSqlIdentifier(name, "lockKey")} = matched.k${i}`,
+    );
+    let alias = "__pgcanon_slots";
+    for (let suffix = 1; columns.has(alias); suffix++) alias = `__pgcanon_slots_${suffix}`;
+    const label = `${operation}.lock_group.${table.name}`;
+    const clause =
+      strength === "FOR NO KEY UPDATE SKIP LOCKED"
+        ? "FOR NO KEY UPDATE OF t SKIP LOCKED"
+        : `${strength} OF t`;
+    const sql = [
+      opComment(label),
+      `SELECT ${peerSelectList(table, [...columns])}, matched.slots AS ${quoteDoubleIdent(alias)}`,
+      `FROM ${table.schema}.${table.name} t`,
+      "INNER JOIN (",
+      `  SELECT ${keyExpressions.join(", ")}, pg_catalog.array_to_json(pg_catalog.array_agg(slot))::text AS slots`,
+      `  FROM unnest(${arrays.join(", ")}) WITH ORDINALITY AS requests(${aliases.join(", ")}, slot)`,
+      `  GROUP BY ${aliases.map((_, i) => i + 1).join(", ")}`,
+      `) AS matched ON ${predicates.join(" AND ")}`,
+      `ORDER BY ${primaryKeyOrder(table, "t")}`,
+      `  ${clause}`,
+    ].join("\n");
+    groups.push({
+      members,
+      matches: { alias, owners },
+      statement: { label, sql, params: params.params, redactedParams: params.redactedParams },
+    });
+  }
+  return groups;
+}
+
+/** Row evidence is private to the executor and absent when compiling a standalone effect. */
+export type HeldLock = LockSpec & {
+  readonly acquiredRows?: readonly Readonly<Record<string, string | null>>[];
+};
+
 /**
  * Wires `deriveLockStrength` into execution: an UPDATE that writes a PK / non-partial
  * unique key column requires `FOR UPDATE`; holding only a weaker row lock on that table
@@ -676,7 +846,7 @@ export function compileLockStatement(
  */
 export function assertLockStrengthCoversUpdate(
   graph: Graph,
-  heldLocks: readonly LockSpec[],
+  heldLocks: readonly HeldLock[],
   tableName: string,
   updatedColumns: readonly string[],
 ): void {
@@ -684,10 +854,13 @@ export function assertLockStrengthCoversUpdate(
   const required = deriveLockStrength(tbl, "update", updatedColumns);
   for (const lock of heldLocks) {
     if (lock.kind === "advisoryLock" || lock.table !== tbl.name) continue;
-    const held =
-      lock.kind === "scopeLock"
-        ? (lock.strength ?? deriveLockStrength(tbl, "update"))
-        : lock.strength;
+    if (lock.acquiredRows?.length === 0) {
+      throw new PgCanonInvariantError(
+        "PGCANON_ANCHOR_LOCK_CARDINALITY",
+        `UPDATE of "${tbl.name}" cannot rely on a lock that acquired no rows`,
+      );
+    }
+    const held = rowLockStrength(lock);
     if (required === "FOR UPDATE" && held !== "FOR UPDATE") {
       throw new PgCanonInvariantError(
         "PGCANON_LOCK_STRENGTH_TOO_WEAK",

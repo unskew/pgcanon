@@ -22,20 +22,29 @@ import {
 import { FATAL_TIMEOUT_CODES, safeReleaseConnection } from "@pgcanon/core/internal";
 import {
   applyLocalApplicationName,
+  assertReceiptIsolation,
+  bindReceiptCodec,
   enterScopeOnConn,
   insertCommandReceiptWithCanonicalJson,
+  isReceiptCollision,
   isSessionLossBeforeCommit,
-  type KernelReceiptDescriptor,
+  type LockedIdempotency,
   lockAndLookupReceipt,
+  pinIdempotency,
   prepareScopedTransaction,
   type ReceiptQueryObserver,
   type SystemAuditTicket,
   securityBreachToThrow,
   serializeReceiptOutcome,
+  validateRetryAndLockTimeout,
 } from "@pgcanon/tx/internal";
-import { planLockOrderWithIndices } from "./compile-write.js";
 import { executeTransitionBody } from "./exec-effects.js";
-import { assertCounterAnchorsLocked, executeLocksOnConn } from "./exec-locks.js";
+import {
+  assertCounterAnchorsLocked,
+  executeLocksOnConn,
+  snapshotLocks,
+  type TableAnchor,
+} from "./exec-locks.js";
 import {
   actorRoleSatisfies,
   assertCommitTag,
@@ -45,7 +54,6 @@ import {
   resolveReceiptStore,
   rollbackAfterDurableOutcome,
   throwIfSessionEnded,
-  toKernelReceiptDescriptor,
 } from "./exec-transition-core.js";
 import { assertOperationLabel, opComment } from "./format-sql.js";
 import { validateStandardSchema } from "./standard-schema.js";
@@ -135,17 +143,25 @@ export function resolveAtomicIdempotency(
 export async function atomic(
   driver: PgDriver,
   scope: AnyScope,
-  steps: readonly AtomicStep[],
+  requestedSteps: readonly AtomicStep[],
   options?: AtomicOptions,
 ): Promise<TransitionRunResult<readonly unknown[], string, string>> {
   const validScope = assertValidScope(scope);
-  if (steps.length === 0) {
+  const steps = requestedSteps.map(([tr, input]) => [tr, input] as const);
+  const primaryGraph = steps[0]?.[0].graph;
+  if (primaryGraph === undefined) {
     throw new PgCanonInvariantError(
       "PGCANON_EMPTY_ATOMIC",
       "atomic(...) requires at least one step",
     );
   }
-  const primaryGraph = steps[0]?.[0].graph;
+  const maxRetries = options?.maxRetries ?? 2;
+  const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
+  validateRetryAndLockTimeout(opName, maxRetries, undefined);
+  const callIdempotency = options?.idempotency;
+  const stepIdempotency = steps.map(([tr]) => tr.spec.idempotency?.bind(tr.spec));
+  const outputCodecs = steps.map(([tr]) => bindReceiptCodec(tr.output));
+  let lockedIdempotency: LockedIdempotency<typeof outputCodecs> | undefined;
 
   const validatedInputs: unknown[] = [];
   const explicitOnConstraint = options?.onConstraint ?? {};
@@ -211,11 +227,12 @@ export async function atomic(
     effectiveScope = next;
   }
   const isolation = resolveAtomicIsolation(transitions);
-  const maxRetries = options?.maxRetries ?? 2;
-  const opName = options?.operation ?? `atomic(${steps.map(([t]) => t.name).join("+")})`;
   const mixedIsolation =
     isolation === "SERIALIZABLE" && transitions.some((t) => t.isolation !== "SERIALIZABLE");
-  if (isolation === "SERIALIZABLE" && primaryGraph !== undefined) {
+  if (callIdempotency !== undefined || stepIdempotency.some((factory) => factory !== undefined)) {
+    assertReceiptIsolation(isolation, opName);
+  }
+  if (isolation === "SERIALIZABLE") {
     for (const tr of transitions) {
       for (const inv of primaryGraph.spec.invariants) {
         if (inv.kind !== "footprint") continue;
@@ -240,7 +257,7 @@ export async function atomic(
     options?.operation !== undefined
       ? assertOperationLabel(options.operation)
       : assertOperationLabel(`atomic:${steps.map(([t]) => t.name).join(":")}`.slice(0, 200));
-  const receiptStore = primaryGraph !== undefined ? resolveReceiptStore(primaryGraph) : undefined;
+  const receiptStore = resolveReceiptStore(primaryGraph);
   let envelopeRoundTrips = 0;
   let bodyRoundTrips = 0;
   let systemTicket: SystemAuditTicket | undefined;
@@ -249,15 +266,14 @@ export async function atomic(
   const resolveIdempotency = (runtime: ScopeRuntimeContext): IdempotencyDescriptor | undefined => {
     const stepLevel: { readonly stepIdx: number; readonly idem: IdempotencyDescriptor }[] = [];
     for (let i = 0; i < steps.length; i += 1) {
-      const tr = steps[i]?.[0];
-      const idem = tr?.spec.idempotency?.({
+      const idem = stepIdempotency[i]?.({
         scope: effectiveScope,
         runtime,
         input: validatedInputs[i],
       });
       if (idem !== undefined) stepLevel.push({ stepIdx: i, idem });
     }
-    const baseIdem = resolveAtomicIdempotency(opName, options?.idempotency, stepLevel);
+    const baseIdem = resolveAtomicIdempotency(opName, callIdempotency, stepLevel);
     if (baseIdem === undefined) return undefined;
     return {
       ...baseIdem,
@@ -278,7 +294,7 @@ export async function atomic(
         `${opName}: stored receipt outcome is not a ${steps.length}-element step array`,
       );
     }
-    return wire.map((w, i) => steps[i]?.[0].output.fromWire(w as never));
+    return outputCodecs.map((codec, i) => codec.fromWire(wire[i]));
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -286,7 +302,7 @@ export async function atomic(
     let txOpen = false;
     let commitSent = false;
     let destroyOnRelease = false;
-    let isKeyedIdempotent = false;
+    let insertingReceipt = false;
     const onEnvelope = (): void => {
       envelopeRoundTrips += 1;
     };
@@ -361,21 +377,20 @@ export async function atomic(
       }
 
       // Shared idempotency receipt (advisory lock + lookup BEFORE any anchor lock).
-      let receiptDesc: KernelReceiptDescriptor | undefined;
-      let fingerprint: string | undefined;
-      const idem = resolveIdempotency(entry.runtimeContext);
-      if (idem !== undefined) {
-        isKeyedIdempotent = true;
-        receiptDesc = toKernelReceiptDescriptor(
-          effectiveScope,
-          entry.runtimeContext,
-          opName,
-          idem,
-          receiptStore,
-        );
+      lockedIdempotency ??= pinIdempotency(
+        effectiveScope,
+        entry.runtimeContext,
+        opName,
+        resolveIdempotency(entry.runtimeContext),
+        receiptStore,
+        outputCodecs,
+      );
+      if (lockedIdempotency.hasIdempotency) {
+        const { desc: receiptDesc, fingerprint } = lockedIdempotency;
         const lookup = await lockAndLookupReceipt(conn, receiptDesc, decodeReplay, {
           preview: false,
           observer: receiptObserver,
+          precomputedFingerprint: fingerprint,
         });
         if (lookup.kind === "contended") {
           return await rollbackWith(
@@ -390,7 +405,7 @@ export async function atomic(
           txOpen = false;
           return {
             status: "rejected",
-            reason: { kind: "IdempotencyConflict", key: idem.key },
+            reason: { kind: "IdempotencyConflict", key: receiptDesc.idempotencyKey },
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
@@ -406,16 +421,11 @@ export async function atomic(
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        fingerprint = lookup.fingerprint;
       }
 
       const stepContexts: TransitionContext<unknown>[] = [];
       const stepRawLocks: (readonly LockSpec[])[] = [];
-      const hoistedLocks: {
-        readonly stepIdx: number;
-        readonly lockIdx: number;
-        readonly lock: LockSpec;
-      }[] = [];
+      const anchors: TableAnchor[] = [];
 
       for (let i = 0; i < steps.length; i += 1) {
         const pair = steps[i];
@@ -429,12 +439,13 @@ export async function atomic(
           now: entry.nowUtc,
         };
         stepContexts.push(ctx);
-        const rawLocks =
+        const rawLocks = snapshotLocks(
           tr.spec.tier === "sql"
             ? (tr.spec.locks?.(ctx) ?? [])
             : tr.spec.tier === "locked"
               ? tr.spec.locks(ctx)
-              : [];
+              : [],
+        );
         if (mixedIsolation && rawLocks.some((l) => l.kind === "advisoryLock")) {
           throw new PgCanonInvariantError(
             "PGCANON_ATOMIC_ISOLATION_CONFLICT",
@@ -442,55 +453,32 @@ export async function atomic(
           );
         }
         // Footprint exemption only when the WHOLE composition actually runs SERIALIZABLE.
-        assertCounterAnchorsLocked(
-          tr as AnyTransition,
-          rawLocks,
-          effectiveScope.kind,
-          entry.runtimeContext,
-          isolation,
+        anchors.push(
+          ...assertCounterAnchorsLocked(
+            tr as AnyTransition,
+            rawLocks,
+            effectiveScope.kind,
+            entry.runtimeContext,
+            isolation,
+          ),
         );
         stepRawLocks.push(rawLocks);
-        for (let li = 0; li < rawLocks.length; li += 1) {
-          const lock = rawLocks[li];
-          if (lock !== undefined) hoistedLocks.push({ stepIdx: i, lockIdx: li, lock });
-        }
       }
 
-      const stepLockedRows: (readonly Readonly<Record<string, string | null>>[])[][] = steps.map(
-        () => [],
+      const hoisted = await executeLocksOnConn(
+        conn,
+        primaryGraph,
+        sqlOpLabel,
+        stepRawLocks.flat(),
+        anchors,
+        effectiveScope,
+        entry.runtimeContext,
+        onBody,
+        options?.onTrace,
       );
-      let orderedLocks: readonly LockSpec[] = [];
-      if (primaryGraph !== undefined && hoistedLocks.length > 0) {
-        const orderedPlan = planLockOrderWithIndices(
-          primaryGraph,
-          hoistedLocks.map((h) => h.lock),
-        );
-        orderedLocks = orderedPlan.map((item) => item.lock);
-
-        for (const item of orderedPlan) {
-          const meta = hoistedLocks[item.originalIndex];
-          if (meta === undefined) continue;
-          const tr = steps[meta.stepIdx]?.[0];
-          if (tr === undefined) continue;
-          const res = await executeLocksOnConn(
-            conn,
-            tr as AnyTransition,
-            [item.lock],
-            effectiveScope,
-            entry.runtimeContext,
-            onBody,
-            options?.onTrace,
-          );
-          if (!res.ok) {
-            return await rollbackWith(conn, res.reason);
-          }
-          const targetArr = stepLockedRows[meta.stepIdx];
-          if (targetArr !== undefined && res.rows[0] !== undefined) {
-            targetArr[meta.lockIdx] = res.rows[0];
-          }
-        }
-      }
-
+      if (!hoisted.ok) return await rollbackWith(conn, hoisted.reason);
+      const heldLocks = [...hoisted.heldLocks];
+      let offset = 0;
       const values: unknown[] = [];
       for (let i = 0; i < steps.length; i += 1) {
         const pair = steps[i];
@@ -498,8 +486,8 @@ export async function atomic(
         if (pair === undefined || ctx === undefined) continue;
         const [tr] = pair;
 
-        let currentLockedRows = stepLockedRows[i] ?? [];
         const rawLocks = stepRawLocks[i] ?? [];
+        let currentLockedRows = hoisted.rows.slice(offset, offset + rawLocks.length);
         if (
           i > 0 &&
           rawLocks.some(
@@ -511,8 +499,10 @@ export async function atomic(
         ) {
           const refreshed = await executeLocksOnConn(
             conn,
-            tr as AnyTransition,
+            primaryGraph,
+            tr.name,
             rawLocks,
+            anchors,
             effectiveScope,
             entry.runtimeContext,
             onBody,
@@ -522,7 +512,9 @@ export async function atomic(
             return await rollbackWith(conn, refreshed.reason);
           }
           currentLockedRows = [...refreshed.rows];
+          heldLocks.splice(offset, rawLocks.length, ...refreshed.heldLocks);
         }
+        offset += rawLocks.length;
 
         activeStepConstraintMap = tr.onConstraint;
         const outcome = await executeTransitionBody(
@@ -533,7 +525,7 @@ export async function atomic(
           "apply",
           onBody,
           options?.onTrace,
-          { heldLocks: orderedLocks, effectiveIsolation: isolation },
+          { heldLocks, anchors, effectiveIsolation: isolation },
         );
         activeStepConstraintMap = undefined;
         if (outcome.kind === "rejected") {
@@ -544,11 +536,12 @@ export async function atomic(
 
       let receiptId: string | undefined;
       let appliedValues = values;
-      if (receiptDesc !== undefined && fingerprint !== undefined) {
-        const wire = values.map((v, i) => steps[i]?.[0].output.toWire(v as never));
+      if (lockedIdempotency.hasIdempotency) {
+        const { desc: receiptDesc, fingerprint, output } = lockedIdempotency;
+        const wire = output.map((codec, i) => codec.toWire(values[i] as never));
         const serializedOutcome = serializeReceiptOutcome(wire);
-        const preParsedWire = JSON.parse(serializedOutcome) as readonly unknown[];
-        preParsedWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
+        decodeReplay(JSON.parse(serializedOutcome));
+        insertingReceipt = true;
         const insertedReceipt = await insertCommandReceiptWithCanonicalJson(
           conn,
           receiptDesc,
@@ -556,9 +549,10 @@ export async function atomic(
           serializedOutcome,
           receiptObserver,
         );
+        insertingReceipt = false;
         receiptId = insertedReceipt.id;
         const canonicalWire = JSON.parse(insertedReceipt.outcomeJson) as readonly unknown[];
-        appliedValues = canonicalWire.map((w, i) => steps[i]?.[0].output.fromWire(w));
+        appliedValues = [...decodeReplay(canonicalWire)];
       }
 
       throwIfSessionEnded(conn);
@@ -617,7 +611,7 @@ export async function atomic(
             metrics: { envelopeRoundTrips, bodyRoundTrips },
           };
         }
-        if (isKeyedIdempotent && attempt < maxRetries) continue;
+        if (lockedIdempotency?.hasIdempotency && attempt < maxRetries) continue;
         return {
           status: "rejected",
           reason: { kind: "CommitUnknown" },
@@ -636,12 +630,7 @@ export async function atomic(
         txOpen = false;
       }
       if (isPgDatabaseError(error)) {
-        if (
-          error.code === "23505" &&
-          receiptStore !== undefined &&
-          error.constraint === receiptStore.uniqueConstraint &&
-          attempt < maxRetries
-        ) {
+        if (isReceiptCollision(error, receiptStore, insertingReceipt) && attempt < maxRetries) {
           continue;
         }
         if ((error.code === "40001" || error.code === "40P01") && attempt < maxRetries) {

@@ -6,7 +6,13 @@
 
 import type { AnyScope, PgConnection } from "@pgcanon/core";
 import { PgCanonInvariantError } from "@pgcanon/core";
-import { compileLockStatement } from "./compile-write.js";
+import {
+  compileGroupedLocks,
+  type HeldLock,
+  planLockOrderWithIndices,
+  rowLockStrength,
+} from "./compile-locks.js";
+import type { ForeignKeySpec, Graph } from "./types/graph-types.js";
 import type { ScopeRuntimeContext } from "./types/projection-types.js";
 import type {
   AnyTransition,
@@ -18,8 +24,31 @@ import type {
 const ANCHOR_PLACEHOLDER_RE = /<([a-z_]+)>/g;
 const WRITE_LOCK_STRENGTHS = new Set(["FOR NO KEY UPDATE", "FOR UPDATE"]);
 
-function lockStrengthOf(lock: Exclude<LockSpec, { readonly kind: "advisoryLock" }>): string {
-  return lock.kind === "scopeLock" ? (lock.strength ?? "FOR NO KEY UPDATE") : lock.strength;
+/** Hold one private copy through planning, acquisition, and any later atomic refresh. */
+export function snapshotLocks(locks: readonly LockSpec[]): readonly LockSpec[] {
+  return locks.map((request) => {
+    const lock = { ...request };
+    if (lock.kind === "advisoryLock") return lock;
+    const selection =
+      lock.selectColumns === undefined ? {} : { selectColumns: [...lock.selectColumns] };
+    return lock.kind === "scopeLock"
+      ? { ...lock, ...selection, where: { ...lock.where } }
+      : { ...lock, ...selection, keys: lock.keys.map((key) => ({ ...key })) };
+  });
+}
+
+export interface TableAnchor {
+  readonly sourceTable: string;
+  readonly anchorTable: string;
+  readonly foreignKey?: ForeignKeySpec;
+}
+
+function tableAnchor(graph: Graph, sourceTable: string, anchorTable: string): TableAnchor {
+  const candidates =
+    graph.tables[sourceTable]?.foreignKeys.filter((key) => key.referencesTable === anchorTable) ??
+    [];
+  const foreignKey = candidates.length === 1 ? candidates[0] : undefined;
+  return { sourceTable, anchorTable, ...(foreignKey === undefined ? {} : { foreignKey }) };
 }
 
 /** Resolves `<tenant_id>` / `<user_id>` / `<actor>` placeholders in a declared footprint anchor. */
@@ -64,8 +93,9 @@ export function assertCounterAnchorsLocked(
   scopeKind: AnyScope["kind"],
   runtime: ScopeRuntimeContext,
   effectiveIsolation: TransitionIsolation = transition.isolation,
-): void {
-  if (transition.tier === "definer") return;
+): readonly TableAnchor[] {
+  if (transition.tier === "definer") return [];
+  const anchors: TableAnchor[] = [];
   const rowLocks = locks.filter(
     (l): l is Exclude<LockSpec, { readonly kind: "advisoryLock" }> => l.kind !== "advisoryLock",
   );
@@ -78,6 +108,7 @@ export function assertCounterAnchorsLocked(
     if (inv.kind === "counterOnAnchor") {
       if (scopeKind === "invite") continue;
       if (!touches.has(inv.sourceTable)) continue;
+      anchors.push(tableAnchor(transition.graph, inv.sourceTable, inv.anchorTable));
       const anchorLocks = rowLocks.filter((l) => l.table === inv.anchorTable);
       if (anchorLocks.length === 0) {
         throw new PgCanonInvariantError(
@@ -85,7 +116,7 @@ export function assertCounterAnchorsLocked(
           `Transition "${transition.name}" touches counter-covered table "${inv.sourceTable}" without pre-locking anchor "${inv.anchorTable}"`,
         );
       }
-      if (!anchorLocks.some((l) => WRITE_LOCK_STRENGTHS.has(lockStrengthOf(l)))) {
+      if (!anchorLocks.some((l) => WRITE_LOCK_STRENGTHS.has(rowLockStrength(l)))) {
         throw new PgCanonInvariantError(
           "PGCANON_WEAK_ANCHOR_LOCK",
           `Transition "${transition.name}" locks counter anchor "${inv.anchorTable}" without write strength (FOR NO KEY UPDATE / FOR UPDATE required, FOR SHARE allows concurrent counter writers)`,
@@ -124,6 +155,8 @@ export function assertCounterAnchorsLocked(
     const anchorTable = inv.anchor.startsWith("table:")
       ? inv.anchor.slice("table:".length)
       : inv.anchor;
+    for (const source of touchedCovered)
+      anchors.push(tableAnchor(transition.graph, source, anchorTable));
     const anchorLocks = rowLocks.filter((l) => l.table === anchorTable);
     if (anchorLocks.length === 0) {
       throw new PgCanonInvariantError(
@@ -133,7 +166,7 @@ export function assertCounterAnchorsLocked(
     }
     if (
       writesAggregateRoot &&
-      !anchorLocks.some((l) => WRITE_LOCK_STRENGTHS.has(lockStrengthOf(l)))
+      !anchorLocks.some((l) => WRITE_LOCK_STRENGTHS.has(rowLockStrength(l)))
     ) {
       throw new PgCanonInvariantError(
         "PGCANON_WEAK_ANCHOR_LOCK",
@@ -141,6 +174,7 @@ export function assertCounterAnchorsLocked(
       );
     }
   }
+  return anchors;
 }
 
 export async function getBackendPidOnConn(conn: PgConnection): Promise<number> {
@@ -150,47 +184,106 @@ export async function getBackendPidOnConn(conn: PgConnection): Promise<number> {
   return Number.parseInt(res.rows[0]?.pid ?? "0", 10);
 }
 
+type LockRow = Readonly<Record<string, string | null>>;
+
+/** Return only the projection requested by this lock. Keep all matching evidence private. */
+function projectLockRow(lock: LockSpec, row: LockRow): LockRow {
+  if (lock.kind === "advisoryLock") return row;
+  if (!lock.selectColumns?.length) return { locked: "1" };
+  return Object.fromEntries(lock.selectColumns.map((col) => [col, row[col] ?? null]));
+}
+
 export async function executeLocksOnConn(
   conn: PgConnection,
-  transition: AnyTransition,
-  orderedLocks: readonly LockSpec[],
+  graph: Graph,
+  operation: string,
+  locks: readonly LockSpec[],
+  anchors: readonly TableAnchor[],
   scope: AnyScope,
   runtime: ScopeRuntimeContext,
   onBodyQuery: () => void,
   onTrace?: (event: SqlTraceEvent) => void,
+  strictDeclaredOrder = false,
 ): Promise<
   | {
       readonly ok: true;
-      readonly rows: readonly (readonly Readonly<Record<string, string | null>>[])[];
+      readonly rows: readonly (readonly LockRow[])[];
+      readonly heldLocks: readonly HeldLock[];
     }
   | { readonly ok: false; readonly reason: { readonly kind: "NotFound" } }
 > {
-  const lockedRows: (readonly Readonly<Record<string, string | null>>[])[] = [];
-  for (const lock of orderedLocks) {
-    const stmt = compileLockStatement(transition.graph, lock, scope, runtime, transition.name);
+  const anchorColumns = new Map<string, Set<string>>();
+  for (const anchor of anchors) {
+    const columns = anchorColumns.get(anchor.anchorTable) ?? new Set<string>();
+    for (const name of anchor.foreignKey?.referencesColumns ?? []) columns.add(name);
+    anchorColumns.set(anchor.anchorTable, columns);
+  }
+  const plan = planLockOrderWithIndices(graph, locks, { strictDeclaredOrder });
+  const groups = compileGroupedLocks(graph, plan, scope, runtime, operation, anchorColumns);
+  const acquired: LockRow[][] = locks.map(() => []);
+  for (const { statement, members, matches } of groups) {
     onTrace?.({
-      operation: transition.name,
-      label: stmt.label,
-      sql: stmt.sql,
-      redactedParams: stmt.redactedParams,
+      operation,
+      label: statement.label,
+      sql: statement.sql,
+      redactedParams: statement.redactedParams,
       phase: "body",
     });
     onBodyQuery();
-    const res = await conn.query<Readonly<Record<string, string | null>>>(stmt.sql, stmt.params);
-    if (lock.kind === "scopeLock") {
-      // Default `assertExactlyOne: true` (fail closed); opt out explicitly for NotFound semantics.
-      const assertExactlyOne = lock.assertExactlyOne ?? true;
-      if (assertExactlyOne && res.rows.length !== 1) {
-        throw new PgCanonInvariantError(
-          "PGCANON_ANCHOR_LOCK_CARDINALITY",
-          `scopeLock on "${lock.table}" expected exactly 1 row, got ${String(res.rows.length)}`,
-        );
+    const result = await conn.query<LockRow>(statement.sql, statement.params);
+    if (matches === undefined) {
+      for (const member of members) acquired[member.originalIndex] = [...result.rows];
+    } else {
+      const found = new Set<number>();
+      for (const row of result.rows) {
+        const slots: unknown = JSON.parse(row[matches.alias] ?? "null");
+        if (!Array.isArray(slots) || slots.length === 0) {
+          throw new PgCanonInvariantError(
+            "PGCANON_LOCK_RESULT",
+            "Grouped lock row has no matching request",
+          );
+        }
+        const owners = new Set<number>();
+        for (const slot of slots) {
+          const owner = matches.owners[slot - 1];
+          if (!Number.isSafeInteger(slot) || owner === undefined) {
+            throw new PgCanonInvariantError(
+              "PGCANON_LOCK_RESULT",
+              "Grouped lock row has an invalid request ordinal",
+            );
+          }
+          found.add(slot - 1);
+          owners.add(owner);
+        }
+        for (const owner of owners) acquired[owner]?.push(row);
       }
-      if (!assertExactlyOne && res.rows.length === 0) {
-        return { ok: false, reason: { kind: "NotFound" } };
+      for (const [index, owner] of matches.owners.entries()) {
+        const lock = locks[owner];
+        if (lock?.kind === "lockPeers" && anchorColumns.has(lock.table) && !found.has(index)) {
+          throw new PgCanonInvariantError(
+            "PGCANON_ANCHOR_LOCK_CARDINALITY",
+            `lockPeers on anchor "${lock.table}" did not acquire every requested key`,
+          );
+        }
       }
     }
-    lockedRows.push(res.rows);
+    for (const { lock, originalIndex } of members) {
+      const count = acquired[originalIndex]?.length ?? 0;
+      if (lock.kind === "scopeLock") {
+        if (lock.assertExactlyOne !== false && count !== 1) {
+          throw new PgCanonInvariantError(
+            "PGCANON_ANCHOR_LOCK_CARDINALITY",
+            `scopeLock on "${lock.table}" expected exactly 1 row, got ${count}`,
+          );
+        }
+        if (count === 0) return { ok: false, reason: { kind: "NotFound" } };
+      }
+    }
   }
-  return { ok: true, rows: lockedRows };
+  const heldLocks = locks.map((lock, index) => ({ ...lock, acquiredRows: acquired[index] ?? [] }));
+  return {
+    ok: true,
+    heldLocks,
+    rows: heldLocks.map((lock) => lock.acquiredRows.map((row) => projectLockRow(lock, row))),
+  };
 }

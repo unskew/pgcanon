@@ -1324,7 +1324,17 @@ describe("Round 27 DX improvements and live PG 18.7 regressions", () => {
             // 2. Borrowed PgConnection inside an active tx: restores GUCs, discards scratch objects, preserves outer tx
             const conn = await admin.connect();
             try {
-              await conn.query("BEGIN");
+              await conn.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+              for (const inspect of [introspectCatalog, introspectCatalogWithDeparse]) {
+                await expect(inspect(conn, miniGraph)).rejects.toMatchObject({
+                  code: "PGCANON_INCOHERENT_SNAPSHOT_ISOLATION",
+                });
+                await expect(
+                  inspect(conn, miniGraph, { allowNonRepeatableSnapshot: true }),
+                ).resolves.toBeDefined();
+              }
+              await conn.query("ROLLBACK");
+              await conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
               await conn.query("SET LOCAL search_path = public");
               await conn.query("CREATE TEMP TABLE outer_keep (v int)");
               await conn.query("INSERT INTO outer_keep (v) VALUES (42)");

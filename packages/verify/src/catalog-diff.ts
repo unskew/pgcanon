@@ -663,20 +663,20 @@ function compareColumns(
         remediationSql: `ALTER TABLE ${qt} ALTER COLUMN ${qc} ${r.notNull ? "SET" : "DROP"} NOT NULL;`,
       });
     }
-    if (l.defaultExpr !== undefined && r.defaultExpr !== undefined) {
-      if (l.defaultExpr !== r.defaultExpr) {
-        out.push({
-          severity: "error",
-          category: "integrity",
-          code: "COLUMN_DEFAULT_DRIFT",
-          object: `column:${colDisplay}`,
-          message: `Column ${colDisplay} DEFAULT expression drifted (live=${JSON.stringify(l.defaultExpr)}, reference=${JSON.stringify(r.defaultExpr)})`,
-          remediationSql:
-            r.defaultExpr !== null
+    if (l.defaultExpr !== r.defaultExpr) {
+      out.push({
+        severity: "error",
+        category: "integrity",
+        code: "COLUMN_DEFAULT_DRIFT",
+        object: `column:${colDisplay}`,
+        message: `Column ${colDisplay} DEFAULT expression drifted (live=${JSON.stringify(l.defaultExpr) ?? "<omitted>"}, reference=${JSON.stringify(r.defaultExpr) ?? "<omitted>"})`,
+        remediationSql:
+          r.defaultExpr === undefined
+            ? `-- Re-introspect ${qt} to compare the DEFAULT on ${qc}`
+            : r.defaultExpr !== null
               ? `-- Restore DEFAULT (${r.defaultExpr}) on ${qt}.${qc} from reference migrations`
               : `ALTER TABLE ${qt} ALTER COLUMN ${qc} DROP DEFAULT;`,
-        });
-      }
+      });
     } else if (l.hasDefault !== r.hasDefault) {
       out.push({
         severity: "error",
@@ -850,11 +850,9 @@ function compareColumns(
     }
   }
 
-  // Table-level aggregate inline heap tuple width check for matched tables carrying
-  // additive extra columns: even when each individual extra column looks safe on its
-  // own (e.g. 1,100 nullable `bigint DEFAULT 1` columns), their combined unavoidable
-  // inline bytes exceed PostgreSQL's 8 KiB heap page limit (`MaxHeapTupleSize = 8160`)
-  // and make every existing INSERT fail with SQLSTATE `54000`.
+  // Check aggregate tuple width when new slots or alignment padding can break writes.
+  // Individually safe additions (e.g. 1,100 nullable bigint DEFAULT 1 columns) or
+  // interleaving bool and bigint can exceed a page's heap tuple limit (SQLSTATE 54000).
   const liveColsByTable = new Map<string, CatalogColumnInfo[]>();
   for (const c of liveMap.values()) {
     const tk = tupleKey(c.schema, c.table);
@@ -902,7 +900,11 @@ function compareColumns(
     const refPhysicalSlots = Math.max(refCols.length, refAttCountByRel.get(tk) ?? 0);
     const hasDroppedSlots = livePhysicalSlots > tCols.length;
     const hasExpandedPhysicalSlots = livePhysicalSlots > refPhysicalSlots;
-    if (!hasExtraCols && !hasExpandedPhysicalSlots) continue;
+    const hasReorderedCols =
+      !hasExtraCols &&
+      tCols.length === refCols.length &&
+      tCols.some((column, index) => column.name !== refCols[index]?.name);
+    if (!hasExtraCols && !hasExpandedPhysicalSlots && !hasReorderedCols) continue;
     const firstCol = tCols[0];
     if (firstCol === undefined) continue;
     const tkDisplay = qualifiedName(firstCol.schema, firstCol.table);
@@ -920,14 +922,16 @@ function compareColumns(
           safeExtraColumns.delete(tupleKey(c.schema, c.table, c.name));
         }
       }
-      const slotCause =
-        hasExtraCols && hasDroppedSlots
+      const slotCause = hasReorderedCols
+        ? "reordered columns and their alignment padding"
+        : hasExtraCols && hasDroppedSlots
           ? "additive and dropped physical column slots"
           : hasExtraCols
             ? "additive columns"
             : "dropped physical column slots";
-      const remediationSql =
-        !hasExtraCols && hasDroppedSlots
+      const remediationSql = hasReorderedCols
+        ? `-- Recreate ${qt} in reference column order to restore heap tuple alignment and remove dropped slots`
+        : !hasExtraCols && hasDroppedSlots
           ? `-- Recreate ${qt} logically from its visible columns (CREATE TABLE ... AS / LIKE + INSERT ... SELECT + atomic rename/swap preserving constraints/indexes/grants, or ALTER COLUMN ... SET STORAGE EXTENDED on STORAGE PLAIN columns) — note VACUUM FULL does NOT reclaim pg_attribute dropped-column slots`
           : `-- Drop or split additive default-populated columns (and/or logically recreate ${qt} to eliminate dropped pg_attribute slots or change STORAGE PLAIN columns to EXTENDED) so inline tuple width stays within PostgreSQL's heap page limit`;
       out.push({
@@ -1565,10 +1569,11 @@ function compareTriggers(
         remediationSql: `ALTER TABLE ${qt} ${triggerEnableClause(r.enabled)} TRIGGER ${qtrg};`,
       });
     }
-    const defDrifted =
-      l.definition !== undefined && r.definition !== undefined && l.definition !== r.definition;
+    const defDrifted = l.definition !== r.definition;
     const drifted =
       defDrifted ||
+      l.whenClause !== r.whenClause ||
+      !sameStringSet(l.updateOf ?? [], r.updateOf ?? []) ||
       l.timing !== r.timing ||
       l.level !== r.level ||
       !sameStringSet(l.events, r.events) ||
@@ -1644,7 +1649,12 @@ function comparePolicies(
       });
       continue;
     }
+    const dependenciesDrifted =
+      l.referencedFunctions === undefined || r.referencedFunctions === undefined
+        ? l.referencedFunctions !== r.referencedFunctions
+        : !sameStringSet([...new Set(l.referencedFunctions)], [...new Set(r.referencedFunctions)]);
     const drifted =
+      dependenciesDrifted ||
       l.permissive !== r.permissive ||
       l.command !== r.command ||
       !sameStringSet(l.roles, r.roles) ||
@@ -1656,7 +1666,11 @@ function comparePolicies(
         category: "security",
         code: "POLICY_DRIFT",
         object: `policy:${displayKey}`,
-        message: `Policy ${displayKey} drifted from reference (live=${l.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${l.command} roles=[${l.roles.join(",")}] USING ${l.qual ?? "<none>"} WITH CHECK ${l.withCheck ?? "<none>"}; reference=${r.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${r.command} roles=[${r.roles.join(",")}] USING ${r.qual ?? "<none>"} WITH CHECK ${r.withCheck ?? "<none>"})`,
+        message:
+          `Policy ${displayKey} drifted from reference (live=${l.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${l.command} roles=[${l.roles.join(",")}] USING ${l.qual ?? "<none>"} WITH CHECK ${l.withCheck ?? "<none>"}; reference=${r.permissive ? "PERMISSIVE" : "RESTRICTIVE"} ${r.command} roles=[${r.roles.join(",")}] USING ${r.qual ?? "<none>"} WITH CHECK ${r.withCheck ?? "<none>"})` +
+          (dependenciesDrifted
+            ? ` Function dependencies differ (live=${JSON.stringify(l.referencedFunctions) ?? "<omitted>"}, reference=${JSON.stringify(r.referencedFunctions) ?? "<omitted>"}).`
+            : ""),
         remediationSql: `-- Align policy ${qpol} on ${qt} with reference migrations`,
       });
     }

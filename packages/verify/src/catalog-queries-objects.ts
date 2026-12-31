@@ -691,21 +691,15 @@ export async function introspectSchemaObjects(
        LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> 0
        LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = coll.collnamespace
        LEFT JOIN LATERAL (
-         WITH RECURSIVE dom_chain(typid, depth, is_elem) AS (
-           SELECT a.atttypid, 0, false
+         WITH RECURSIVE dom_chain(typid, visited, is_elem) AS (
+           SELECT a.atttypid, ARRAY[]::oid[], false
            UNION ALL
-           SELECT CASE
-                    WHEN t.typtype = 'd' THEN t.typbasetype
-                    WHEN t.typelem <> 0
-                     AND t.typsubscript = 'pg_catalog.array_subscript_handler'::regproc
-                      THEN t.typelem
-                    ELSE 0::oid
-                  END,
-                  dc.depth + 1,
-                  dc.is_elem OR (t.typtype <> 'd' AND t.typelem <> 0)
+           SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END,
+                  pg_catalog.array_append(dc.visited, dc.typid),
+                  dc.is_elem OR t.typtype <> 'd'
              FROM dom_chain dc
              JOIN pg_catalog.pg_type t ON t.oid = dc.typid
-            WHERE dc.depth < 32
+            WHERE NOT (dc.typid = ANY(dc.visited))
               AND (
                 t.typtype = 'd'
                 OR (
@@ -1110,6 +1104,7 @@ export async function introspectSchemaObjects(
     readonly func_name: string;
     readonly tgdef: string;
     readonly has_when_clause: string;
+    readonly update_of: string;
     readonly is_partition_inherited: string;
     readonly parent_trigger_name: string | null;
   }>(
@@ -1126,6 +1121,12 @@ export async function introspectSchemaObjects(
             ${qualifiedNameSql("fn.nspname", "p.proname")} AS func_name,
             pg_catalog.pg_get_triggerdef(t.oid) AS tgdef,
             (t.tgqual IS NOT NULL)::text AS has_when_clause,
+            ARRAY(
+              SELECT a.attname
+                FROM pg_catalog.unnest(t.tgattr::int2[]) WITH ORDINALITY AS u(attnum, ord)
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = u.attnum
+               ORDER BY u.ord
+            )::text AS update_of,
             (t.tgparentid <> 0)::text AS is_partition_inherited,
             pt.tgname AS parent_trigger_name
        FROM pg_catalog.pg_trigger t
@@ -1584,6 +1585,7 @@ export async function introspectSchemaObjects(
         functionName: t.func_name,
         definition: t.tgdef,
         whenClause: extractTriggerWhenClause(t.tgdef, parsePgBool(t.has_when_clause)),
+        updateOf: parsePgTextArray(t.update_of),
         isPartitionInherited: parsePgBool(t.is_partition_inherited),
         parentTriggerName: t.parent_trigger_name,
       };

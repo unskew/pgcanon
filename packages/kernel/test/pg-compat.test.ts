@@ -4,6 +4,7 @@
  * lacks a feature. Runs on 18 in `pnpm test` and on the others in `pnpm test:compat`.
  */
 
+import { randomUUID } from "node:crypto";
 import { isPgCanonCommitUnknownError } from "@pgcanon/core";
 import {
   assertSamePgMajor,
@@ -16,6 +17,7 @@ import {
   cloneTemplateDatabase,
   createPgDriver,
   type PgDriver,
+  prepareTemplateDatabase,
   startWireProxy,
 } from "@pgcanon/pgtest";
 import {
@@ -214,6 +216,51 @@ describe(`published packages on PostgreSQL ${cfg.serverVersion}`, () => {
     }
   });
 
+  it("follows deep domain chains and records conditional UPDATE OF triggers", async () => {
+    const domains = ["CREATE DOMAIN public.d0 AS integer CHECK (VALUE IS NOT NULL)"];
+    for (let i = 1; i <= 40; i++) domains.push(`CREATE DOMAIN public.d${i} AS public.d${i - 1}`);
+    const snapshot = await snapshotAfter(`
+      ${domains.join("; ")};
+      ALTER TABLE public.docs ADD COLUMN deep public.d40;
+      CREATE FUNCTION public.check_doc() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+      CREATE TRIGGER check_doc BEFORE UPDATE OF size, title ON public.docs FOR EACH ROW
+        WHEN (NEW.size > 0) EXECUTE FUNCTION public.check_doc();
+    `);
+    expect(snapshot.columns.find((c) => c.name === "deep")).toMatchObject({
+      domainHasConstraints: true,
+    });
+    expect(snapshot.triggers.find((t) => t.name === "check_doc")).toMatchObject({
+      updateOf: ["size", "title"],
+      whenClause: expect.stringContaining("size"),
+    });
+    const ref = await introspectCatalogRaw(refAdmin);
+    expect(diffCatalogSnapshots(snapshot, ref, { mode: "compatible" }).errors).toContainEqual(
+      expect.objectContaining({
+        code: "INCOMPATIBLE_EXTRA_COLUMN",
+        object: "column:public.docs.deep",
+      }),
+    );
+  });
+
+  it("rejects conflicting automatic migration modes before statement zero", async () => {
+    for (const scoped of ["SET LOCAL lock_timeout = '1s'", "SELECT pg_advisory_xact_lock(1)"]) {
+      await expect(
+        executeSqlMigrationStep(liveAdmin, {
+          name: "conflicting.sql",
+          sql: `CREATE TABLE public.conflicting (id int); ${scoped}; VACUUM public.conflicting;`,
+        }),
+      ).rejects.toMatchObject({ code: "PGCANON_MIGRATION_CONFLICTING_TX_MODE" });
+      const result = await liveAdmin.query<{ oid: string | null }>(
+        "SELECT to_regclass('public.conflicting') AS oid",
+      );
+      expect(result.rows[0]?.oid).toBeNull();
+    }
+    await executeSqlMigrationStep(liveAdmin, {
+      name: "explicit.sql",
+      sql: "-- pgcanon: non-transactional\nSELECT pg_advisory_xact_lock(1); VACUUM public.docs;",
+    });
+  });
+
   it("sees whether a role membership is inherited, per grant (16+) or per member (15)", async () => {
     const setup = `CREATE ROLE ${PARENT}; CREATE ROLE ${CHILD}; GRANT ${PARENT} TO ${CHILD};`;
     const stopInheriting =
@@ -230,6 +277,78 @@ describe(`published packages on PostgreSQL ${cfg.serverVersion}`, () => {
     expect(diffCatalogSnapshots(doesNot, inherits).diagnostics.map((d) => d.code)).toContain(
       "ROLE_MEMBERSHIP_OPTION_DRIFT",
     );
+  });
+
+  it("reconciles a lost CREATE DATABASE reply and preserves a named template of uncertain ownership", async () => {
+    const url = new URL(cfg.adminUrl);
+    const proxy = await startWireProxy({ targetHost: url.hostname, targetPort: Number(url.port) });
+    const adminUrl = proxy.urlFor(cfg.adminUrl);
+    const suffix = randomUUID().replaceAll("-", "");
+    const cloneName = `pgc_lost_clone_${suffix}`;
+    const templateName = `pgc_lost_template_${suffix}`;
+    const loseCreateReply = async (run: () => Promise<unknown>) => {
+      proxy.reset();
+      await run();
+      const reply = proxy
+        .messages()
+        .find(
+          (message) =>
+            message.direction === "backend" &&
+            message.type === "C" &&
+            message.detail === "CREATE DATABASE",
+        );
+      if (reply === undefined) throw new Error("No CREATE DATABASE reply");
+      proxy.reset([
+        {
+          connection: reply.connection,
+          direction: "backend",
+          index: reply.index,
+          action: { kind: "cut", when: "before" },
+        },
+      ]);
+      const error = await run().then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(proxy.firedFaults()).toHaveLength(1);
+      expect(error).toBeInstanceOf(Error);
+      return error;
+    };
+    const databases = async (pattern: string) =>
+      (
+        await liveAdmin.query(
+          "SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1::text",
+          [pattern],
+        )
+      ).rows;
+    try {
+      await loseCreateReply(async () => {
+        const clone = await cloneTemplateDatabase(
+          { adminUrl, templateName: cfg.templateName },
+          cloneName,
+        );
+        await clone.drop();
+      });
+      expect(await databases(cloneName)).toEqual([]);
+      await loseCreateReply(() =>
+        verifyAgainstReference(
+          liveAdmin,
+          { kind: "migrations", adminUrl, migrations: [{ name: "empty.sql", sql: "SELECT 1" }] },
+          { allowSameCluster: true, checkRuntimeContract: "never" },
+        ),
+      );
+      expect(await databases(`pgc_ref_${process.pid}_%`)).toEqual([]);
+      const unknown = await loseCreateReply(async () => {
+        const template = await prepareTemplateDatabase({ adminUrl, templateName, migrations: [] });
+        await template.drop();
+      });
+      expect(unknown).toMatchObject({ code: "PGCANON_TEMPLATE_CREATE_OUTCOME_UNKNOWN" });
+      expect(await databases(templateName)).toEqual([{ datname: templateName }]);
+    } finally {
+      await proxy.stop();
+      await liveAdmin.query(`DROP DATABASE IF EXISTS "${templateName}"`);
+      await liveAdmin.query(`DROP DATABASE IF EXISTS "${cloneName}"`);
+    }
   });
 
   it("calls a migration unknown only if its script was sent before the connection was lost", async () => {

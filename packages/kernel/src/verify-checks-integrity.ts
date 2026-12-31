@@ -18,7 +18,7 @@ import type {
   CatalogSnapshot,
   CatalogTriggerInfo,
 } from "@pgcanon/verify";
-import { qualifiedName } from "@pgcanon/verify/internal";
+import { isUnconditionalBeforeTrigger, qualifiedName } from "@pgcanon/verify/internal";
 import type { DeparsedCheckInfo, DeparsedIndexPredicateInfo } from "./catalog-deparse.js";
 import type {
   AnyTableDef,
@@ -73,7 +73,7 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
   return sa.size === new Set(b).size && b.every((x) => sa.has(x));
 }
 
-function triggerDefinitionProblems(
+export function triggerDefinitionProblems(
   spec: TriggerContractSpec,
   live: CatalogTriggerInfo,
 ): readonly string[] {
@@ -84,6 +84,14 @@ function triggerDefinitionProblems(
   if (live.timing !== spec.timing) problems.push(`timing ${live.timing} (expected ${spec.timing})`);
   if (!sameSet(live.events, spec.events)) {
     problems.push(`events [${live.events.join(", ")}] (expected [${spec.events.join(", ")}])`);
+  }
+  if (!sameSet(live.updateOf ?? [], spec.updateOf ?? [])) {
+    problems.push(
+      `UPDATE OF [${live.updateOf?.join(", ") ?? ""}] (expected [${spec.updateOf?.join(", ") ?? ""}])`,
+    );
+  }
+  if (live.whenClause !== (spec.when ?? null)) {
+    problems.push(`WHEN ${live.whenClause ?? "<none>"} (expected ${spec.when ?? "<none>"})`);
   }
   const wantLevel = spec.level ?? (spec.events.includes("TRUNCATE") ? "STATEMENT" : undefined);
   if (wantLevel !== undefined && live.level !== wantLevel) {
@@ -192,8 +200,7 @@ function checkTriggers(
     for (const event of requiredEvents) {
       const guarded = snap.triggers.some((t) => {
         if (t.schema !== tbl.schema || t.table !== tbl.name) return false;
-        if (t.timing !== "BEFORE" || !t.events.includes(event)) return false;
-        if (t.enabled !== "O" && t.enabled !== "A") return false;
+        if (!isUnconditionalBeforeTrigger(t, event)) return false;
         const fn = findTriggerFunction(snap, t.functionName);
         return fn !== undefined && (fn.language !== "plpgsql" || functionBodyRaises(fn.source));
       });
@@ -203,7 +210,7 @@ function checkTriggers(
           category: "security",
           code: "APPEND_ONLY_GUARD_MISSING",
           object: `table:${tbl.name}`,
-          message: `Append-only table ${tbl.name} has no enabled BEFORE ${event} trigger whose function raises`,
+          message: `Append-only table ${tbl.name} has no enabled unconditional BEFORE ${event} trigger whose function raises`,
           remediationSql: `-- Re-create the ${event} guard trigger on ${tbl.schema}.${tbl.name} (emitCatalogGuards(graph, { triggers: "missing" }))`,
         });
       }
@@ -229,6 +236,20 @@ function checkTriggers(
         remediationSql: `-- Re-create invariant trigger ${inv.triggerName} ON ${tableByName.get(target)?.schema ?? "public"}.${target}`,
       });
       continue;
+    }
+    if (
+      !tableByName.get(target)?.triggers.some((spec) => spec.name === inv.triggerName) &&
+      (live.whenClause !== null || (live.updateOf?.length ?? 0) > 0)
+    ) {
+      out.push({
+        severity: "error",
+        category: "security",
+        code: "TRIGGER_DEFINITION_DRIFT",
+        object: `trigger:${target}.${inv.triggerName}`,
+        message: `Invariant trigger ${inv.triggerName} on ${target} has an undeclared WHEN or UPDATE OF restriction`,
+        remediationSql:
+          "-- Restore the unconditional invariant trigger or declare its intended restriction in the Graph",
+      });
     }
     if (inv.kind === "counterOnAnchor") {
       const fn = findTriggerFunction(snap, live.functionName);

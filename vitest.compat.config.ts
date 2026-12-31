@@ -29,6 +29,7 @@ export const COMPAT_TEST_MANIFEST = {
   suite: [
     "examples/drizzle-starter/test/drizzle-starter.test.ts",
     "examples/kysely-sqlc/test/kysely-and-sqlc.test.ts",
+    "packages/core/test/conn-url.test.ts",
     "packages/core/test/scope-id.test.ts",
     "packages/kernel/test/compat-manifest.test.ts",
     "packages/kernel/test/graph-free-queues.test.ts",
