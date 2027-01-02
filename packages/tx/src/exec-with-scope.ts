@@ -521,15 +521,30 @@ function checkForbiddenStatementHead(words: readonly string[], operation: string
   }
 }
 
-function decodeUnicodeIdentEscapes(raw: string): string {
-  return raw.replace(
+function decodeUnicodeIdentEscapes(raw: string, operation: string): string {
+  const decoded = raw.replace(
     /\\(?:\\|\+([0-9a-fA-F]{6})|([0-9a-fA-F]{4}))/g,
     (_m, hex6?: string, hex4?: string) => {
-      if (hex6 !== undefined) return String.fromCodePoint(Number.parseInt(hex6, 16));
-      if (hex4 !== undefined) return String.fromCodePoint(Number.parseInt(hex4, 16));
+      if (hex6 !== undefined || hex4 !== undefined) {
+        const cp = Number.parseInt(hex6 ?? hex4 ?? "", 16);
+        if (cp === 0 || cp > 0x10ffff) {
+          throw new PgCanonInvariantError(
+            "PGCANON_TX_CONTROL_FORBIDDEN",
+            `Operation "${operation}" used an invalid Unicode escape code point U+${cp.toString(16).toUpperCase().padStart(4, "0")} in a quoted identifier`,
+          );
+        }
+        return String.fromCodePoint(cp);
+      }
       return "\\";
     },
   );
+  if (!decoded.isWellFormed()) {
+    throw new PgCanonInvariantError(
+      "PGCANON_TX_CONTROL_FORBIDDEN",
+      `Operation "${operation}" used an unpaired UTF-16 surrogate in a Unicode-escaped quoted identifier`,
+    );
+  }
+  return decoded;
 }
 
 function scanSegmentsForTxOrRoleControl(
@@ -561,7 +576,7 @@ function scanSegmentsForTxOrRoleControl(
       // match the same head checks as unquoted forms.
       const unquotedRaw = seg.text.slice(1, -1).replaceAll('""', '"');
       const unquoted = nextQuotedIdentIsUnicode
-        ? decodeUnicodeIdentEscapes(unquotedRaw)
+        ? decodeUnicodeIdentEscapes(unquotedRaw, operation)
         : unquotedRaw;
       // A custom UESCAPE changes how the server decodes a name. Refuse that
       // ambiguous form for savepoint control rather than guessing its target.

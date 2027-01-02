@@ -628,6 +628,10 @@ describe("nested transactions and tx.savepoint", () => {
               "ROLLBACK TRANSACTION TO SAVEPOINT PGCANON_SP_1",
               String.raw`SAVEPOINT U&"pgcanon\005fsp_1"`,
               `RELEASE U&"pgcanonZ005fsp_1" UESCAPE 'Z'`,
+              String.raw`SAVEPOINT U&"\+110000"`,
+              String.raw`SET LOCAL U&"\+110000" = 1`,
+              String.raw`SAVEPOINT U&"\d800"`,
+              String.raw`SAVEPOINT U&"\0000"`,
             ]) {
               expect(await codeOf(tx.query(sql))).toBe("PGCANON_TX_CONTROL_FORBIDDEN");
               expect(await codeOf(tx.pgClient.query(sql))).toBe("PGCANON_TX_CONTROL_FORBIDDEN");
@@ -635,6 +639,11 @@ describe("nested transactions and tx.savepoint", () => {
                 "PGCANON_TX_CONTROL_FORBIDDEN",
               );
             }
+            // Valid UTF-16 surrogate pairs in U&"..." remain accepted by PostgreSQL.
+            const emojiRes = await tx.query<Record<string, string>>(
+              String.raw`SELECT 'ok' AS U&"\d83d\de00"`,
+            );
+            expect(emojiRes.rows[0]?.["😀"]).toBe("ok");
             throw new Error("undo");
           })
           .catch((error: unknown) => expect(error).toMatchObject({ message: "undo" }));
@@ -642,8 +651,8 @@ describe("nested transactions and tx.savepoint", () => {
       },
     );
     expect(result.status).toBe("applied");
-    expect(result.metrics.bodyRoundTrips).toBe(5);
-    expect(traces).toHaveLength(5);
+    expect(result.metrics.bodyRoundTrips).toBe(6);
+    expect(traces).toHaveLength(6);
     expect(await committed()).toEqual(["KEPT"]);
   });
 
